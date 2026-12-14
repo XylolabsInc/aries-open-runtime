@@ -1,0 +1,960 @@
+// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Zero-copy parser for Mobilint ARIES `.mxq` v7 and v8 containers.
+
+use crate::error::{MxqError, Result};
+use crate::model::*;
+use crate::msgpack::{self, MsgPackValue};
+use memmap2::Mmap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::path::{Path, PathBuf};
+
+/// Compute the 32-bit wrapping byte-sum checksum used by `.mxq` payloads.
+pub fn mxq_byte_sum(data: &[u8]) -> u32 {
+    let mut sum: u32 = 0;
+    for &b in data {
+        sum = sum.wrapping_add(u32::from(b));
+    }
+    sum
+}
+
+/// Zero-copy parsed representation referencing an underlying `.mxq` byte slice.
+#[derive(Debug, Clone)]
+pub struct MxqArchive<'a> {
+    raw: &'a [u8],
+    pub header: MxqHeader,
+    pub mma_offset: usize,
+    pub mma_len: usize,
+    pub mma_checksum: u32,
+    pub graph: ModelGraphMetadata,
+    pub gcx_bytes: Option<[u8; 20]>,
+    pub bundles: Vec<SubgraphBundle>,
+}
+
+/// Memory-mapped `.mxq` file owner.
+pub struct MxqFile {
+    path: PathBuf,
+    mmap: Mmap,
+}
+
+impl MxqFile {
+    pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
+        let path_buf = path.as_ref().to_path_buf();
+        let file = File::open(&path_buf)?;
+        // SAFETY: The file is opened read-only and the Mmap outlives every borrowed MxqArchive<'_>.
+        #[allow(unsafe_code)]
+        let mmap = unsafe { Mmap::map(&file)? };
+        Ok(Self {
+            path: path_buf,
+            mmap,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.mmap
+    }
+
+    pub fn parse(&self) -> Result<MxqArchive<'_>> {
+        MxqArchive::parse(&self.mmap)
+    }
+}
+
+impl<'a> MxqArchive<'a> {
+    pub fn parse(raw: &'a [u8]) -> Result<Self> {
+        let mut c = Cursor::new(raw);
+
+        // 1. Fixed 28-byte header
+        let magic = c.read_array::<4>("magic")?;
+        if magic != MXQ_MAGIC {
+            return Err(MxqError::InvalidMagic(magic));
+        }
+        let _reserved0 = c.read_u16("reserved0")?;
+        let format_version = c.read_u16("format_version")?;
+        if format_version != 7 && format_version != 8 {
+            return Err(MxqError::UnsupportedVersion(format_version));
+        }
+        let target_arch = c.read_u32("target_arch")?;
+        let compiler_patch = c.read_u16("compiler_patch")?;
+        let compiler_minor = c.read_u8("compiler_minor")?;
+        let compiler_major = c.read_u8("compiler_major")?;
+        let flags = c.read_u32("flags")?;
+        let model_tag_id = c.read_u32("model_tag_id")?;
+        let comp_count = c.read_u32("component_count")? as usize;
+
+        let mut components = Vec::with_capacity(comp_count.min(64));
+        for _ in 0..comp_count {
+            let name = c.read_len_string("component name")?;
+            let rev_bytes = c.read_array::<8>("component git rev")?;
+            let git_rev = String::from_utf8_lossy(&rev_bytes).into_owned();
+            components.push(BuildComponent { name, git_rev });
+        }
+
+        let header = MxqHeader {
+            format_version,
+            target_arch,
+            compiler_major,
+            compiler_minor,
+            compiler_patch,
+            flags,
+            model_tag_id,
+            components,
+        };
+
+        // 2. @MMA section (MsgPack model metadata archive)
+        c.expect_tag(b"@MMA", "@MMA")?;
+        let _mma_ver = c.read_u32("@MMA version")?;
+        let _mma_flags = c.read_u32("@MMA flags")?;
+        let mma_len = c.read_u32("@MMA len")? as usize;
+        let mma_offset = c.pos;
+        let mma_slice = c.read_slice(mma_len, "@MMA payload")?;
+        let (mma_val, _consumed) = msgpack::decode(mma_slice)?;
+        let graph = extract_graph_metadata(&mma_val);
+        let mma_checksum = c.read_u32("@MMA checksum")?;
+        c.expect_sentinel()?;
+        c.expect_sentinel()?;
+
+        // 3. Optional @GCX section (present in MXQv8)
+        let gcx_bytes = if c.peek_tag(b"@GCX") {
+            c.expect_tag(b"@GCX", "@GCX")?;
+            let bytes = c.read_array::<20>("@GCX payload")?;
+            c.expect_sentinel()?;
+            Some(bytes)
+        } else {
+            None
+        };
+
+        // 4. @BDY section
+        c.expect_tag(b"@BDY", "@BDY")?;
+        let bundle_count = c.read_u32("@BDY bundle_count")? as usize;
+        let mut bundles = Vec::with_capacity(bundle_count.min(16));
+
+        for _ in 0..bundle_count {
+            bundles.push(parse_bundle(&mut c, format_version)?);
+        }
+
+        // Trailing sentinels at EOF
+        while c.peek_sentinel() {
+            c.expect_sentinel()?;
+        }
+
+        Ok(Self {
+            raw,
+            header,
+            mma_offset,
+            mma_len,
+            mma_checksum,
+            graph,
+            gcx_bytes,
+            bundles,
+        })
+    }
+
+    pub fn raw_bytes(&self) -> &'a [u8] {
+        self.raw
+    }
+
+    pub fn blob_bytes(&self, blob: &BlobDesc) -> &'a [u8] {
+        &self.raw[blob.data_offset..blob.data_offset + blob.data_len]
+    }
+
+    pub fn mma_bytes(&self) -> &'a [u8] {
+        &self.raw[self.mma_offset..self.mma_offset + self.mma_len]
+    }
+
+    /// Verify all embedded byte-sum checksums (`@MMA`, `@BIN`, `@INB`).
+    pub fn verify_checksums(&self) -> Result<usize> {
+        let mut checked = 0usize;
+
+        let calc_mma = mxq_byte_sum(self.mma_bytes());
+        if calc_mma != self.mma_checksum {
+            return Err(MxqError::ChecksumMismatch {
+                section: "@MMA".into(),
+                expected: self.mma_checksum,
+                computed: calc_mma,
+            });
+        }
+        checked += 1;
+
+        for (bi, bundle) in self.bundles.iter().enumerate() {
+            for (i, blob) in bundle.static_blobs.iter().enumerate() {
+                let calc = mxq_byte_sum(self.blob_bytes(blob));
+                if calc != blob.stored_checksum {
+                    return Err(MxqError::ChecksumMismatch {
+                        section: format!("bundle[{bi}].@BIN[{i}]"),
+                        expected: blob.stored_checksum,
+                        computed: calc,
+                    });
+                }
+                checked += 1;
+            }
+            for (i, blob) in bundle.instruction_blobs.iter().enumerate() {
+                let calc = mxq_byte_sum(self.blob_bytes(blob));
+                if calc != blob.stored_checksum {
+                    return Err(MxqError::ChecksumMismatch {
+                        section: format!("bundle[{bi}].@INB[{i}]"),
+                        expected: blob.stored_checksum,
+                        computed: calc,
+                    });
+                }
+                checked += 1;
+            }
+        }
+        Ok(checked)
+    }
+
+    pub fn supported_modes(&self) -> Vec<CoreMode> {
+        let mut modes = BTreeSet::new();
+        for b in &self.bundles {
+            for cfg in &b.core_configs {
+                if let Some(m) = cfg.core_mode() {
+                    modes.insert(m);
+                }
+            }
+        }
+        modes.into_iter().collect()
+    }
+
+    /// Estimate the total NPU DDR span required by static blobs, instructions, I/O, and KV cache.
+    pub fn ddr_required_bytes(&self, mode: CoreMode) -> u64 {
+        let mut min_addr = u64::MAX;
+        let mut max_end = 0u64;
+
+        let mut track = |addr: u64, len: u64| {
+            if addr >= ARIES_DRAM_BASE {
+                min_addr = min_addr.min(addr);
+                max_end = max_end.max(addr.saturating_add(len));
+            }
+        };
+
+        for b in &self.bundles {
+            for blob in b.static_blobs.iter().chain(b.instruction_blobs.iter()) {
+                if let Some(addr) = blob
+                    .addr_for_mode(mode)
+                    .or_else(|| blob.locations.first().map(|l| l.npu_addr))
+                {
+                    track(addr, blob.data_len as u64);
+                }
+            }
+            for t in b.inputs.iter().chain(b.outputs.iter()) {
+                if let Some(addr) = t.addr_for_mode(mode) {
+                    track(addr, (t.padded_elements() as u64).max(4096));
+                }
+            }
+            for c in &b.kv_cache_buffers {
+                if let Some(addr) = c.addr_for_mode(mode) {
+                    track(addr, c.byte_size);
+                }
+            }
+            for r in &b.reloc_groups {
+                for reg in &r.regions {
+                    track(reg.addr, reg.size);
+                }
+            }
+        }
+
+        max_end.saturating_sub(min_addr)
+    }
+
+    /// Select the matching `@IVG` instruction variant for `(mode, seq_len, cache_len)`.
+    pub fn select_variant(
+        &self,
+        mode: CoreMode,
+        seq_len: u64,
+        cache_len: u64,
+    ) -> Option<&InstructionVariant> {
+        let bundle = self.bundles.first()?;
+        let table = bundle
+            .variant_tables
+            .iter()
+            .find(|t| t.mode == Some(mode))
+            .or_else(|| bundle.variant_tables.first())?;
+
+        for var in &table.variants {
+            if var
+                .conditions
+                .iter()
+                .all(|cond| cond.matches(seq_len, cache_len))
+            {
+                return Some(var);
+            }
+        }
+        table.variants.last()
+    }
+
+    pub fn summary(&self) -> MxqSummary {
+        let supported_modes = self.supported_modes();
+        let default_mode = supported_modes
+            .last()
+            .copied()
+            .unwrap_or(CoreMode::Single);
+
+        let mut inputs = Vec::new();
+        let mut outputs = Vec::new();
+        let mut static_blob_count = 0usize;
+        let mut static_blob_bytes = 0u64;
+        let mut instruction_blob_count = 0usize;
+        let mut instruction_blob_bytes = 0u64;
+        let mut kv_cache_count = 0usize;
+        let mut kv_cache_total_bytes = 0u64;
+        let mut reloc_group_count = 0usize;
+        let mut variants = Vec::new();
+
+        for b in &self.bundles {
+            for t in &b.inputs {
+                inputs.push(TensorSummary {
+                    name: t.name.clone(),
+                    shape: t.orig_shape,
+                    padded_shape: t.padded_shape,
+                    dynamic: t.has_dynamic_axis(),
+                    scale_count: t.scales.len(),
+                    first_scale: t.scales.first().copied(),
+                });
+            }
+            for t in &b.outputs {
+                outputs.push(TensorSummary {
+                    name: t.name.clone(),
+                    shape: t.orig_shape,
+                    padded_shape: t.padded_shape,
+                    dynamic: t.has_dynamic_axis(),
+                    scale_count: t.scales.len(),
+                    first_scale: t.scales.first().copied(),
+                });
+            }
+            static_blob_count += b.static_blobs.len();
+            static_blob_bytes += b.static_blobs.iter().map(|x| x.data_len as u64).sum::<u64>();
+            instruction_blob_count += b.instruction_blobs.len();
+            instruction_blob_bytes += b
+                .instruction_blobs
+                .iter()
+                .map(|x| x.data_len as u64)
+                .sum::<u64>();
+            kv_cache_count += b.kv_cache_buffers.len();
+            kv_cache_total_bytes += b.kv_cache_buffers.iter().map(|x| x.byte_size).sum::<u64>();
+            reloc_group_count += b.reloc_groups.len();
+            if variants.is_empty()
+                && let Some(vt) = b.variant_tables.first()
+            {
+                variants = vt.variants.iter().map(|v| v.name.clone()).collect();
+            }
+        }
+
+        MxqSummary {
+            file_size: self.raw.len(),
+            format_version: self.header.format_version,
+            target_arch: self.header.target_arch_name().to_owned(),
+            compiler_version: self.header.compiler_version_string(),
+            model_tag_id: self.header.model_tag_id,
+            source_framework: self.graph.source_framework.clone(),
+            supported_modes,
+            inputs,
+            outputs,
+            static_blob_count,
+            static_blob_bytes,
+            instruction_blob_count,
+            instruction_blob_bytes,
+            kv_cache_count,
+            kv_cache_total_bytes,
+            reloc_group_count,
+            variants,
+            ddr_required_bytes: self.ddr_required_bytes(default_mode),
+        }
+    }
+}
+
+fn parse_bundle(c: &mut Cursor<'_>, format_version: u16) -> Result<SubgraphBundle> {
+    // @MTA
+    c.expect_tag(b"@MTA", "@MTA")?;
+    let _mta0 = c.read_u32("@MTA field0")?;
+    let _mta1 = c.read_u32("@MTA field1")?;
+    c.expect_sentinel()?;
+
+    // @CRE
+    c.expect_tag(b"@CRE", "@CRE")?;
+    let cre_count = c.read_u32("@CRE count")? as usize;
+    let mut core_configs = Vec::with_capacity(cre_count.min(64));
+    for _ in 0..cre_count {
+        let core_id = c.read_i16("@CRE core_id")?;
+        let cluster_id = c.read_u16("@CRE cluster_id")?;
+        let mode_mask = c.read_u32("@CRE mode_mask")?;
+        c.expect_sentinel()?;
+        core_configs.push(CoreConfigEntry {
+            core_id,
+            cluster_id,
+            mode_mask,
+        });
+    }
+    c.expect_sentinel()?;
+
+    // @IPT & @OPT
+    let inputs = parse_tensor_section(c, b"@IPT", "@IPT")?;
+    let outputs = parse_tensor_section(c, b"@OPT", "@OPT")?;
+
+    // @SQL
+    c.expect_tag(b"@SQL", "@SQL")?;
+    let sql_count = c.read_u32("@SQL count")? as usize;
+    let has_dynamic_seq = sql_count > 0;
+    if sql_count == 0 {
+        c.expect_sentinel()?;
+    } else {
+        // Advance cleanly to @BIN tag across dynamic sequence descriptor records
+        c.advance_to_tag(b"@BIN", "@SQL -> @BIN")?;
+    }
+
+    // @BIN
+    c.expect_tag(b"@BIN", "@BIN")?;
+    let bin_count = c.read_u32("@BIN count")? as usize;
+    let mut static_blobs = Vec::with_capacity(bin_count.min(4096));
+    for _ in 0..bin_count {
+        static_blobs.push(parse_blob_entry(c, false)?);
+    }
+    c.expect_sentinel()?;
+
+    // @RMI
+    c.expect_tag(b"@RMI", "@RMI")?;
+    let rmi_count = c.read_u32("@RMI count")? as usize;
+    let mut rmi_entries = Vec::with_capacity(rmi_count.min(256));
+    for _ in 0..rmi_count {
+        let id = c.read_u32("@RMI id")?;
+        let index = c.read_u32("@RMI index")?;
+        let scale = c.read_f32("@RMI scale")?;
+        let zero_point = c.read_u32("@RMI zp")?;
+        c.expect_sentinel()?;
+        rmi_entries.push(RmiEntry {
+            id,
+            index,
+            scale,
+            zero_point,
+        });
+    }
+    c.expect_sentinel()?;
+
+    // @CAD
+    c.expect_tag(b"@CAD", "@CAD")?;
+    let cad_count = c.read_u32("@CAD count")? as usize;
+    let mut kv_cache_buffers = Vec::with_capacity(cad_count.min(512));
+    for _ in 0..cad_count {
+        let kind = c.read_u32("@CAD kind")?;
+        let name = c.read_len_string("@CAD name")?;
+        let byte_size = c.read_u64("@CAD byte_size")?;
+        let slots = c.read_u32("@CAD slots")?;
+        let locations = parse_target_locs(c)?;
+        let _reserved = c.read_u64("@CAD reserved")?;
+        c.expect_sentinel()?;
+        kv_cache_buffers.push(CacheBufferDesc {
+            kind,
+            name,
+            byte_size,
+            slots,
+            locations,
+        });
+    }
+    c.expect_sentinel()?;
+
+    // Tail sections: MXQv7 has @RLC, MXQv8 has @INB + @IVG (or @RLC on static MXQv8 models)
+    let mut reloc_groups = Vec::new();
+    let mut instruction_blobs = Vec::new();
+    let mut variant_tables = Vec::new();
+
+    if c.peek_tag(b"@RLC") {
+        c.expect_tag(b"@RLC", "@RLC")?;
+        let n_groups = c.read_u32("@RLC group count")? as usize;
+        reloc_groups.reserve(n_groups.min(512));
+        for _ in 0..n_groups {
+            reloc_groups.push(parse_reloc_group(c, true)?);
+        }
+    } else if format_version >= 8 && c.peek_tag(b"@INB") {
+        c.expect_tag(b"@INB", "@INB")?;
+        let n_inb = c.read_u32("@INB count")? as usize;
+        instruction_blobs.reserve(n_inb.min(1024));
+        for _ in 0..n_inb {
+            instruction_blobs.push(parse_blob_entry(c, true)?);
+        }
+        c.expect_sentinel()?;
+
+        if c.peek_tag(b"@IVG") {
+            c.expect_tag(b"@IVG", "@IVG")?;
+            let n_modes = c.read_u32("@IVG mode count")? as usize;
+            variant_tables.reserve(n_modes.min(16));
+            for _ in 0..n_modes {
+                let mode_id = c.read_u32("@IVG mode_id")?;
+                let n_vars = c.read_u32("@IVG variant count")? as usize;
+                let mut variants = Vec::with_capacity(n_vars.min(64));
+                for _ in 0..n_vars {
+                    let name = c.read_len_string("@IVG variant name")?;
+                    let variant_idx = c.read_u32("@IVG variant idx")?;
+                    let _m0 = c.read_u32("@IVG m0")?;
+                    let _m1 = c.read_u32("@IVG m1")?;
+                    let _m2 = c.read_u32("@IVG m2")?;
+                    let _m3 = c.read_u32("@IVG m3")?;
+                    let n_conds = c.read_u32("@IVG cond count")? as usize;
+                    let mut conditions = Vec::with_capacity(n_conds.min(16));
+                    for _ in 0..n_conds {
+                        let cond_type = c.read_u32("@IVG cond_type")?;
+                        let axis = c.read_u32("@IVG cond_axis")?;
+                        let op = c.read_u32("@IVG cond_op")?;
+                        let value = c.read_u64("@IVG cond_val")?;
+                        c.expect_sentinel()?;
+                        conditions.push(VariantCondition {
+                            cond_type,
+                            axis,
+                            op,
+                            value,
+                        });
+                    }
+                    c.expect_sentinel()?;
+                    c.expect_sentinel()?;
+                    variants.push(InstructionVariant {
+                        name,
+                        variant_idx,
+                        conditions,
+                    });
+                }
+                c.expect_sentinel()?;
+                variant_tables.push(ModeVariantTable {
+                    mode_id,
+                    mode: CoreMode::from_mode_nibble(mode_id),
+                    variants,
+                });
+            }
+        }
+    }
+
+    Ok(SubgraphBundle {
+        core_configs,
+        inputs,
+        outputs,
+        has_dynamic_seq,
+        static_blobs,
+        rmi_entries,
+        kv_cache_buffers,
+        reloc_groups,
+        instruction_blobs,
+        variant_tables,
+    })
+}
+
+fn parse_target_locs(c: &mut Cursor<'_>) -> Result<Vec<TargetLocation>> {
+    let n = c.read_u32("target loc count")? as usize;
+    let mut locs = Vec::with_capacity(n.min(32));
+    for _ in 0..n {
+        let core_id = c.read_i16("loc.core_id")?;
+        let cluster_id = c.read_u16("loc.cluster_id")?;
+        let mode_mask = c.read_u32("loc.mode_mask")?;
+        let mem_flags = c.read_u32("loc.mem_flags")?;
+        let reserved = c.read_u32("loc.reserved")?;
+        let npu_addr = c.read_u64("loc.npu_addr")?;
+        locs.push(TargetLocation {
+            core_id,
+            cluster_id,
+            mode_mask,
+            mem_flags,
+            reserved,
+            npu_addr,
+        });
+    }
+    Ok(locs)
+}
+
+fn parse_tensor_section(
+    c: &mut Cursor<'_>,
+    tag: &[u8; 4],
+    label: &'static str,
+) -> Result<Vec<TensorDesc>> {
+    c.expect_tag(tag, label)?;
+    let count = c.read_u32("tensor count")? as usize;
+    let mut out = Vec::with_capacity(count.min(64));
+
+    for _ in 0..count {
+        let name = c.read_len_string("tensor name")?;
+        let locations = parse_target_locs(c)?;
+
+        // Fixed 68-byte tensor geometry header
+        let _u0 = c.read_u32("tensor u0")?;
+        let _u1 = c.read_u32("tensor u1")?;
+        let tensor_flags = c.read_u32("tensor flags")?;
+        let dtype_code = c.read_u16("tensor dtype")?;
+        let layout_ver = c.read_u16("tensor layout_ver")?;
+        let orig_shape = [
+            c.read_u32("orig H")?,
+            c.read_u32("orig W")?,
+            c.read_u32("orig C")?,
+        ];
+        let logical_shape = [
+            c.read_u32("logical H")?,
+            c.read_u32("logical W")?,
+            c.read_u32("logical C")?,
+        ];
+        let padded_shape = [
+            c.read_u32("padded H")?,
+            c.read_u32("padded W")?,
+            c.read_u32("padded C")?,
+        ];
+        let dynamic_axes = [
+            c.read_i32("dyn 0")?,
+            c.read_i32("dyn 1")?,
+            c.read_i32("dyn 2")?,
+        ];
+        let quant_mode = c.read_u32("quant_mode")?;
+
+        // Variable scales + stride table up to sentinel
+        let tail_start = c.pos;
+        let sentinel_pos = c.find_next_sentinel(label)?;
+        let tail = &c.raw[tail_start..sentinel_pos];
+        c.pos = sentinel_pos + 4;
+
+        // Consume extra sentinel delimiters after each tensor record (typically 1-2 extra)
+        while c.peek_sentinel() {
+            c.expect_sentinel()?;
+        }
+
+        // Extract quantization scales (per-channel when flag bit 0 is set, else per-tensor)
+        let channels = orig_shape[2] as usize;
+        let per_channel = (tensor_flags & 0x01) != 0 && channels > 0 && tail.len() >= channels * 4;
+        let scale_count = if per_channel {
+            channels
+        } else if tail.len() >= 4 {
+            1
+        } else {
+            0
+        };
+        let mut scales = Vec::with_capacity(scale_count);
+        for i in 0..scale_count {
+            let off = i * 4;
+            let val = f32::from_le_bytes([tail[off], tail[off + 1], tail[off + 2], tail[off + 3]]);
+            if val.is_finite() && val > 0.0 {
+                scales.push(val);
+            } else {
+                scales.push(1.0);
+            }
+        }
+        let zero_point = if (tensor_flags & 0x2000) != 0 && tail.len() >= 9 {
+            i32::from(tail[8] as i8)
+        } else {
+            0
+        };
+
+        out.push(TensorDesc {
+            name,
+            locations,
+            tensor_flags,
+            dtype_code,
+            layout_ver,
+            orig_shape,
+            logical_shape,
+            padded_shape,
+            dynamic_axes,
+            quant_mode,
+            scales,
+            zero_point,
+        });
+    }
+
+    Ok(out)
+}
+
+fn parse_blob_entry(c: &mut Cursor<'_>, with_inline_reloc: bool) -> Result<BlobDesc> {
+    let blob_id = c.read_u32("blob_id")?;
+    let locations = parse_target_locs(c)?;
+    let byte_len = c.read_u64("blob byte_len")? as usize;
+    let data_offset = c.pos;
+    let _slice = c.read_slice(byte_len, "blob payload")?;
+    let stored_checksum = c.read_u32("blob checksum")?;
+    c.expect_sentinel()?;
+
+    let (inline_reloc, variant_id) = if with_inline_reloc {
+        let reloc = parse_reloc_group(c, false)?;
+        let vid = c.read_u32("@INB variant_id")?;
+        (Some(reloc), Some(vid))
+    } else {
+        (None, None)
+    };
+
+    Ok(BlobDesc {
+        blob_id,
+        kind: BlobKind::from_id(blob_id),
+        locations,
+        data_offset,
+        data_len: byte_len,
+        stored_checksum,
+        inline_reloc,
+        variant_id,
+    })
+}
+
+fn parse_reloc_group(c: &mut Cursor<'_>, with_target_blobs: bool) -> Result<RelocGroup> {
+    let n_regions = c.read_u32("reloc region count")? as usize;
+    let mut regions = Vec::with_capacity(n_regions.min(2048));
+    for _ in 0..n_regions {
+        let addr = c.read_u64("reloc region addr")?;
+        let size = c.read_u64("reloc region size")?;
+        let kind = c.read_u32("reloc region kind")?;
+        c.expect_sentinel()?;
+        regions.push(RelocRegion { addr, size, kind });
+    }
+
+    let n_patches = c.read_u32("reloc patch count")? as usize;
+    let mut patches = Vec::with_capacity(n_patches.min(4096));
+    for _ in 0..n_patches {
+        let base_addr = c.read_u64("reloc patch base_addr")?;
+        let mut offset_lists: [Vec<u32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        for list in &mut offset_lists {
+            let cnt = c.read_u32("reloc offset list len")? as usize;
+            let mut offs = Vec::with_capacity(cnt.min(4096));
+            for _ in 0..cnt {
+                offs.push(c.read_u32("reloc offset")?);
+            }
+            *list = offs;
+        }
+        c.expect_sentinel()?;
+        patches.push(RelocPatch {
+            base_addr,
+            offset_lists,
+        });
+    }
+
+    let mut target_blobs = Vec::new();
+    if with_target_blobs {
+        let n_blobs = c.read_u32("reloc target blob count")? as usize;
+        target_blobs.reserve(n_blobs.min(64));
+        for _ in 0..n_blobs {
+            let blob_addr = c.read_u64("reloc blob_addr")?;
+            let blob_slot = c.read_u32("reloc blob_slot")?;
+            target_blobs.push(RelocBlobRef {
+                blob_addr,
+                blob_slot,
+            });
+        }
+    }
+
+    Ok(RelocGroup {
+        regions,
+        patches,
+        target_blobs,
+    })
+}
+
+fn extract_string_list(v: Option<&MsgPackValue>) -> Vec<String> {
+    v.and_then(MsgPackValue::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(ToOwned::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn extract_graph_metadata(root: &MsgPackValue) -> ModelGraphMetadata {
+    let info = root.get("info");
+    let source_framework = info
+        .and_then(|m| m.get("source"))
+        .and_then(MsgPackValue::as_str)
+        .unwrap_or("unknown")
+        .to_owned();
+    let opset = info
+        .and_then(|m| m.get("opset"))
+        .and_then(MsgPackValue::as_u64);
+    let layer_order = extract_string_list(info.and_then(|m| m.get("layerOrder")));
+    let model_inputs = extract_string_list(info.and_then(|m| m.get("modelInputList")));
+    let model_outputs = extract_string_list(info.and_then(|m| m.get("modelOutputList")));
+
+    let mut tensor_shapes = BTreeMap::new();
+    if let Some(entries) = info
+        .and_then(|m| m.get("srcShapeMap"))
+        .and_then(MsgPackValue::as_map)
+    {
+        for (k, v) in entries {
+            if let (Some(name), Some(dims)) = (k.as_str(), v.as_array()) {
+                let shape: Vec<i64> = dims.iter().filter_map(MsgPackValue::as_i64).collect();
+                tensor_shapes.insert(name.to_owned(), shape);
+            }
+        }
+    }
+
+    let mut subgraphs = Vec::new();
+    for sg_name in &layer_order {
+        if let Some(sg) = root.get(sg_name) {
+            subgraphs.push(SubgraphMeta {
+                name: sg
+                    .get("layerName")
+                    .and_then(MsgPackValue::as_str)
+                    .unwrap_or(sg_name)
+                    .to_owned(),
+                layer_type: sg
+                    .get("layerType")
+                    .and_then(MsgPackValue::as_str)
+                    .unwrap_or("DeepLearning")
+                    .to_owned(),
+                inputs: extract_string_list(sg.get("inputList")),
+                outputs: extract_string_list(sg.get("outputList")),
+                bundle_index: sg.get("bundleIndex").and_then(MsgPackValue::as_u64),
+                is_unsupported: sg
+                    .get("isUnsupported")
+                    .and_then(MsgPackValue::as_bool)
+                    .unwrap_or(false),
+            });
+        }
+    }
+
+    let provenance = root.get("provenance");
+    let target_device = provenance
+        .and_then(|p| p.get("targetDevice"))
+        .and_then(MsgPackValue::as_str)
+        .map(ToOwned::to_owned);
+    let raw_provenance = provenance
+        .map(MsgPackValue::to_json)
+        .unwrap_or(serde_json::Value::Null);
+
+    ModelGraphMetadata {
+        source_framework,
+        opset,
+        target_device,
+        layer_order,
+        model_inputs,
+        model_outputs,
+        subgraphs,
+        tensor_shapes,
+        raw_provenance,
+    }
+}
+
+struct Cursor<'a> {
+    raw: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn new(raw: &'a [u8]) -> Self {
+        Self { raw, pos: 0 }
+    }
+
+    fn read_slice(&mut self, len: usize, context: &'static str) -> Result<&'a [u8]> {
+        let end = self.pos.checked_add(len).ok_or(MxqError::UnexpectedEof {
+            offset: self.pos,
+            context,
+        })?;
+        if end > self.raw.len() {
+            return Err(MxqError::UnexpectedEof {
+                offset: self.pos,
+                context,
+            });
+        }
+        let s = &self.raw[self.pos..end];
+        self.pos = end;
+        Ok(s)
+    }
+
+    fn read_array<const N: usize>(&mut self, context: &'static str) -> Result<[u8; N]> {
+        let s = self.read_slice(N, context)?;
+        let mut out = [0u8; N];
+        out.copy_from_slice(s);
+        Ok(out)
+    }
+
+    fn read_u8(&mut self, context: &'static str) -> Result<u8> {
+        Ok(self.read_array::<1>(context)?[0])
+    }
+
+    fn read_u16(&mut self, context: &'static str) -> Result<u16> {
+        Ok(u16::from_le_bytes(self.read_array::<2>(context)?))
+    }
+
+    fn read_i16(&mut self, context: &'static str) -> Result<i16> {
+        Ok(i16::from_le_bytes(self.read_array::<2>(context)?))
+    }
+
+    fn read_u32(&mut self, context: &'static str) -> Result<u32> {
+        Ok(u32::from_le_bytes(self.read_array::<4>(context)?))
+    }
+
+    fn read_i32(&mut self, context: &'static str) -> Result<i32> {
+        Ok(i32::from_le_bytes(self.read_array::<4>(context)?))
+    }
+
+    fn read_u64(&mut self, context: &'static str) -> Result<u64> {
+        Ok(u64::from_le_bytes(self.read_array::<8>(context)?))
+    }
+
+    fn read_f32(&mut self, context: &'static str) -> Result<f32> {
+        Ok(f32::from_le_bytes(self.read_array::<4>(context)?))
+    }
+
+    fn read_len_string(&mut self, context: &'static str) -> Result<String> {
+        let len = self.read_u32(context)? as usize;
+        let off = self.pos;
+        let bytes = self.read_slice(len, context)?;
+        let s = std::str::from_utf8(bytes)
+            .map_err(|_| MxqError::InvalidUtf8 { offset: off })?
+            .to_owned();
+        Ok(s)
+    }
+
+    fn peek_tag(&self, tag: &[u8; 4]) -> bool {
+        self.pos + 4 <= self.raw.len() && &self.raw[self.pos..self.pos + 4] == tag
+    }
+
+    fn peek_sentinel(&self) -> bool {
+        self.peek_tag(&MXQ_SENTINEL)
+    }
+
+    fn expect_tag(&mut self, expected: &[u8; 4], name: &'static str) -> Result<()> {
+        let off = self.pos;
+        let actual = self.read_array::<4>(name)?;
+        if &actual != expected {
+            return Err(MxqError::ExpectedTag {
+                expected: name,
+                offset: off,
+                actual,
+            });
+        }
+        Ok(())
+    }
+
+    fn expect_sentinel(&mut self) -> Result<()> {
+        let off = self.pos;
+        let actual = self.read_array::<4>("sentinel")?;
+        if actual != MXQ_SENTINEL {
+            return Err(MxqError::ExpectedSentinel {
+                offset: off,
+                actual,
+            });
+        }
+        Ok(())
+    }
+
+    fn find_next_sentinel(&self, context: &'static str) -> Result<usize> {
+        self.raw[self.pos..]
+            .windows(4)
+            .position(|w| w == MXQ_SENTINEL)
+            .map(|rel| self.pos + rel)
+            .ok_or(MxqError::UnexpectedEof {
+                offset: self.pos,
+                context,
+            })
+    }
+
+    fn advance_to_tag(&mut self, tag: &[u8; 4], context: &'static str) -> Result<()> {
+        let mut search_from = self.pos;
+        while search_from + 8 <= self.raw.len() {
+            if let Some(rel) = self.raw[search_from..].windows(4).position(|w| w == tag) {
+                let candidate = search_from + rel;
+                if candidate >= 4 && self.raw[candidate - 4..candidate] == MXQ_SENTINEL {
+                    self.pos = candidate;
+                    return Ok(());
+                }
+                search_from = candidate + 1;
+            } else {
+                break;
+            }
+        }
+        Err(MxqError::UnexpectedEof {
+            offset: self.pos,
+            context,
+        })
+    }
+}
