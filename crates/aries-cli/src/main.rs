@@ -1,0 +1,897 @@
+// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! `aries-rt` CLI for Mobilint ARIES / MLA100 open runtime.
+
+#![forbid(unsafe_code)]
+
+use aries_ioctl::{
+    ARIES_DRAM_BASE_ADDR, ARIES_OPEN_OP_USE_CQ, ARIES_OPEN_OP_WAIT_DONE,
+    CoreSelection, CqBatchOp, LockCoreMode, MockDevice,
+};
+use aries_mxq::{CoreMode, MXQ_MAGIC, MXQ_SENTINEL, MxqFile, MxqPackage, mxq_byte_sum};
+use aries_rt::{
+    AriesRuntime, AsyncInferencePool, GenerationParams, LlmRunner, VisionRunner,
+};
+use clap::{Parser, Subcommand};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Instant;
+
+#[derive(Parser)]
+#[command(
+    name = "aries-rt",
+    version,
+    about = "Community open-source Rust runtime CLI for Mobilint ARIES / MLA100"
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Show device identity, FAST_ABI capabilities, and hardware telemetry
+    Info {
+        #[arg(long, default_value = "/dev/aries0")]
+        device: PathBuf,
+        #[arg(long)]
+        mock: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect an .mxq file or Hugging Face *-aries-rb bundle directory
+    Inspect {
+        path: PathBuf,
+        #[arg(long)]
+        verify_checksums: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Load and run an .mxq model (vision or generic tensor inference)
+    Run {
+        model: PathBuf,
+        #[arg(long, default_value = "/dev/aries0")]
+        device: PathBuf,
+        #[arg(long)]
+        mock: bool,
+        #[arg(long)]
+        mode: Option<String>,
+        #[arg(long, default_value_t = 1)]
+        iters: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run autoregressive LLM generation on a Hugging Face *-aries-rb bundle
+    Llm {
+        bundle_dir: PathBuf,
+        #[arg(long, default_value = "/dev/aries0")]
+        device: PathBuf,
+        #[arg(long)]
+        mock: bool,
+        #[arg(long)]
+        mode: Option<String>,
+        #[arg(long, default_value = "Hello from ARIES open runtime")]
+        prompt: String,
+        #[arg(long, default_value_t = 16)]
+        max_tokens: usize,
+        #[arg(long, default_value_t = 0.0)]
+        temperature: f32,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Benchmark latency and throughput across single/multi/global core modes
+    Bench {
+        model: Option<PathBuf>,
+        #[arg(long, default_value = "/dev/aries0")]
+        device: PathBuf,
+        #[arg(long)]
+        mock: bool,
+        #[arg(long)]
+        mode: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        iters: usize,
+        #[arg(long, default_value_t = 4)]
+        workers: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run full self-test suite across DDR, DMA, core scheduler, MXQ parser, vision, and LLM
+    Selftest {
+        #[arg(long, default_value = "/dev/aries0")]
+        device: PathBuf,
+        #[arg(long)]
+        mock: bool,
+    },
+}
+
+fn open_runtime(device: &Path, mock: bool) -> Result<AriesRuntime, String> {
+    if mock {
+        Ok(AriesRuntime::open_mock())
+    } else {
+        AriesRuntime::open_device(device)
+            .map_err(|e| format!("failed to open {}: {e} (pass --mock to run without hardware)", device.display()))
+    }
+}
+
+fn parse_mode_opt(mode: &Option<String>) -> Result<Option<CoreMode>, String> {
+    match mode {
+        None => Ok(None),
+        Some(s) => CoreMode::from_str_name(s)
+            .map(Some)
+            .ok_or_else(|| format!("invalid core mode '{s}' (expected single|multi|global4|global8)")),
+    }
+}
+
+fn cmd_info(device: &Path, mock: bool, json: bool) -> Result<(), String> {
+    let rt = open_runtime(device, mock)?;
+    let tel = rt.telemetry().map_err(|e| e.to_string())?;
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&tel).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+
+    println!("Backend:       {}", tel.backend);
+    println!(
+        "PCI ID:        {:04x}:{:04x} (Gen{} x{}, {} GiB DDR)",
+        tel.driver.vendor_id,
+        tel.driver.device_id,
+        tel.driver.pcie_gen,
+        tel.driver.pcie_lanes,
+        tel.driver.dram_gb
+    );
+    println!("Driver:        {}", tel.driver.driver_version);
+    if let Some(fi) = tel.fast_abi {
+        println!(
+            "FAST_ABI:      v{} (features=0x{:x}, poll_dma<={}B, msi={}, banks={}, free={:.2} GiB)",
+            fi.abi_version,
+            fi.feature_flags,
+            fi.poll_dma_threshold,
+            fi.msi_vectors,
+            fi.ddr_banks,
+            fi.ddr_free_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+        );
+    }
+    println!(
+        "Telemetry:     {} C (misc {} C) | {:.2} W ({:.2} V, {:.2} A) | NPU {} MHz / NoC {} MHz | Fan {}%",
+        tel.temp_c,
+        tel.temp_misc_c,
+        tel.power_w,
+        tel.voltage_v,
+        tel.current_a,
+        tel.npu_clock_mhz,
+        tel.noc_clock_mhz,
+        tel.fan_duty_percent
+    );
+    Ok(())
+}
+
+fn cmd_inspect(path: &Path, verify_checksums: bool, json: bool) -> Result<(), String> {
+    let (mxq_path, bundle_info) = if path.is_dir() {
+        let pkg = MxqPackage::open(path).map_err(|e| e.to_string())?;
+        let sha_count = if verify_checksums {
+            Some(pkg.verify_manifest_sha256().map_err(|e| e.to_string())?)
+        } else {
+            None
+        };
+        (pkg.mxq_path.clone(), Some((pkg, sha_count)))
+    } else {
+        (path.to_path_buf(), None)
+    };
+
+    let file = MxqFile::open(&mxq_path).map_err(|e| e.to_string())?;
+    let archive = file.parse().map_err(|e| e.to_string())?;
+    let summary = archive.summary();
+    let checksums_verified = if verify_checksums {
+        Some(archive.verify_checksums().map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+
+    if json {
+        let out = serde_json::json!({
+            "path": mxq_path,
+            "summary": summary,
+            "checksums_verified": checksums_verified,
+            "bundle_manifest_files_verified": bundle_info.as_ref().and_then(|(_, c)| *c),
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+
+    println!("File:          {} ({:.2} MiB)", mxq_path.display(), summary.file_size as f64 / (1024.0 * 1024.0));
+    println!(
+        "Format:        MXQv{} | Target: {} | Compiler: {} | Source: {}",
+        summary.format_version, summary.target_arch, summary.compiler_version, summary.source_framework
+    );
+    let modes: Vec<String> = summary.supported_modes.iter().map(ToString::to_string).collect();
+    println!("Core modes:    {}", modes.join(", "));
+    for (i, t) in summary.inputs.iter().enumerate() {
+        println!(
+            "Input[{i}]:      {} shape={:?} padded={:?} dynamic={} scales={}",
+            t.name, t.shape, t.padded_shape, t.dynamic, t.scale_count
+        );
+    }
+    for (i, t) in summary.outputs.iter().enumerate() {
+        println!(
+            "Output[{i}]:     {} shape={:?} padded={:?} scales={}",
+            t.name, t.shape, t.padded_shape, t.scale_count
+        );
+    }
+    println!(
+        "Blobs:         @BIN={} ({:.2} MiB) | @INB={} ({:.2} MiB) | @RLC={}",
+        summary.static_blob_count,
+        summary.static_blob_bytes as f64 / (1024.0 * 1024.0),
+        summary.instruction_blob_count,
+        summary.instruction_blob_bytes as f64 / (1024.0 * 1024.0),
+        summary.reloc_group_count
+    );
+    if summary.kv_cache_count > 0 {
+        println!(
+            "KV Cache:      {} buffers ({:.2} MiB) | @IVG variants: {}",
+            summary.kv_cache_count,
+            summary.kv_cache_total_bytes as f64 / (1024.0 * 1024.0),
+            summary.variants.join(", ")
+        );
+    }
+    println!(
+        "NPU DDR span:  {:.2} MiB",
+        summary.ddr_required_bytes as f64 / (1024.0 * 1024.0)
+    );
+    if let Some(n) = checksums_verified {
+        println!("Checksums:     PASS ({n} sections verified)");
+    }
+    if let Some((pkg, sha_n)) = bundle_info {
+        if let Some(m) = pkg.manifest {
+            println!(
+                "HF Bundle:     model={} scheme={}",
+                m.model.unwrap_or_default(),
+                m.compile_scheme.unwrap_or_default()
+            );
+        }
+        if let Some(n) = sha_n {
+            println!("SHA-256:       PASS ({n} bundle artifacts verified)");
+        }
+    }
+    Ok(())
+}
+
+fn cmd_run(
+    model_path: &Path,
+    device: &Path,
+    mock: bool,
+    mode: &Option<String>,
+    iters: usize,
+    json: bool,
+) -> Result<(), String> {
+    let rt = open_runtime(device, mock)?;
+    let core_mode = parse_mode_opt(mode)?;
+    let loaded = rt
+        .load_mxq(model_path, core_mode)
+        .map_err(|e| e.to_string())?;
+    let in_desc = loaded
+        .input_descs()
+        .first()
+        .ok_or_else(|| "model has no input descriptors".to_owned())?;
+    let input = vec![0.25f32; in_desc.num_elements()];
+
+    let mut total_us = 0u64;
+    let mut last_out_len = 0usize;
+    let mut top5 = Vec::new();
+    let is_vision = in_desc.orig_shape[2] == 3 && in_desc.orig_shape[0] >= 16;
+
+    for _ in 0..iters.max(1) {
+        if is_vision {
+            let runner = VisionRunner::new(loaded.clone());
+            let r = runner
+                .classify_tensor(&input, 5)
+                .map_err(|e| e.to_string())?;
+            total_us += r.elapsed_us;
+            last_out_len = r.num_classes;
+            top5 = r.top_k;
+        } else {
+            let r = loaded
+                .infer_f32(&input, None, None)
+                .map_err(|e| e.to_string())?;
+            total_us += r.elapsed_us;
+            last_out_len = r.outputs.first().map(Vec::len).unwrap_or(0);
+        }
+    }
+
+    let avg_us = total_us as f64 / (iters.max(1) as f64);
+    if json {
+        let out = serde_json::json!({
+            "model": model_path,
+            "mode": loaded.mode().to_string(),
+            "iters": iters.max(1),
+            "avg_us": avg_us,
+            "output_elements": last_out_len,
+            "memory": loaded.memory_stats(),
+            "top5": top5,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "Ran {} in {} mode ({} iters): avg {:.1} us | DDR {:.2} MiB | output={} elems",
+            model_path.display(),
+            loaded.mode(),
+            iters.max(1),
+            avg_us,
+            loaded.memory_stats().ddr_span_bytes as f64 / (1024.0 * 1024.0),
+            last_out_len
+        );
+        if !top5.is_empty() {
+            println!(
+                "Top-1 class:   id={} prob={:.4}",
+                top5[0].class_id, top5[0].probability
+            );
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_llm(
+    bundle_dir: &Path,
+    device: &Path,
+    mock: bool,
+    mode: &Option<String>,
+    prompt: &str,
+    max_tokens: usize,
+    temperature: f32,
+    json: bool,
+) -> Result<(), String> {
+    let rt = open_runtime(device, mock)?;
+    let core_mode = parse_mode_opt(mode)?;
+    let mut runner = LlmRunner::load(&rt, bundle_dir, core_mode).map_err(|e| e.to_string())?;
+    let params = GenerationParams {
+        max_new_tokens: max_tokens,
+        temperature,
+        ..GenerationParams::default()
+    };
+    let result = runner.generate(prompt, &params).map_err(|e| e.to_string())?;
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "LLM Bundle:    {} (mode={}, kv_buffers={})",
+            bundle_dir.display(),
+            result.core_mode,
+            result.kv_cache_buffers
+        );
+        println!("Prompt tokens: {}", result.prompt_tokens.len());
+        println!(
+            "Generated ({} tok): {:?}",
+            result.generated_tokens.len(),
+            result.generated_text
+        );
+        println!(
+            "Timing:        prefill={:.2} ms | decode={:.2} ms ({:.1} tok/s)",
+            result.prefill_ms, result.decode_ms, result.decode_tok_per_sec
+        );
+        if let Some(first) = result.steps.first() {
+            println!(
+                "Variants:      prefill={:?} decode={:?}",
+                first.variant,
+                result.steps.last().and_then(|s| s.variant.clone())
+            );
+        }
+    }
+    Ok(())
+}
+
+fn cmd_bench(
+    model_path: Option<&Path>,
+    device: &Path,
+    mock: bool,
+    mode: &Option<String>,
+    iters: usize,
+    workers: usize,
+    json: bool,
+) -> Result<(), String> {
+    let rt = open_runtime(device, mock)?;
+    let core_mode = parse_mode_opt(mode)?;
+
+    if let Some(path) = model_path {
+        let loaded = rt.load_mxq(path, core_mode).map_err(|e| e.to_string())?;
+        let in_len = loaded
+            .input_descs()
+            .first()
+            .map(|d| d.num_elements())
+            .unwrap_or(1024);
+        let input = vec![0.1f32; in_len];
+        let pool = AsyncInferencePool::new(workers);
+        let t0 = Instant::now();
+        let mut futs = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            futs.push(
+                pool.submit(loaded.clone(), input.clone(), None)
+                    .map_err(|e| e.to_string())?,
+            );
+        }
+        let mut sum_us = 0u64;
+        for f in futs {
+            let r = f.wait().map_err(|e| e.to_string())?;
+            sum_us += r.elapsed_us;
+        }
+        let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let ips = (iters as f64) / (wall_ms / 1000.0);
+        if json {
+            let out = serde_json::json!({
+                "model": path,
+                "mode": loaded.mode().to_string(),
+                "iters": iters,
+                "workers": workers,
+                "wall_ms": wall_ms,
+                "inferences_per_sec": ips,
+                "mean_job_us": sum_us as f64 / (iters.max(1) as f64),
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+            );
+        } else {
+            println!(
+                "Bench {} (mode={}, workers={}, iters={}): {:.2} ms wall | {:.1} inf/s | {:.1} us/job",
+                path.display(),
+                loaded.mode(),
+                workers,
+                iters,
+                wall_ms,
+                ips,
+                sum_us as f64 / (iters.max(1) as f64)
+            );
+        }
+        return Ok(());
+    }
+
+    // Raw device DMA + batched CQ microbenchmark
+    let dev = rt.device();
+    let ddr_addr = dev.alloc_ddr(65_536, 16, None).map_err(|e| e.to_string())?;
+    let payload = vec![0x5Au8; 16_384];
+    let mut readback = vec![0u8; 16_384];
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        dev.dma_write_fast(ddr_addr, &payload, 20_000)
+            .map_err(|e| e.to_string())?;
+        dev.dma_read_fast(ddr_addr, &mut readback, 20_000)
+            .map_err(|e| e.to_string())?;
+    }
+    let dma_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    dev.free_ddr(ddr_addr).map_err(|e| e.to_string())?;
+
+    let grant = dev
+        .lock_cores(CoreSelection::cluster(0), LockCoreMode::Cluster)
+        .map_err(|e| e.to_string())?;
+    let op = CqBatchOp {
+        core_mask: CoreSelection::single_core(0).to_bitmask(),
+        cq_value: 0,
+        flags: ARIES_OPEN_OP_USE_CQ | ARIES_OPEN_OP_WAIT_DONE,
+        timeout_ms: 5000,
+    };
+    let ops = [op; 8];
+    let t1 = Instant::now();
+    for _ in 0..iters {
+        dev.submit_batch(&ops).map_err(|e| e.to_string())?;
+    }
+    let cq_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    dev.unlock_cores(grant.selection)
+        .map_err(|e| e.to_string())?;
+
+    if json {
+        let out = serde_json::json!({
+            "backend": dev.backend_name(),
+            "iters": iters,
+            "dma_16k_roundtrip_ms": dma_ms,
+            "cq_batch8_ms": cq_ms,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "Microbench ({}, iters={}): 16KiB polled DMA RT={:.2} ms | 8-op CQ batch={:.2} ms",
+            dev.backend_name(),
+            iters,
+            dma_ms,
+            cq_ms
+        );
+    }
+    Ok(())
+}
+
+fn write_selftest_v8_bundle(dir: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+
+    // Minimal MXQv8 decoder with @GCX, @CAD, @INB, @IVG
+    let mut out = Vec::new();
+    out.extend_from_slice(&MXQ_MAGIC);
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&8u16.to_le_bytes());
+    out.extend_from_slice(&3u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.push(5);
+    out.push(1);
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0xABCD1234u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+
+    let mp = vec![0x81, 0xa4, b'i', b'n', b'f', b'o', 0x80];
+    out.extend_from_slice(b"@MMA");
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&0x1fe0u32.to_le_bytes());
+    out.extend_from_slice(&(mp.len() as u32).to_le_bytes());
+    out.extend_from_slice(&mp);
+    out.extend_from_slice(&mxq_byte_sum(&mp).to_le_bytes());
+    out.extend_from_slice(&MXQ_SENTINEL);
+    out.extend_from_slice(&MXQ_SENTINEL);
+
+    out.extend_from_slice(b"@GCX");
+    out.extend_from_slice(&[0u8; 20]);
+    out.extend_from_slice(&MXQ_SENTINEL);
+
+    out.extend_from_slice(b"@BDY");
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(b"@MTA");
+    out.extend_from_slice(&0u64.to_le_bytes());
+    out.extend_from_slice(&MXQ_SENTINEL);
+
+    out.extend_from_slice(b"@CRE");
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&(-2i16).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&0x04u32.to_le_bytes()); // Global8
+    out.extend_from_slice(&MXQ_SENTINEL);
+    out.extend_from_slice(&MXQ_SENTINEL);
+
+    // @IPT: [1, 1, 64] dynamic seq axis
+    out.extend_from_slice(b"@IPT");
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&6u32.to_le_bytes());
+    out.extend_from_slice(b"embeds");
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&(-2i16).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&0x04u32.to_le_bytes());
+    out.extend_from_slice(&0x3fu32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&ARIES_DRAM_BASE_ADDR.to_le_bytes());
+    out.extend_from_slice(&0u64.to_le_bytes());
+    out.extend_from_slice(&0x89u32.to_le_bytes());
+    out.extend_from_slice(&7u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    for d in [1u32, 1, 64, 1, 1, 64, 1, 1, 64] {
+        out.extend_from_slice(&d.to_le_bytes());
+    }
+    for d in [-1i32, 0, -1] {
+        out.extend_from_slice(&d.to_le_bytes());
+    }
+    out.extend_from_slice(&0u32.to_le_bytes());
+    for _ in 0..64 {
+        out.extend_from_slice(&0.01f32.to_le_bytes());
+    }
+    out.extend_from_slice(&MXQ_SENTINEL);
+    out.extend_from_slice(&MXQ_SENTINEL);
+    out.extend_from_slice(&MXQ_SENTINEL);
+
+    // @OPT: [1, 1, 128] vocab logits
+    out.extend_from_slice(b"@OPT");
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&6u32.to_le_bytes());
+    out.extend_from_slice(b"logits");
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&(-2i16).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&0x04u32.to_le_bytes());
+    out.extend_from_slice(&0x3fu32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&(ARIES_DRAM_BASE_ADDR + 0x4000).to_le_bytes());
+    out.extend_from_slice(&0u64.to_le_bytes());
+    out.extend_from_slice(&2u32.to_le_bytes());
+    out.extend_from_slice(&7u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    for d in [1u32, 1, 128, 1, 1, 128, 1, 1, 128] {
+        out.extend_from_slice(&d.to_le_bytes());
+    }
+    for d in [-1i32, -1, -1] {
+        out.extend_from_slice(&d.to_le_bytes());
+    }
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0.25f32.to_le_bytes());
+    out.extend_from_slice(&MXQ_SENTINEL);
+    out.extend_from_slice(&MXQ_SENTINEL);
+    out.extend_from_slice(&MXQ_SENTINEL);
+
+    out.extend_from_slice(b"@SQL");
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&MXQ_SENTINEL);
+
+    out.extend_from_slice(b"@BIN");
+    out.extend_from_slice(&1u32.to_le_bytes());
+    let w = vec![3u8; 256];
+    out.extend_from_slice(&0xFF4Cu32.to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&(-2i16).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&0x04u32.to_le_bytes());
+    out.extend_from_slice(&0x3fu32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&(ARIES_DRAM_BASE_ADDR + 0x8000).to_le_bytes());
+    out.extend_from_slice(&(w.len() as u64).to_le_bytes());
+    out.extend_from_slice(&w);
+    out.extend_from_slice(&mxq_byte_sum(&w).to_le_bytes());
+    out.extend_from_slice(&MXQ_SENTINEL);
+    out.extend_from_slice(&MXQ_SENTINEL);
+
+    out.extend_from_slice(b"@RMI");
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&MXQ_SENTINEL);
+
+    // @CAD: 2 KV buffers (1 layer K + V)
+    out.extend_from_slice(b"@CAD");
+    out.extend_from_slice(&2u32.to_le_bytes());
+    for (idx, name) in [(0u64, "layer0_k"), (1u64, "layer0_v")] {
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(&0x10000u64.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&(-2i16).to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&0x04u32.to_le_bytes());
+        out.extend_from_slice(&0x3fu32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&(ARIES_DRAM_BASE_ADDR + 0x10000 + idx * 0x10000).to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+    }
+    out.extend_from_slice(&MXQ_SENTINEL);
+
+    // @INB: 1 instruction blob
+    out.extend_from_slice(b"@INB");
+    out.extend_from_slice(&1u32.to_le_bytes());
+    let instr = vec![0x68u8; 128];
+    out.extend_from_slice(&0xFF40u32.to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&(-2i16).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&0x04u32.to_le_bytes());
+    out.extend_from_slice(&0x3fu32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&(ARIES_DRAM_BASE_ADDR + 0x40000).to_le_bytes());
+    out.extend_from_slice(&(instr.len() as u64).to_le_bytes());
+    out.extend_from_slice(&instr);
+    out.extend_from_slice(&mxq_byte_sum(&instr).to_le_bytes());
+    out.extend_from_slice(&MXQ_SENTINEL);
+    out.extend_from_slice(&0u32.to_le_bytes()); // 0 regions
+    out.extend_from_slice(&0u32.to_le_bytes()); // 0 patches
+    out.extend_from_slice(&0u32.to_le_bytes()); // variant_id 0
+    out.extend_from_slice(&MXQ_SENTINEL);
+
+    // @IVG: Global8 with decode + prefill_128
+    out.extend_from_slice(b"@IVG");
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&0x84u32.to_le_bytes()); // Global8
+    out.extend_from_slice(&2u32.to_le_bytes()); // 2 variants
+    for (vname, vidx, seq_cap) in [("decode", 0u32, 1u64), ("prefill_128", 1u32, 128u64)] {
+        out.extend_from_slice(&(vname.len() as u32).to_le_bytes());
+        out.extend_from_slice(vname.as_bytes());
+        out.extend_from_slice(&vidx.to_le_bytes());
+        for _ in 0..4 {
+            out.extend_from_slice(&0u32.to_le_bytes());
+        }
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&3u32.to_le_bytes()); // seq_len
+        out.extend_from_slice(&0x2001u32.to_le_bytes());
+        out.extend_from_slice(&5u32.to_le_bytes()); // <=
+        out.extend_from_slice(&seq_cap.to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(&MXQ_SENTINEL);
+    }
+    out.extend_from_slice(&MXQ_SENTINEL);
+    out.extend_from_slice(&MXQ_SENTINEL);
+    out.extend_from_slice(&MXQ_SENTINEL);
+
+    std::fs::write(dir.join("decoder.mxq"), out).map_err(|e| e.to_string())?;
+
+    let cfg = serde_json::json!({
+        "model_type": "mobilint-qwen2",
+        "hidden_size": 64,
+        "vocab_size": 128,
+        "max_position_embeddings": 4096,
+        "bos_token_id": 1,
+        "eos_token_id": 2,
+        "mxq_path": "decoder.mxq",
+        "core_mode": "global8",
+        "npu_prefill_chunk_size": { "global8": 128 }
+    });
+    std::fs::write(
+        dir.join("config.json"),
+        serde_json::to_vec_pretty(&cfg).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn cmd_selftest(device: &Path, mock: bool) -> Result<(), String> {
+    println!("[1/5] Opening device backend...");
+    let rt = if mock {
+        let mock_dev = Arc::new(MockDevice::new());
+        mock_dev.set_compute_hook(Arc::new(|_sel, cq, mem| {
+            let mut logits = [0u8; 128];
+            let target = (65 + (cq.unwrap_or(0) % 26)) as usize;
+            logits[target] = 120;
+            mem.write(ARIES_DRAM_BASE_ADDR + 0x4000, &logits);
+        }));
+        AriesRuntime::from_device(mock_dev)
+    } else {
+        open_runtime(device, false)?
+    };
+    let tel = rt.telemetry().map_err(|e| e.to_string())?;
+    println!(
+        "      PASS: backend={} driver={} temp={}C power={:.2}W",
+        tel.backend, tel.driver.driver_version, tel.temp_c, tel.power_w
+    );
+
+    println!("[2/5] Testing NPU DDR alloc/free & polled DMA round-trip...");
+    let dev = rt.device();
+    let addr = dev.alloc_ddr(32_768, 12, None).map_err(|e| e.to_string())?;
+    let tx: Vec<u8> = (0..32_768).map(|i| ((i * 31) & 0xFF) as u8).collect();
+    let mut rx = vec![0u8; 32_768];
+    dev.dma_write_fast(addr, &tx, 20_000)
+        .map_err(|e| e.to_string())?;
+    dev.dma_read_fast(addr, &mut rx, 20_000)
+        .map_err(|e| e.to_string())?;
+    if tx != rx {
+        return Err("DMA round-trip mismatch".into());
+    }
+    dev.free_ddr(addr).map_err(|e| e.to_string())?;
+    println!("      PASS: 32 KiB polled DMA round-trip verified & DDR freed");
+
+    println!("[3/5] Testing 2x5 cluster core locking & FAST_ABI batched CQ...");
+    for (name, sel, mode) in [
+        ("Single", CoreSelection::single_any(), LockCoreMode::Single),
+        ("Cluster", CoreSelection::cluster(0), LockCoreMode::Cluster),
+        ("All", CoreSelection::all(), LockCoreMode::All),
+    ] {
+        let grant = dev.lock_cores(sel, mode).map_err(|e| e.to_string())?;
+        let batch = [CqBatchOp {
+            core_mask: grant.selection.to_bitmask(),
+            cq_value: 1,
+            flags: ARIES_OPEN_OP_USE_CQ | ARIES_OPEN_OP_WAIT_DONE,
+            timeout_ms: 5000,
+        }];
+        let submitted = dev.submit_batch(&batch).map_err(|e| e.to_string())?;
+        if submitted != 1 {
+            return Err(format!("{name}: expected 1 submitted op, got {submitted}"));
+        }
+        dev.unlock_cores(grant.selection)
+            .map_err(|e| e.to_string())?;
+    }
+    println!("      PASS: Single, Cluster (Global4), and All (Global8) locks + CQ batch verified");
+
+    println!("[4/5] Testing MXQv8 parser, checksums, and @IVG variant dispatch...");
+    let tmp_dir = std::env::temp_dir().join(format!("aries_rt_selftest_{}", std::process::id()));
+    write_selftest_v8_bundle(&tmp_dir)?;
+    let mxq = MxqFile::open(tmp_dir.join("decoder.mxq")).map_err(|e| e.to_string())?;
+    let archive = mxq.parse().map_err(|e| e.to_string())?;
+    let n_ck = archive.verify_checksums().map_err(|e| e.to_string())?;
+    let v_dec = archive
+        .select_variant(CoreMode::Global8, 1, 12)
+        .map(|v| v.name.as_str());
+    let v_pre = archive
+        .select_variant(CoreMode::Global8, 32, 0)
+        .map(|v| v.name.as_str());
+    if v_dec != Some("decode") || v_pre != Some("prefill_128") {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return Err(format!(
+            "unexpected variant selection: decode={v_dec:?}, prefill={v_pre:?}"
+        ));
+    }
+    println!("      PASS: MXQv8 parsed, {n_ck} checksums valid, variants=(decode, prefill_128)");
+
+    println!("[5/5] Testing end-to-end LLM prefill + decode loop...");
+    let mut llm = LlmRunner::load(&rt, &tmp_dir, Some(CoreMode::Global8))
+        .map_err(|e| e.to_string())?;
+    let output = llm
+        .generate(
+            "selftest prompt",
+            &GenerationParams {
+                max_new_tokens: 4,
+                temperature: 0.0,
+                ..GenerationParams::default()
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    if output.generated_tokens.len() != 4 {
+        return Err(format!(
+            "expected 4 generated tokens, got {}",
+            output.generated_tokens.len()
+        ));
+    }
+    println!(
+        "      PASS: prefill={} steps, generated={} tokens ({:?}), kv_buffers={}",
+        output.steps.iter().filter(|s| s.phase == "prefill").count(),
+        output.generated_tokens.len(),
+        output.generated_text,
+        output.kv_cache_buffers
+    );
+    println!("ALL SELFTEST CHECKS PASSED.");
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let res = match cli.cmd {
+        Command::Info { device, mock, json } => cmd_info(&device, mock, json),
+        Command::Inspect {
+            path,
+            verify_checksums,
+            json,
+        } => cmd_inspect(&path, verify_checksums, json),
+        Command::Run {
+            model,
+            device,
+            mock,
+            mode,
+            iters,
+            json,
+        } => cmd_run(&model, &device, mock, &mode, iters, json),
+        Command::Llm {
+            bundle_dir,
+            device,
+            mock,
+            mode,
+            prompt,
+            max_tokens,
+            temperature,
+            json,
+        } => cmd_llm(
+            &bundle_dir,
+            &device,
+            mock,
+            &mode,
+            &prompt,
+            max_tokens,
+            temperature,
+            json,
+        ),
+        Command::Bench {
+            model,
+            device,
+            mock,
+            mode,
+            iters,
+            workers,
+            json,
+        } => cmd_bench(model.as_deref(), &device, mock, &mode, iters, workers, json),
+        Command::Selftest { device, mock } => cmd_selftest(&device, mock),
+    };
+
+    match res {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}

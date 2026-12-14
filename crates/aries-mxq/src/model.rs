@@ -1,0 +1,398 @@
+// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Typed data model for Mobilint ARIES `.mxq` v7/v8 containers.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+pub const MXQ_MAGIC: [u8; 4] = *b".MXQ";
+pub const MXQ_SENTINEL: [u8; 4] = [0x12, 0x34, 0x56, 0x78];
+
+pub const ARIES_INTERNAL_START: u64 = 0x1_0000_0000;
+pub const ARIES_INTERNAL_END: u64 = 0x1_2000_0000;
+pub const ARIES_DRAM_BASE: u64 = 0x8_0000_0000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CoreMode {
+    Single,
+    Multi,
+    Global4,
+    Global8,
+}
+
+impl CoreMode {
+    pub fn from_mode_nibble(nibble: u32) -> Option<Self> {
+        match nibble & 0x0f {
+            0 => Some(Self::Single),
+            1 => Some(Self::Multi),
+            3 => Some(Self::Global4),
+            4 => Some(Self::Global8),
+            _ => None,
+        }
+    }
+
+    pub fn from_str_name(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "single" | "singlecore" => Some(Self::Single),
+            "multi" | "multicore" => Some(Self::Multi),
+            "global4" => Some(Self::Global4),
+            "global8" => Some(Self::Global8),
+            _ => None,
+        }
+    }
+
+    pub fn ivg_mode_id(self) -> u32 {
+        match self {
+            Self::Single => 0x80,
+            Self::Multi => 0x81,
+            Self::Global4 => 0x83,
+            Self::Global8 => 0x84,
+        }
+    }
+
+    pub fn mode_nibble(self) -> u32 {
+        match self {
+            Self::Single => 0,
+            Self::Multi => 1,
+            Self::Global4 => 3,
+            Self::Global8 => 4,
+        }
+    }
+}
+
+impl std::fmt::Display for CoreMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Single => f.write_str("single"),
+            Self::Multi => f.write_str("multi"),
+            Self::Global4 => f.write_str("global4"),
+            Self::Global8 => f.write_str("global8"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BuildComponent {
+    pub name: String,
+    pub git_rev: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MxqHeader {
+    pub format_version: u16,
+    pub target_arch: u32,
+    pub compiler_major: u8,
+    pub compiler_minor: u8,
+    pub compiler_patch: u16,
+    pub flags: u32,
+    pub model_tag_id: u32,
+    pub components: Vec<BuildComponent>,
+}
+
+impl MxqHeader {
+    pub fn compiler_version_string(&self) -> String {
+        format!(
+            "{}.{}.{}",
+            self.compiler_major, self.compiler_minor, self.compiler_patch
+        )
+    }
+
+    pub fn target_arch_name(&self) -> &'static str {
+        match self.target_arch {
+            3 => "aries-rb",
+            _ => "unknown",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubgraphMeta {
+    pub name: String,
+    pub layer_type: String,
+    pub inputs: Vec<String>,
+    pub outputs: Vec<String>,
+    pub bundle_index: Option<u64>,
+    pub is_unsupported: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelGraphMetadata {
+    pub source_framework: String,
+    pub opset: Option<u64>,
+    pub target_device: Option<String>,
+    pub layer_order: Vec<String>,
+    pub model_inputs: Vec<String>,
+    pub model_outputs: Vec<String>,
+    pub subgraphs: Vec<SubgraphMeta>,
+    pub tensor_shapes: BTreeMap<String, Vec<i64>>,
+    pub raw_provenance: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoreConfigEntry {
+    pub core_id: i16,
+    pub cluster_id: u16,
+    pub mode_mask: u32,
+}
+
+impl CoreConfigEntry {
+    pub fn core_mode(&self) -> Option<CoreMode> {
+        CoreMode::from_mode_nibble(self.mode_mask)
+    }
+
+    pub fn is_global(&self) -> bool {
+        self.core_id == -2
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TargetLocation {
+    pub core_id: i16,
+    pub cluster_id: u16,
+    pub mode_mask: u32,
+    pub mem_flags: u32,
+    pub reserved: u32,
+    pub npu_addr: u64,
+}
+
+impl TargetLocation {
+    pub fn core_mode(&self) -> Option<CoreMode> {
+        CoreMode::from_mode_nibble(self.mode_mask)
+    }
+
+    pub fn is_ddr(&self) -> bool {
+        self.npu_addr >= ARIES_DRAM_BASE
+    }
+
+    pub fn is_internal_imem(&self) -> bool {
+        self.npu_addr >= ARIES_INTERNAL_START && self.npu_addr < ARIES_INTERNAL_END
+    }
+
+    pub fn is_global(&self) -> bool {
+        self.core_id == -2
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TensorDesc {
+    pub name: String,
+    pub locations: Vec<TargetLocation>,
+    pub tensor_flags: u32,
+    pub dtype_code: u16,
+    pub layout_ver: u16,
+    pub orig_shape: [u32; 3],
+    pub logical_shape: [u32; 3],
+    pub padded_shape: [u32; 3],
+    pub dynamic_axes: [i32; 3],
+    pub quant_mode: u32,
+    pub scales: Vec<f32>,
+    pub zero_point: i32,
+}
+
+impl TensorDesc {
+    pub fn num_elements(&self) -> usize {
+        self.orig_shape[0] as usize * self.orig_shape[1] as usize * self.orig_shape[2] as usize
+    }
+
+    pub fn padded_elements(&self) -> usize {
+        self.padded_shape[0] as usize
+            * self.padded_shape[1] as usize
+            * self.padded_shape[2] as usize
+    }
+
+    pub fn has_dynamic_axis(&self) -> bool {
+        self.dynamic_axes.iter().any(|&a| a >= 0)
+    }
+
+    pub fn addr_for_mode(&self, mode: CoreMode) -> Option<u64> {
+        self.locations
+            .iter()
+            .find(|l| l.core_mode() == Some(mode))
+            .or_else(|| self.locations.first())
+            .map(|l| l.npu_addr)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BlobKind {
+    Weights,
+    Descriptor,
+    Instruction,
+    ImemBootstrap,
+    Unknown(u32),
+}
+
+impl BlobKind {
+    pub fn from_id(id: u32) -> Self {
+        match id {
+            0xFF4C => Self::Weights,
+            0xFF44 => Self::Descriptor,
+            0xFF40 => Self::Instruction,
+            0xFF14 => Self::ImemBootstrap,
+            other => Self::Unknown(other),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RelocRegion {
+    pub addr: u64,
+    pub size: u64,
+    pub kind: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RelocPatch {
+    pub base_addr: u64,
+    pub offset_lists: [Vec<u32>; 3],
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RelocBlobRef {
+    pub blob_addr: u64,
+    pub blob_slot: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RelocGroup {
+    pub regions: Vec<RelocRegion>,
+    pub patches: Vec<RelocPatch>,
+    pub target_blobs: Vec<RelocBlobRef>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlobDesc {
+    pub blob_id: u32,
+    pub kind: BlobKind,
+    pub locations: Vec<TargetLocation>,
+    pub data_offset: usize,
+    pub data_len: usize,
+    pub stored_checksum: u32,
+    pub inline_reloc: Option<RelocGroup>,
+    pub variant_id: Option<u32>,
+}
+
+impl BlobDesc {
+    pub fn addr_for_mode(&self, mode: CoreMode) -> Option<u64> {
+        self.locations
+            .iter()
+            .find(|l| l.core_mode() == Some(mode))
+            .map(|l| l.npu_addr)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RmiEntry {
+    pub id: u32,
+    pub index: u32,
+    pub scale: f32,
+    pub zero_point: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CacheBufferDesc {
+    pub kind: u32,
+    pub name: String,
+    pub byte_size: u64,
+    pub slots: u32,
+    pub locations: Vec<TargetLocation>,
+}
+
+impl CacheBufferDesc {
+    pub fn addr_for_mode(&self, mode: CoreMode) -> Option<u64> {
+        self.locations
+            .iter()
+            .find(|l| l.core_mode() == Some(mode))
+            .or_else(|| self.locations.first())
+            .map(|l| l.npu_addr)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VariantCondition {
+    pub cond_type: u32,
+    pub axis: u32,
+    pub op: u32,
+    pub value: u64,
+}
+
+impl VariantCondition {
+    pub fn matches(&self, seq_len: u64, cache_len: u64) -> bool {
+        let lhs = match self.cond_type {
+            3 => seq_len,
+            8 => cache_len,
+            _ => return true,
+        };
+        match self.op {
+            1 => lhs == self.value,
+            2 => lhs != self.value,
+            3 => lhs < self.value,
+            4 => lhs > self.value,
+            5 => lhs <= self.value,
+            6 => lhs >= self.value,
+            _ => true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstructionVariant {
+    pub name: String,
+    pub variant_idx: u32,
+    pub conditions: Vec<VariantCondition>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModeVariantTable {
+    pub mode_id: u32,
+    pub mode: Option<CoreMode>,
+    pub variants: Vec<InstructionVariant>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubgraphBundle {
+    pub core_configs: Vec<CoreConfigEntry>,
+    pub inputs: Vec<TensorDesc>,
+    pub outputs: Vec<TensorDesc>,
+    pub has_dynamic_seq: bool,
+    pub static_blobs: Vec<BlobDesc>,
+    pub rmi_entries: Vec<RmiEntry>,
+    pub kv_cache_buffers: Vec<CacheBufferDesc>,
+    pub reloc_groups: Vec<RelocGroup>,
+    pub instruction_blobs: Vec<BlobDesc>,
+    pub variant_tables: Vec<ModeVariantTable>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MxqSummary {
+    pub file_size: usize,
+    pub format_version: u16,
+    pub target_arch: String,
+    pub compiler_version: String,
+    pub model_tag_id: u32,
+    pub source_framework: String,
+    pub supported_modes: Vec<CoreMode>,
+    pub inputs: Vec<TensorSummary>,
+    pub outputs: Vec<TensorSummary>,
+    pub static_blob_count: usize,
+    pub static_blob_bytes: u64,
+    pub instruction_blob_count: usize,
+    pub instruction_blob_bytes: u64,
+    pub kv_cache_count: usize,
+    pub kv_cache_total_bytes: u64,
+    pub reloc_group_count: usize,
+    pub variants: Vec<String>,
+    pub ddr_required_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TensorSummary {
+    pub name: String,
+    pub shape: [u32; 3],
+    pub padded_shape: [u32; 3],
+    pub dynamic: bool,
+    pub scale_count: usize,
+    pub first_scale: Option<f32>,
+}

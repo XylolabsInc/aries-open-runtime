@@ -1,0 +1,22 @@
+[package]
+name = "aries-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "CLI tool (aries-rt) for inspecting, running, benchmarking, and testing Mobilint ARIES models"
+
+[[bin]]
+name = "aries-rt"
+path = "src/main.rs"
+
+[dependencies]
+aries-ioctl.workspace = true
+aries-mxq.workspace = true
+aries-rt.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

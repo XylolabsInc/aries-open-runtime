@@ -1,0 +1,331 @@
+// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! C FFI bindings (`libaries_open_rt`) for Mobilint ARIES open runtime.
+
+use aries_mxq::{CoreMode, MxqFile};
+use aries_rt::{AriesRuntime, LoadedModel};
+use std::cell::RefCell;
+use std::ffi::{CStr, CString, c_char};
+use std::sync::Arc;
+
+pub const ARIES_OPEN_OK: i32 = 0;
+pub const ARIES_OPEN_ERR_NULL_PTR: i32 = -1;
+pub const ARIES_OPEN_ERR_INVALID_ARG: i32 = -2;
+pub const ARIES_OPEN_ERR_IO: i32 = -3;
+pub const ARIES_OPEN_ERR_RUNTIME: i32 = -4;
+pub const ARIES_OPEN_ERR_BUF_TOO_SMALL: i32 = -5;
+
+static VERSION_CSTR: &[u8] = b"0.1.0\0";
+
+thread_local! {
+    static LAST_ERROR: RefCell<CString> = RefCell::new(CString::new("").unwrap());
+}
+
+fn set_last_error(msg: impl Into<String>) {
+    let clean = msg.into().replace('\0', " ");
+    LAST_ERROR.with(|slot| {
+        if let Ok(c) = CString::new(clean) {
+            *slot.borrow_mut() = c;
+        }
+    });
+}
+
+pub struct AriesOpenRuntime {
+    inner: AriesRuntime,
+}
+
+pub struct AriesOpenModel {
+    inner: Arc<LoadedModel>,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AriesOpenTelemetry {
+    pub temp_c: i32,
+    pub temp_misc_c: i32,
+    pub power_w: f32,
+    pub voltage_v: f32,
+    pub current_a: f32,
+    pub npu_clock_mhz: i32,
+    pub noc_clock_mhz: i32,
+    pub fan_duty_percent: i32,
+    pub chip_id: i32,
+    pub active_fds: i32,
+    pub dram_gb: u32,
+    pub fast_abi_version: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AriesOpenMxqInfo {
+    pub format_version: u16,
+    pub num_inputs: u16,
+    pub num_outputs: u16,
+    pub num_kv_caches: u16,
+    pub model_tag_id: u32,
+    pub static_blob_count: u32,
+    pub instruction_blob_count: u32,
+    pub file_size: u64,
+    pub ddr_required_bytes: u64,
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn aries_open_rt_version() -> *const c_char {
+    VERSION_CSTR.as_ptr() as *const c_char
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn aries_open_rt_last_error() -> *const c_char {
+    LAST_ERROR.with(|slot| slot.borrow().as_ptr())
+}
+
+/// # Safety
+/// `path` must be a valid NUL-terminated C string and `out_info` must point to writable memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aries_open_rt_inspect_mxq(
+    path: *const c_char,
+    verify_checksums: i32,
+    out_info: *mut AriesOpenMxqInfo,
+) -> i32 {
+    if path.is_null() || out_info.is_null() {
+        set_last_error("null pointer argument");
+        return ARIES_OPEN_ERR_NULL_PTR;
+    }
+    let c_path = unsafe { CStr::from_ptr(path) };
+    let Ok(path_str) = c_path.to_str() else {
+        set_last_error("invalid UTF-8 path");
+        return ARIES_OPEN_ERR_INVALID_ARG;
+    };
+
+    let file = match MxqFile::open(path_str) {
+        Ok(f) => f,
+        Err(e) => {
+            set_last_error(e.to_string());
+            return ARIES_OPEN_ERR_IO;
+        }
+    };
+    let archive = match file.parse() {
+        Ok(a) => a,
+        Err(e) => {
+            set_last_error(e.to_string());
+            return ARIES_OPEN_ERR_RUNTIME;
+        }
+    };
+    if verify_checksums != 0
+        && let Err(e) = archive.verify_checksums()
+    {
+        set_last_error(e.to_string());
+        return ARIES_OPEN_ERR_RUNTIME;
+    }
+
+    let s = archive.summary();
+    let info = AriesOpenMxqInfo {
+        format_version: s.format_version,
+        num_inputs: s.inputs.len() as u16,
+        num_outputs: s.outputs.len() as u16,
+        num_kv_caches: s.kv_cache_count as u16,
+        model_tag_id: s.model_tag_id,
+        static_blob_count: s.static_blob_count as u32,
+        instruction_blob_count: s.instruction_blob_count as u32,
+        file_size: s.file_size as u64,
+        ddr_required_bytes: s.ddr_required_bytes,
+    };
+    unsafe {
+        *out_info = info;
+    }
+    ARIES_OPEN_OK
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn aries_open_rt_open_mock() -> *mut AriesOpenRuntime {
+    Box::into_raw(Box::new(AriesOpenRuntime {
+        inner: AriesRuntime::open_mock(),
+    }))
+}
+
+/// # Safety
+/// `device_path` must be a valid NUL-terminated C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aries_open_rt_open_device(
+    device_path: *const c_char,
+) -> *mut AriesOpenRuntime {
+    if device_path.is_null() {
+        set_last_error("null device_path");
+        return std::ptr::null_mut();
+    }
+    let Ok(path_str) = unsafe { CStr::from_ptr(device_path) }.to_str() else {
+        set_last_error("invalid UTF-8 device_path");
+        return std::ptr::null_mut();
+    };
+    match AriesRuntime::open_device(path_str) {
+        Ok(rt) => Box::into_raw(Box::new(AriesOpenRuntime { inner: rt })),
+        Err(e) => {
+            set_last_error(e.to_string());
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// # Safety
+/// `rt` must be null or a pointer returned by `aries_open_rt_open_*`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aries_open_rt_close(rt: *mut AriesOpenRuntime) {
+    if !rt.is_null() {
+        drop(unsafe { Box::from_raw(rt) });
+    }
+}
+
+/// # Safety
+/// `rt` must be a valid runtime pointer and `out_tel` must point to writable memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aries_open_rt_telemetry(
+    rt: *const AriesOpenRuntime,
+    out_tel: *mut AriesOpenTelemetry,
+) -> i32 {
+    if rt.is_null() || out_tel.is_null() {
+        set_last_error("null pointer argument");
+        return ARIES_OPEN_ERR_NULL_PTR;
+    }
+    let rt_ref = unsafe { &*rt };
+    match rt_ref.inner.telemetry() {
+        Ok(t) => {
+            let c_tel = AriesOpenTelemetry {
+                temp_c: t.temp_c,
+                temp_misc_c: t.temp_misc_c,
+                power_w: t.power_w,
+                voltage_v: t.voltage_v,
+                current_a: t.current_a,
+                npu_clock_mhz: t.npu_clock_mhz,
+                noc_clock_mhz: t.noc_clock_mhz,
+                fan_duty_percent: t.fan_duty_percent,
+                chip_id: t.chip_id,
+                active_fds: t.active_fds,
+                dram_gb: t.driver.dram_gb,
+                fast_abi_version: t.fast_abi.map(|f| f.abi_version).unwrap_or(0),
+            };
+            unsafe {
+                *out_tel = c_tel;
+            }
+            ARIES_OPEN_OK
+        }
+        Err(e) => {
+            set_last_error(e.to_string());
+            ARIES_OPEN_ERR_RUNTIME
+        }
+    }
+}
+
+/// # Safety
+/// `rt` must be valid and `mxq_path` must be a valid NUL-terminated C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aries_open_rt_load_model(
+    rt: *const AriesOpenRuntime,
+    mxq_path: *const c_char,
+    core_mode: i32,
+) -> *mut AriesOpenModel {
+    if rt.is_null() || mxq_path.is_null() {
+        set_last_error("null pointer argument");
+        return std::ptr::null_mut();
+    }
+    let Ok(path_str) = unsafe { CStr::from_ptr(mxq_path) }.to_str() else {
+        set_last_error("invalid UTF-8 mxq_path");
+        return std::ptr::null_mut();
+    };
+    let mode = match core_mode {
+        0 => None,
+        1 => Some(CoreMode::Single),
+        2 => Some(CoreMode::Multi),
+        3 => Some(CoreMode::Global4),
+        4 => Some(CoreMode::Global8),
+        _ => {
+            set_last_error(format!("invalid core_mode {core_mode}"));
+            return std::ptr::null_mut();
+        }
+    };
+    let rt_ref = unsafe { &*rt };
+    match rt_ref.inner.load_mxq(path_str, mode) {
+        Ok(model) => Box::into_raw(Box::new(AriesOpenModel { inner: model })),
+        Err(e) => {
+            set_last_error(e.to_string());
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// # Safety
+/// `model` must be null or a pointer returned by `aries_open_rt_load_model`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aries_open_rt_unload_model(model: *mut AriesOpenModel) {
+    if !model.is_null() {
+        drop(unsafe { Box::from_raw(model) });
+    }
+}
+
+/// # Safety
+/// `model`, `input`, and `output` must be valid pointers with at least `input_len` / `output_cap` floats.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aries_open_rt_infer_f32(
+    model: *const AriesOpenModel,
+    input: *const f32,
+    input_len: usize,
+    output: *mut f32,
+    output_cap: usize,
+    out_written: *mut usize,
+) -> i32 {
+    if model.is_null() || input.is_null() || output.is_null() {
+        set_last_error("null pointer argument");
+        return ARIES_OPEN_ERR_NULL_PTR;
+    }
+    let model_ref = unsafe { &*model };
+    let in_slice = unsafe { std::slice::from_raw_parts(input, input_len) };
+    let res = match model_ref.inner.infer_f32(in_slice, None, None) {
+        Ok(r) => r,
+        Err(e) => {
+            set_last_error(e.to_string());
+            return ARIES_OPEN_ERR_RUNTIME;
+        }
+    };
+    let first = res.outputs.first().map(Vec::as_slice).unwrap_or(&[]);
+    if first.len() > output_cap {
+        set_last_error(format!(
+            "output buffer too small: need {}, cap {}",
+            first.len(),
+            output_cap
+        ));
+        return ARIES_OPEN_ERR_BUF_TOO_SMALL;
+    }
+    let out_slice = unsafe { std::slice::from_raw_parts_mut(output, first.len()) };
+    out_slice.copy_from_slice(first);
+    if !out_written.is_null() {
+        unsafe {
+            *out_written = first.len();
+        }
+    }
+    ARIES_OPEN_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ffi_mock_lifecycle_and_telemetry() {
+        let ver = unsafe { CStr::from_ptr(aries_open_rt_version()) }
+            .to_str()
+            .unwrap();
+        assert_eq!(ver, "0.1.0");
+
+        let rt = aries_open_rt_open_mock();
+        assert!(!rt.is_null());
+
+        let mut tel = AriesOpenTelemetry::default();
+        let rc = unsafe { aries_open_rt_telemetry(rt, &mut tel) };
+        assert_eq!(rc, ARIES_OPEN_OK);
+        assert_eq!(tel.dram_gb, 16);
+        assert_eq!(tel.fast_abi_version, 1);
+        assert!(tel.npu_clock_mhz > 0);
+
+        unsafe { aries_open_rt_close(rt) };
+    }
+}

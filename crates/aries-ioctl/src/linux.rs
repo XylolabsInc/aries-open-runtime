@@ -1,0 +1,560 @@
+// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Linux `/dev/aries<N>` character device backend using safe wrappers over `aries_open.ko`.
+
+use crate::abi::*;
+use crate::device::{AriesDevice, CoreLockGrant, HardwareTelemetry};
+use crate::error::{IoctlError, Result};
+use std::path::{Path, PathBuf};
+
+#[cfg(target_os = "linux")]
+mod imp {
+    use super::*;
+    use std::fs::{File, OpenOptions};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    pub struct LinuxDevice {
+        path: PathBuf,
+        file: File,
+        has_fast_abi: AtomicBool,
+        poll_threshold: u32,
+    }
+
+    impl LinuxDevice {
+        pub fn open<P: AsRef<Path>>(path: P, monitor_only: bool) -> Result<Self> {
+            let path_buf = path.as_ref().to_path_buf();
+            let mut opts = OpenOptions::new();
+            opts.read(true).write(!monitor_only);
+            if monitor_only {
+                opts.custom_flags(libc::O_SYNC);
+            }
+            let file = opts.open(&path_buf)?;
+            let mut dev = Self {
+                path: path_buf,
+                file,
+                has_fast_abi: AtomicBool::new(false),
+                poll_threshold: 0,
+            };
+            if let Ok(Some(fi)) = dev.query_fast_info() {
+                dev.has_fast_abi.store(true, Ordering::Relaxed);
+                dev.poll_threshold = fi.poll_dma_threshold;
+            }
+            Ok(dev)
+        }
+
+        pub fn path(&self) -> &Path {
+            &self.path
+        }
+
+        fn ioctl_raw(&self, req: u32, arg: usize, op: &'static str) -> Result<i32> {
+            // SAFETY: File descriptor is owned by self and valid for the duration of the syscall.
+            let rc = unsafe { libc::ioctl(self.file.as_raw_fd(), req as libc::Ioctl, arg) };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                let errno = err.raw_os_error().unwrap_or(0);
+                if errno == libc::ENODEV {
+                    return Err(IoctlError::DeviceRemoved);
+                }
+                return Err(IoctlError::Sys {
+                    op,
+                    errno,
+                    message: err.to_string(),
+                });
+            }
+            Ok(rc)
+        }
+
+        fn query_fast_info(&self) -> Result<Option<FastInfo>> {
+            let mut info = FastInfo::default();
+            match self.ioctl_raw(
+                ARIES_OPEN_IOC_FAST_INFO,
+                (&mut info as *mut FastInfo) as usize,
+                "ARIES_OPEN_IOC_FAST_INFO",
+            ) {
+                Ok(_) => Ok(Some(info)),
+                Err(IoctlError::Sys { errno, .. }) if errno == libc::ENOTTY => Ok(None),
+                Err(e) => Err(e),
+            }
+        }
+
+        fn dma_transfer_buf(
+            &self,
+            npu_phy_addr: u64,
+            ptr: u64,
+            byte_size: u64,
+            direction: u32,
+            poll_timeout_us: Option<u32>,
+        ) -> Result<()> {
+            if byte_size == 0 {
+                return Ok(());
+            }
+
+            let dma_mem = AriesDmaMemory {
+                handle: std::ptr::null_mut(),
+                user_ptr: ptr,
+                byte_size,
+                direction,
+            };
+            self.ioctl_raw(
+                ARIES_IOC_DMA_ALLOC,
+                (&dma_mem as *const AriesDmaMemory) as usize,
+                "ARIES_IOC_DMA_ALLOC",
+            )?;
+
+            let xfer_res = if let Some(timeout_us) = poll_timeout_us
+                && self.has_fast_abi.load(Ordering::Relaxed)
+            {
+                let pjob = DmaPollJob {
+                    phy_addr: npu_phy_addr,
+                    user_ptr: ptr,
+                    byte_size,
+                    byte_offset: 0,
+                    direction,
+                    poll_timeout_us: timeout_us,
+                    flags: ARIES_OPEN_DMA_FORCE_POLL,
+                };
+                self.ioctl_raw(
+                    ARIES_OPEN_IOC_DMA_POLL,
+                    (&pjob as *const DmaPollJob) as usize,
+                    "ARIES_OPEN_IOC_DMA_POLL",
+                )
+            } else {
+                let job = AriesDmaJob {
+                    handle: std::ptr::null_mut(),
+                    phy_addr: npu_phy_addr,
+                    user_ptr: ptr,
+                    byte_size,
+                    byte_offset: 0,
+                    direction,
+                };
+                self.ioctl_raw(
+                    ARIES_IOC_DMA_TRANSACTION,
+                    (&job as *const AriesDmaJob) as usize,
+                    "ARIES_IOC_DMA_TRANSACTION",
+                )
+            };
+
+            let _ = self.ioctl_raw(
+                ARIES_IOC_DMA_FREE,
+                (&dma_mem as *const AriesDmaMemory) as usize,
+                "ARIES_IOC_DMA_FREE",
+            );
+
+            xfer_res.map(|_| ())
+        }
+
+        /// Map a device register or internal BAR window safely via `mmap(2)`.
+        pub fn mmap_window(&self, phys_base: u64, len: usize) -> Result<MappedBarWindow> {
+            // SAFETY: File descriptor is valid; kernel validates `phys_base` and `len`.
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    self.file.as_raw_fd(),
+                    phys_base as libc::off_t,
+                )
+            };
+            if ptr == libc::MAP_FAILED {
+                return Err(IoctlError::Io(std::io::Error::last_os_error()));
+            }
+            Ok(MappedBarWindow { ptr, len })
+        }
+    }
+
+    pub struct MappedBarWindow {
+        ptr: *mut libc::c_void,
+        len: usize,
+    }
+
+    // SAFETY: MappedBarWindow owns an exclusive mmap mapping and exposes bounds-checked volatile access.
+    unsafe impl Send for MappedBarWindow {}
+    unsafe impl Sync for MappedBarWindow {}
+
+    impl MappedBarWindow {
+        pub fn len(&self) -> usize {
+            self.len
+        }
+
+        pub fn is_empty(&self) -> bool {
+            self.len == 0
+        }
+
+        pub fn write_bytes(&self, offset: usize, data: &[u8]) -> Result<()> {
+            let end = offset
+                .checked_add(data.len())
+                .ok_or_else(|| IoctlError::InvalidArgument("mmap write overflow".into()))?;
+            if end > self.len {
+                return Err(IoctlError::InvalidArgument("mmap write out of bounds".into()));
+            }
+            // SAFETY: Bounds checked above; destination is valid write-combining BAR mapping.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    data.as_ptr(),
+                    (self.ptr as *mut u8).add(offset),
+                    data.len(),
+                );
+            }
+            std::sync::atomic::fence(Ordering::Release);
+            Ok(())
+        }
+    }
+
+    impl Drop for MappedBarWindow {
+        fn drop(&mut self) {
+            if !self.ptr.is_null() && self.len > 0 {
+                // SAFETY: Matches successful `mmap` in `mmap_window`.
+                unsafe {
+                    libc::munmap(self.ptr, self.len);
+                }
+            }
+        }
+    }
+
+    impl AriesDevice for LinuxDevice {
+        fn backend_name(&self) -> &'static str {
+            if self.has_fast_abi.load(Ordering::Relaxed) {
+                "linux-aries-open-fast"
+            } else {
+                "linux-aries-std"
+            }
+        }
+
+        fn driver_info(&self) -> Result<DriverInfo> {
+            let mut raw = DriverInfoRaw::default();
+            self.ioctl_raw(
+                ARIES_IOC_DRIVER_INFO,
+                (&mut raw as *mut DriverInfoRaw) as usize,
+                "ARIES_IOC_DRIVER_INFO",
+            )?;
+            Ok(raw.decode())
+        }
+
+        fn fast_info(&self) -> Result<Option<FastInfo>> {
+            self.query_fast_info()
+        }
+
+        fn telemetry(&self) -> Result<HardwareTelemetry> {
+            Ok(HardwareTelemetry {
+                temperature_c: self
+                    .ioctl_raw(ARIES_IOC_GET_TEMPERATURE, 0, "GET_TEMPERATURE")
+                    .unwrap_or(0),
+                temperature_misc_c: self
+                    .ioctl_raw(ARIES_IOC_GET_TEMPERATURE_MISC, 0, "GET_TEMPERATURE_MISC")
+                    .unwrap_or(0),
+                total_power_mw: self
+                    .ioctl_raw(ARIES_IOC_GET_TOTAL_POWER, 0, "GET_TOTAL_POWER")
+                    .unwrap_or(0),
+                total_voltage_mv: self
+                    .ioctl_raw(ARIES_IOC_GET_TOTAL_VOLTAGE, 0, "GET_TOTAL_VOLTAGE")
+                    .unwrap_or(0),
+                total_current_ma: self
+                    .ioctl_raw(ARIES_IOC_GET_TOTAL_CURRENT, 0, "GET_TOTAL_CURRENT")
+                    .unwrap_or(0),
+                extra_power_mw: self
+                    .ioctl_raw(ARIES_IOC_GET_EXTRA_POWER, 0, "GET_EXTRA_POWER")
+                    .unwrap_or(0),
+                extra_voltage_mv: self
+                    .ioctl_raw(ARIES_IOC_GET_EXTRA_VOLTAGE, 0, "GET_EXTRA_VOLTAGE")
+                    .unwrap_or(0),
+                extra_current_ma: self
+                    .ioctl_raw(ARIES_IOC_GET_EXTRA_CURRENT, 0, "GET_EXTRA_CURRENT")
+                    .unwrap_or(0),
+                npu_clock_mhz: self
+                    .ioctl_raw(ARIES_IOC_GET_CLOCK_NPU, 0, "GET_CLOCK_NPU")
+                    .unwrap_or(0),
+                noc_clock_mhz: self
+                    .ioctl_raw(ARIES_IOC_GET_CLOCK_NOC, 0, "GET_CLOCK_NOC")
+                    .unwrap_or(0),
+                fan_duty_percent: self
+                    .ioctl_raw(ARIES_IOC_GET_FAN_DUTY, 0, "GET_FAN_DUTY")
+                    .unwrap_or(0),
+                chip_id: self
+                    .ioctl_raw(ARIES_IOC_GET_CHIP_ID, 0, "GET_CHIP_ID")
+                    .unwrap_or(0),
+                fw_crc: self
+                    .ioctl_raw(ARIES_IOC_GET_CRC, 0, "GET_CRC")
+                    .unwrap_or(0) as u32,
+                active_fds: self
+                    .ioctl_raw(ARIES_IOC_GET_FD_COUNT, 0, "GET_FD_COUNT")
+                    .unwrap_or(0),
+            })
+        }
+
+        fn alloc_ddr(&self, byte_size: u64, align_log2: u8, fixed_addr: Option<u64>) -> Result<u64> {
+            let mut req = AriesMemory {
+                handle: std::ptr::null_mut(),
+                phy_addr: fixed_addr.unwrap_or(0),
+                byte_size,
+                byte_alignment_bits: u32::from(align_log2 & 0x1f),
+                hash_code: 0,
+            };
+            self.ioctl_raw(
+                ARIES_IOC_ALLOC_NPU_DDR,
+                (&mut req as *mut AriesMemory) as usize,
+                "ARIES_IOC_ALLOC_NPU_DDR",
+            )?;
+            Ok(req.phy_addr)
+        }
+
+        fn free_ddr(&self, phy_addr: u64) -> Result<()> {
+            let req = AriesMemory {
+                handle: std::ptr::null_mut(),
+                phy_addr,
+                byte_size: 0,
+                byte_alignment_bits: 0,
+                hash_code: 0,
+            };
+            self.ioctl_raw(
+                ARIES_IOC_FREE_NPU_DDR,
+                (&req as *const AriesMemory) as usize,
+                "ARIES_IOC_FREE_NPU_DDR",
+            )?;
+            Ok(())
+        }
+
+        fn dma_write(&self, npu_phy_addr: u64, src: &[u8]) -> Result<()> {
+            let use_poll = self.poll_threshold > 0 && src.len() <= self.poll_threshold as usize;
+            self.dma_transfer_buf(
+                npu_phy_addr,
+                src.as_ptr() as u64,
+                src.len() as u64,
+                DMA_TO_DEVICE,
+                use_poll.then_some(20_000),
+            )
+        }
+
+        fn dma_read(&self, npu_phy_addr: u64, dst: &mut [u8]) -> Result<()> {
+            let use_poll = self.poll_threshold > 0 && dst.len() <= self.poll_threshold as usize;
+            self.dma_transfer_buf(
+                npu_phy_addr,
+                dst.as_mut_ptr() as u64,
+                dst.len() as u64,
+                DMA_FROM_DEVICE,
+                use_poll.then_some(20_000),
+            )
+        }
+
+        fn dma_write_fast(&self, npu_phy_addr: u64, src: &[u8], poll_timeout_us: u32) -> Result<()> {
+            self.dma_transfer_buf(
+                npu_phy_addr,
+                src.as_ptr() as u64,
+                src.len() as u64,
+                DMA_TO_DEVICE,
+                Some(poll_timeout_us),
+            )
+        }
+
+        fn dma_read_fast(
+            &self,
+            npu_phy_addr: u64,
+            dst: &mut [u8],
+            poll_timeout_us: u32,
+        ) -> Result<()> {
+            self.dma_transfer_buf(
+                npu_phy_addr,
+                dst.as_mut_ptr() as u64,
+                dst.len() as u64,
+                DMA_FROM_DEVICE,
+                Some(poll_timeout_us),
+            )
+        }
+
+        fn lock_cores(&self, requested: CoreSelection, mode: LockCoreMode) -> Result<CoreLockGrant> {
+            let mut req = CoreSelectionWithMode {
+                selection: requested,
+                mode: mode as u32,
+                last_lock_count: 0,
+                current_lock_count: 0,
+            };
+            self.ioctl_raw(
+                ARIES_IOC_LOCK_CORES,
+                (&mut req as *mut CoreSelectionWithMode) as usize,
+                "ARIES_IOC_LOCK_CORES",
+            )?;
+            Ok(CoreLockGrant {
+                selection: req.selection,
+                last_lock_count: req.last_lock_count,
+                current_lock_count: req.current_lock_count,
+            })
+        }
+
+        fn unlock_cores(&self, selection: CoreSelection) -> Result<()> {
+            self.ioctl_raw(
+                ARIES_IOC_UNLOCK_CORES,
+                (&selection as *const CoreSelection) as usize,
+                "ARIES_IOC_UNLOCK_CORES",
+            )?;
+            Ok(())
+        }
+
+        fn post_infer(&self, selection: CoreSelection) -> Result<()> {
+            self.ioctl_raw(
+                ARIES_IOC_POST_INFER,
+                (&selection as *const CoreSelection) as usize,
+                "ARIES_IOC_POST_INFER",
+            )?;
+            Ok(())
+        }
+
+        fn post_infer_cq(&self, selection: CoreSelection, cq_value: u32) -> Result<()> {
+            let req = CoreSelectionWithValue {
+                selection,
+                value: cq_value,
+            };
+            self.ioctl_raw(
+                ARIES_IOC_POST_INFER_CQ,
+                (&req as *const CoreSelectionWithValue) as usize,
+                "ARIES_IOC_POST_INFER_CQ",
+            )?;
+            Ok(())
+        }
+
+        fn wait_done(&self, selection: CoreSelection, timeout_ms: u64) -> Result<()> {
+            let req = CoreSelectionWithTimeout {
+                selection,
+                timeout_ms: timeout_ms as libc::c_long,
+            };
+            match self.ioctl_raw(
+                ARIES_IOC_WAIT_DONE,
+                (&req as *const CoreSelectionWithTimeout) as usize,
+                "ARIES_IOC_WAIT_DONE",
+            ) {
+                Ok(_) => Ok(()),
+                Err(IoctlError::Sys { errno, .. }) if errno == libc::ETIMEDOUT => {
+                    Err(IoctlError::Timeout { timeout_ms })
+                }
+                Err(e) => Err(e),
+            }
+        }
+
+        fn submit_batch(&self, ops: &[CqBatchOp]) -> Result<u32> {
+            if ops.is_empty() {
+                return Ok(0);
+            }
+            if !self.has_fast_abi.load(Ordering::Relaxed) || ops.len() > ARIES_OPEN_MAX_BATCH_OPS {
+                let mut total = 0u32;
+                for op in ops {
+                    let sel = CoreSelection::from_bitmask(op.core_mask);
+                    if (op.flags & ARIES_OPEN_OP_USE_CQ) != 0 {
+                        self.post_infer_cq(sel, op.cq_value)?;
+                    } else {
+                        self.post_infer(sel)?;
+                    }
+                    total += 1;
+                    if (op.flags & ARIES_OPEN_OP_WAIT_DONE) != 0 {
+                        let t = if op.timeout_ms == 0 { 5000 } else { u64::from(op.timeout_ms) };
+                        self.wait_done(sel, t)?;
+                    }
+                }
+                return Ok(total);
+            }
+
+            let mut batch = CqBatch {
+                count: ops.len() as u32,
+                submitted: 0,
+                flags: 0,
+                reserved: 0,
+                ops: [CqBatchOp::default(); ARIES_OPEN_MAX_BATCH_OPS],
+            };
+            batch.ops[..ops.len()].copy_from_slice(ops);
+            self.ioctl_raw(
+                ARIES_OPEN_IOC_SUBMIT_BATCH,
+                (&mut batch as *mut CqBatch) as usize,
+                "ARIES_OPEN_IOC_SUBMIT_BATCH",
+            )?;
+            Ok(batch.submitted)
+        }
+
+        fn process_snapshots(&self) -> Result<Vec<ProcessInfo>> {
+            self.ioctl_raw(ARIES_IOC_CAPTURE_SNAPSHOT, 0, "CAPTURE_SNAPSHOT")?;
+            let mut out = Vec::new();
+            loop {
+                let mut res = SnapshotResult::default();
+                let r = self.ioctl_raw(
+                    ARIES_IOC_READ_SNAPSHOT,
+                    (&mut res as *mut SnapshotResult) as usize,
+                    "READ_SNAPSHOT",
+                );
+                if r.is_err() || res.eos {
+                    break;
+                }
+                out.push(res.info);
+            }
+            let _ = self.ioctl_raw(ARIES_IOC_RELEASE_SNAPSHOT, 0, "RELEASE_SNAPSHOT");
+            Ok(out)
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+mod imp {
+    use super::*;
+
+    pub struct LinuxDevice {
+        path: PathBuf,
+    }
+
+    impl LinuxDevice {
+        pub fn open<P: AsRef<Path>>(_path: P, _monitor_only: bool) -> Result<Self> {
+            Err(IoctlError::UnsupportedPlatform)
+        }
+
+        pub fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl AriesDevice for LinuxDevice {
+        fn backend_name(&self) -> &'static str {
+            "unsupported"
+        }
+        fn driver_info(&self) -> Result<DriverInfo> {
+            Err(IoctlError::UnsupportedPlatform)
+        }
+        fn fast_info(&self) -> Result<Option<FastInfo>> {
+            Err(IoctlError::UnsupportedPlatform)
+        }
+        fn telemetry(&self) -> Result<HardwareTelemetry> {
+            Err(IoctlError::UnsupportedPlatform)
+        }
+        fn alloc_ddr(&self, _: u64, _: u8, _: Option<u64>) -> Result<u64> {
+            Err(IoctlError::UnsupportedPlatform)
+        }
+        fn free_ddr(&self, _: u64) -> Result<()> {
+            Err(IoctlError::UnsupportedPlatform)
+        }
+        fn dma_write(&self, _: u64, _: &[u8]) -> Result<()> {
+            Err(IoctlError::UnsupportedPlatform)
+        }
+        fn dma_read(&self, _: u64, _: &mut [u8]) -> Result<()> {
+            Err(IoctlError::UnsupportedPlatform)
+        }
+        fn lock_cores(&self, _: CoreSelection, _: LockCoreMode) -> Result<CoreLockGrant> {
+            Err(IoctlError::UnsupportedPlatform)
+        }
+        fn unlock_cores(&self, _: CoreSelection) -> Result<()> {
+            Err(IoctlError::UnsupportedPlatform)
+        }
+        fn post_infer(&self, _: CoreSelection) -> Result<()> {
+            Err(IoctlError::UnsupportedPlatform)
+        }
+        fn post_infer_cq(&self, _: CoreSelection, _: u32) -> Result<()> {
+            Err(IoctlError::UnsupportedPlatform)
+        }
+        fn wait_done(&self, _: CoreSelection, _: u64) -> Result<()> {
+            Err(IoctlError::UnsupportedPlatform)
+        }
+        fn process_snapshots(&self) -> Result<Vec<ProcessInfo>> {
+            Err(IoctlError::UnsupportedPlatform)
+        }
+    }
+}
+
+pub use imp::LinuxDevice;
+#[cfg(target_os = "linux")]
+pub use imp::MappedBarWindow;

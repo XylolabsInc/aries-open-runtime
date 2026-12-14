@@ -1,0 +1,259 @@
+// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! `.mxq` (v7/v8) and Hugging Face `.mxqpkg` container parser for Mobilint ARIES.
+
+pub mod error;
+pub mod model;
+pub mod msgpack;
+pub mod package;
+pub mod parser;
+
+pub use error::{MxqError, Result};
+pub use model::*;
+pub use package::{HfAriesConfig, HfRuntimeManifest, MxqPackage};
+pub use parser::{MxqArchive, MxqFile, mxq_byte_sum};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Build a minimal valid synthetic MXQv7 container for deterministic unit testing.
+    fn build_synthetic_mxq_v7() -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&MXQ_MAGIC);
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&7u16.to_le_bytes()); // MXQv7
+        out.extend_from_slice(&3u32.to_le_bytes()); // aries-rb
+        out.extend_from_slice(&0u16.to_le_bytes()); // patch
+        out.push(4); // minor
+        out.push(1); // major
+        out.extend_from_slice(&0u32.to_le_bytes()); // flags
+        out.extend_from_slice(&0x11223344u32.to_le_bytes()); // model_tag_id
+        out.extend_from_slice(&1u32.to_le_bytes()); // 1 component
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(b"mxcc");
+        out.extend_from_slice(b"deadbeef");
+
+        // @MMA MsgPack: {"info": {"source": "onnx", "layerOrder": ["sg1"], "modelInputList": ["in0"], "modelOutputList": ["out0"]}}
+        let mut mp = Vec::new();
+        mp.push(0x81); // fixmap(1)
+        mp.push(0xa4);
+        mp.extend_from_slice(b"info");
+        mp.push(0x84); // fixmap(4)
+        mp.push(0xa6);
+        mp.extend_from_slice(b"source");
+        mp.push(0xa4);
+        mp.extend_from_slice(b"onnx");
+        mp.push(0xaa);
+        mp.extend_from_slice(b"layerOrder");
+        mp.push(0x91);
+        mp.push(0xa3);
+        mp.extend_from_slice(b"sg1");
+        mp.push(0xae);
+        mp.extend_from_slice(b"modelInputList");
+        mp.push(0x91);
+        mp.push(0xa3);
+        mp.extend_from_slice(b"in0");
+        mp.push(0xaf);
+        mp.extend_from_slice(b"modelOutputList");
+        mp.push(0x91);
+        mp.push(0xa4);
+        mp.extend_from_slice(b"out0");
+
+        out.extend_from_slice(b"@MMA");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&0x1fe0u32.to_le_bytes());
+        out.extend_from_slice(&(mp.len() as u32).to_le_bytes());
+        out.extend_from_slice(&mp);
+        out.extend_from_slice(&mxq_byte_sum(&mp).to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(&MXQ_SENTINEL);
+
+        // @BDY
+        out.extend_from_slice(b"@BDY");
+        out.extend_from_slice(&1u32.to_le_bytes());
+
+        // @MTA
+        out.extend_from_slice(b"@MTA");
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+
+        // @CRE (Single + Global4)
+        out.extend_from_slice(b"@CRE");
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&1i16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&0x20u32.to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(&(-2i16).to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&0x03u32.to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(&MXQ_SENTINEL);
+
+        // @IPT (1 input: 224x224x3)
+        out.extend_from_slice(b"@IPT");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(b"in0");
+        out.extend_from_slice(&1u32.to_le_bytes()); // 1 loc
+        out.extend_from_slice(&1i16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&0x20u32.to_le_bytes());
+        out.extend_from_slice(&0x3fu32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&ARIES_DRAM_BASE.to_le_bytes());
+        // 68B header
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&3u32.to_le_bytes()); // per-channel
+        out.extend_from_slice(&7u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        for d in [224u32, 224, 3, 224, 224, 3, 224, 256, 3] {
+            out.extend_from_slice(&d.to_le_bytes());
+        }
+        for d in [-1i32, -1, -1] {
+            out.extend_from_slice(&d.to_le_bytes());
+        }
+        out.extend_from_slice(&0u32.to_le_bytes());
+        for s in [0.017f32, 0.019f32, 0.021f32] {
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(&MXQ_SENTINEL);
+
+        // @OPT (1 output: 1x1x1000)
+        out.extend_from_slice(b"@OPT");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(b"out0");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&1i16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&0x20u32.to_le_bytes());
+        out.extend_from_slice(&0x3fu32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&(ARIES_DRAM_BASE + 0x2a000).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0x2u32.to_le_bytes());
+        out.extend_from_slice(&7u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        for d in [1u32, 1, 1000, 1, 1, 1000, 1, 1, 1024] {
+            out.extend_from_slice(&d.to_le_bytes());
+        }
+        for d in [-1i32, -1, -1] {
+            out.extend_from_slice(&d.to_le_bytes());
+        }
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0.25f32.to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(&MXQ_SENTINEL);
+
+        // @SQL (0)
+        out.extend_from_slice(b"@SQL");
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+
+        // @BIN (1 weight blob + 1 IMEM blob)
+        out.extend_from_slice(b"@BIN");
+        out.extend_from_slice(&2u32.to_le_bytes());
+        let weights = vec![0x42u8; 1024];
+        out.extend_from_slice(&0xFF4Cu32.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&1i16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&0x20u32.to_le_bytes());
+        out.extend_from_slice(&0x3fu32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&(ARIES_DRAM_BASE + 0x40000).to_le_bytes());
+        out.extend_from_slice(&(weights.len() as u64).to_le_bytes());
+        out.extend_from_slice(&weights);
+        out.extend_from_slice(&mxq_byte_sum(&weights).to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+
+        let imem = vec![0x01u8; 128];
+        out.extend_from_slice(&0xFF14u32.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&1i16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&0x20u32.to_le_bytes());
+        out.extend_from_slice(&0x3fu32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0x100800000u64.to_le_bytes());
+        out.extend_from_slice(&(imem.len() as u64).to_le_bytes());
+        out.extend_from_slice(&imem);
+        out.extend_from_slice(&mxq_byte_sum(&imem).to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(&MXQ_SENTINEL);
+
+        // @RMI
+        out.extend_from_slice(b"@RMI");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&0x10u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&1.0f32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(&MXQ_SENTINEL);
+
+        // @CAD
+        out.extend_from_slice(b"@CAD");
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+
+        // @RLC
+        out.extend_from_slice(b"@RLC");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes()); // 1 region
+        out.extend_from_slice(&ARIES_DRAM_BASE.to_le_bytes());
+        out.extend_from_slice(&0x41000u64.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(&0u32.to_le_bytes()); // 0 patches
+        out.extend_from_slice(&0u32.to_le_bytes()); // 0 target blobs
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out
+    }
+
+    #[test]
+    fn parse_and_verify_synthetic_mxq_v7() {
+        let raw = build_synthetic_mxq_v7();
+        let archive = MxqArchive::parse(&raw).expect("parse synthetic MXQv7");
+        assert_eq!(archive.header.format_version, 7);
+        assert_eq!(archive.header.compiler_version_string(), "1.4.0");
+        assert_eq!(archive.graph.source_framework, "onnx");
+        assert_eq!(
+            archive.supported_modes(),
+            vec![CoreMode::Single, CoreMode::Global4]
+        );
+        assert_eq!(archive.bundles.len(), 1);
+        assert_eq!(archive.bundles[0].inputs[0].orig_shape, [224, 224, 3]);
+        assert_eq!(archive.bundles[0].inputs[0].scales.len(), 3);
+        assert_eq!(archive.bundles[0].outputs[0].orig_shape, [1, 1, 1000]);
+        assert_eq!(archive.bundles[0].static_blobs.len(), 2);
+        assert_eq!(archive.bundles[0].static_blobs[0].kind, BlobKind::Weights);
+        assert_eq!(
+            archive.bundles[0].static_blobs[1].kind,
+            BlobKind::ImemBootstrap
+        );
+        let checked = archive.verify_checksums().expect("checksums valid");
+        assert_eq!(checked, 3);
+    }
+
+    #[test]
+    fn detect_corrupted_blob_checksum() {
+        let mut raw = build_synthetic_mxq_v7();
+        let archive = MxqArchive::parse(&raw).expect("parse");
+        let flip_off = archive.bundles[0].static_blobs[0].data_offset + 10;
+        raw[flip_off] ^= 0xFF;
+        let corrupted = MxqArchive::parse(&raw).expect("structure parses");
+        let err = corrupted.verify_checksums().unwrap_err();
+        assert!(matches!(err, MxqError::ChecksumMismatch { .. }));
+    }
+}
