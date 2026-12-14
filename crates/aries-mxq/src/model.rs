@@ -219,6 +219,7 @@ impl TensorDesc {
 pub enum BlobKind {
     Weights,
     Descriptor,
+    ActivationLut,
     Instruction,
     ImemBootstrap,
     Unknown(u32),
@@ -229,6 +230,7 @@ impl BlobKind {
         match id {
             0xFF4C => Self::Weights,
             0xFF44 => Self::Descriptor,
+            0xFF48 => Self::ActivationLut,
             0xFF40 => Self::Instruction,
             0xFF14 => Self::ImemBootstrap,
             other => Self::Unknown(other),

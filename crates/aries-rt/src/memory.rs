@@ -241,14 +241,14 @@ fn upload_bytes(device: &dyn AriesDevice, dst_addr: u64, data: &[u8]) -> Result<
     Ok(())
 }
 
-/// Apply 32-bit address word relocations from a `@RLC` / `@INB` relocation table.
+/// Apply 32-bit `lo` immediate relocations to 64-bit ARIES instruction words (`index * 8`).
 fn apply_reloc_group(blob: &mut [u8], rg: &RelocGroup, delta: i64) -> usize {
     let mut applied = 0usize;
     let delta_lo = (delta & 0xFFFF_FFFF) as u32;
     for patch in &rg.patches {
-        for &word_off in &patch.offset_lists[0] {
-            let byte_off = (word_off as usize).saturating_mul(4);
-            if byte_off + 4 <= blob.len() {
+        for &word_idx in &patch.offset_lists[0] {
+            let byte_off = (word_idx as usize).saturating_mul(8);
+            if byte_off + 8 <= blob.len() {
                 let cur = u32::from_le_bytes([
                     blob[byte_off],
                     blob[byte_off + 1],
