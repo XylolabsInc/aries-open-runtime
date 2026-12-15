@@ -412,22 +412,41 @@ pub struct VariantCondition {
 }
 
 impl VariantCondition {
+    /// Evaluate an `@IVG` variant condition against `(seq_len, cache_len)`.
+    /// Observed MXQv8 encoding (`Qwen2.5-0.5B-Instruct-aries-rb` etc.):
+    /// - `cond_type == 3` (`axis == 0x2001`): exact `seq_len == value` (`decode` = 1, `prefill_128_*` = 128)
+    /// - `cond_type == 8` (`axis == 2`): bounded `cache_len <= value`
     pub fn matches(&self, seq_len: u64, cache_len: u64) -> bool {
-        let lhs = match self.cond_type {
-            3 => seq_len,
-            8 => cache_len,
-            _ => return true,
-        };
-        match self.op {
-            1 => lhs == self.value,
-            2 => lhs != self.value,
-            3 => lhs < self.value,
-            4 => lhs > self.value,
-            5 => lhs <= self.value,
-            6 => lhs >= self.value,
+        match self.cond_type {
+            3 => seq_len == self.value,
+            8 => cache_len <= self.value,
             _ => true,
         }
     }
+}
+
+/// Select the matching `(variant_idx, name)` from `@IVG` tables for `(mode, seq_len, cache_len)`,
+/// falling back to the unconditioned tail variant `table.variants.len()` when none match.
+pub fn select_variant_from_tables(
+    tables: &[ModeVariantTable],
+    mode: CoreMode,
+    seq_len: u64,
+    cache_len: u64,
+) -> Option<(u32, String)> {
+    let table = tables
+        .iter()
+        .find(|t| t.mode == Some(mode))
+        .or_else(|| tables.first())?;
+    for var in &table.variants {
+        if var
+            .conditions
+            .iter()
+            .all(|cond| cond.matches(seq_len, cache_len))
+        {
+            return Some((var.variant_idx, var.name.clone()));
+        }
+    }
+    Some((table.variants.len() as u32, "prefill_fallback".to_owned()))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

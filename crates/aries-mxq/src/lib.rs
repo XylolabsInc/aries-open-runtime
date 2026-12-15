@@ -261,4 +261,69 @@ mod tests {
         let err = corrupted.verify_checksums().unwrap_err();
         assert!(matches!(err, MxqError::ChecksumMismatch { .. }));
     }
+
+    #[test]
+    fn ivg_variant_selection_exact_seq_and_cache_bounds() {
+        let tables = vec![ModeVariantTable {
+            mode_id: 0x84,
+            mode: Some(CoreMode::Global8),
+            variants: vec![
+                InstructionVariant {
+                    name: "decode".into(),
+                    variant_idx: 0,
+                    conditions: vec![VariantCondition {
+                        cond_type: 3,
+                        axis: 8193,
+                        op: 5,
+                        value: 1,
+                    }],
+                },
+                InstructionVariant {
+                    name: "prefill_128_cache_le_4096".into(),
+                    variant_idx: 1,
+                    conditions: vec![
+                        VariantCondition {
+                            cond_type: 3,
+                            axis: 8193,
+                            op: 5,
+                            value: 128,
+                        },
+                        VariantCondition {
+                            cond_type: 8,
+                            axis: 2,
+                            op: 5,
+                            value: 3968,
+                        },
+                    ],
+                },
+                InstructionVariant {
+                    name: "prefill_cache_le_4096".into(),
+                    variant_idx: 5,
+                    conditions: vec![VariantCondition {
+                        cond_type: 8,
+                        axis: 2,
+                        op: 5,
+                        value: 3072,
+                    }],
+                },
+            ],
+        }];
+
+        assert_eq!(
+            select_variant_from_tables(&tables, CoreMode::Global8, 1, 5),
+            Some((0, "decode".into()))
+        );
+        assert_eq!(
+            select_variant_from_tables(&tables, CoreMode::Global8, 5, 0),
+            Some((5, "prefill_cache_le_4096".into()))
+        );
+        assert_eq!(
+            select_variant_from_tables(&tables, CoreMode::Global8, 128, 0),
+            Some((1, "prefill_128_cache_le_4096".into()))
+        );
+        assert_eq!(
+            select_variant_from_tables(&tables, CoreMode::Global8, 5, 12000),
+            Some((3, "prefill_fallback".into()))
+        );
+    }
 }

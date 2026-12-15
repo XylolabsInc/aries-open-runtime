@@ -235,7 +235,8 @@ impl AriesDevice for MockDevice {
             active_fds: 1,
             monitor_fds: 0,
             hwmon_registered: 1,
-            reserved: [0; 5],
+            max_dma_bytes: 256 * 1024 * 1024,
+            reserved: [0; 4],
         }))
     }
 

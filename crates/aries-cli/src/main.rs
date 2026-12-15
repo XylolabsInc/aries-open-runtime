@@ -266,10 +266,11 @@ fn cmd_info(device: &Path, mock: bool, json: bool) -> Result<(), String> {
     println!("Driver:        {}", tel.driver.driver_version);
     if let Some(fi) = tel.fast_abi {
         println!(
-            "FAST_ABI:      v{} (features=0x{:x}, poll_dma<={}B, msi={}, banks={}, free={:.2} GiB)",
+            "FAST_ABI:      v{} (features=0x{:x}, poll_dma<={}B, max_dma={}MiB, msi={}, banks={}, free={:.2} GiB)",
             fi.abi_version,
             fi.feature_flags,
             fi.poll_dma_threshold,
+            fi.max_dma_bytes / (1024 * 1024),
             fi.msi_vectors,
             fi.ddr_banks,
             fi.ddr_free_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
