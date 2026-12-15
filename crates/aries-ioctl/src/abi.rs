@@ -1,7 +1,8 @@
 // Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Binary-compatible UAPI structs and ioctl numbers matching `aries_open_uapi.h`.
+//! Binary-compatible UAPI structs and ioctl numbers matching the public
+//! `mobilint-aries-driver` 1.15 kernel ABI and `aries_open_uapi.h` `FAST_ABI v1`.
 
 use serde::{Deserialize, Serialize};
 
