@@ -22,9 +22,9 @@ pub use engine::{
 pub use error::{Result, RuntimeError};
 pub use llm::{GenerationParams, KvCacheState, LlmGenerationResult, LlmRunner, LlmStepTrace};
 pub use memory::{
-    DdrAllocation, DmaBufferPool, LoadedMemoryStats, MxqMemoryPlan, PingPongArena, PingPongLease,
-    PingPongPool, PinnedBufferGuard, PinnedBufferPool, ReplicaArena, ScheduleTopology,
-    core_seq_to_imem_addr, imem_addr_to_core_seq,
+    AddressMap, DdrAllocation, DmaBufferPool, LoadedMemoryStats, MxqMemoryPlan, PingPongArena,
+    PingPongLease, PingPongPool, PinnedBufferGuard, PinnedBufferPool, PinnedHostBuffer,
+    PinnedImemBlob, ReplicaArena, ScheduleTopology, core_seq_to_imem_addr, imem_addr_to_core_seq,
 };
 pub use safetensors::{SafeDtype, SafeTensorsReader};
 pub use scheduler::{CoreLease, CoreScheduler, LOCAL_CORE_INDICES};
@@ -507,14 +507,282 @@ mod tests {
         assert_eq!(g8.memory_stats().replica_count, 1);
         assert_eq!(g8.memory_stats().ping_pong_arenas, 2);
         assert_eq!(mock.active_ddr_allocations(), 2);
-        // Arena 1 (bank 2 -> bank_delta=2) gets 3 blobs x 3 patches (L0 + L1 + L2) = 9
-        assert_eq!(g8.memory_stats().reloc_patches_applied, 9);
+        // Arena 1 (bank 2 -> delta_lo=0, bank_delta=2) patches L1 + L2 across 3 blobs = 6
+        assert_eq!(g8.memory_stats().reloc_patches_applied, 6);
         let n = g8.infer_f32_into(&input, &mut out_buf).expect("g8 infer_into");
         assert_eq!(n, 8);
         let r = g8.infer_f32(&input, None, None).expect("g8 infer_f32");
         assert_eq!(r.outputs[0].len(), 8);
 
         drop(g8);
+        assert_eq!(mock.active_ddr_allocations(), 0);
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn chunked_polled_pinned_buffer_roundtrip() {
+        let mock = Arc::new(MockDevice::new());
+        let ddr = mock.alloc_ddr(256 * 1024, 16, None).expect("alloc ddr");
+
+        // 172,032 bytes = standard 224x256x3 ImageNet input (> 64 KiB poll threshold, <= 256 KiB)
+        let len = 172_032usize;
+        let mut wbuf =
+            PinnedHostBuffer::new(mock.clone(), len, aries_ioctl::DmaDirection::ToDevice)
+                .expect("pinned write buf");
+        assert!(wbuf.is_pinned());
+        assert_eq!(wbuf.pinned_chunk_count(), 3);
+        assert_eq!(wbuf.as_slice().as_ptr() as usize % 4096, 0);
+
+        for (i, b) in wbuf.as_mut_slice().iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(37) ^ (i >> 8)) & 0xFF) as u8;
+        }
+        wbuf.write_to_npu(ddr, len).expect("chunked write");
+        let st_after_write = mock.stats();
+        assert_eq!(st_after_write.dma_polled_ops, 3);
+        assert_eq!(st_after_write.dma_irq_ops, 0);
+
+        let mut rbuf =
+            PinnedHostBuffer::new(mock.clone(), len, aries_ioctl::DmaDirection::FromDevice)
+                .expect("pinned read buf");
+        assert_eq!(rbuf.pinned_chunk_count(), 3);
+        rbuf.read_from_npu(ddr, len).expect("chunked read");
+        assert_eq!(rbuf.as_slice(), wbuf.as_slice());
+
+        let st_after_read = mock.stats();
+        assert_eq!(st_after_read.dma_polled_ops, 6);
+        assert_eq!(st_after_read.dma_irq_ops, 0);
+
+        drop(wbuf);
+        drop(rbuf);
+        mock.free_ddr(ddr).expect("free ddr");
+    }
+
+    #[test]
+    fn per_region_axi4_alignment_relocation() {
+        let tmp = std::env::temp_dir().join("aries_rt_test_region_align.mxq");
+        let mut out = Vec::new();
+        out.extend_from_slice(&MXQ_MAGIC);
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&7u16.to_le_bytes());
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.push(4);
+        out.push(1);
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0xA116_0001u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+
+        let mp = vec![0x81, 0xa4, b'i', b'n', b'f', b'o', 0x80];
+        out.extend_from_slice(b"@MMA");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&0x1fe0u32.to_le_bytes());
+        out.extend_from_slice(&(mp.len() as u32).to_le_bytes());
+        out.extend_from_slice(&mp);
+        out.extend_from_slice(&mxq_byte_sum(&mp).to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(&MXQ_SENTINEL);
+
+        out.extend_from_slice(b"@BDY");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(b"@MTA");
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+
+        out.extend_from_slice(b"@CRE");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&1i16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&0x20u32.to_le_bytes()); // Single
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(&MXQ_SENTINEL);
+
+        let in_orig = ARIES_DRAM_BASE_ADDR;
+        let out_orig = ARIES_DRAM_BASE_ADDR + 0x1000;
+        let wt_orig = ARIES_DRAM_BASE_ADDR + 0x2340; // Misaligned 0x340 weight region (64 KiB)
+        let instr_orig = ARIES_DRAM_BASE_ADDR + 0x12340; // Instruction blob
+
+        // @IPT: 4x4x3
+        out.extend_from_slice(b"@IPT");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(b"img");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&1i16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&0x20u32.to_le_bytes());
+        out.extend_from_slice(&0x3fu32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&in_orig.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&7u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        for d in [4u32, 4, 3, 4, 4, 3, 4, 4, 3] {
+            out.extend_from_slice(&d.to_le_bytes());
+        }
+        for d in [-1i32, -1, -1] {
+            out.extend_from_slice(&d.to_le_bytes());
+        }
+        out.extend_from_slice(&0u32.to_le_bytes());
+        let sc = 0.05f32.to_le_bytes();
+        out.extend_from_slice(&sc);
+        out.extend_from_slice(&mxq_byte_sum(&sc).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(&MXQ_SENTINEL);
+
+        // @OPT: 1x1x8
+        out.extend_from_slice(b"@OPT");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(b"out");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&1i16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&0x20u32.to_le_bytes());
+        out.extend_from_slice(&0x3fu32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&out_orig.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&7u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        for d in [1u32, 1, 8, 1, 1, 8, 1, 1, 8] {
+            out.extend_from_slice(&d.to_le_bytes());
+        }
+        for d in [-1i32, -1, -1] {
+            out.extend_from_slice(&d.to_le_bytes());
+        }
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&sc);
+        out.extend_from_slice(&mxq_byte_sum(&sc).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(&MXQ_SENTINEL);
+
+        out.extend_from_slice(b"@SQL");
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+
+        // @BIN: three test blobs (weights, instructions, IMEM bootstrap)
+        out.extend_from_slice(b"@BIN");
+        out.extend_from_slice(&3u32.to_le_bytes());
+
+        let wt_data = vec![0x5Au8; 65_536];
+        let mut instr_data = vec![0u8; 64];
+        // Word 1 holds wt_orig lo + 0x100 inner offset; Word 2 holds L1 bank=0x8
+        instr_data[8..12].copy_from_slice(&((wt_orig as u32) + 0x100).to_le_bytes());
+        instr_data[16..20].copy_from_slice(&0x0000_0800u32.to_le_bytes());
+        let mut imem_data = vec![0u8; 64];
+        imem_data[8..12].copy_from_slice(&(instr_orig as u32).to_le_bytes());
+        imem_data[16..20].copy_from_slice(&0x0000_0800u32.to_le_bytes());
+
+        for (bid, addr, payload) in [
+            (0xFF4Cu32, wt_orig, wt_data.as_slice()),
+            (0xFF40u32, instr_orig, instr_data.as_slice()),
+            (0xFF14u32, 0x1_0080_0000u64, imem_data.as_slice()),
+        ] {
+            out.extend_from_slice(&bid.to_le_bytes());
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&1i16.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&0x20u32.to_le_bytes());
+            out.extend_from_slice(&0x3fu32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&addr.to_le_bytes());
+            out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+            out.extend_from_slice(payload);
+            out.extend_from_slice(&mxq_byte_sum(payload).to_le_bytes());
+            out.extend_from_slice(&MXQ_SENTINEL);
+        }
+        out.extend_from_slice(&MXQ_SENTINEL);
+
+        out.extend_from_slice(b"@RMI");
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(b"@CAD");
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+
+        // @RLC: 2 groups (instr + IMEM), sharing the 4 non-overlapping regions
+        let push_regs = |out: &mut Vec<u8>| {
+            out.extend_from_slice(&4u32.to_le_bytes());
+            for (a, sz, k) in [
+                (in_orig, 4096u64, 1u32),
+                (out_orig, 4096u64, 2u32),
+                (wt_orig, 65_536u64, 5u32),
+                (instr_orig, 64u64, 6u32),
+            ] {
+                out.extend_from_slice(&a.to_le_bytes());
+                out.extend_from_slice(&sz.to_le_bytes());
+                out.extend_from_slice(&k.to_le_bytes());
+                out.extend_from_slice(&MXQ_SENTINEL);
+            }
+        };
+        out.extend_from_slice(b"@RLC");
+        out.extend_from_slice(&2u32.to_le_bytes());
+        // Group 0: patches wt_orig in instr_orig
+        push_regs(&mut out);
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&wt_orig.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&instr_orig.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        // Group 1: patches instr_orig in IMEM
+        push_regs(&mut out);
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&instr_orig.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&0x1_0080_0000u64.to_le_bytes());
+        out.extend_from_slice(&0x10u32.to_le_bytes());
+
+        std::fs::write(&tmp, out).expect("write region align mxq");
+
+        let mock = Arc::new(MockDevice::new());
+        let rt = AriesRuntime::from_device(mock.clone());
+        let model = rt.load_mxq(&tmp, Some(CoreMode::Single)).expect("load aligned");
+
+        // Replica 0 (Bank 0) should relocate wt_orig (0x2340) to 64 KiB boundary (0x8_0001_0000)!
+        let wt_new = model.translate_addr(wt_orig);
+        assert_eq!(wt_new & 0xFFFF, 0, "64 KiB weight region must be 64 KiB aligned");
+        assert_eq!(wt_new, ARIES_DRAM_BASE_ADDR + 0x10000);
+
+        let instr_new = model.translate_addr(instr_orig);
+        assert_eq!(instr_new & 0xFFF, 0, "instruction region must be 4 KiB aligned");
+        assert_eq!(instr_new, ARIES_DRAM_BASE_ADDR + 0x20000);
+
+        // Verify Bank 0 instruction word 1 was patched to wt_new_lo + 0x100 = 0x10100!
+        let mut read_instr = [0u8; 64];
+        mock.dma_read(instr_new, &mut read_instr).unwrap();
+        let w1_lo = u32::from_le_bytes(read_instr[8..12].try_into().unwrap());
+        assert_eq!(w1_lo, 0x10100u32);
+
+        // Verify weights actually landed at aligned wt_new (0x5A fill)
+        let mut wt_head = [0u8; 16];
+        mock.dma_read(wt_new, &mut wt_head).unwrap();
+        assert_eq!(wt_head, [0x5Au8; 16]);
+
+        // Verify Core 2 (Bank 1 -> 0x9) IMEM got relocated instr_new_lo + L1 bank 0x9!
+        let mut imem_c2 = [0u8; 64];
+        mock.dma_read(0x1_0180_0000, &mut imem_c2).unwrap();
+        let imem_w1 = u32::from_le_bytes(imem_c2[8..12].try_into().unwrap());
+        let imem_l1 = (u32::from_le_bytes(imem_c2[16..20].try_into().unwrap()) >> 8) & 0xF;
+        assert_eq!(imem_w1, 0x20000u32);
+        assert_eq!(imem_l1, 0x9);
+
+        drop(model);
         assert_eq!(mock.active_ddr_allocations(), 0);
         let _ = std::fs::remove_file(&tmp);
     }

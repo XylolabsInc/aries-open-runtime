@@ -162,4 +162,11 @@ pub trait AriesDevice: Send + Sync {
         let _ = (phys_off, val);
         Ok(())
     }
+
+    /// Write 32-bit aligned words directly to a cached BAR4 WC `mmap` page when supported.
+    /// Returns `Ok(true)` if written via BAR4 MMIO or `Ok(false)` to fall back to DMA.
+    fn bar4_write_cached(&self, phys_addr: u64, data: &[u8]) -> Result<bool> {
+        let _ = (phys_addr, data);
+        Ok(false)
+    }
 }
