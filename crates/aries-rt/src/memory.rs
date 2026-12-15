@@ -4,15 +4,18 @@
 //! Host DMA buffer pools, RAII NPU DDR allocations, and `.mxq` multi-replica loader.
 
 use crate::error::{Result, RuntimeError};
-use aries_ioctl::{AriesDevice, DmaDirection};
+use crate::scheduler::{CoreLease, CoreScheduler};
+use aries_ioctl::{ARIES_OPEN_OP_WAIT_DONE, AriesDevice, CqBatchOp, DmaDirection};
 use aries_mxq::{
     ARIES_DRAM_BASE, ARIES_INTERNAL_END, ARIES_INTERNAL_START, BlobKind, CoreMode, MxqArchive,
     RelocGroup, SubgraphBundle,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::Duration;
 
 /// Lock-free per-core on-chip `0xFF14` IMEM ownership tracker shared across all `LoadedModel`s
 /// on an `AriesRuntime`. Each slot corresponds to flat core index `0..10`; `CoreLease` serializes
@@ -55,9 +58,9 @@ impl ImemTracker {
 }
 
 const MAX_REPLICATED_DDR_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB cap for auto-replication
-const MAX_PINGPONG_DDR_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB cap for Global8 2-arena ping-pong
+const MAX_PINGPONG_DDR_BYTES: u64 = 1536 * 1024 * 1024; // 1.5 GiB cap for multi-unit ping-pong
 const MAX_PINNED_POOL_BYTES: usize = 64 * 1024 * 1024; // 64 MiB per-tensor pin pool cap
-const MAX_PINNED_POOL_SLOTS: usize = 16;
+const MAX_PINNED_POOL_SLOTS: usize = 24;
 
 /// Reusable host byte buffer pool minimizing per-inference heap churn.
 #[derive(Default)]
@@ -292,7 +295,10 @@ impl PinnedImemBlob {
     pub fn new(device: Arc<dyn AriesDevice>, imem_addr: u64, bytes: &[u8]) -> Result<Self> {
         let mut buf = PinnedHostBuffer::new(device, bytes.len(), DmaDirection::ToDevice)?;
         buf.as_mut_slice().copy_from_slice(bytes);
-        let use_mmap = std::env::var_os("ARIES_MMAP_IMEM").is_some();
+        // BAR4 write-combining mmap is enabled by default (zero syscalls, zero DMA channel lock
+        // contention); transparently falls back to DMA when unsupported (e.g. MockDevice) or
+        // explicitly disabled via `ARIES_NO_MMAP_IMEM=1`.
+        let use_mmap = std::env::var_os("ARIES_NO_MMAP_IMEM").is_none();
         let always_reload = bytes.len() > 128;
         Ok(Self {
             imem_addr,
@@ -618,56 +624,75 @@ pub struct PingPongArena {
     pub imem_blobs: Vec<PinnedImemBlob>,
 }
 
-/// Multi-unit ping-pong coordinator (`Global8`: 1 unit x 2 arenas; `Global4`/`Multi`: 2 cluster
-/// units x 2 arenas = 4 arenas across 4 LPDDR4X banks) so Frame N+1's input DMA-write and
-/// Frame N-1's output DMA-read overlap 100% with Frame N's NPU execution.
-pub struct PingPongPool {
-    arenas: Vec<PingPongArena>,
-    num_units: usize,
-    free: Mutex<Vec<usize>>,
+struct UnitExecState {
+    queue: VecDeque<Arc<UnitTicket>>,
+    shutdown: bool,
+}
+
+/// Completion ticket for one NPU execution queued on a `PingPongUnit`.
+pub struct UnitTicket {
+    arena_idx: usize,
+    done: AtomicBool,
+    result: Mutex<Option<Result<()>>>,
     cv: Condvar,
 }
 
-impl PingPongPool {
-    fn new(arenas: Vec<PingPongArena>, num_units: usize) -> Self {
-        // Push in reverse order so index 0 (unit 0, arena 0) is popped first (zero IMEM swaps
-        // on 1-in-flight), followed by index 1 (unit 1, arena 0) on 2-in-flight, etc.
-        let free_ids: Vec<usize> = (0..arenas.len()).rev().collect();
+impl UnitTicket {
+    fn new(arena_idx: usize) -> Self {
         Self {
-            arenas,
-            num_units: num_units.max(1),
-            free: Mutex::new(free_ids),
+            arena_idx,
+            done: AtomicBool::new(false),
+            result: Mutex::new(None),
             cv: Condvar::new(),
         }
     }
 
-    pub fn len(&self) -> usize {
-        self.arenas.len()
+    fn complete(&self, res: Result<()>) {
+        let mut g = self.result.lock().expect("ticket result lock");
+        *g = Some(res);
+        self.done.store(true, Ordering::Release);
+        self.cv.notify_one();
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.arenas.is_empty()
+    pub fn wait(&self) -> Result<()> {
+        if self.done.load(Ordering::Acquire) {
+            let mut g = self.result.lock().expect("ticket result lock");
+            return g.take().unwrap_or(Ok(()));
+        }
+        let mut g = self.result.lock().expect("ticket result lock");
+        while g.is_none() {
+            g = self.cv.wait(g).expect("ticket result cv");
+        }
+        g.take().unwrap_or(Ok(()))
     }
+}
 
-    pub fn num_units(&self) -> usize {
-        self.num_units
-    }
+struct PingPongUnit {
+    unit_idx: usize,
+    topology: ScheduleTopology,
+    pending_npu: AtomicUsize,
+    queued_count: AtomicUsize,
+    worker_spawned: AtomicBool,
+    exec: Mutex<UnitExecState>,
+    exec_cv: Condvar,
+    worker_handle: Mutex<Option<thread::JoinHandle<()>>>,
+}
 
-    /// Check out an exclusive DDR arena (blocks only if all arenas are simultaneously in use).
-    pub fn acquire(&self) -> PingPongLease<'_> {
-        let mut guard = self.free.lock().expect("ping-pong free lock");
-        let idx = loop {
-            if let Some(id) = guard.pop() {
-                break id;
-            }
-            guard = self.cv.wait(guard).expect("ping-pong condvar");
-        };
-        PingPongLease { pool: self, idx }
-    }
+struct PoolFreeState {
+    unit_free_slots: Vec<Vec<usize>>,
+    unit_outstanding: Vec<usize>,
+    rr_cursor: usize,
+}
 
-    /// Ensure `arena_idx`'s `0xFF14` IMEM bootstraps are active on its target execution unit.
-    /// Must only be called while holding `CoreLease` for `arena.topology()`.
-    pub fn activate(
+pub(crate) struct PingPongInner {
+    arenas: Vec<PingPongArena>,
+    units: Vec<Arc<PingPongUnit>>,
+    free_state: Mutex<PoolFreeState>,
+    free_cv: Condvar,
+}
+
+impl PingPongInner {
+    fn activate(
         &self,
         device: &dyn AriesDevice,
         arena_idx: usize,
@@ -686,37 +711,406 @@ impl PingPongPool {
         }
         Ok(())
     }
+
+    fn ensure_unit_worker(
+        self: &Arc<Self>,
+        unit: &Arc<PingPongUnit>,
+        device: Arc<dyn AriesDevice>,
+        scheduler: Arc<CoreScheduler>,
+        imem_tracker: Arc<ImemTracker>,
+        model_uid: u64,
+        mode: CoreMode,
+    ) {
+        if unit.worker_spawned.load(Ordering::Acquire) {
+            return;
+        }
+        let mut handle_slot = unit.worker_handle.lock().expect("unit handle lock");
+        if handle_slot.is_some() {
+            return;
+        }
+        let inner = Arc::clone(self);
+        let unit_arc = Arc::clone(unit);
+        let unit_idx = unit.unit_idx;
+        let handle = thread::Builder::new()
+            .name(format!("aries-unit-{unit_idx}"))
+            .spawn(move || {
+                unit_worker_loop(
+                    inner,
+                    unit_arc,
+                    device,
+                    scheduler,
+                    imem_tracker,
+                    model_uid,
+                    mode,
+                );
+            })
+            .expect("spawn aries unit dispatcher");
+        *handle_slot = Some(handle);
+        unit.worker_spawned.store(true, Ordering::Release);
+    }
 }
 
-/// RAII lease of one ping-pong DDR arena.
-pub struct PingPongLease<'a> {
-    pool: &'a PingPongPool,
+fn unit_worker_loop(
+    inner: Arc<PingPongInner>,
+    unit: Arc<PingPongUnit>,
+    device: Arc<dyn AriesDevice>,
+    scheduler: Arc<CoreScheduler>,
+    imem_tracker: Arc<ImemTracker>,
+    model_uid: u64,
+    mode: CoreMode,
+) {
+    let mut held_lease: Option<CoreLease> = None;
+    loop {
+        // Short lock-free spin while holding CoreLease and another worker is finishing DMA upload
+        // (~5-15 us) to avoid a futex sleep/wake hop between consecutive back-to-back frames.
+        if held_lease.is_some()
+            && unit.queued_count.load(Ordering::Acquire) == 0
+            && unit.pending_npu.load(Ordering::Acquire) > 0
+        {
+            for _ in 0..128 {
+                if unit.queued_count.load(Ordering::Acquire) > 0
+                    || unit.pending_npu.load(Ordering::Acquire) == 0
+                {
+                    break;
+                }
+                std::hint::spin_loop();
+            }
+        }
+
+        let ticket = {
+            let mut st = unit.exec.lock().expect("unit exec lock");
+            loop {
+                if let Some(t) = st.queue.pop_front() {
+                    unit.queued_count.fetch_sub(1, Ordering::AcqRel);
+                    break Some(t);
+                }
+                if st.shutdown {
+                    break None;
+                }
+                if held_lease.is_some() {
+                    if unit.pending_npu.load(Ordering::Acquire) == 0 {
+                        drop(st);
+                        held_lease = None;
+                        st = unit.exec.lock().expect("unit exec lock");
+                        continue;
+                    }
+                    let (g, wait_res) = unit
+                        .exec_cv
+                        .wait_timeout(st, Duration::from_micros(250))
+                        .expect("unit exec cv");
+                    st = g;
+                    if wait_res.timed_out() && st.queue.is_empty() {
+                        drop(st);
+                        held_lease = None;
+                        st = unit.exec.lock().expect("unit exec lock");
+                    }
+                } else {
+                    st = unit.exec_cv.wait(st).expect("unit exec cv");
+                }
+            }
+        };
+
+        let Some(ticket) = ticket else {
+            drop(held_lease);
+            break;
+        };
+
+        let res = (|| -> Result<()> {
+            if held_lease.is_none() {
+                held_lease = Some(scheduler.acquire_topology(mode, &unit.topology)?);
+            }
+            let lease = held_lease.as_ref().expect("core lease active");
+            inner.activate(device.as_ref(), ticket.arena_idx, model_uid, &imem_tracker)?;
+            let dispatch = lease.dispatch_selection();
+            let op = CqBatchOp {
+                core_mask: dispatch.to_bitmask(),
+                cq_value: 0,
+                flags: ARIES_OPEN_OP_WAIT_DONE,
+                timeout_ms: 10_000,
+            };
+            device.submit_batch(&[op])?;
+            Ok(())
+        })();
+
+        if res.is_err() {
+            held_lease = None;
+        }
+        unit.pending_npu.fetch_sub(1, Ordering::AcqRel);
+        ticket.complete(res);
+    }
+}
+
+/// Multi-unit ping-pong coordinator (`Global8`: 1 unit x 2 arenas; `Global4`/`Multi`: 2 cluster
+/// units x 2 arenas = 4 arenas; `Single`: 8 local-core units x 2 arenas = 16 arenas) with
+/// per-unit least-loaded scheduling and persistent zero-bubble `CoreLease` handoff.
+pub struct PingPongPool {
+    inner: Arc<PingPongInner>,
+}
+
+impl PingPongPool {
+    fn new(arenas: Vec<PingPongArena>, num_units: usize) -> Self {
+        let num_units = num_units.max(1);
+        let mut unit_topologies: Vec<Option<ScheduleTopology>> = vec![None; num_units];
+        let mut unit_free_slots: Vec<Vec<usize>> = vec![Vec::new(); num_units];
+        for (idx, arena) in arenas.iter().enumerate() {
+            let u = arena.unit_idx.min(num_units - 1);
+            if unit_topologies[u].is_none() {
+                unit_topologies[u] = Some(arena.topology.clone());
+            }
+            unit_free_slots[u].push(idx);
+        }
+        // Reverse each unit's free stack so slot 0 (pre-loaded IMEM) is popped first (zero IMEM
+        // swaps on 1-in-flight).
+        for slots in &mut unit_free_slots {
+            slots.reverse();
+        }
+        let units: Vec<Arc<PingPongUnit>> = (0..num_units)
+            .map(|u| {
+                let topology = unit_topologies[u]
+                    .clone()
+                    .unwrap_or(ScheduleTopology::GlobalAll);
+                Arc::new(PingPongUnit {
+                    unit_idx: u,
+                    topology,
+                    pending_npu: AtomicUsize::new(0),
+                    queued_count: AtomicUsize::new(0),
+                    worker_spawned: AtomicBool::new(false),
+                    exec: Mutex::new(UnitExecState {
+                        queue: VecDeque::with_capacity(4),
+                        shutdown: false,
+                    }),
+                    exec_cv: Condvar::new(),
+                    worker_handle: Mutex::new(None),
+                })
+            })
+            .collect();
+
+        Self {
+            inner: Arc::new(PingPongInner {
+                arenas,
+                units,
+                free_state: Mutex::new(PoolFreeState {
+                    unit_free_slots,
+                    unit_outstanding: vec![0; num_units],
+                    rr_cursor: 0,
+                }),
+                free_cv: Condvar::new(),
+            }),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.arenas.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.inner.arenas.is_empty()
+    }
+
+    pub fn num_units(&self) -> usize {
+        self.inner.units.len()
+    }
+
+    /// Check out an exclusive DDR arena from the least-loaded execution unit (blocks only if
+    /// all arenas across every unit are simultaneously in use).
+    pub fn acquire(&self) -> PingPongLease {
+        let num_units = self.inner.units.len();
+        let mut guard = self.inner.free_state.lock().expect("ping-pong free lock");
+        let (unit_idx, idx) = loop {
+            let total_outstanding: usize = guard.unit_outstanding.iter().sum();
+            let start = if total_outstanding == 0 {
+                0
+            } else {
+                guard.rr_cursor % num_units
+            };
+            let mut best_u: Option<usize> = None;
+            let mut best_load = usize::MAX;
+            for step in 0..num_units {
+                let u = (start + step) % num_units;
+                if !guard.unit_free_slots[u].is_empty() && guard.unit_outstanding[u] < best_load {
+                    best_load = guard.unit_outstanding[u];
+                    best_u = Some(u);
+                    if best_load == 0 {
+                        break;
+                    }
+                }
+            }
+            if let Some(u) = best_u {
+                let arena_idx = guard.unit_free_slots[u].pop().expect("non-empty unit slot");
+                guard.unit_outstanding[u] += 1;
+                if total_outstanding > 0 {
+                    guard.rr_cursor = (u + 1) % num_units;
+                }
+                self.inner.units[u]
+                    .pending_npu
+                    .fetch_add(1, Ordering::AcqRel);
+                break (u, arena_idx);
+            }
+            guard = self.inner.free_cv.wait(guard).expect("ping-pong condvar");
+        };
+        PingPongLease {
+            inner: Arc::clone(&self.inner),
+            unit_idx,
+            idx,
+            npu_pending_armed: true,
+        }
+    }
+
+    /// Submit `lease` to its unit's persistent zero-bubble dispatcher thread (spawning it lazily
+    /// on first use) and return a `UnitTicket` immediately without blocking on NPU execution.
+    pub fn submit_async(
+        &self,
+        lease: &mut PingPongLease,
+        device: Arc<dyn AriesDevice>,
+        scheduler: Arc<CoreScheduler>,
+        imem_tracker: Arc<ImemTracker>,
+        model_uid: u64,
+        mode: CoreMode,
+    ) -> Arc<UnitTicket> {
+        let unit = &self.inner.units[lease.unit_idx];
+        self.inner
+            .ensure_unit_worker(unit, device, scheduler, imem_tracker, model_uid, mode);
+        // Transfer `pending_npu` accounting to the unit worker thread.
+        lease.npu_pending_armed = false;
+        let ticket = Arc::new(UnitTicket::new(lease.idx));
+        {
+            let mut st = unit.exec.lock().expect("unit exec lock");
+            st.queue.push_back(Arc::clone(&ticket));
+            unit.queued_count.fetch_add(1, Ordering::AcqRel);
+            unit.exec_cv.notify_one();
+        }
+        ticket
+    }
+
+    /// Execute `lease` synchronously on its unit:
+    /// - 1-in-flight (`pending_npu == 1 && !worker_spawned`): runs inline on the caller thread
+    ///   with zero thread hops and zero extra threads.
+    /// - Multi-worker (`pending_npu > 1 || worker_spawned`): hands off to the persistent
+    ///   zero-bubble unit dispatcher holding `CoreLease` continuously across back-to-back frames.
+    pub fn execute_sync(
+        &self,
+        lease: &mut PingPongLease,
+        device: &Arc<dyn AriesDevice>,
+        scheduler: &Arc<CoreScheduler>,
+        imem_tracker: &Arc<ImemTracker>,
+        model_uid: u64,
+        mode: CoreMode,
+    ) -> Result<()> {
+        let unit = &self.inner.units[lease.unit_idx];
+        if !unit.worker_spawned.load(Ordering::Acquire)
+            && unit.pending_npu.load(Ordering::Acquire) <= 1
+        {
+            let core_lease = scheduler.acquire_topology(mode, &unit.topology)?;
+            let res = (|| -> Result<()> {
+                self.inner
+                    .activate(device.as_ref(), lease.idx, model_uid, imem_tracker)?;
+                let dispatch = core_lease.dispatch_selection();
+                let op = CqBatchOp {
+                    core_mask: dispatch.to_bitmask(),
+                    cq_value: 0,
+                    flags: ARIES_OPEN_OP_WAIT_DONE,
+                    timeout_ms: 10_000,
+                };
+                device.submit_batch(&[op])?;
+                Ok(())
+            })();
+            drop(core_lease);
+            lease.disarm_npu_pending();
+            return res;
+        }
+        let ticket = self.submit_async(
+            lease,
+            Arc::clone(device),
+            Arc::clone(scheduler),
+            Arc::clone(imem_tracker),
+            model_uid,
+            mode,
+        );
+        ticket.wait()
+    }
+
+    /// Ensure `arena_idx`'s `0xFF14` IMEM bootstraps are active on its target execution unit.
+    /// Must only be called while holding `CoreLease` for `arena.topology()`.
+    pub fn activate(
+        &self,
+        device: &dyn AriesDevice,
+        arena_idx: usize,
+        model_uid: u64,
+        tracker: &ImemTracker,
+    ) -> Result<()> {
+        self.inner.activate(device, arena_idx, model_uid, tracker)
+    }
+}
+
+impl Drop for PingPongPool {
+    fn drop(&mut self) {
+        for unit in &self.inner.units {
+            {
+                let mut st = unit.exec.lock().expect("unit exec lock");
+                st.shutdown = true;
+                while let Some(t) = st.queue.pop_front() {
+                    unit.queued_count.fetch_sub(1, Ordering::AcqRel);
+                    unit.pending_npu.fetch_sub(1, Ordering::AcqRel);
+                    t.complete(Err(RuntimeError::WorkerDisconnected));
+                }
+                unit.exec_cv.notify_all();
+            }
+            if let Some(handle) = unit.worker_handle.lock().expect("unit handle lock").take() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+/// Owned RAII lease of one ping-pong DDR arena.
+pub struct PingPongLease {
+    inner: Arc<PingPongInner>,
+    unit_idx: usize,
     idx: usize,
+    npu_pending_armed: bool,
 }
 
-impl PingPongLease<'_> {
+impl PingPongLease {
     pub fn index(&self) -> usize {
         self.idx
     }
 
+    pub fn unit_idx(&self) -> usize {
+        self.unit_idx
+    }
+
     pub fn topology(&self) -> &ScheduleTopology {
-        &self.pool.arenas[self.idx].topology
+        &self.inner.arenas[self.idx].topology
     }
 
     pub fn relocation_delta(&self) -> i64 {
-        self.pool.arenas[self.idx].relocation_delta
+        self.inner.arenas[self.idx].relocation_delta
     }
 
     pub fn translate_addr(&self, compiled_addr: u64) -> u64 {
-        self.pool.arenas[self.idx].addr_map.translate(compiled_addr)
+        self.inner.arenas[self.idx]
+            .addr_map
+            .translate(compiled_addr)
+    }
+
+    fn disarm_npu_pending(&mut self) {
+        if self.npu_pending_armed {
+            self.npu_pending_armed = false;
+            self.inner.units[self.unit_idx]
+                .pending_npu
+                .fetch_sub(1, Ordering::AcqRel);
+        }
     }
 }
 
-impl Drop for PingPongLease<'_> {
+impl Drop for PingPongLease {
     fn drop(&mut self) {
-        let mut guard = self.pool.free.lock().expect("ping-pong free lock");
-        guard.push(self.idx);
-        self.pool.cv.notify_one();
+        self.disarm_npu_pending();
+        let mut guard = self.inner.free_state.lock().expect("ping-pong free lock");
+        guard.unit_free_slots[self.unit_idx].push(self.idx);
+        guard.unit_outstanding[self.unit_idx] =
+            guard.unit_outstanding[self.unit_idx].saturating_sub(1);
+        self.inner.free_cv.notify_one();
     }
 }
 
@@ -1326,7 +1720,8 @@ fn alloc_ddr_in_bank(
     if num_banks > 1 && aligned_span < BANK_STRIDE / 4 {
         let bank = (bank_hint % num_banks) as u64;
         let region_base = ARIES_DRAM_BASE + bank * BANK_STRIDE;
-        for slot in 0..4u64 {
+        let max_slots = (BANK_STRIDE / aligned_span).min(8);
+        for slot in 0..max_slots {
             let addr = region_base + slot * aligned_span;
             if let Ok(alloc) = DdrAllocation::alloc(device.clone(), aligned_span, 16, Some(addr)) {
                 return Ok(alloc);
@@ -1460,7 +1855,44 @@ fn compute_ping_pong_plan(
                 ],
             })
         }
-        CoreMode::Single => None,
+        CoreMode::Single => {
+            if imem_addrs.len() != 1
+                || imem_addr_to_core_seq(imem_addrs[0]) != Some(1)
+                || aligned_span.saturating_mul(16) > budget
+            {
+                return None;
+            }
+            // 8 local cores x 2 ping-pong arenas = 16 arenas striped across cluster-local DDR
+            // banks: Cluster 0 cores [1..4] alternate banks (0,1), Cluster 1 cores [6..9]
+            // alternate banks (2,3) so input/output DMA and compute hit distinct local banks.
+            const LOCAL_CORES: [usize; 8] = [1, 2, 3, 4, 6, 7, 8, 9];
+            const SLOT0_BANKS: [usize; 8] = [0, 1, 0, 1, 2, 3, 2, 3];
+            let mut specs = Vec::with_capacity(16);
+            // Push all 8 Slot-0 arenas first (pre-uploaded IMEM, 0-offset bank starts), followed
+            // by all 8 Slot-1 ping-pong arenas on each cluster's paired local bank (`b0 ^ 1`).
+            for (unit_idx, &core_seq) in LOCAL_CORES.iter().enumerate() {
+                specs.push(PingPongArenaSpec {
+                    unit_idx,
+                    topology: ScheduleTopology::SingleCorePool(vec![core_seq]),
+                    imem_core_override: Some(core_seq),
+                    bank_hint: SLOT0_BANKS[unit_idx],
+                    upload_imem_immediately: true,
+                });
+            }
+            for (unit_idx, &core_seq) in LOCAL_CORES.iter().enumerate() {
+                specs.push(PingPongArenaSpec {
+                    unit_idx,
+                    topology: ScheduleTopology::SingleCorePool(vec![core_seq]),
+                    imem_core_override: Some(core_seq),
+                    bank_hint: SLOT0_BANKS[unit_idx] ^ 1,
+                    upload_imem_immediately: false,
+                });
+            }
+            Some(PingPongPlan {
+                num_units: 8,
+                specs,
+            })
+        }
     }
 }
 

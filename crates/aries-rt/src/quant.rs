@@ -234,6 +234,218 @@ mod avx2 {
         }
     }
 
+    /// AVX2 per-channel quantizer when `scales.len()` is a non-zero multiple of 8 (e.g. LLM hidden
+    /// sizes 896, 1024, 2048, 4096).
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn quantize_mult8(input: &[f32], scales: &[f32], zero_point: i32, dst: &mut [u8]) {
+        let len = input.len().min(dst.len());
+        let n_scales = scales.len();
+        let vmin = _mm256_set1_ps(-128.0 - zero_point as f32);
+        let vmax = _mm256_set1_ps(127.0 - zero_point as f32);
+        let vzp = _mm256_set1_epi32(zero_point);
+        let perm = _mm256_setr_epi32(0, 4, 2, 6, 1, 5, 3, 7);
+        let src_ptr = input.as_ptr();
+        let sc_ptr = scales.as_ptr();
+        let dst_ptr = dst.as_mut_ptr();
+
+        let full = (len / n_scales) * n_scales;
+        let mut base = 0usize;
+        while base < full {
+            let mut c = 0usize;
+            while c + 32 <= n_scales {
+                // SAFETY: `base + c + 32 <= full <= len` and `c + 32 <= n_scales`.
+                unsafe {
+                    let q0 = quant8(
+                        _mm256_loadu_ps(src_ptr.add(base + c)),
+                        _mm256_loadu_ps(sc_ptr.add(c)),
+                        vmin,
+                        vmax,
+                        vzp,
+                    );
+                    let q1 = quant8(
+                        _mm256_loadu_ps(src_ptr.add(base + c + 8)),
+                        _mm256_loadu_ps(sc_ptr.add(c + 8)),
+                        vmin,
+                        vmax,
+                        vzp,
+                    );
+                    let q2 = quant8(
+                        _mm256_loadu_ps(src_ptr.add(base + c + 16)),
+                        _mm256_loadu_ps(sc_ptr.add(c + 16)),
+                        vmin,
+                        vmax,
+                        vzp,
+                    );
+                    let q3 = quant8(
+                        _mm256_loadu_ps(src_ptr.add(base + c + 24)),
+                        _mm256_loadu_ps(sc_ptr.add(c + 24)),
+                        vmin,
+                        vmax,
+                        vzp,
+                    );
+                    let out32 = pack32_i32_to_i8(q0, q1, q2, q3, perm);
+                    _mm256_storeu_si256(dst_ptr.add(base + c) as *mut __m256i, out32);
+                }
+                c += 32;
+            }
+            while c < n_scales {
+                // SAFETY: `base + c + 8 <= full <= len` and `c + 8 <= n_scales`.
+                unsafe {
+                    let q = quant8(
+                        _mm256_loadu_ps(src_ptr.add(base + c)),
+                        _mm256_loadu_ps(sc_ptr.add(c)),
+                        vmin,
+                        vmax,
+                        vzp,
+                    );
+                    let bytes = pack8_i32_to_u64(q);
+                    std::ptr::write_unaligned(dst_ptr.add(base + c) as *mut u64, bytes);
+                }
+                c += 8;
+            }
+            base += n_scales;
+        }
+
+        if full < len {
+            super::quantize_scalar_n(&input[full..len], scales, zero_point, &mut dst[full..len]);
+        }
+    }
+
+    /// AVX2 hoisted 3-channel RGB scatter-gather quantizer (eliminates per-row constant setup).
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn quantize_3_sg(
+        input: &[f32],
+        scales: [f32; 3],
+        zero_point: i32,
+        sg: &super::ScatterGatherMap,
+        dst: &mut [u8],
+    ) {
+        let [r, g, b] = scales;
+        let s0 = _mm256_setr_ps(r, g, b, r, g, b, r, g);
+        let s1 = _mm256_setr_ps(b, r, g, b, r, g, b, r);
+        let s2 = _mm256_setr_ps(g, b, r, g, b, r, g, b);
+        let vmin = _mm256_set1_ps(-128.0 - zero_point as f32);
+        let vmax = _mm256_set1_ps(127.0 - zero_point as f32);
+        let vzp = _mm256_set1_epi32(zero_point);
+        let perm = _mm256_setr_epi32(0, 4, 2, 6, 1, 5, 3, 7);
+        let zero = _mm256_setzero_si256();
+        let in_len = input.len();
+        let dst_len = dst.len();
+
+        for ((&so, &len), &doff) in sg
+            .src_offsets
+            .iter()
+            .zip(sg.lengths.iter())
+            .zip(sg.dst_offsets.iter())
+        {
+            let (s, d, l) = (so as usize, doff as usize, len as usize);
+            if s.saturating_add(l) > in_len || d.saturating_add(l) > dst_len {
+                continue;
+            }
+            if !s.is_multiple_of(3) {
+                super::quantize_scalar_n_offset(
+                    &input[s..s + l],
+                    &scales,
+                    s,
+                    zero_point,
+                    &mut dst[d..d + l],
+                );
+                continue;
+            }
+            // SAFETY: Bounds `s + l <= in_len` and `d + l <= dst_len` checked above.
+            let src_ptr = unsafe { input.as_ptr().add(s) };
+            let dst_ptr = unsafe { dst.as_mut_ptr().add(d) };
+            let mut i = 0usize;
+            while i + 24 <= l {
+                unsafe {
+                    let q0 = quant8(_mm256_loadu_ps(src_ptr.add(i)), s0, vmin, vmax, vzp);
+                    let q1 = quant8(_mm256_loadu_ps(src_ptr.add(i + 8)), s1, vmin, vmax, vzp);
+                    let q2 = quant8(_mm256_loadu_ps(src_ptr.add(i + 16)), s2, vmin, vmax, vzp);
+                    let out32 = pack32_i32_to_i8(q0, q1, q2, zero, perm);
+                    let lo16 = _mm256_castsi256_si128(out32);
+                    let hi16 = _mm256_extracti128_si256::<1>(out32);
+                    _mm_storeu_si128(dst_ptr.add(i) as *mut __m128i, lo16);
+                    let tail8 = _mm_cvtsi128_si64(hi16) as u64;
+                    std::ptr::write_unaligned(dst_ptr.add(i + 16) as *mut u64, tail8);
+                }
+                i += 24;
+            }
+            if i < l {
+                super::quantize_scalar_n(
+                    &input[s + i..s + l],
+                    &scales,
+                    zero_point,
+                    &mut dst[d + i..d + l],
+                );
+            }
+        }
+    }
+
+    /// AVX2 exact signed-int8 argmax + min + max in a single 32-byte/cycle pass.
+    /// Breaks ties strictly by lowest index (identical to scalar `if v > best`).
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn argmax_i8_min_max(raw: &[u8]) -> Option<(usize, i8, i8)> {
+        if raw.is_empty() {
+            return None;
+        }
+        let len = raw.len();
+        let ptr = raw.as_ptr();
+        let mut best_idx = 0usize;
+        let mut best_val = raw[0] as i8;
+        let mut vmin_vec = _mm256_set1_epi8(best_val);
+        let mut vmax_vec = _mm256_set1_epi8(best_val);
+        let mut i = 0usize;
+
+        while i + 32 <= len {
+            // SAFETY: Loop guard ensures `i + 32 <= len`.
+            unsafe {
+                let v = _mm256_loadu_si256(ptr.add(i) as *const __m256i);
+                vmin_vec = _mm256_min_epi8(vmin_vec, v);
+                let gt = _mm256_cmpgt_epi8(v, vmax_vec);
+                let mask = _mm256_movemask_epi8(gt) as u32;
+                if mask != 0 {
+                    // Rare branch (~log(N) times total across 151,936 elements): scan this 32-byte lane.
+                    let mut m = mask;
+                    while m != 0 {
+                        let bit = m.trailing_zeros() as usize;
+                        let val = *ptr.add(i + bit) as i8;
+                        if val > best_val {
+                            best_val = val;
+                            best_idx = i + bit;
+                        }
+                        m &= m - 1;
+                    }
+                    vmax_vec = _mm256_set1_epi8(best_val);
+                }
+            }
+            i += 32;
+        }
+
+        let mut min_arr = [0i8; 32];
+        // SAFETY: `min_arr` is 32 bytes.
+        unsafe {
+            _mm256_storeu_si256(min_arr.as_mut_ptr() as *mut __m256i, vmin_vec);
+        }
+        let mut min_val = min_arr[0];
+        for &x in &min_arr[1..] {
+            if x < min_val {
+                min_val = x;
+            }
+        }
+        while i < len {
+            let val = raw[i] as i8;
+            if val < min_val {
+                min_val = val;
+            }
+            if val > best_val {
+                best_val = val;
+                best_idx = i;
+            }
+            i += 1;
+        }
+        Some((best_idx, min_val, best_val))
+    }
+
     #[target_feature(enable = "avx2")]
     pub unsafe fn dequantize_1_into(raw: &[u8], scale: f32, zero_point: i32, out: &mut [f32]) {
         let len = raw.len().min(out.len());
@@ -306,9 +518,423 @@ mod avx2 {
 }
 
 #[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+mod avx512 {
+    use std::arch::x86_64::*;
+
+    #[inline(always)]
+    unsafe fn quant16_pack(
+        v: __m512,
+        vscale: __m512,
+        vmin: __m512,
+        vmax: __m512,
+        vzp: __m512i,
+    ) -> __m128i {
+        // SAFETY: Caller guarantees AVX-512F + AVX-512BW + AVX-512VL target features.
+        unsafe {
+            let qf = _mm512_div_ps(v, vscale);
+            let clamped = _mm512_min_ps(_mm512_max_ps(qf, vmin), vmax);
+            let qi = _mm512_add_epi32(_mm512_cvtps_epi32(clamped), vzp);
+            _mm512_cvtsepi32_epi8(qi)
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+    pub unsafe fn quantize_1(input: &[f32], scale: f32, zero_point: i32, dst: &mut [u8]) {
+        let len = input.len().min(dst.len());
+        let vscale = _mm512_set1_ps(scale);
+        let vmin = _mm512_set1_ps(-128.0 - zero_point as f32);
+        let vmax = _mm512_set1_ps(127.0 - zero_point as f32);
+        let vzp = _mm512_set1_epi32(zero_point);
+        let src_ptr = input.as_ptr();
+        let dst_ptr = dst.as_mut_ptr();
+        let mut i = 0usize;
+
+        while i + 64 <= len {
+            unsafe {
+                let p0 = quant16_pack(_mm512_loadu_ps(src_ptr.add(i)), vscale, vmin, vmax, vzp);
+                let p1 = quant16_pack(
+                    _mm512_loadu_ps(src_ptr.add(i + 16)),
+                    vscale,
+                    vmin,
+                    vmax,
+                    vzp,
+                );
+                let p2 = quant16_pack(
+                    _mm512_loadu_ps(src_ptr.add(i + 32)),
+                    vscale,
+                    vmin,
+                    vmax,
+                    vzp,
+                );
+                let p3 = quant16_pack(
+                    _mm512_loadu_ps(src_ptr.add(i + 48)),
+                    vscale,
+                    vmin,
+                    vmax,
+                    vzp,
+                );
+                _mm_storeu_si128(dst_ptr.add(i) as *mut __m128i, p0);
+                _mm_storeu_si128(dst_ptr.add(i + 16) as *mut __m128i, p1);
+                _mm_storeu_si128(dst_ptr.add(i + 32) as *mut __m128i, p2);
+                _mm_storeu_si128(dst_ptr.add(i + 48) as *mut __m128i, p3);
+            }
+            i += 64;
+        }
+        while i + 16 <= len {
+            unsafe {
+                let p = quant16_pack(_mm512_loadu_ps(src_ptr.add(i)), vscale, vmin, vmax, vzp);
+                _mm_storeu_si128(dst_ptr.add(i) as *mut __m128i, p);
+            }
+            i += 16;
+        }
+        if i < len {
+            unsafe {
+                super::avx2::quantize_1(&input[i..len], scale, zero_point, &mut dst[i..len]);
+            }
+        }
+    }
+
+    /// AVX-512 3-channel RGB quantizer: 48 floats (16 RGB pixels) per iteration via 3 pre-tiled
+    /// 16-float scale vectors (`lcm(3, 16) = 48`), zero cross-lane shuffles (`vpmovsdb`).
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+    pub unsafe fn quantize_3(input: &[f32], scales: [f32; 3], zero_point: i32, dst: &mut [u8]) {
+        let len = input.len().min(dst.len());
+        let [r, g, b] = scales;
+        let s0 = _mm512_setr_ps(r, g, b, r, g, b, r, g, b, r, g, b, r, g, b, r);
+        let s1 = _mm512_setr_ps(g, b, r, g, b, r, g, b, r, g, b, r, g, b, r, g);
+        let s2 = _mm512_setr_ps(b, r, g, b, r, g, b, r, g, b, r, g, b, r, g, b);
+        let vmin = _mm512_set1_ps(-128.0 - zero_point as f32);
+        let vmax = _mm512_set1_ps(127.0 - zero_point as f32);
+        let vzp = _mm512_set1_epi32(zero_point);
+        let src_ptr = input.as_ptr();
+        let dst_ptr = dst.as_mut_ptr();
+        let mut i = 0usize;
+
+        while i + 48 <= len {
+            unsafe {
+                let p0 = quant16_pack(_mm512_loadu_ps(src_ptr.add(i)), s0, vmin, vmax, vzp);
+                let p1 = quant16_pack(_mm512_loadu_ps(src_ptr.add(i + 16)), s1, vmin, vmax, vzp);
+                let p2 = quant16_pack(_mm512_loadu_ps(src_ptr.add(i + 32)), s2, vmin, vmax, vzp);
+                _mm_storeu_si128(dst_ptr.add(i) as *mut __m128i, p0);
+                _mm_storeu_si128(dst_ptr.add(i + 16) as *mut __m128i, p1);
+                _mm_storeu_si128(dst_ptr.add(i + 32) as *mut __m128i, p2);
+            }
+            i += 48;
+        }
+        if i < len {
+            unsafe {
+                super::avx2::quantize_3(&input[i..len], scales, zero_point, &mut dst[i..len]);
+            }
+        }
+    }
+
+    /// AVX-512 hoisted 3-channel RGB scatter-gather quantizer (`224x224x3` = 14 exact 48-float
+    /// chunks per row with zero tail and zero per-row constant setup).
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+    pub unsafe fn quantize_3_sg(
+        input: &[f32],
+        scales: [f32; 3],
+        zero_point: i32,
+        sg: &super::ScatterGatherMap,
+        dst: &mut [u8],
+    ) {
+        let [r, g, b] = scales;
+        let s0 = _mm512_setr_ps(r, g, b, r, g, b, r, g, b, r, g, b, r, g, b, r);
+        let s1 = _mm512_setr_ps(g, b, r, g, b, r, g, b, r, g, b, r, g, b, r, g);
+        let s2 = _mm512_setr_ps(b, r, g, b, r, g, b, r, g, b, r, g, b, r, g, b);
+        let vmin = _mm512_set1_ps(-128.0 - zero_point as f32);
+        let vmax = _mm512_set1_ps(127.0 - zero_point as f32);
+        let vzp = _mm512_set1_epi32(zero_point);
+        let in_len = input.len();
+        let dst_len = dst.len();
+
+        for ((&so, &len), &doff) in sg
+            .src_offsets
+            .iter()
+            .zip(sg.lengths.iter())
+            .zip(sg.dst_offsets.iter())
+        {
+            let (s, d, l) = (so as usize, doff as usize, len as usize);
+            if s.saturating_add(l) > in_len || d.saturating_add(l) > dst_len {
+                continue;
+            }
+            if !s.is_multiple_of(3) {
+                super::quantize_scalar_n_offset(
+                    &input[s..s + l],
+                    &scales,
+                    s,
+                    zero_point,
+                    &mut dst[d..d + l],
+                );
+                continue;
+            }
+            let src_ptr = unsafe { input.as_ptr().add(s) };
+            let dst_ptr = unsafe { dst.as_mut_ptr().add(d) };
+            let mut i = 0usize;
+            while i + 48 <= l {
+                unsafe {
+                    let p0 = quant16_pack(_mm512_loadu_ps(src_ptr.add(i)), s0, vmin, vmax, vzp);
+                    let p1 =
+                        quant16_pack(_mm512_loadu_ps(src_ptr.add(i + 16)), s1, vmin, vmax, vzp);
+                    let p2 =
+                        quant16_pack(_mm512_loadu_ps(src_ptr.add(i + 32)), s2, vmin, vmax, vzp);
+                    _mm_storeu_si128(dst_ptr.add(i) as *mut __m128i, p0);
+                    _mm_storeu_si128(dst_ptr.add(i + 16) as *mut __m128i, p1);
+                    _mm_storeu_si128(dst_ptr.add(i + 32) as *mut __m128i, p2);
+                }
+                i += 48;
+            }
+            if i < l {
+                unsafe {
+                    super::avx2::quantize_3(
+                        &input[s + i..s + l],
+                        scales,
+                        zero_point,
+                        &mut dst[d + i..d + l],
+                    );
+                }
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+    pub unsafe fn quantize_mult16(input: &[f32], scales: &[f32], zero_point: i32, dst: &mut [u8]) {
+        let len = input.len().min(dst.len());
+        let n_scales = scales.len();
+        let vmin = _mm512_set1_ps(-128.0 - zero_point as f32);
+        let vmax = _mm512_set1_ps(127.0 - zero_point as f32);
+        let vzp = _mm512_set1_epi32(zero_point);
+        let src_ptr = input.as_ptr();
+        let sc_ptr = scales.as_ptr();
+        let dst_ptr = dst.as_mut_ptr();
+
+        let full = (len / n_scales) * n_scales;
+        let mut base = 0usize;
+        while base < full {
+            let mut c = 0usize;
+            while c + 64 <= n_scales {
+                unsafe {
+                    let p0 = quant16_pack(
+                        _mm512_loadu_ps(src_ptr.add(base + c)),
+                        _mm512_loadu_ps(sc_ptr.add(c)),
+                        vmin,
+                        vmax,
+                        vzp,
+                    );
+                    let p1 = quant16_pack(
+                        _mm512_loadu_ps(src_ptr.add(base + c + 16)),
+                        _mm512_loadu_ps(sc_ptr.add(c + 16)),
+                        vmin,
+                        vmax,
+                        vzp,
+                    );
+                    let p2 = quant16_pack(
+                        _mm512_loadu_ps(src_ptr.add(base + c + 32)),
+                        _mm512_loadu_ps(sc_ptr.add(c + 32)),
+                        vmin,
+                        vmax,
+                        vzp,
+                    );
+                    let p3 = quant16_pack(
+                        _mm512_loadu_ps(src_ptr.add(base + c + 48)),
+                        _mm512_loadu_ps(sc_ptr.add(c + 48)),
+                        vmin,
+                        vmax,
+                        vzp,
+                    );
+                    _mm_storeu_si128(dst_ptr.add(base + c) as *mut __m128i, p0);
+                    _mm_storeu_si128(dst_ptr.add(base + c + 16) as *mut __m128i, p1);
+                    _mm_storeu_si128(dst_ptr.add(base + c + 32) as *mut __m128i, p2);
+                    _mm_storeu_si128(dst_ptr.add(base + c + 48) as *mut __m128i, p3);
+                }
+                c += 64;
+            }
+            while c < n_scales {
+                unsafe {
+                    let p = quant16_pack(
+                        _mm512_loadu_ps(src_ptr.add(base + c)),
+                        _mm512_loadu_ps(sc_ptr.add(c)),
+                        vmin,
+                        vmax,
+                        vzp,
+                    );
+                    _mm_storeu_si128(dst_ptr.add(base + c) as *mut __m128i, p);
+                }
+                c += 16;
+            }
+            base += n_scales;
+        }
+        if full < len {
+            super::quantize_scalar_n(&input[full..len], scales, zero_point, &mut dst[full..len]);
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+    pub unsafe fn dequantize_1_into(raw: &[u8], scale: f32, zero_point: i32, out: &mut [f32]) {
+        let len = raw.len().min(out.len());
+        let vscale = _mm512_set1_ps(scale);
+        let vzp = _mm512_set1_epi32(zero_point);
+        let src_ptr = raw.as_ptr();
+        let dst_ptr = out.as_mut_ptr();
+        let mut i = 0usize;
+
+        while i + 16 <= len {
+            unsafe {
+                let v16 = _mm_loadu_si128(src_ptr.add(i) as *const __m128i);
+                let i32s = _mm512_cvtepi8_epi32(v16);
+                let diff = _mm512_sub_epi32(i32s, vzp);
+                let f32s = _mm512_mul_ps(_mm512_cvtepi32_ps(diff), vscale);
+                _mm512_storeu_ps(dst_ptr.add(i), f32s);
+            }
+            i += 16;
+        }
+        if i < len {
+            unsafe {
+                super::avx2::dequantize_1_into(&raw[i..len], scale, zero_point, &mut out[i..len]);
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+    pub unsafe fn dequantize_mult16_into(
+        raw: &[u8],
+        scales: &[f32],
+        zero_point: i32,
+        out: &mut [f32],
+    ) {
+        let len = raw.len().min(out.len());
+        let n_scales = scales.len();
+        let vzp = _mm512_set1_epi32(zero_point);
+        let sc_ptr = scales.as_ptr();
+        let src_ptr = raw.as_ptr();
+        let dst_ptr = out.as_mut_ptr();
+
+        let full = (len / n_scales) * n_scales;
+        let mut base = 0usize;
+        while base < full {
+            let mut c = 0usize;
+            while c < n_scales {
+                unsafe {
+                    let v16 = _mm_loadu_si128(src_ptr.add(base + c) as *const __m128i);
+                    let i32s = _mm512_cvtepi8_epi32(v16);
+                    let diff = _mm512_sub_epi32(i32s, vzp);
+                    let vscale = _mm512_loadu_ps(sc_ptr.add(c));
+                    let f32s = _mm512_mul_ps(_mm512_cvtepi32_ps(diff), vscale);
+                    _mm512_storeu_ps(dst_ptr.add(base + c), f32s);
+                }
+                c += 16;
+            }
+            base += n_scales;
+        }
+        if full < len {
+            super::dequantize_scalar_n_into(
+                &raw[full..len],
+                scales,
+                zero_point,
+                &mut out[full..len],
+            );
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+mod f16c {
+    use std::arch::x86_64::*;
+
+    #[target_feature(enable = "avx2,f16c")]
+    pub unsafe fn pack_f32_to_f16(input: &[f32], dst_bytes: &mut [u8]) {
+        let n = input.len().min(dst_bytes.len() / 2);
+        let src_ptr = input.as_ptr();
+        let dst_ptr = dst_bytes.as_mut_ptr();
+        let mut i = 0usize;
+        while i + 8 <= n {
+            unsafe {
+                let v = _mm256_loadu_ps(src_ptr.add(i));
+                let h = _mm256_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(v);
+                _mm_storeu_si128(dst_ptr.add(i * 2) as *mut __m128i, h);
+            }
+            i += 8;
+        }
+        while i < n {
+            let le = super::f32_to_f16_bits(input[i]).to_le_bytes();
+            dst_bytes[i * 2] = le[0];
+            dst_bytes[i * 2 + 1] = le[1];
+            i += 1;
+        }
+    }
+
+    #[target_feature(enable = "avx2,f16c")]
+    pub unsafe fn unpack_f16_to_f32_into(raw_bytes: &[u8], out: &mut [f32]) {
+        let n = (raw_bytes.len() / 2).min(out.len());
+        let src_ptr = raw_bytes.as_ptr();
+        let dst_ptr = out.as_mut_ptr();
+        let mut i = 0usize;
+        while i + 8 <= n {
+            unsafe {
+                let h = _mm_loadu_si128(src_ptr.add(i * 2) as *const __m128i);
+                let v = _mm256_cvtph_ps(h);
+                _mm256_storeu_ps(dst_ptr.add(i), v);
+            }
+            i += 8;
+        }
+        while i < n {
+            out[i] = super::f16_bits_to_f32(u16::from_le_bytes([
+                raw_bytes[i * 2],
+                raw_bytes[i * 2 + 1],
+            ]));
+            i += 1;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
 #[inline]
 fn has_avx2() -> bool {
     std::arch::is_x86_feature_detected!("avx2")
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn has_avx512() -> bool {
+    std::arch::is_x86_feature_detected!("avx512f")
+        && std::arch::is_x86_feature_detected!("avx512bw")
+        && std::arch::is_x86_feature_detected!("avx512vl")
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn has_f16c() -> bool {
+    std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("f16c")
+}
+
+/// Exact signed-int8 argmax + min + max (strictly lowest-index tie breaking).
+/// Used for zero-dequant greedy LLM/VLM decode when output logits are per-tensor INT8 with `scale > 0`.
+pub fn argmax_i8_min_max(raw: &[u8]) -> Option<(usize, i8, i8)> {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2() {
+        // SAFETY: Runtime feature check confirmed AVX2 support.
+        #[allow(unsafe_code)]
+        return unsafe { avx2::argmax_i8_min_max(raw) };
+    }
+    if raw.is_empty() {
+        return None;
+    }
+    let mut best_idx = 0usize;
+    let mut best_val = raw[0] as i8;
+    let mut min_val = best_val;
+    for (i, &b) in raw.iter().enumerate().skip(1) {
+        let v = b as i8;
+        if v < min_val {
+            min_val = v;
+        }
+        if v > best_val {
+            best_val = v;
+            best_idx = i;
+        }
+    }
+    Some((best_idx, min_val, best_val))
 }
 
 /// Quantize contiguous FP32 slice into INT8 (`u8` raw bytes) using exact `v / scale` and
@@ -317,6 +943,15 @@ pub fn quantize_f32_to_i8(input: &[f32], scales: &[f32], zero_point: i32, dst: &
     let n_scales = scales.len();
     if n_scales <= 1 {
         let scale = if n_scales == 1 { scales[0] } else { 1.0 };
+        #[cfg(target_arch = "x86_64")]
+        if has_avx512() {
+            // SAFETY: Runtime feature check confirmed AVX-512F/BW/VL support.
+            #[allow(unsafe_code)]
+            unsafe {
+                avx512::quantize_1(input, scale, zero_point, dst);
+            }
+            return;
+        }
         #[cfg(target_arch = "x86_64")]
         if has_avx2() {
             // SAFETY: Runtime feature check confirmed AVX2 support.
@@ -329,11 +964,51 @@ pub fn quantize_f32_to_i8(input: &[f32], scales: &[f32], zero_point: i32, dst: &
         quantize_scalar_1(input, scale, zero_point, dst);
     } else if n_scales == 3 {
         #[cfg(target_arch = "x86_64")]
+        if has_avx512() {
+            // SAFETY: Runtime feature check confirmed AVX-512F/BW/VL support.
+            #[allow(unsafe_code)]
+            unsafe {
+                avx512::quantize_3(input, [scales[0], scales[1], scales[2]], zero_point, dst);
+            }
+            return;
+        }
+        #[cfg(target_arch = "x86_64")]
         if has_avx2() {
             // SAFETY: Runtime feature check confirmed AVX2 support.
             #[allow(unsafe_code)]
             unsafe {
                 avx2::quantize_3(input, [scales[0], scales[1], scales[2]], zero_point, dst);
+            }
+            return;
+        }
+        quantize_scalar_n(input, scales, zero_point, dst);
+    } else if n_scales.is_multiple_of(16) {
+        #[cfg(target_arch = "x86_64")]
+        if has_avx512() {
+            // SAFETY: Runtime feature check confirmed AVX-512F/BW/VL support.
+            #[allow(unsafe_code)]
+            unsafe {
+                avx512::quantize_mult16(input, scales, zero_point, dst);
+            }
+            return;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if has_avx2() {
+            // SAFETY: Runtime feature check confirmed AVX2 support.
+            #[allow(unsafe_code)]
+            unsafe {
+                avx2::quantize_mult8(input, scales, zero_point, dst);
+            }
+            return;
+        }
+        quantize_scalar_n(input, scales, zero_point, dst);
+    } else if n_scales.is_multiple_of(8) {
+        #[cfg(target_arch = "x86_64")]
+        if has_avx2() {
+            // SAFETY: Runtime feature check confirmed AVX2 support.
+            #[allow(unsafe_code)]
+            unsafe {
+                avx2::quantize_mult8(input, scales, zero_point, dst);
             }
             return;
         }
@@ -364,7 +1039,6 @@ pub fn quantize_f32_to_i8_tiled64(
     let tile_stride = seq_len * 64;
     let per_channel = scales.len() >= channels;
     let uniform_scale = if scales.is_empty() { 1.0 } else { scales[0] };
-    let zp = zero_point as f32;
 
     for t in 0..seq_len {
         let row_src = t * channels;
@@ -374,14 +1048,7 @@ pub fn quantize_f32_to_i8_tiled64(
             let dst_off = tile * tile_stride + t * 64;
             let dst_slice = &mut dst[dst_off..dst_off + 64];
             if per_channel {
-                let sc_slice = &scales[c0..c0 + 64];
-                for ((o, &v), &s) in dst_slice
-                    .iter_mut()
-                    .zip(src_slice.iter())
-                    .zip(sc_slice.iter())
-                {
-                    *o = quant_scalar_one(v, s, zp);
-                }
+                quantize_f32_to_i8(src_slice, &scales[c0..c0 + 64], zero_point, dst_slice);
             } else {
                 quantize_f32_to_i8(src_slice, &[uniform_scale], zero_point, dst_slice);
             }
@@ -399,6 +1066,8 @@ pub fn quantize_f32_to_i8_sg(
 ) {
     let n_scales = scales.len();
     #[cfg(target_arch = "x86_64")]
+    let use_avx512 = has_avx512();
+    #[cfg(target_arch = "x86_64")]
     let use_avx2 = has_avx2();
 
     if n_scales <= 1 {
@@ -411,6 +1080,15 @@ pub fn quantize_f32_to_i8_sg(
         {
             let (s, d, l) = (so as usize, doff as usize, len as usize);
             if s.saturating_add(l) <= input.len() && d.saturating_add(l) <= dst.len() {
+                #[cfg(target_arch = "x86_64")]
+                if use_avx512 {
+                    // SAFETY: Runtime feature check confirmed AVX-512F/BW/VL support.
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        avx512::quantize_1(&input[s..s + l], scale, zero_point, &mut dst[d..d + l]);
+                    }
+                    continue;
+                }
                 #[cfg(target_arch = "x86_64")]
                 if use_avx2 {
                     // SAFETY: Runtime feature check confirmed AVX2 support.
@@ -425,7 +1103,25 @@ pub fn quantize_f32_to_i8_sg(
         }
     } else if n_scales == 3 {
         #[cfg(target_arch = "x86_64")]
-        let rgb = [scales[0], scales[1], scales[2]];
+        {
+            let rgb = [scales[0], scales[1], scales[2]];
+            if use_avx512 {
+                // SAFETY: Runtime feature check confirmed AVX-512F/BW/VL support.
+                #[allow(unsafe_code)]
+                unsafe {
+                    avx512::quantize_3_sg(input, rgb, zero_point, sg, dst);
+                }
+                return;
+            }
+            if use_avx2 {
+                // SAFETY: Runtime feature check confirmed AVX2 support.
+                #[allow(unsafe_code)]
+                unsafe {
+                    avx2::quantize_3_sg(input, rgb, zero_point, sg, dst);
+                }
+                return;
+            }
+        }
         for ((&so, &len), &doff) in sg
             .src_offsets
             .iter()
@@ -435,15 +1131,6 @@ pub fn quantize_f32_to_i8_sg(
             let (s, d, l) = (so as usize, doff as usize, len as usize);
             if s.saturating_add(l) <= input.len() && d.saturating_add(l) <= dst.len() {
                 if s.is_multiple_of(3) {
-                    #[cfg(target_arch = "x86_64")]
-                    if use_avx2 {
-                        // SAFETY: Runtime feature check confirmed AVX2 support.
-                        #[allow(unsafe_code)]
-                        unsafe {
-                            avx2::quantize_3(&input[s..s + l], rgb, zero_point, &mut dst[d..d + l]);
-                        }
-                        continue;
-                    }
                     quantize_scalar_n(&input[s..s + l], scales, zero_point, &mut dst[d..d + l]);
                 } else {
                     quantize_scalar_n_offset(
@@ -466,7 +1153,7 @@ pub fn quantize_f32_to_i8_sg(
             let (s, d, l) = (so as usize, doff as usize, len as usize);
             if s.saturating_add(l) <= input.len() && d.saturating_add(l) <= dst.len() {
                 if s.is_multiple_of(n_scales) {
-                    quantize_scalar_n(&input[s..s + l], scales, zero_point, &mut dst[d..d + l]);
+                    quantize_f32_to_i8(&input[s..s + l], scales, zero_point, &mut dst[d..d + l]);
                 } else {
                     quantize_scalar_n_offset(
                         &input[s..s + l],
@@ -487,6 +1174,15 @@ pub fn dequantize_i8_to_f32_into(raw: &[u8], scales: &[f32], zero_point: i32, ou
     if n_scales <= 1 {
         let scale = if n_scales == 1 { scales[0] } else { 1.0 };
         #[cfg(target_arch = "x86_64")]
+        if has_avx512() {
+            // SAFETY: Runtime feature check confirmed AVX-512F/BW/VL support.
+            #[allow(unsafe_code)]
+            unsafe {
+                avx512::dequantize_1_into(raw, scale, zero_point, out);
+            }
+            return;
+        }
+        #[cfg(target_arch = "x86_64")]
         if has_avx2() {
             // SAFETY: Runtime feature check confirmed AVX2 support.
             #[allow(unsafe_code)]
@@ -496,6 +1192,26 @@ pub fn dequantize_i8_to_f32_into(raw: &[u8], scales: &[f32], zero_point: i32, ou
             return;
         }
         dequantize_scalar_1_into(raw, scale, zero_point, out);
+    } else if n_scales.is_multiple_of(16) {
+        #[cfg(target_arch = "x86_64")]
+        if has_avx512() {
+            // SAFETY: Runtime feature check confirmed AVX-512F/BW/VL support.
+            #[allow(unsafe_code)]
+            unsafe {
+                avx512::dequantize_mult16_into(raw, scales, zero_point, out);
+            }
+            return;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if has_avx2() {
+            // SAFETY: Runtime feature check confirmed AVX2 support.
+            #[allow(unsafe_code)]
+            unsafe {
+                avx2::dequantize_mult8_into(raw, scales, zero_point, out);
+            }
+            return;
+        }
+        dequantize_scalar_n_into(raw, scales, zero_point, out);
     } else if n_scales.is_multiple_of(8) {
         #[cfg(target_arch = "x86_64")]
         if has_avx2() {
@@ -702,6 +1418,15 @@ pub fn f16_bits_to_f32(bits: u16) -> f32 {
 
 /// Pack contiguous FP32 elements into IEEE-754 binary16 little-endian bytes (`dtype_code == 0x8003`).
 pub fn pack_f32_to_f16(input: &[f32], dst_bytes: &mut [u8]) {
+    #[cfg(target_arch = "x86_64")]
+    if has_f16c() {
+        // SAFETY: Runtime feature check confirmed AVX2 + F16C support.
+        #[allow(unsafe_code)]
+        unsafe {
+            f16c::pack_f32_to_f16(input, dst_bytes);
+        }
+        return;
+    }
     let n = input.len().min(dst_bytes.len() / 2);
     for (idx, &v) in input[..n].iter().enumerate() {
         let le = f32_to_f16_bits(v).to_le_bytes();
@@ -737,6 +1462,15 @@ pub fn pack_f32_to_f16_tiled64(
 
 /// Unpack contiguous IEEE-754 binary16 little-endian bytes (`dtype_code == 0x8003`) into FP32.
 pub fn unpack_f16_to_f32_into(raw_bytes: &[u8], out: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if has_f16c() {
+        // SAFETY: Runtime feature check confirmed AVX2 + F16C support.
+        #[allow(unsafe_code)]
+        unsafe {
+            f16c::unpack_f16_to_f32_into(raw_bytes, out);
+        }
+        return;
+    }
     let n = (raw_bytes.len() / 2).min(out.len());
     for (idx, dst) in out[..n].iter_mut().enumerate() {
         *dst = f16_bits_to_f32(u16::from_le_bytes([
@@ -793,6 +1527,7 @@ pub fn dequantize_i8_to_f32_tiled64_all_into(
     }
     let blocks = channels / 64;
     let n_scales = scales.len().max(1);
+    let per_channel_exact = scales.len() >= channels;
     for blk in 0..blocks {
         let c0 = blk * 64;
         for t in 0..seq_len {
@@ -803,6 +1538,13 @@ pub fn dequantize_i8_to_f32_tiled64_all_into(
                     dequantize_i8_to_f32_into(
                         &raw[src_off..src_off + 64],
                         scales,
+                        zero_point,
+                        &mut out[dst_off..dst_off + 64],
+                    );
+                } else if per_channel_exact {
+                    dequantize_i8_to_f32_into(
+                        &raw[src_off..src_off + 64],
+                        &scales[c0..c0 + 64],
                         zero_point,
                         &mut out[dst_off..dst_off + 64],
                     );
@@ -845,6 +1587,7 @@ pub fn dequantize_i8_to_f32_last_token_into(
     if tiled64 && channels >= 64 && channels.is_multiple_of(64) {
         let blocks = channels / 64;
         let n_scales = scales.len().max(1);
+        let per_channel_exact = scales.len() >= channels;
         for blk in 0..blocks {
             let src_off = (blk * seq_len + last_t) * 64;
             let dst_off = blk * 64;
@@ -853,6 +1596,13 @@ pub fn dequantize_i8_to_f32_last_token_into(
                     dequantize_i8_to_f32_into(
                         &raw[src_off..src_off + 64],
                         scales,
+                        zero_point,
+                        &mut out[dst_off..dst_off + 64],
+                    );
+                } else if per_channel_exact {
+                    dequantize_i8_to_f32_into(
+                        &raw[src_off..src_off + 64],
+                        &scales[dst_off..dst_off + 64],
                         zero_point,
                         &mut out[dst_off..dst_off + 64],
                     );
@@ -1018,16 +1768,39 @@ mod tests {
 
     #[test]
     fn fp16_0x8003_exhaustive_roundtrip_and_tiled64() {
-        // Exhaustive round-trip across all 65,536 IEEE-754 binary16 bit patterns (non-NaN).
+        // Exhaustive round-trip across all 65,536 IEEE-754 binary16 bit patterns (non-NaN),
+        // exercising both scalar helpers and batch F16C SIMD pack/unpack paths.
+        let mut all_f16_bytes = vec![0u8; 65_536 * 2];
+        for bits in 0u16..=u16::MAX {
+            let le = bits.to_le_bytes();
+            all_f16_bytes[(bits as usize) * 2] = le[0];
+            all_f16_bytes[(bits as usize) * 2 + 1] = le[1];
+        }
+        let mut unpacked_simd = vec![0.0f32; 65_536];
+        unpack_f16_to_f32_into(&all_f16_bytes, &mut unpacked_simd);
+        let mut repacked_simd = vec![0u8; 65_536 * 2];
+        pack_f32_to_f16(&unpacked_simd, &mut repacked_simd);
         for bits in 0u16..=u16::MAX {
             let f = f16_bits_to_f32(bits);
+            let u_simd = unpacked_simd[bits as usize];
+            let r_simd = u16::from_le_bytes([
+                repacked_simd[(bits as usize) * 2],
+                repacked_simd[(bits as usize) * 2 + 1],
+            ]);
             if f.is_nan() {
+                assert!(u_simd.is_nan());
                 assert!(f16_bits_to_f32(f32_to_f16_bits(f)).is_nan());
+                assert!(f16_bits_to_f32(r_simd).is_nan());
             } else {
+                assert_eq!(u_simd.to_bits(), f.to_bits(), "unpack mismatch {bits:#06x}");
                 assert_eq!(
                     f32_to_f16_bits(f),
                     bits,
-                    "f16 roundtrip mismatch for {bits:#06x} ({f})"
+                    "scalar f16 roundtrip mismatch for {bits:#06x} ({f})"
+                );
+                assert_eq!(
+                    r_simd, bits,
+                    "SIMD f16 roundtrip mismatch for {bits:#06x} ({f})"
                 );
             }
         }
@@ -1069,5 +1842,38 @@ mod tests {
             unpack_f16_to_f32_tiled64_into(&packed, seq_len, channels, &mut back);
             assert_eq!(back, inp);
         }
+    }
+
+    #[test]
+    fn argmax_i8_and_per_channel_llm_quant_parity() {
+        assert_eq!(argmax_i8_min_max(&[]), None);
+        assert_eq!(argmax_i8_min_max(&[0x80]), Some((0, -128, -128)));
+
+        // Exact lowest-index tie-breaking across SIMD 32-byte lanes and scalar tail
+        let mut v = vec![(-120i8) as u8; 1029];
+        v[17] = (-125i8) as u8;
+        v[63] = 42u8;
+        v[500] = 99u8;
+        v[777] = 99u8; // tie with idx 500 -> must keep 500!
+        v[1028] = 99u8; // tie in tail -> must keep 500!
+        assert_eq!(argmax_i8_min_max(&v), Some((500, -125, 99)));
+
+        // Peak in tail after all 32-byte blocks
+        v[1027] = 127u8;
+        assert_eq!(argmax_i8_min_max(&v), Some((1027, -125, 127)));
+
+        // All negative values (ensures signed comparison, NOT unsigned u8!)
+        let neg: Vec<u8> = (-128i8..=-10i8).map(|x| x as u8).collect();
+        assert_eq!(argmax_i8_min_max(&neg), Some((neg.len() - 1, -128, -10)));
+
+        // Per-channel LLM hidden_size=896 (multiple of 64) quantization parity
+        let hidden = 896usize;
+        let scales: Vec<f32> = (0..hidden).map(|i| 0.005 + (i as f32) * 0.0001).collect();
+        let inp = lcg_floats(hidden * 3, -1.2, 1.2);
+        let mut q_simd = vec![0u8; inp.len()];
+        let mut q_ref = vec![0u8; inp.len()];
+        quantize_f32_to_i8(&inp, &scales, -3, &mut q_simd);
+        quantize_scalar_n(&inp, &scales, -3, &mut q_ref);
+        assert_eq!(q_simd, q_ref, "per-channel 896 quantize mismatch");
     }
 }

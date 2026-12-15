@@ -12,8 +12,8 @@
 use crate::engine::{AriesRuntime, LoadedModel};
 use crate::error::{Result, RuntimeError};
 use crate::llm::{
-    GenerationParams, KvRegion, LlmGenerationResult, LlmStepTrace, parse_dyn_reg_writes,
-    sample_next_token,
+    DynRegPlan, GenerationParams, KvRegion, LlmGenerationResult, LlmStepTrace,
+    parse_dyn_reg_writes, sample_next_token,
 };
 use crate::memory::PinnedHostBuffer;
 use crate::safetensors::SafeTensorsReader;
@@ -783,13 +783,6 @@ impl Qwen3VlRunner {
                     .copy_from_slice(&feat.deepstack[l][..elem_len]);
             }
         }
-        // Qwen3-VL-8B vision head_dim=72 -> tgt_half=128, pe_size=256 with zero padding in [72..128)
-        let vrope_8b = build_vision_rotate_tensor(16, 16, 2, 72, 256);
-        assert_eq!(vrope_8b.len(), 256 * 256);
-        assert!((vrope_8b[0] - 1.0).abs() < 1e-6);
-        assert!(vrope_8b[72..128].iter().all(|&v| v == 0.0));
-        assert!((vrope_8b[129] - 1.0).abs() < 1e-6);
-        assert!(vrope_8b[200..256].iter().all(|&v| v == 0.0));
 
         let mrope = build_text_mrope_rotate_tensor(
             &pos_t,
@@ -824,10 +817,25 @@ impl Qwen3VlRunner {
         }
 
         // 4. Chunked multimodal prefill with 5 inputs: [embeds, ds0, ds1, ds2, mrope]
+        let session_lease = self.text_model.acquire_session_lease()?;
+        let dyn_regs = DynRegPlan::new(self.text_model.mode(), self.text_model.rmi_entries());
+        let mut reg_scratch = Vec::with_capacity(16);
+        let greedy_fast = params.temperature <= 1e-5 && self.text_model.supports_greedy_i8_output();
+        let vocab_out = self
+            .text_model
+            .output_descs()
+            .first()
+            .map(|d| d.logical_elements())
+            .unwrap_or(0);
+        let mut logits_buf = if greedy_fast {
+            Vec::new()
+        } else {
+            vec![0.0f32; vocab_out]
+        };
         let prefill_t0 = Instant::now();
         let chunk_size = self.text_cfg.prefill_chunk_size(self.text_model.mode());
         let mut cursor = 0usize;
-        let mut last_logits = Vec::new();
+        let mut last_greedy = None;
         while cursor < seq_total {
             let n = (seq_total - cursor).min(chunk_size);
             let e_s = &embeds[cursor * hidden..(cursor + n) * hidden];
@@ -836,26 +844,31 @@ impl Qwen3VlRunner {
             let d2_s = &ds[2][cursor * hidden..(cursor + n) * hidden];
             let r_s = &mrope[cursor * text_pe_size..(cursor + n) * text_pe_size];
 
-            let regs = parse_dyn_reg_writes(
-                self.text_model.mode(),
-                self.text_model.rmi_entries(),
-                n as u32,
-                self.seen_tokens as u32,
-            );
+            dyn_regs.fill_into(n as u32, self.seen_tokens as u32, &mut reg_scratch);
             self.cache_dirty = true;
-            let out = self.text_model.infer_multi_f32_with_regs(
-                &[e_s, d0_s, d1_s, d2_s, r_s],
-                None,
-                None,
-                &regs,
-                None,
-            )?;
-            last_logits = out
-                .outputs
-                .into_iter()
-                .next()
-                .ok_or_else(|| invalid("empty Qwen3-VL text logits"))?;
-            let (lmin, lmax) = logits_bounds(&last_logits)?;
+            let is_last_chunk = cursor + n >= seq_total;
+            let (lmin, lmax, elapsed_us) =
+                if (greedy_fast || !is_last_chunk) && self.text_model.supports_greedy_i8_output() {
+                    let g = self.text_model.infer_multi_greedy_i8_with_regs_leased(
+                        &session_lease,
+                        &[e_s, d0_s, d1_s, d2_s, r_s],
+                        None,
+                        &reg_scratch,
+                    )?;
+                    last_greedy = Some(g.token_id);
+                    (g.logits_min, g.logits_max, g.elapsed_us)
+                } else {
+                    let us = self.text_model.infer_multi_f32_with_regs_leased_into(
+                        &session_lease,
+                        &[e_s, d0_s, d1_s, d2_s, r_s],
+                        None,
+                        &reg_scratch,
+                        &mut logits_buf,
+                    )?;
+                    let (mn, mx) = logits_bounds(&logits_buf)?;
+                    last_greedy = None;
+                    (mn, mx, us)
+                };
             llm_res.steps.push(LlmStepTrace {
                 phase: "prefill".into(),
                 seq_len: n,
@@ -864,7 +877,7 @@ impl Qwen3VlRunner {
                 variant_idx: 0,
                 logits_min: lmin,
                 logits_max: lmax,
-                elapsed_us: out.elapsed_us,
+                elapsed_us,
             });
             self.seen_tokens += n;
             cursor += n;
@@ -872,23 +885,29 @@ impl Qwen3VlRunner {
         llm_res.prefill_ms = prefill_t0.elapsed().as_secs_f64() * 1000.0;
 
         let mut rng_state = params.seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut next = sample_next_token(
-            &last_logits,
-            params.temperature,
-            params.top_k,
-            params.top_p,
-            &mut rng_state,
-        );
+        let mut next = last_greedy.unwrap_or_else(|| {
+            sample_next_token(
+                &logits_buf,
+                params.temperature,
+                params.top_k,
+                params.top_p,
+                &mut rng_state,
+            )
+        });
         llm_res.generated_tokens.push(next);
         let first_t = Instant::now();
         llm_res.ttft_ms = first_t.duration_since(start).as_secs_f64() * 1000.0;
 
-        // 5. Autoregressive text decode (zero DeepStack + scalar 1-D M-RoPE at `next_pos`)
+        // 5. Autoregressive text decode (session CoreLease, zero-alloc mmap embeddings,
+        // pre-pinned 5-input DMA pools, fused AVX2 greedy i8 argmax)
         let zero_ds = vec![0.0f32; hidden];
+        let mut tok_emb = Vec::with_capacity(hidden);
         while llm_res.generated_tokens.len() < limit && !self.eos_ids.contains(&next) {
-            let tok_emb = self
-                .embeddings
-                .read_embedding_rows(&self.embedding_name, &[next])?;
+            self.embeddings.read_embedding_rows_into(
+                &self.embedding_name,
+                &[next],
+                &mut tok_emb,
+            )?;
             let p = [next_pos];
             let step_rope = build_text_mrope_rotate_tensor(
                 &p,
@@ -901,25 +920,26 @@ impl Qwen3VlRunner {
             );
             next_pos += 1;
 
-            let regs = parse_dyn_reg_writes(
-                self.text_model.mode(),
-                self.text_model.rmi_entries(),
-                1,
-                self.seen_tokens as u32,
-            );
-            let out = self.text_model.infer_multi_f32_with_regs(
-                &[&tok_emb, &zero_ds, &zero_ds, &zero_ds, &step_rope],
-                None,
-                None,
-                &regs,
-                None,
-            )?;
-            last_logits = out
-                .outputs
-                .into_iter()
-                .next()
-                .ok_or_else(|| invalid("empty decode logits"))?;
-            let (lmin, lmax) = logits_bounds(&last_logits)?;
+            dyn_regs.fill_into(1, self.seen_tokens as u32, &mut reg_scratch);
+            let (lmin, lmax, elapsed_us, tok) = if greedy_fast {
+                let g = self.text_model.infer_multi_greedy_i8_with_regs_leased(
+                    &session_lease,
+                    &[&tok_emb, &zero_ds, &zero_ds, &zero_ds, &step_rope],
+                    None,
+                    &reg_scratch,
+                )?;
+                (g.logits_min, g.logits_max, g.elapsed_us, Some(g.token_id))
+            } else {
+                let us = self.text_model.infer_multi_f32_with_regs_leased_into(
+                    &session_lease,
+                    &[&tok_emb, &zero_ds, &zero_ds, &zero_ds, &step_rope],
+                    None,
+                    &reg_scratch,
+                    &mut logits_buf,
+                )?;
+                let (mn, mx) = logits_bounds(&logits_buf)?;
+                (mn, mx, us, None)
+            };
             llm_res.steps.push(LlmStepTrace {
                 phase: "decode".into(),
                 seq_len: 1,
@@ -928,19 +948,22 @@ impl Qwen3VlRunner {
                 variant_idx: 0,
                 logits_min: lmin,
                 logits_max: lmax,
-                elapsed_us: out.elapsed_us,
+                elapsed_us,
             });
             self.seen_tokens += 1;
 
-            next = sample_next_token(
-                &last_logits,
-                params.temperature,
-                params.top_k,
-                params.top_p,
-                &mut rng_state,
-            );
+            next = tok.unwrap_or_else(|| {
+                sample_next_token(
+                    &logits_buf,
+                    params.temperature,
+                    params.top_k,
+                    params.top_p,
+                    &mut rng_state,
+                )
+            });
             llm_res.generated_tokens.push(next);
         }
+        drop(session_lease);
 
         let decoded = llm_res.generated_tokens.len().saturating_sub(1);
         if decoded > 0 {
