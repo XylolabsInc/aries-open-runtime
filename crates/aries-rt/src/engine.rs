@@ -10,9 +10,9 @@ use crate::memory::{
 };
 use crate::quant::{
     dequantize_i8_to_f32_into, dequantize_i8_to_f32_last_token_into, dequantize_i8_to_f32_sg_into,
-    dequantize_i8_to_f32_tiled64_all_into, dequantize_i16_to_f32_into,
-    dequantize_i16_to_f32_tiled_into, quantize_f32_to_i8_sg, quantize_f32_to_i8_tiled64,
-    quantize_f32_to_i16, quantize_f32_to_i16_tiled,
+    dequantize_i8_to_f32_tiled64_all_into, pack_f32_to_f16, pack_f32_to_f16_tiled64,
+    quantize_f32_to_i8_sg, quantize_f32_to_i8_tiled64, unpack_f16_to_f32_into,
+    unpack_f16_to_f32_tiled64_into,
 };
 use crate::scheduler::CoreScheduler;
 use aries_ioctl::{
@@ -171,6 +171,8 @@ impl AriesRuntime {
         let inputs = bundle.inputs.clone();
         let outputs = bundle.outputs.clone();
         let rmi_entries = bundle.rmi_entries.clone();
+        let legacy_local_rmi =
+            archive.header.compiler_major == 1 && archive.header.compiler_minor < 4;
         let variant_tables = bundle.variant_tables.clone();
         let summary = archive.summary();
         let model_uid = NEXT_MODEL_UID.fetch_add(1, Ordering::Relaxed);
@@ -225,6 +227,7 @@ impl AriesRuntime {
                 inputs,
                 outputs,
                 rmi_entries,
+                legacy_local_rmi,
                 variant_tables,
                 memory_plan,
                 in_pool,
@@ -319,6 +322,7 @@ pub struct LoadedModel {
     inputs: Vec<TensorDesc>,
     outputs: Vec<TensorDesc>,
     rmi_entries: Vec<RmiEntry>,
+    legacy_local_rmi: bool,
     variant_tables: Vec<ModeVariantTable>,
     memory_plan: MxqMemoryPlan,
     in_pool: Option<Arc<PinnedBufferPool>>,
@@ -397,34 +401,23 @@ impl LoadedModel {
             IoBuffer::Pooled(v)
         };
 
-        if in_desc.is_int16() {
+        if in_desc.is_fp16() {
             let channels = in_desc.logical_shape[2] as usize;
             if in_desc.has_dynamic_axis()
-                && channels > 0
+                && channels >= 64
+                && channels.is_multiple_of(64)
                 && input.len() > channels
                 && input.len().is_multiple_of(channels)
             {
                 let seq_len = input.len() / channels;
-                let tile_elems = std::env::var("ARIES_I16_TILE_ELEMS")
-                    .ok()
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or(64);
-                quantize_f32_to_i16_tiled(
+                pack_f32_to_f16_tiled64(
                     input,
-                    &in_desc.scales,
-                    in_desc.zero_point,
                     seq_len,
                     channels,
-                    tile_elems,
                     &mut in_buf.as_mut_slice()[..dma_len],
                 );
             } else {
-                quantize_f32_to_i16(
-                    input,
-                    &in_desc.scales,
-                    in_desc.zero_point,
-                    &mut in_buf.as_mut_slice()[..dma_len],
-                );
+                pack_f32_to_f16(input, &mut in_buf.as_mut_slice()[..dma_len]);
             }
         } else if let (true, Some(sg)) = (use_sg, &in_desc.sg_map) {
             quantize_f32_to_i8_sg(
@@ -500,10 +493,37 @@ impl LoadedModel {
         if self.rmi_entries.is_empty() {
             return Vec::new();
         }
-        let bases: &[u64] = match self.mode {
-            CoreMode::Single => &[0x1_00c0_0000],
-            CoreMode::Global4 | CoreMode::Multi => &[0x1_08c0_0000],
-            CoreMode::Global8 => &[0x1_08c0_0000, 0x1_18c0_0000],
+        // Compiler < 1.4 graphs do not DMA-broadcast the Global Core BAR4 RMI table to the
+        // cluster's local cores, so populate local + global RMI SRAMs directly.
+        let bases: &[u64] = if self.legacy_local_rmi {
+            match self.mode {
+                CoreMode::Single => &[0x1_00c0_0000],
+                CoreMode::Global4 | CoreMode::Multi => &[
+                    0x1_00c0_0000,
+                    0x1_01c0_0000,
+                    0x1_02c0_0000,
+                    0x1_03c0_0000,
+                    0x1_08c0_0000,
+                ],
+                CoreMode::Global8 => &[
+                    0x1_00c0_0000,
+                    0x1_01c0_0000,
+                    0x1_02c0_0000,
+                    0x1_03c0_0000,
+                    0x1_08c0_0000,
+                    0x1_10c0_0000,
+                    0x1_11c0_0000,
+                    0x1_12c0_0000,
+                    0x1_13c0_0000,
+                    0x1_18c0_0000,
+                ],
+            }
+        } else {
+            match self.mode {
+                CoreMode::Single => &[0x1_00c0_0000],
+                CoreMode::Global4 | CoreMode::Multi => &[0x1_08c0_0000],
+                CoreMode::Global8 => &[0x1_08c0_0000, 0x1_18c0_0000],
+            }
         };
         let mut writes = Vec::new();
         for &base in bases {
@@ -997,11 +1017,11 @@ impl LoadedModel {
                 && let Some(seq_n) = all_output_seq_len
             {
                 let mut v = vec![0.0f32; step_elems.saturating_mul(seq_n)];
-                if out_desc.is_int16() {
-                    dequantize_i16_to_f32_into(
+                if out_desc.is_fp16() {
+                    unpack_f16_to_f32_tiled64_into(
                         &buf.as_slice()[..dma_len],
-                        &out_desc.scales,
-                        out_desc.zero_point,
+                        seq_n,
+                        step_elems,
                         &mut v,
                     );
                 } else {
@@ -1086,34 +1106,25 @@ fn infer_seq_len(in_desc: &TensorDesc, input_elems: usize) -> usize {
 
 fn dequantize_output_into(out_desc: &TensorDesc, raw: &[u8], seq_len: usize, out_f32: &mut [f32]) {
     let logical_len = out_desc.logical_elements().min(out_f32.len());
-    if out_desc.is_int16() {
+    if out_desc.is_fp16() {
         let channels = out_desc.logical_shape[2] as usize;
         let tokens = if channels > 0 && logical_len.is_multiple_of(channels) {
             logical_len / channels
         } else {
             1
         };
-        if (out_desc.tensor_flags & 0x08) != 0 && tokens > 1 && channels >= 64 {
-            let tile_elems = std::env::var("ARIES_I16_TILE_ELEMS")
-                .ok()
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(64);
-            dequantize_i16_to_f32_tiled_into(
-                raw,
-                &out_desc.scales,
-                out_desc.zero_point,
-                tokens,
-                channels,
-                tile_elems,
-                &mut out_f32[..logical_len],
-            );
+        // Static 0x8003 FP16 outputs (e.g. Qwen3-ASR encoder `model_proj2` and Qwen2-VL vision
+        // `model_merger_fc2`, flags=0x0a) run an on-NPU un-tile pass before final DDR store,
+        // producing flat row-major `[tokens, channels]` IEEE-754 binary16. Dynamic 0x8003 outputs
+        // remain 64-channel tiled `[channels / 64, tokens, 64]`.
+        if out_desc.has_dynamic_axis()
+            && tokens > 1
+            && channels >= 64
+            && channels.is_multiple_of(64)
+        {
+            unpack_f16_to_f32_tiled64_into(raw, tokens, channels, &mut out_f32[..logical_len]);
         } else {
-            dequantize_i16_to_f32_into(
-                raw,
-                &out_desc.scales,
-                out_desc.zero_point,
-                &mut out_f32[..logical_len],
-            );
+            unpack_f16_to_f32_into(raw, &mut out_f32[..logical_len]);
         }
     } else if out_desc.has_dynamic_axis() && seq_len > 1 {
         let tiled64 = std::env::var("ARIES_OUT_LINEAR").is_err();

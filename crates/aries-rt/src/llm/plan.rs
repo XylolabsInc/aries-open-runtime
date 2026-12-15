@@ -66,11 +66,11 @@ impl DecoderPlan {
         };
         let supported_in_dtype = matches!(
             input.dtype_code,
-            TensorDesc::DTYPE_INT8 | TensorDesc::DTYPE_INT16
+            TensorDesc::DTYPE_INT8 | TensorDesc::DTYPE_FP16
         );
         let supported_out_dtype = matches!(
             output.dtype_code,
-            TensorDesc::DTYPE_INT8 | TensorDesc::DTYPE_INT16
+            TensorDesc::DTYPE_INT8 | TensorDesc::DTYPE_FP16
         );
         let valid_out_dynamic = !output.has_dynamic_axis() || output.dynamic_axes == [-1, 0, -1];
         if !supported_in_dtype

@@ -678,6 +678,7 @@ pub(crate) fn parse_dyn_reg_writes(
     } else {
         cache_pos.saturating_add(seq_len)
     };
+    let legacy_extended = rmi.len() > 4;
     let fill_base = |base: u64, out: &mut Vec<(u64, u32)>| {
         if rmi.is_empty() {
             out.extend_from_slice(&[
@@ -690,9 +691,12 @@ pub(crate) fn parse_dyn_reg_writes(
         }
         // Drive BAR4 dynamic parameter slots directly from the compiled @RMI table:
         //   id=1  -> active sequence length (e.g. slot 2)
-        //   id=2  -> cumulative total sequence position (slot 3 on MXQv8 LLMs, slot 4 on Qwen2-VL)
-        //   id=16, 17 and auxiliary params -> 0
+        //   id=2  -> cumulative total sequence position (slot 3 on MXQv8 LLMs, slot 4 on Qwen2-VL/Qwen3-ASR)
+        //   id=16, 17 -> 0 (only active 0x77 slots [0, 1, 2, 4] are read on extended 12-entry tables)
         for entry in rmi {
+            if legacy_extended && !matches!(entry.id, 1 | 2 | 16 | 17) {
+                continue;
+            }
             let val = match entry.id {
                 1 => seq_len,
                 2 => total_pos,
@@ -714,17 +718,74 @@ pub(crate) fn parse_dyn_reg_writes(
         }
     }
     // Live-silicon verified BAR4 dynamic parameter table (`0x77` slots):
-    // - Single (C0.Core0):  0x1_00c0_0000
-    // - Global4 (C0.Global): 0x1_08c0_0000
-    // - Global8 (C0+C1):     0x1_08c0_0000 + 0x1_18c0_0000
-    let bases: &[u64] = match mode {
-        CoreMode::Single => &[0x1_00c0_0000],
-        CoreMode::Global4 | CoreMode::Multi => &[0x1_08c0_0000],
-        CoreMode::Global8 => &[0x1_08c0_0000, 0x1_18c0_0000],
+    // - Modern (>= 1.4, 4-entry @RMI): Global Core DMAs 0x08c0_0000 -> 0x0bc0_0000 to local cores.
+    //   * Single (C0.Core0):   0x1_00c0_0000
+    //   * Global4 (C0.Global): 0x1_08c0_0000
+    //   * Global8 (C0+C1):     0x1_08c0_0000 + 0x1_18c0_0000
+    // - Extended (> 4-entry @RMI, including compiler 1.1.512 Qwen2-VL-2B whose Global Core does
+    //   not broadcast 0x08c0_0000 -> 0x0bc0_0000): populate all active cluster local + global cores.
+    let bases: &[u64] = if legacy_extended {
+        match mode {
+            CoreMode::Single => &[0x1_00c0_0000],
+            CoreMode::Global4 | CoreMode::Multi => &[
+                0x1_00c0_0000,
+                0x1_01c0_0000,
+                0x1_02c0_0000,
+                0x1_03c0_0000,
+                0x1_08c0_0000,
+            ],
+            CoreMode::Global8 => &[
+                0x1_00c0_0000,
+                0x1_01c0_0000,
+                0x1_02c0_0000,
+                0x1_03c0_0000,
+                0x1_08c0_0000,
+                0x1_10c0_0000,
+                0x1_11c0_0000,
+                0x1_12c0_0000,
+                0x1_13c0_0000,
+                0x1_18c0_0000,
+            ],
+        }
+    } else {
+        match mode {
+            CoreMode::Single => &[0x1_00c0_0000],
+            CoreMode::Global4 | CoreMode::Multi => &[0x1_08c0_0000],
+            CoreMode::Global8 => &[0x1_08c0_0000, 0x1_18c0_0000],
+        }
     };
-    let mut writes = Vec::with_capacity(bases.len() * rmi.len().max(4));
+    let mut writes = Vec::with_capacity(bases.len() * 4);
     for &base in bases {
         fill_base(base, &mut writes);
     }
     writes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dyn_reg_writes_broadcasts_to_local_cores_for_extended_rmi() {
+        let mk = |id, index| RmiEntry {
+            id,
+            index,
+            scale: 1.0,
+            zero_point: 0,
+        };
+        let modern = vec![mk(1, 2), mk(2, 3), mk(16, 0), mk(17, 1)];
+        let w_modern = parse_dyn_reg_writes(CoreMode::Global8, &modern, 7, 10);
+        assert_eq!(w_modern.len(), 8);
+        assert!(w_modern.contains(&(0x1_08c0_0008, 7)));
+        assert!(w_modern.contains(&(0x1_18c0_000c, 17)));
+
+        let extended = vec![mk(1, 2), mk(2, 4), mk(7, 5), mk(6, 6), mk(16, 0), mk(17, 1)];
+        let w_ext = parse_dyn_reg_writes(CoreMode::Global8, &extended, 5, 12);
+        // 10 cores (C0.0..3, C0.G, C1.0..3, C1.G) x 4 active slots (ids 1, 2, 16, 17)
+        assert_eq!(w_ext.len(), 40);
+        assert!(w_ext.contains(&(0x1_00c0_0008, 5)));
+        assert!(w_ext.contains(&(0x1_03c0_0010, 17)));
+        assert!(w_ext.contains(&(0x1_12c0_0008, 5)));
+        assert!(w_ext.contains(&(0x1_18c0_0010, 17)));
+    }
 }
