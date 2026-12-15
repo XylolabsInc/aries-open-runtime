@@ -248,3 +248,8 @@ fn cli_flags_mock_report_and_legacy_aliases() {
     }
     assert!(Cli::try_parse_from(["aries-rt", "llm"]).is_err());
 }
+
+#[test]
+fn selftest_mock_passes_end_to_end() {
+    super::cmd_selftest(std::path::Path::new("/dev/aries0"), true).expect("selftest --mock");
+}
