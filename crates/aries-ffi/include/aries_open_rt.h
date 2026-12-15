@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MIT OR Apache-2.0 */
+/* SPDX-License-Identifier: Apache-2.0 */
 /*
  * Mobilint ARIES Open Runtime - C ABI Header (libaries_open_rt)
  *

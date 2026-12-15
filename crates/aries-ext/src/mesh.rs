@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: Apache-2.0
 
 //! Multi-card (`/dev/aries0..N`, 1-8 MLA100 cards) Tensor-Parallel and Pipeline-Parallel
 //! partition planner and collective reduction executor (`MeshCoordinator`).
