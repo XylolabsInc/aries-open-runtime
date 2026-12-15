@@ -67,6 +67,13 @@ aries-rt bundle-inspect qwen3.mxqpack --verify
 aries-rt bundle-run qwen3.mxqpack --mock --mode global8 --iters 5
 ```
 
+## Documentation
+
+- [docs/README.md](docs/README.md): runtime engineering documentation index and cross-links across the ARIES open stack.
+- [docs/execution-model.md](docs/execution-model.md): `single`, `multi`, `global4`, and `global8` core modes, latency vs throughput, `ImemTracker` multi-model sharing, chunked DMA staging, and legacy bootstrap/RMI handling.
+- [docs/container-and-io.md](docs/container-and-io.md): `.mxq` v7/v8 loading, multi-bank relocations, INT8 (`0x0007`) and IEEE-754 FP16 (`0x8003`) flat/tiled64 I/O, `xylo_ext`, `.mxqpack`, and the `libaries_open_rt` C ABI.
+- [docs/llm-vlm-asr.md](docs/llm-vlm-asr.md): MXQv8 prefill/decode split, `@CAD` KV cache, multi-bank 7B-8B LLMs, clean-room `mxcc` LLM bundles, VLM (`Qwen2-VL`, `Qwen3-VL`), and ASR (`Qwen3-ASR`) pipelines.
+
 ## License
 
 Licensed under `Apache-2.0`. See [LICENSE](LICENSE) and [ORIGINS.md](ORIGINS.md).
