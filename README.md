@@ -1,32 +1,51 @@
-# aries-open-runtime
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0
+     Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.) -->
 
-Clean-room pure-Rust runtime (Edition 2024, `MIT OR Apache-2.0`) for Mobilint ARIES / MLA100 accelerators, supporting `.mxq` v7/v8 containers, Hugging Face `mobilint/*-aries-rb` LLM bundles, the Linux `/dev/aries*` ioctl ABI (`aries-open-driver`), and an in-process mock device.
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/xylolabs-lockup-dark.svg">
+    <img src="assets/xylolabs-lockup.svg" alt="Xylolabs" width="360">
+  </picture>
+</p>
 
-## Workspace Crates
+<h1 align="center">aries-open-runtime</h1>
+
+<p align="center"><b>Run .mxq models on Mobilint ARIES (MLA100) NPUs in pure Rust</b></p>
+
+<p align="center">
+  <img alt="Mobilint ARIES MLA100" src="https://img.shields.io/badge/Mobilint-ARIES%20MLA100-0B4F9C">
+  <img alt="Rust 2024" src="https://img.shields.io/badge/Rust-2024-B7410E?logo=rust&amp;logoColor=white">
+  <img alt="MXQ v7 / v8" src="https://img.shields.io/badge/MXQ-v7%20%2F%20v8-41B9B9">
+  <img alt="License: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-555555">
+</p>
+
+Pure-Rust runtime (Edition 2024) for Mobilint ARIES / MLA100 accelerators without vendor user-space libraries. Reads `.mxq` v7/v8 containers and Hugging Face `mobilint/*-aries-rb` LLM bundles, talks to Linux `/dev/aries*` through [aries-open-driver](https://github.com/XylolabsInc/aries-open-driver), and ships with an in-process mock device for host development. Pairs with [aries-open-compiler](https://github.com/XylolabsInc/aries-open-compiler).
+
+## Workspace crates
 
 | Crate | Purpose |
-|---|---|
-| `crates/aries-mxq` | Zero-copy `.mxq` v7/v8 and Hugging Face bundle parser, pure-Rust MsgPack `@MMA` decoder, byte-sum checksum verifier, and `@IVG` variant selector. |
-| `crates/aries-ioctl` | Safe Rust ioctl/mmap bindings for `/dev/aries*` (standard ABI + `FAST_ABI v1` polled DMA and batched CQ) and a full `MockDevice` simulator. |
+| --- | --- |
+| `crates/aries-mxq` | Zero-copy `.mxq` v7/v8 and Hugging Face bundle parser, MsgPack `@MMA` decoder, byte-sum checksum check, and `@IVG` variant selector. |
+| `crates/aries-ioctl` | Safe Rust ioctl/mmap bindings for `/dev/aries*` (standard ABI plus `FAST_ABI v1` polled DMA and batched CQ) and a `MockDevice` simulator. |
 | `crates/aries-rt` | Multi-cluster (2 clusters x 4 local + 1 global cores) inference engine (`SingleCore`, `MultiCore`, `Global4`, `Global8`), DMA buffer pool, NPU DDR planner, telemetry reader, vision classifier, and autoregressive LLM runner (`#![forbid(unsafe_code)]`). |
 | `crates/aries-cli` | `aries-rt` CLI (`info`, `inspect`, `run`, `llm`, `bench`, `selftest`). |
 | `crates/aries-ffi` | C ABI shared/static library (`libaries_open_rt`) and header (`include/aries_open_rt.h`). |
 
-## Build and Test
+## Build and test
 
 ```sh
 cargo test --workspace --release
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-## CLI Usage
+## CLI usage
 
 ```sh
-# Inspect a public .mxq model or Hugging Face bundle and verify embedded checksums
+# Inspect a public .mxq model or Hugging Face bundle and check embedded checksums
 aries-rt inspect alexnet_IMAGENET1K_V1.mxq --verify-checksums
 aries-rt inspect Qwen2.5-0.5B-Instruct-aries-rb/ --verify-checksums
 
-# Inspect device identity and telemetry (use --mock without hardware)
+# Read device identity and telemetry (pass --mock without hardware)
 aries-rt info --mock
 
 # Run end-to-end self-test on the simulated MLA100 backend
@@ -45,3 +64,5 @@ aries-rt bench alexnet_IMAGENET1K_V1.mxq --mock --mode multi --iters 50 --worker
 ## License
 
 Dual-licensed under `MIT` or `Apache-2.0`. See [LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE), and [ORIGINS.md](ORIGINS.md).
+
+Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.).

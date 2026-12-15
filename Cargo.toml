@@ -12,7 +12,8 @@ members = [
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-authors = ["Jiyong Youn <01@0101010101.com>"]
+authors = ["Jiyong Youn (Xylolabs Inc.)"]
+repository = "https://github.com/XylolabsInc/aries-open-runtime"
 
 [workspace.dependencies]
 aries-mxq = { path = "crates/aries-mxq" }

@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
+repository.workspace = true
 description = "Clean-room zero-copy .mxq (v7/v8) and .mxqpkg container parser for Mobilint ARIES"
 
 [dependencies]
