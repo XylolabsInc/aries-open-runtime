@@ -4,6 +4,8 @@
 //! Pure-Rust safe `.safetensors` reader for Hugging Face embedding tables (F32 / F16 / BF16).
 
 use crate::error::{Result, RuntimeError};
+use crate::quant::unpack_f16_to_f32_into;
+use memmap2::Mmap;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -47,12 +49,14 @@ struct RawEntry {
     data_offsets: [u64; 2],
 }
 
-/// On-demand `.safetensors` reader that loads only the requested rows (avoiding full-file RAM spikes).
+/// On-demand `.safetensors` reader backed by read-only `mmap` when available (zero-syscall
+/// embedding lookup on the decode hot path, falling back to `pread` if `mmap` fails).
 pub struct SafeTensorsReader {
     #[cfg(unix)]
     file: File,
     #[cfg(not(unix))]
     file: Mutex<File>,
+    mmap: Option<Mmap>,
     data_base: u64,
     tensors: BTreeMap<String, TensorMeta>,
 }
@@ -115,11 +119,16 @@ impl SafeTensorsReader {
             );
         }
 
+        // SAFETY: Read-only mapping of immutable model weights file.
+        #[allow(unsafe_code)]
+        let mmap = unsafe { Mmap::map(&f).ok() };
+
         Ok(Self {
             #[cfg(unix)]
             file: f,
             #[cfg(not(unix))]
             file: Mutex::new(f),
+            mmap,
             data_base: 8 + header_len,
             tensors,
         })
@@ -150,8 +159,14 @@ impl SafeTensorsReader {
             .map(String::as_str)
     }
 
-    /// Read a batch of rows `[row_idx, :]` from a 2D `[vocab, hidden]` tensor as FP32.
-    pub fn read_embedding_rows(&self, tensor_name: &str, token_ids: &[u32]) -> Result<Vec<f32>> {
+    /// Decode a batch of rows `[row_idx, :]` directly into `out` (reusing allocation, zero syscalls
+    /// when `mmap`-backed).
+    pub fn read_embedding_rows_into(
+        &self,
+        tensor_name: &str,
+        token_ids: &[u32],
+        out: &mut Vec<f32>,
+    ) -> Result<()> {
         let meta = self.tensors.get(tensor_name).ok_or_else(|| {
             RuntimeError::Safetensors(format!("tensor '{tensor_name}' not found"))
         })?;
@@ -164,11 +179,34 @@ impl SafeTensorsReader {
         let vocab = meta.shape[0];
         let hidden = meta.shape[1];
         let row_bytes = hidden * meta.dtype.elem_size();
+        let total = token_ids.len().saturating_mul(hidden);
+        out.clear();
+        out.resize(total, 0.0);
+
+        if let Some(ref map) = self.mmap {
+            for (slot, &tok) in token_ids.iter().enumerate() {
+                let row = tok as usize;
+                if row >= vocab {
+                    return Err(RuntimeError::Safetensors(format!(
+                        "token {tok} exceeds {vocab} embedding rows"
+                    )));
+                }
+                let off = (self.data_base + meta.data_start) as usize + row * row_bytes;
+                let end = off + row_bytes;
+                if end > map.len() {
+                    return Err(RuntimeError::Safetensors(
+                        "embedding row exceeds mapped file".into(),
+                    ));
+                }
+                let raw = &map[off..end];
+                let dst = &mut out[slot * hidden..(slot + 1) * hidden];
+                decode_raw_to_f32(meta.dtype, raw, dst);
+            }
+            return Ok(());
+        }
 
         let mut raw_row = vec![0u8; row_bytes];
-        let mut out = Vec::with_capacity(token_ids.len() * hidden);
-
-        for &tok in token_ids {
+        for (slot, &tok) in token_ids.iter().enumerate() {
             let row = tok as usize;
             if row >= vocab {
                 return Err(RuntimeError::Safetensors(format!(
@@ -184,26 +222,16 @@ impl SafeTensorsReader {
                 file.seek(SeekFrom::Start(off))?;
                 file.read_exact(&mut raw_row)?;
             }
-
-            match meta.dtype {
-                SafeDtype::F32 => {
-                    for &chunk in raw_row.as_chunks::<4>().0 {
-                        out.push(f32::from_le_bytes(chunk));
-                    }
-                }
-                SafeDtype::Bf16 => {
-                    for &chunk in raw_row.as_chunks::<2>().0 {
-                        let bits = u32::from(u16::from_le_bytes(chunk)) << 16;
-                        out.push(f32::from_bits(bits));
-                    }
-                }
-                SafeDtype::F16 => {
-                    for &chunk in raw_row.as_chunks::<2>().0 {
-                        out.push(f16_to_f32(u16::from_le_bytes(chunk)));
-                    }
-                }
-            }
+            let dst = &mut out[slot * hidden..(slot + 1) * hidden];
+            decode_raw_to_f32(meta.dtype, &raw_row, dst);
         }
+        Ok(())
+    }
+
+    /// Read a batch of rows `[row_idx, :]` from a 2D `[vocab, hidden]` tensor as FP32.
+    pub fn read_embedding_rows(&self, tensor_name: &str, token_ids: &[u32]) -> Result<Vec<f32>> {
+        let mut out = Vec::new();
+        self.read_embedding_rows_into(tensor_name, token_ids, &mut out)?;
         Ok(out)
     }
 
@@ -213,35 +241,78 @@ impl SafeTensorsReader {
             RuntimeError::Safetensors(format!("tensor '{tensor_name}' not found"))
         })?;
         let byte_len = (meta.data_end - meta.data_start) as usize;
+        let elem_count = byte_len / meta.dtype.elem_size();
+        let mut out = vec![0.0f32; elem_count];
+        let off = (self.data_base + meta.data_start) as usize;
+        if let Some(ref map) = self.mmap
+            && off + byte_len <= map.len()
+        {
+            decode_raw_to_f32(meta.dtype, &map[off..off + byte_len], &mut out);
+            return Ok(out);
+        }
         let mut raw = vec![0u8; byte_len];
-        let off = self.data_base + meta.data_start;
+        let off_u64 = self.data_base + meta.data_start;
         #[cfg(unix)]
-        self.file.read_exact_at(&mut raw, off)?;
+        self.file.read_exact_at(&mut raw, off_u64)?;
         #[cfg(not(unix))]
         {
             let mut file = self.file.lock().expect("safetensors file lock");
-            file.seek(SeekFrom::Start(off))?;
+            file.seek(SeekFrom::Start(off_u64))?;
             file.read_exact(&mut raw)?;
         }
-        let mut out = Vec::with_capacity(byte_len / meta.dtype.elem_size());
-        match meta.dtype {
-            SafeDtype::F32 => {
-                for &chunk in raw.as_chunks::<4>().0 {
-                    out.push(f32::from_le_bytes(chunk));
-                }
-            }
-            SafeDtype::Bf16 => {
-                for &chunk in raw.as_chunks::<2>().0 {
-                    out.push(f32::from_bits(u32::from(u16::from_le_bytes(chunk)) << 16));
-                }
-            }
-            SafeDtype::F16 => {
-                for &chunk in raw.as_chunks::<2>().0 {
-                    out.push(f16_to_f32(u16::from_le_bytes(chunk)));
-                }
+        decode_raw_to_f32(meta.dtype, &raw, &mut out);
+        Ok(out)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "avx2")]
+unsafe fn unpack_bf16_avx2(raw: &[u8], dst: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let n = (raw.len() / 2).min(dst.len());
+    let src_ptr = raw.as_ptr();
+    let dst_ptr = dst.as_mut_ptr();
+    let mut i = 0usize;
+    while i + 8 <= n {
+        unsafe {
+            let v16 = _mm_loadu_si128(src_ptr.add(i * 2) as *const __m128i);
+            let v32 = _mm256_slli_epi32(_mm256_cvtepu16_epi32(v16), 16);
+            _mm256_storeu_ps(dst_ptr.add(i), _mm256_castsi256_ps(v32));
+        }
+        i += 8;
+    }
+    while i < n {
+        let bits = u32::from(u16::from_le_bytes([raw[i * 2], raw[i * 2 + 1]])) << 16;
+        dst[i] = f32::from_bits(bits);
+        i += 1;
+    }
+}
+
+fn decode_raw_to_f32(dtype: SafeDtype, raw: &[u8], dst: &mut [f32]) {
+    match dtype {
+        SafeDtype::F32 => {
+            for (o, &chunk) in dst.iter_mut().zip(raw.as_chunks::<4>().0.iter()) {
+                *o = f32::from_le_bytes(chunk);
             }
         }
-        Ok(out)
+        SafeDtype::Bf16 => {
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: Runtime feature check confirmed AVX2 support.
+                #[allow(unsafe_code)]
+                unsafe {
+                    unpack_bf16_avx2(raw, dst);
+                }
+                return;
+            }
+            for (o, &chunk) in dst.iter_mut().zip(raw.as_chunks::<2>().0.iter()) {
+                *o = f32::from_bits(u32::from(u16::from_le_bytes(chunk)) << 16);
+            }
+        }
+        SafeDtype::F16 => {
+            unpack_f16_to_f32_into(raw, dst);
+        }
     }
 }
 

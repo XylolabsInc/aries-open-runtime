@@ -20,8 +20,8 @@ pub mod vlm;
 
 pub use asr::{AsrRunner, AsrTranscriptionResult, AudioWaveform, extract_whisper_log_mel_chunks};
 pub use engine::{
-    AriesRuntime, AsyncInferencePool, DeviceTelemetry, InferenceFuture, InferenceResult,
-    LoadedModel, dequantize_i8_to_f32, quantize_f32_to_i8,
+    AriesRuntime, AsyncInferencePool, DeviceTelemetry, GreedyStepOutput, InferenceFuture,
+    InferenceResult, LoadedModel, PendingInfer, dequantize_i8_to_f32, quantize_f32_to_i8,
 };
 pub use error::{Result, RuntimeError};
 pub use llm::{
@@ -30,7 +30,8 @@ pub use llm::{
 pub use memory::{
     AddressMap, DdrAllocation, DmaBufferPool, LoadedMemoryStats, MxqMemoryPlan, PingPongArena,
     PingPongLease, PingPongPool, PinnedBufferGuard, PinnedBufferPool, PinnedHostBuffer,
-    PinnedImemBlob, ReplicaArena, ScheduleTopology, core_seq_to_imem_addr, imem_addr_to_core_seq,
+    PinnedImemBlob, ReplicaArena, ScheduleTopology, UnitTicket, core_seq_to_imem_addr,
+    imem_addr_to_core_seq,
 };
 pub use qwen3_vl::{
     Qwen3VlImageFeatures, Qwen3VlRunner, build_text_mrope_rotate_tensor,
@@ -560,13 +561,15 @@ mod tests {
         let mock = Arc::new(MockDevice::new());
         let rt = AriesRuntime::from_device(mock.clone());
 
-        // 1. Single mode replicates across all 8 local cores striped across all 4 DDR banks
+        // 1. Single mode allocates 16 bank-striped ping-pong arenas (8 local cores x 2 arenas)
         let single = rt
             .load_mxq(&tmp, Some(CoreMode::Single))
             .expect("load single");
         assert_eq!(single.memory_stats().replica_count, 8);
+        assert_eq!(single.memory_stats().ping_pong_arenas, 16);
         assert_eq!(single.memory_stats().imem_blobs_loaded, 8);
-        assert_eq!(mock.active_ddr_allocations(), 8);
+        assert_eq!(mock.active_ddr_allocations(), 16);
+        assert!(single.supports_pipelined());
         // Check Core 2 (seq 2, bank 1 -> 0x9) IMEM got L1=0x9 and L2=0x9 (relocated exactly once!)
         let mut imem_s2 = [0u8; 64];
         mock.dma_read(0x1_0180_0000, &mut imem_s2).unwrap();
@@ -579,13 +582,36 @@ mod tests {
         );
         assert_eq!(w3_lo & 0xF, 0x9, "Single core 2 L2 bank nibble must be 0x9");
 
-        // Verify zero-copy infer_f32_into works cleanly
+        // Verify zero-copy infer_f32_into AND depth-2 pipelined submit across 8 workers
         let input = vec![0.5f32; 4 * 4 * 3];
         let mut out_buf = vec![0.0f32; 8];
         let n = single
             .infer_f32_into(&input, &mut out_buf)
             .expect("infer_into");
         assert_eq!(n, 8);
+
+        let shared_in: Arc<[f32]> = Arc::from(input.clone());
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let m = single.clone();
+            let inp = shared_in.clone();
+            handles.push(std::thread::spawn(move || {
+                let mut ob = vec![0.0f32; 8];
+                let mut prev: Option<PendingInfer> = None;
+                for _ in 0..12 {
+                    let cur = m.submit_f32_pipelined(&inp).expect("submit pipelined");
+                    if let Some(p) = prev.replace(cur) {
+                        assert_eq!(p.wait_into(&mut ob).expect("wait_into"), 8);
+                    }
+                }
+                if let Some(p) = prev {
+                    assert_eq!(p.wait_into(&mut ob).expect("wait_into tail"), 8);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("single pipelined worker joined");
+        }
 
         drop(single);
         assert_eq!(mock.active_ddr_allocations(), 0);
@@ -618,6 +644,20 @@ mod tests {
             "C1 L2 bank nibble must be 0xA (patched once, not doubled)"
         );
         assert_eq!(g4.infer_f32_into(&input, &mut out_buf).unwrap(), 8);
+        let mut g4_handles = Vec::new();
+        for _ in 0..8 {
+            let m = g4.clone();
+            let inp = shared_in.clone();
+            g4_handles.push(std::thread::spawn(move || {
+                let mut ob = vec![0.0f32; 8];
+                for _ in 0..12 {
+                    assert_eq!(m.infer_f32_into(&inp, &mut ob).unwrap(), 8);
+                }
+            }));
+        }
+        for h in g4_handles {
+            h.join().expect("global4 worker joined");
+        }
 
         drop(g4);
         assert_eq!(mock.active_ddr_allocations(), 0);
@@ -637,6 +677,20 @@ mod tests {
         assert_eq!(n, 8);
         let r = g8.infer_f32(&input, None, None).expect("g8 infer_f32");
         assert_eq!(r.outputs[0].len(), 8);
+        let mut g8_handles = Vec::new();
+        for _ in 0..8 {
+            let m = g8.clone();
+            let inp = shared_in.clone();
+            g8_handles.push(std::thread::spawn(move || {
+                let mut ob = vec![0.0f32; 8];
+                for _ in 0..12 {
+                    assert_eq!(m.infer_f32_into(&inp, &mut ob).unwrap(), 8);
+                }
+            }));
+        }
+        for h in g8_handles {
+            h.join().expect("global8 worker joined");
+        }
 
         drop(g8);
         assert_eq!(mock.active_ddr_allocations(), 0);

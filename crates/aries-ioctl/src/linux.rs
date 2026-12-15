@@ -18,8 +18,41 @@ mod imp {
     use std::fs::{File, OpenOptions};
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
     use std::sync::{Mutex, RwLock};
+
+    const BAR4_PAGE_SIZE: u64 = 4096;
+    const BAR4_START: u64 = 0x1_0000_0000;
+    const BAR4_END: u64 = 0x1_2000_0000;
+    const BAR4_FAST_SLOTS: usize = 20;
+
+    /// Map hot core IMEM (`0x1_xx80_0000`) and RMI (`0x1_xxc0_0000`) BAR4 page bases to
+    /// lock-free slot indices `0..20` (10 IMEM slots + 10 RMI slots across Clusters 0 & 1).
+    #[inline(always)]
+    fn bar4_fast_slot(page_base: u64) -> Option<usize> {
+        let rel = page_base.checked_sub(BAR4_START)?;
+        let bank_off = rel & 0x00FF_FFFF;
+        let is_rmi = match bank_off {
+            0x0080_0000 => 0usize,
+            0x00C0_0000 => 10usize,
+            _ => return None,
+        };
+        let high = (rel >> 24) as u32;
+        let core_idx = match high {
+            0x00 => 0usize,
+            0x01 => 1,
+            0x02 => 2,
+            0x03 => 3,
+            0x08 => 4,
+            0x10 => 5,
+            0x11 => 6,
+            0x12 => 7,
+            0x13 => 8,
+            0x18 => 9,
+            _ => return None,
+        };
+        Some(is_rmi + core_idx)
+    }
 
     pub struct LinuxDevice {
         path: PathBuf,
@@ -29,6 +62,7 @@ mod imp {
         poll_threshold: u32,
         chunk_bytes: usize,
         transfer_lock: Mutex<()>,
+        bar4_fast_pages: [AtomicPtr<u8>; BAR4_FAST_SLOTS],
         bar4_pages: RwLock<BTreeMap<u64, MappedBarWindow>>,
     }
 
@@ -50,6 +84,7 @@ mod imp {
                 poll_threshold: 0,
                 chunk_bytes,
                 transfer_lock: Mutex::new(()),
+                bar4_fast_pages: std::array::from_fn(|_| AtomicPtr::new(std::ptr::null_mut())),
                 bar4_pages: RwLock::new(BTreeMap::new()),
             };
             if let Ok(Some(fi)) = dev.query_fast_info() {
@@ -113,6 +148,40 @@ mod imp {
                 return Err(IoctlError::Io(std::io::Error::last_os_error()));
             }
             Ok(MappedBarWindow { ptr, len })
+        }
+
+        fn bar4_page_ptr(&self, page_base: u64) -> Option<*mut u8> {
+            if let Some(slot) = bar4_fast_slot(page_base) {
+                let ptr = self.bar4_fast_pages[slot].load(Ordering::Acquire);
+                if !ptr.is_null() {
+                    return Some(ptr);
+                }
+            }
+            {
+                let pages = self.bar4_pages.read().expect("bar4_pages read lock");
+                if let Some(win) = pages.get(&page_base) {
+                    let ptr = win.ptr as *mut u8;
+                    if let Some(slot) = bar4_fast_slot(page_base) {
+                        self.bar4_fast_pages[slot].store(ptr, Ordering::Release);
+                    }
+                    return Some(ptr);
+                }
+            }
+            let mut pages = self.bar4_pages.write().expect("bar4_pages write lock");
+            if let Some(win) = pages.get(&page_base) {
+                let ptr = win.ptr as *mut u8;
+                if let Some(slot) = bar4_fast_slot(page_base) {
+                    self.bar4_fast_pages[slot].store(ptr, Ordering::Release);
+                }
+                return Some(ptr);
+            }
+            let win = self.mmap_window(page_base, BAR4_PAGE_SIZE as usize).ok()?;
+            let ptr = win.ptr as *mut u8;
+            pages.insert(page_base, win);
+            if let Some(slot) = bar4_fast_slot(page_base) {
+                self.bar4_fast_pages[slot].store(ptr, Ordering::Release);
+            }
+            Some(ptr)
         }
     }
 
@@ -779,9 +848,6 @@ mod imp {
         }
 
         fn bar4_write_cached(&self, phys_addr: u64, data: &[u8]) -> Result<bool> {
-            const PAGE_SIZE: u64 = 4096;
-            const BAR4_START: u64 = 0x1_0000_0000;
-            const BAR4_END: u64 = 0x1_2000_0000;
             if data.is_empty()
                 || (phys_addr & 3) != 0
                 || (data.len() & 3) != 0
@@ -789,28 +855,67 @@ mod imp {
             {
                 return Ok(false);
             }
-            let page_base = phys_addr & !(PAGE_SIZE - 1);
+            let page_base = phys_addr & !(BAR4_PAGE_SIZE - 1);
             let page_off = (phys_addr - page_base) as usize;
-            if page_off + data.len() > PAGE_SIZE as usize || page_base + PAGE_SIZE > BAR4_END {
+            if page_off + data.len() > BAR4_PAGE_SIZE as usize
+                || page_base + BAR4_PAGE_SIZE > BAR4_END
+            {
                 return Ok(false);
             }
-            {
-                let pages = self.bar4_pages.read().expect("bar4_pages read lock");
-                if let Some(win) = pages.get(&page_base) {
-                    win.write_words32_sync(page_off, data)?;
-                    return Ok(true);
-                }
-            }
-            let mut pages = self.bar4_pages.write().expect("bar4_pages write lock");
-            if let Some(win) = pages.get(&page_base) {
-                win.write_words32_sync(page_off, data)?;
-                return Ok(true);
-            }
-            let Ok(win) = self.mmap_window(page_base, PAGE_SIZE as usize) else {
+            let Some(base_ptr) = self.bar4_page_ptr(page_base) else {
                 return Ok(false);
             };
-            win.write_words32_sync(page_off, data)?;
-            pages.insert(page_base, win);
+            // SAFETY: `base_ptr` belongs to an active 4 KiB BAR4 `MappedBarWindow` kept alive
+            // for `&self`; `page_off + data.len() <= 4096` and 4-byte alignment verified above.
+            unsafe {
+                let dst = base_ptr.add(page_off) as *mut u32;
+                for (i, chunk) in data.as_chunks::<4>().0.iter().enumerate() {
+                    std::ptr::write_volatile(dst.add(i), u32::from_le_bytes(*chunk));
+                }
+                #[cfg(target_arch = "x86_64")]
+                std::arch::x86_64::_mm_sfence();
+                #[cfg(not(target_arch = "x86_64"))]
+                std::sync::atomic::fence(Ordering::SeqCst);
+                let _ = std::ptr::read_volatile(dst as *const u32);
+            }
+            Ok(true)
+        }
+
+        fn bar4_write_regs_batch(&self, writes: &[(u64, u32)]) -> Result<bool> {
+            if writes.is_empty() {
+                return Ok(true);
+            }
+            let mut last_readback: [*const u32; 2] = [std::ptr::null(); 2];
+            for &(phys_addr, val) in writes {
+                if (phys_addr & 3) != 0 || !(BAR4_START..BAR4_END).contains(&phys_addr) {
+                    return Ok(false);
+                }
+                let page_base = phys_addr & !(BAR4_PAGE_SIZE - 1);
+                let page_off = (phys_addr - page_base) as usize;
+                let Some(base_ptr) = self.bar4_page_ptr(page_base) else {
+                    return Ok(false);
+                };
+                // SAFETY: `base_ptr` is a valid 4 KiB BAR4 mapping; `page_off` is 4-byte aligned < 4096.
+                unsafe {
+                    let dst = base_ptr.add(page_off) as *mut u32;
+                    std::ptr::write_volatile(dst, val);
+                    let cl = usize::from(((phys_addr - BAR4_START) >> 28) != 0);
+                    last_readback[cl] = dst as *const u32;
+                }
+            }
+            // Flush write-combining buffers once, then issue one PCIe readback per touched cluster.
+            // SAFETY: Pointers in `last_readback` are non-null valid mapped BAR4 register addresses.
+            unsafe {
+                #[cfg(target_arch = "x86_64")]
+                std::arch::x86_64::_mm_sfence();
+                #[cfg(not(target_arch = "x86_64"))]
+                std::sync::atomic::fence(Ordering::SeqCst);
+                for ptr in last_readback {
+                    if !ptr.is_null() {
+                        let _ = std::ptr::read_volatile(ptr);
+                    }
+                }
+            }
             Ok(true)
         }
     }
