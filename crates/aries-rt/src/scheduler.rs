@@ -147,11 +147,7 @@ impl CoreScheduler {
 
     /// Acquire cores strictly matching the `0xFF14` IMEM targets loaded for this model,
     /// falling back to `acquire(mode)` when no IMEM targets exist (e.g. synthetic mock tests).
-    pub fn acquire_for_cores(
-        &self,
-        mode: CoreMode,
-        dispatch_cores: &[usize],
-    ) -> Result<CoreLease> {
+    pub fn acquire_for_cores(&self, mode: CoreMode, dispatch_cores: &[usize]) -> Result<CoreLease> {
         if dispatch_cores.is_empty() {
             return self.acquire(mode);
         }

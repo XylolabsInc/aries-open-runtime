@@ -5,31 +5,44 @@
 
 #![deny(unsafe_code)]
 
+pub mod asr;
 pub mod engine;
 pub mod error;
 pub mod llm;
 pub mod memory;
 pub mod quant;
+pub mod qwen3_vl;
 pub mod safetensors;
 pub mod scheduler;
 pub mod tokenizer;
 pub mod vision;
+pub mod vlm;
 
+pub use asr::{AsrRunner, AsrTranscriptionResult, AudioWaveform, extract_whisper_log_mel_chunks};
 pub use engine::{
     AriesRuntime, AsyncInferencePool, DeviceTelemetry, InferenceFuture, InferenceResult,
     LoadedModel, dequantize_i8_to_f32, quantize_f32_to_i8,
 };
 pub use error::{Result, RuntimeError};
-pub use llm::{GenerationParams, KvCacheState, LlmGenerationResult, LlmRunner, LlmStepTrace};
+pub use llm::{
+    GenerationParams, KvCacheState, KvRegion, LlmGenerationResult, LlmRunner, LlmStepTrace,
+};
 pub use memory::{
     AddressMap, DdrAllocation, DmaBufferPool, LoadedMemoryStats, MxqMemoryPlan, PingPongArena,
     PingPongLease, PingPongPool, PinnedBufferGuard, PinnedBufferPool, PinnedHostBuffer,
     PinnedImemBlob, ReplicaArena, ScheduleTopology, core_seq_to_imem_addr, imem_addr_to_core_seq,
 };
+pub use qwen3_vl::{
+    Qwen3VlImageFeatures, Qwen3VlRunner, build_text_mrope_rotate_tensor,
+    build_vision_rotate_tensor, fold_qwen3_vl_patches, interpolate_vision_pos_embed, smart_resize,
+};
 pub use safetensors::{SafeDtype, SafeTensorsReader};
 pub use scheduler::{CoreLease, CoreScheduler, LOCAL_CORE_INDICES};
 pub use tokenizer::SimpleTokenizer;
 pub use vision::{TopKPrediction, VisionResult, VisionRunner, softmax_top_k};
+pub use vlm::{
+    Qwen2VlPreprocessConfig, RgbImage, VlaAction, VlaActionDecoder, VlmGenerationResult, VlmRunner,
+};
 
 #[cfg(test)]
 mod tests {
@@ -191,9 +204,7 @@ mod tests {
         }));
 
         let rt = AriesRuntime::from_device(mock.clone());
-        let model = rt
-            .load_mxq(&tmp, Some(CoreMode::Multi))
-            .expect("load mxq");
+        let model = rt.load_mxq(&tmp, Some(CoreMode::Multi)).expect("load mxq");
 
         let vision = VisionRunner::new(model.clone());
         let rgb = vec![128u8; 16 * 16 * 3];
@@ -207,7 +218,10 @@ mod tests {
         let input = vec![0.1f32; 8 * 8 * 3];
         let mut futs = Vec::new();
         for _ in 0..8 {
-            futs.push(pool.submit(model.clone(), input.clone(), None).expect("submit"));
+            futs.push(
+                pool.submit(model.clone(), input.clone(), None)
+                    .expect("submit"),
+            );
         }
         for f in futs {
             let r = f.wait().expect("async wait");
@@ -381,32 +395,96 @@ mod tests {
             b[28..32].copy_from_slice(&0x0ca1_8820u32.to_le_bytes());
             b
         };
-        let push_bin = |out: &mut Vec<u8>, bid: u32, core: i16, mask: u32, addr: u64, data: &[u8]| {
-            out.extend_from_slice(&bid.to_le_bytes());
-            out.extend_from_slice(&1u32.to_le_bytes());
-            out.extend_from_slice(&core.to_le_bytes());
-            out.extend_from_slice(&1u16.to_le_bytes());
-            out.extend_from_slice(&mask.to_le_bytes());
-            out.extend_from_slice(&0x3fu32.to_le_bytes());
-            out.extend_from_slice(&0u32.to_le_bytes());
-            out.extend_from_slice(&addr.to_le_bytes());
-            out.extend_from_slice(&(data.len() as u64).to_le_bytes());
-            out.extend_from_slice(data);
-            out.extend_from_slice(&mxq_byte_sum(data).to_le_bytes());
-            out.extend_from_slice(&MXQ_SENTINEL);
-        };
+        let push_bin =
+            |out: &mut Vec<u8>, bid: u32, core: i16, mask: u32, addr: u64, data: &[u8]| {
+                out.extend_from_slice(&bid.to_le_bytes());
+                out.extend_from_slice(&1u32.to_le_bytes());
+                out.extend_from_slice(&core.to_le_bytes());
+                out.extend_from_slice(&1u16.to_le_bytes());
+                out.extend_from_slice(&mask.to_le_bytes());
+                out.extend_from_slice(&0x3fu32.to_le_bytes());
+                out.extend_from_slice(&0u32.to_le_bytes());
+                out.extend_from_slice(&addr.to_le_bytes());
+                out.extend_from_slice(&(data.len() as u64).to_le_bytes());
+                out.extend_from_slice(data);
+                out.extend_from_slice(&mxq_byte_sum(data).to_le_bytes());
+                out.extend_from_slice(&MXQ_SENTINEL);
+            };
 
         out.extend_from_slice(b"@BIN");
         out.extend_from_slice(&9u32.to_le_bytes());
-        push_bin(&mut out, 0xFF40, 1, 0x20, ARIES_DRAM_BASE_ADDR + 0x2000, &make_instr(0x0000));
-        push_bin(&mut out, 0xFF14, 1, 0x20, 0x1_0080_0000, &make_instr(0x2000));
-        push_bin(&mut out, 0xFF40, -2, 0x01, ARIES_DRAM_BASE_ADDR + 0x3000, &make_instr(0x0000));
-        push_bin(&mut out, 0xFF14, -2, 0x01, 0x1_0880_0000, &make_instr(0x3000));
-        push_bin(&mut out, 0xFF40, -2, 0x03, ARIES_DRAM_BASE_ADDR + 0x4000, &make_instr(0x0000));
-        push_bin(&mut out, 0xFF14, -2, 0x03, 0x1_0880_0000, &make_instr(0x4000));
-        push_bin(&mut out, 0xFF40, -2, 0x04, ARIES_DRAM_BASE_ADDR + 0x5000, &make_instr(0x0000));
-        push_bin(&mut out, 0xFF14, -2, 0x04, 0x1_0880_0000, &make_instr(0x5000));
-        push_bin(&mut out, 0xFF14, -2, 0x04, 0x1_1880_0000, &make_instr(0x5000));
+        push_bin(
+            &mut out,
+            0xFF40,
+            1,
+            0x20,
+            ARIES_DRAM_BASE_ADDR + 0x2000,
+            &make_instr(0x0000),
+        );
+        push_bin(
+            &mut out,
+            0xFF14,
+            1,
+            0x20,
+            0x1_0080_0000,
+            &make_instr(0x2000),
+        );
+        push_bin(
+            &mut out,
+            0xFF40,
+            -2,
+            0x01,
+            ARIES_DRAM_BASE_ADDR + 0x3000,
+            &make_instr(0x0000),
+        );
+        push_bin(
+            &mut out,
+            0xFF14,
+            -2,
+            0x01,
+            0x1_0880_0000,
+            &make_instr(0x3000),
+        );
+        push_bin(
+            &mut out,
+            0xFF40,
+            -2,
+            0x03,
+            ARIES_DRAM_BASE_ADDR + 0x4000,
+            &make_instr(0x0000),
+        );
+        push_bin(
+            &mut out,
+            0xFF14,
+            -2,
+            0x03,
+            0x1_0880_0000,
+            &make_instr(0x4000),
+        );
+        push_bin(
+            &mut out,
+            0xFF40,
+            -2,
+            0x04,
+            ARIES_DRAM_BASE_ADDR + 0x5000,
+            &make_instr(0x0000),
+        );
+        push_bin(
+            &mut out,
+            0xFF14,
+            -2,
+            0x04,
+            0x1_0880_0000,
+            &make_instr(0x5000),
+        );
+        push_bin(
+            &mut out,
+            0xFF14,
+            -2,
+            0x04,
+            0x1_1880_0000,
+            &make_instr(0x5000),
+        );
         out.extend_from_slice(&MXQ_SENTINEL);
 
         out.extend_from_slice(b"@RMI");
@@ -460,7 +538,9 @@ mod tests {
         let rt = AriesRuntime::from_device(mock.clone());
 
         // 1. Single mode replicates across all 8 local cores striped across all 4 DDR banks
-        let single = rt.load_mxq(&tmp, Some(CoreMode::Single)).expect("load single");
+        let single = rt
+            .load_mxq(&tmp, Some(CoreMode::Single))
+            .expect("load single");
         assert_eq!(single.memory_stats().replica_count, 8);
         assert_eq!(single.memory_stats().imem_blobs_loaded, 8);
         assert_eq!(mock.active_ddr_allocations(), 8);
@@ -469,20 +549,28 @@ mod tests {
         mock.dma_read(0x1_0180_0000, &mut imem_s2).unwrap();
         let w2_lo = u32::from_le_bytes(imem_s2[16..20].try_into().unwrap());
         let w3_lo = u32::from_le_bytes(imem_s2[24..28].try_into().unwrap());
-        assert_eq!((w2_lo >> 8) & 0xF, 0x9, "Single core 2 L1 bank nibble must be 0x9");
+        assert_eq!(
+            (w2_lo >> 8) & 0xF,
+            0x9,
+            "Single core 2 L1 bank nibble must be 0x9"
+        );
         assert_eq!(w3_lo & 0xF, 0x9, "Single core 2 L2 bank nibble must be 0x9");
 
         // Verify zero-copy infer_f32_into works cleanly
         let input = vec![0.5f32; 4 * 4 * 3];
         let mut out_buf = vec![0.0f32; 8];
-        let n = single.infer_f32_into(&input, &mut out_buf).expect("infer_into");
+        let n = single
+            .infer_f32_into(&input, &mut out_buf)
+            .expect("infer_into");
         assert_eq!(n, 8);
 
         drop(single);
         assert_eq!(mock.active_ddr_allocations(), 0);
 
         // 2. Global4 mode allocates 4 bank-striped ping-pong arenas (2 clusters x 2 arenas on banks 0,2,1,3)
-        let g4 = rt.load_mxq(&tmp, Some(CoreMode::Global4)).expect("load global4");
+        let g4 = rt
+            .load_mxq(&tmp, Some(CoreMode::Global4))
+            .expect("load global4");
         assert_eq!(g4.memory_stats().replica_count, 2);
         assert_eq!(g4.memory_stats().ping_pong_arenas, 4);
         assert_eq!(g4.memory_stats().imem_blobs_loaded, 2);
@@ -494,22 +582,35 @@ mod tests {
         let patched_lo = u32::from_le_bytes(imem_c1[8..12].try_into().unwrap());
         let patched_l1 = (u32::from_le_bytes(imem_c1[16..20].try_into().unwrap()) >> 8) & 0xF;
         let patched_l2 = u32::from_le_bytes(imem_c1[24..28].try_into().unwrap()) & 0xF;
-        assert_eq!(patched_lo, 0x4000u32, "Bank 2 base offset lo must remain 0x4000");
-        assert_eq!(patched_l1, 0xA, "C1 L1 bank nibble must be 0xA (patched once, not doubled)");
-        assert_eq!(patched_l2, 0xA, "C1 L2 bank nibble must be 0xA (patched once, not doubled)");
+        assert_eq!(
+            patched_lo, 0x4000u32,
+            "Bank 2 base offset lo must remain 0x4000"
+        );
+        assert_eq!(
+            patched_l1, 0xA,
+            "C1 L1 bank nibble must be 0xA (patched once, not doubled)"
+        );
+        assert_eq!(
+            patched_l2, 0xA,
+            "C1 L2 bank nibble must be 0xA (patched once, not doubled)"
+        );
         assert_eq!(g4.infer_f32_into(&input, &mut out_buf).unwrap(), 8);
 
         drop(g4);
         assert_eq!(mock.active_ddr_allocations(), 0);
 
         // 3. Global8 mode allocates 2 bank-striped ping-pong arenas (banks 0 & 2) with mode-filtered slot-20 relocs
-        let g8 = rt.load_mxq(&tmp, Some(CoreMode::Global8)).expect("load global8");
+        let g8 = rt
+            .load_mxq(&tmp, Some(CoreMode::Global8))
+            .expect("load global8");
         assert_eq!(g8.memory_stats().replica_count, 1);
         assert_eq!(g8.memory_stats().ping_pong_arenas, 2);
         assert_eq!(mock.active_ddr_allocations(), 2);
         // Arena 1 (bank 2 -> delta_lo=0, bank_delta=2) patches L1 + L2 across 3 blobs = 6
         assert_eq!(g8.memory_stats().reloc_patches_applied, 6);
-        let n = g8.infer_f32_into(&input, &mut out_buf).expect("g8 infer_into");
+        let n = g8
+            .infer_f32_into(&input, &mut out_buf)
+            .expect("g8 infer_into");
         assert_eq!(n, 8);
         let r = g8.infer_f32(&input, None, None).expect("g8 infer_f32");
         assert_eq!(r.outputs[0].len(), 8);
@@ -752,15 +853,25 @@ mod tests {
 
         let mock = Arc::new(MockDevice::new());
         let rt = AriesRuntime::from_device(mock.clone());
-        let model = rt.load_mxq(&tmp, Some(CoreMode::Single)).expect("load aligned");
+        let model = rt
+            .load_mxq(&tmp, Some(CoreMode::Single))
+            .expect("load aligned");
 
         // Replica 0 (Bank 0) should relocate wt_orig (0x2340) to 64 KiB boundary (0x8_0001_0000)!
         let wt_new = model.translate_addr(wt_orig);
-        assert_eq!(wt_new & 0xFFFF, 0, "64 KiB weight region must be 64 KiB aligned");
+        assert_eq!(
+            wt_new & 0xFFFF,
+            0,
+            "64 KiB weight region must be 64 KiB aligned"
+        );
         assert_eq!(wt_new, ARIES_DRAM_BASE_ADDR + 0x10000);
 
         let instr_new = model.translate_addr(instr_orig);
-        assert_eq!(instr_new & 0xFFF, 0, "instruction region must be 4 KiB aligned");
+        assert_eq!(
+            instr_new & 0xFFF,
+            0,
+            "instruction region must be 4 KiB aligned"
+        );
         assert_eq!(instr_new, ARIES_DRAM_BASE_ADDR + 0x20000);
 
         // Verify Bank 0 instruction word 1 was patched to wt_new_lo + 0x100 = 0x10100!
@@ -785,5 +896,457 @@ mod tests {
         drop(model);
         assert_eq!(mock.active_ddr_allocations(), 0);
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn ax31_light_multibank_mha_and_tokenizer_readiness() {
+        // Synthetic multi-bank (Bank 0 + Bank 1 > 4 GiB address span) A.X-3.1-Light-profile
+        // MXQv8 decoder verifying MHA (kv_heads == attn_heads), bos=0, dual EOS (27 + 0),
+        // ByteLevel use_regex=true array merges with Korean + chat tokens, and multi-bank DDR.
+        let dir = std::env::temp_dir().join(format!("aries_ax31_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let bank0 = ARIES_DRAM_BASE_ADDR;
+        let bank1 = ARIES_DRAM_BASE_ADDR + aries_mxq::ARIES_DRAM_BANK_BYTES;
+        let hidden = 64usize;
+        let vocab = 128usize;
+
+        // 1. config.json + generation_config.json mirroring skt/A.X-3.1-Light structure
+        std::fs::write(
+            dir.join("config.json"),
+            serde_json::json!({
+                "architectures": ["LlamaForCausalLM"],
+                "model_type": "llama",
+                "hidden_size": hidden,
+                "vocab_size": vocab,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 2,
+                "head_dim": 32,
+                "max_position_embeddings": 1024,
+                "bos_token_id": 0,
+                "eos_token_id": 0,
+                "core_mode": "global8",
+                "max_batch_size": 1,
+                "target_device": "aries-rb",
+                "npu_prefill_chunk_size": { "global8": 128 }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("generation_config.json"),
+            serde_json::json!({ "bos_token_id": 0, "eos_token_id": 27, "pad_token_id": 1 })
+                .to_string(),
+        )
+        .unwrap();
+
+        // 2. ByteLevel use_regex=true tokenizer.json with array merges + A.X-3.1 special tokens
+        let mut vocab_map = serde_json::Map::new();
+        vocab_map.insert("<|endoftext|>".into(), serde_json::json!(0));
+        vocab_map.insert("<|pad|>".into(), serde_json::json!(1));
+        vocab_map.insert("<|user|>".into(), serde_json::json!(8));
+        vocab_map.insert("<|assistant|>".into(), serde_json::json!(10));
+        vocab_map.insert("<|im_start|>".into(), serde_json::json!(25));
+        vocab_map.insert("<|im_end|>".into(), serde_json::json!(27));
+        let mut alphabet = [char::default(); 256];
+        let mut extra = 256u32;
+        for (b, slot) in alphabet.iter_mut().enumerate() {
+            let cp = match b {
+                33..=126 | 161..=172 | 174..=255 => b as u32,
+                _ => {
+                    let c = extra;
+                    extra += 1;
+                    c
+                }
+            };
+            *slot = char::from_u32(cp).unwrap();
+        }
+        // Map ASCII printable 'A'..'Z', 'a'..'z', space, and UTF-8 bytes for "한" (0xED,0x95,0x9C)
+        let mut next_id = 32u32;
+        for byte in [
+            b' ', b'H', b'i', b'a', b'b', b'c', 0xED, 0x95, 0x9C, 0xEA, 0xB5, 0xAD,
+        ] {
+            vocab_map.insert(
+                alphabet[byte as usize].to_string(),
+                serde_json::json!(next_id),
+            );
+            next_id += 1;
+        }
+        let han_tok = format!("{}{}", alphabet[0xED], alphabet[0x95]);
+        vocab_map.insert(han_tok.clone(), serde_json::json!(next_id));
+        next_id += 1;
+        let hi_tok = "Hi".to_owned();
+        vocab_map.insert(hi_tok, serde_json::json!(next_id));
+
+        std::fs::write(
+            dir.join("tokenizer.json"),
+            serde_json::json!({
+                "version": "1.0",
+                "normalizer": null,
+                "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true},
+                "post_processor": {"type": "ByteLevel", "add_prefix_space": true, "trim_offsets": false, "use_regex": true},
+                "decoder": {"type": "ByteLevel", "add_prefix_space": true, "trim_offsets": true, "use_regex": true},
+                "added_tokens": [
+                    {"id": 0, "content": "<|endoftext|>", "special": true},
+                    {"id": 8, "content": "<|user|>", "special": true},
+                    {"id": 10, "content": "<|assistant|>", "special": true},
+                    {"id": 25, "content": "<|im_start|>", "special": true},
+                    {"id": 27, "content": "<|im_end|>", "special": true}
+                ],
+                "model": {
+                    "type": "BPE",
+                    "vocab": vocab_map,
+                    "merges": [[alphabet[0xED].to_string(), alphabet[0x95].to_string()], ["H", "i"]],
+                    "ignore_merges": false,
+                    "byte_fallback": false
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // 3. BF16 model.safetensors [128, 64]
+        let payload = vec![0u8; vocab * hidden * 2];
+        let st_hdr = serde_json::json!({
+            "model.embed_tokens.weight": {
+                "dtype": "BF16",
+                "shape": [vocab, hidden],
+                "data_offsets": [0, payload.len()]
+            }
+        })
+        .to_string();
+        let mut st = (st_hdr.len() as u64).to_le_bytes().to_vec();
+        st.extend_from_slice(st_hdr.as_bytes());
+        st.extend_from_slice(&payload);
+        std::fs::write(dir.join("model.safetensors"), st).unwrap();
+
+        // 4. Multi-bank MXQv8 decoder.mxq: @IPT/@OPT in Bank 0, weights & @CAD KV in Bank 1!
+        let mut out = Vec::new();
+        out.extend_from_slice(&MXQ_MAGIC);
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&8u16.to_le_bytes()); // MXQv8
+        out.extend_from_slice(&3u32.to_le_bytes()); // aries-rb
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.push(5);
+        out.push(1);
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0xA310_0001u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        let mp = vec![0x81, 0xa4, b'i', b'n', b'f', b'o', 0x80];
+        out.extend_from_slice(b"@MMA");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&0x1FE0u32.to_le_bytes());
+        out.extend_from_slice(&(mp.len() as u32).to_le_bytes());
+        out.extend_from_slice(&mp);
+        out.extend_from_slice(&mxq_byte_sum(&mp).to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(b"@GCX");
+        out.extend_from_slice(&[0u8; 20]);
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(b"@BDY");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(b"@MTA");
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(b"@CRE");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&(-2i16).to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&0x04u32.to_le_bytes()); // Global8
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(&MXQ_SENTINEL);
+
+        let write_loc = |buf: &mut Vec<u8>, addr: u64| {
+            buf.extend_from_slice(&1u32.to_le_bytes());
+            buf.extend_from_slice(&(-2i16).to_le_bytes());
+            buf.extend_from_slice(&1u16.to_le_bytes());
+            buf.extend_from_slice(&0x04u32.to_le_bytes());
+            buf.extend_from_slice(&0x3fu32.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&addr.to_le_bytes());
+        };
+
+        // @IPT in Bank 0 (0x8_0000_0000)
+        out.extend_from_slice(b"@IPT");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&6u32.to_le_bytes());
+        out.extend_from_slice(b"embeds");
+        write_loc(&mut out, bank0);
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(&0x89u32.to_le_bytes());
+        out.extend_from_slice(&7u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        for d in [
+            1u32,
+            1,
+            hidden as u32,
+            1,
+            1,
+            hidden as u32,
+            1,
+            1,
+            hidden as u32,
+        ] {
+            out.extend_from_slice(&d.to_le_bytes());
+        }
+        for d in [-1i32, 0, -1] {
+            out.extend_from_slice(&d.to_le_bytes());
+        }
+        out.extend_from_slice(&0u32.to_le_bytes());
+        let s0 = out.len();
+        for _ in 0..hidden {
+            out.extend_from_slice(&0.01f32.to_le_bytes());
+        }
+        let sck = mxq_byte_sum(&out[s0..]);
+        out.extend_from_slice(&sck.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(&MXQ_SENTINEL);
+
+        // @OPT in Bank 0 (0x8_0001_0000)
+        out.extend_from_slice(b"@OPT");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&6u32.to_le_bytes());
+        out.extend_from_slice(b"logits");
+        write_loc(&mut out, bank0 + 0x10000);
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&7u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        for d in [
+            1u32,
+            1,
+            vocab as u32,
+            1,
+            1,
+            vocab as u32,
+            1,
+            1,
+            vocab as u32,
+        ] {
+            out.extend_from_slice(&d.to_le_bytes());
+        }
+        for d in [-1i32, -1, -1] {
+            out.extend_from_slice(&d.to_le_bytes());
+        }
+        out.extend_from_slice(&0u32.to_le_bytes());
+        let os = 0.25f32.to_le_bytes();
+        out.extend_from_slice(&os);
+        out.extend_from_slice(&mxq_byte_sum(&os).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(&MXQ_SENTINEL);
+
+        out.extend_from_slice(b"@SQL");
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+
+        // @BIN: weight blob placed in BANK 1 (0x9_0000_0000) -> proves > 4 GiB multi-bank!
+        let wt = vec![0x33u8; 4096];
+        out.extend_from_slice(b"@BIN");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&0xFF4Cu32.to_le_bytes());
+        write_loc(&mut out, bank1);
+        out.extend_from_slice(&(wt.len() as u64).to_le_bytes());
+        out.extend_from_slice(&wt);
+        out.extend_from_slice(&mxq_byte_sum(&wt).to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(&MXQ_SENTINEL);
+
+        // @RMI: standard LLM slots (id=1->2, id=2->3, id=16->0, id=17->1)
+        out.extend_from_slice(b"@RMI");
+        out.extend_from_slice(&4u32.to_le_bytes());
+        for (id, idx) in [(1u32, 2u32), (2, 3), (16, 0), (17, 1)] {
+            out.extend_from_slice(&id.to_le_bytes());
+            out.extend_from_slice(&idx.to_le_bytes());
+            out.extend_from_slice(&1.0f32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&MXQ_SENTINEL);
+        }
+        out.extend_from_slice(&MXQ_SENTINEL);
+
+        // @CAD: 2 MHA KV buffers placed in BANK 1 (64 KiB each = 1024 ctx * 64 width)
+        out.extend_from_slice(b"@CAD");
+        out.extend_from_slice(&2u32.to_le_bytes());
+        for (idx, name) in [(0u64, "mha_l0_k"), (1u64, "mha_l0_v")] {
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(&65536u64.to_le_bytes());
+            out.extend_from_slice(&1u32.to_le_bytes());
+            write_loc(&mut out, bank1 + 0x10000 + idx * 0x10000);
+            out.extend_from_slice(&0u64.to_le_bytes());
+            out.extend_from_slice(&MXQ_SENTINEL);
+        }
+        out.extend_from_slice(&MXQ_SENTINEL);
+
+        // @INB: decode (variant 0) + prefill (variant 1) across Bank 1 instructions + Global8 IMEM
+        out.extend_from_slice(b"@INB");
+        out.extend_from_slice(&6u32.to_le_bytes());
+        for vid in 0u32..2 {
+            for (kind, cluster, addr) in [
+                (0xFF40u32, 1u16, bank1 + 0x40000 + u64::from(vid) * 0x1000),
+                (0xFF14, 1, 0x1_0880_0000),
+                (0xFF14, 2, 0x1_1880_0000),
+            ] {
+                let payload_b = [0x11u8 + vid as u8; 64];
+                out.extend_from_slice(&kind.to_le_bytes());
+                out.extend_from_slice(&1u32.to_le_bytes());
+                out.extend_from_slice(&(-2i16).to_le_bytes());
+                out.extend_from_slice(&cluster.to_le_bytes());
+                out.extend_from_slice(&0x04u32.to_le_bytes());
+                out.extend_from_slice(&0x3fu32.to_le_bytes());
+                out.extend_from_slice(&0u32.to_le_bytes());
+                out.extend_from_slice(&addr.to_le_bytes());
+                out.extend_from_slice(&(payload_b.len() as u64).to_le_bytes());
+                out.extend_from_slice(&payload_b);
+                out.extend_from_slice(&mxq_byte_sum(&payload_b).to_le_bytes());
+                out.extend_from_slice(&MXQ_SENTINEL);
+                out.extend_from_slice(&0u64.to_le_bytes()); // 0 regions + 0 patches
+                out.extend_from_slice(&vid.to_le_bytes());
+            }
+        }
+        out.extend_from_slice(&MXQ_SENTINEL);
+
+        // @IVG: Global8 decode (seq==1) + dynamic prefill_cache_le_4096 (cache<=3072)
+        out.extend_from_slice(b"@IVG");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&0x84u32.to_le_bytes());
+        out.extend_from_slice(&2u32.to_le_bytes());
+        for (vname, vidx, cond_type, axis, bound) in [
+            ("decode", 0u32, 3u32, 0x2001u32, 1u64),
+            ("prefill_cache_le_4096", 1u32, 8u32, 2u32, 3072u64),
+        ] {
+            out.extend_from_slice(&(vname.len() as u32).to_le_bytes());
+            out.extend_from_slice(vname.as_bytes());
+            out.extend_from_slice(&vidx.to_le_bytes());
+            for _ in 0..4 {
+                out.extend_from_slice(&0u32.to_le_bytes());
+            }
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&cond_type.to_le_bytes());
+            out.extend_from_slice(&axis.to_le_bytes());
+            out.extend_from_slice(&5u32.to_le_bytes());
+            out.extend_from_slice(&bound.to_le_bytes());
+            out.extend_from_slice(&MXQ_SENTINEL);
+            out.extend_from_slice(&MXQ_SENTINEL);
+            out.extend_from_slice(&MXQ_SENTINEL);
+        }
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(&MXQ_SENTINEL);
+        let checksum = mxq_byte_sum(&out[..20]).wrapping_add(mxq_byte_sum(&out[24..]));
+        out[20..24].copy_from_slice(&checksum.to_le_bytes());
+        std::fs::write(dir.join("decoder.mxq"), out).unwrap();
+
+        let mock = Arc::new(MockDevice::new());
+        let rt = AriesRuntime::from_device(mock.clone());
+        let mut runner = LlmRunner::load(&rt, &dir, Some(CoreMode::Global8))
+            .expect("load multi-bank A.X-3.1-Light profile");
+
+        // Verify BOTH Bank 0 and Bank 1 DDR regions were allocated!
+        assert_eq!(mock.active_ddr_allocations(), 2);
+        assert_eq!(runner.kv_cache().regions[0].addr, bank1 + 0x10000);
+
+        // Verify Korean + A.X-3.1 chat special token encoding
+        let enc = runner
+            .encode_prompt("<|im_start|><|user|>한국 Hi<|im_end|><|im_start|><|assistant|>")
+            .expect("encode Korean chat prompt");
+        assert_eq!(enc[0], 25); // <|im_start|>
+        assert_eq!(enc[1], 8); // <|user|>
+        assert_eq!(enc[enc.len() - 3], 27); // <|im_end|>
+        assert_eq!(enc[enc.len() - 2], 25); // <|im_start|>
+        assert_eq!(enc[enc.len() - 1], 10); // <|assistant|>
+
+        // Verify generation emits one token then stops cleanly on generation_config EOS 27 (<|im_end|>)
+        let step = std::sync::atomic::AtomicUsize::new(0);
+        let out_addr = runner.model().translate_addr(bank0 + 0x10000);
+        mock.set_compute_hook(Arc::new(move |_sel, _cq, mem| {
+            let n = step.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut logits = [0u8; 128];
+            logits[if n == 0 { 45 } else { 27 }] = 100;
+            mem.write(out_addr, &logits);
+        }));
+        let res = runner
+            .generate(
+                "<|im_start|><|user|>Hi<|im_end|><|im_start|><|assistant|>",
+                &GenerationParams {
+                    max_new_tokens: 8,
+                    temperature: 0.0,
+                    ..GenerationParams::default()
+                },
+            )
+            .expect("generate multi-bank A.X-3.1-Light");
+        assert_eq!(res.generated_tokens, vec![45, 27]);
+
+        drop(runner);
+        assert_eq!(mock.active_ddr_allocations(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_model_imem_switching_prevents_clobber() {
+        let dir = std::env::temp_dir().join(format!("aries_multi_imem_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let base_path = dir.join("base.mxq");
+        write_relocatable_test_mxq(&base_path);
+        let base_raw = std::fs::read(&base_path).unwrap();
+
+        let build_tagged_v7 = |imem_marker: u8| -> Vec<u8> {
+            let mut raw = base_raw.clone();
+            // Patch every 0xFF14 IMEM blob byte 0 so Model A and Model B have distinct IMEM payloads
+            // (preserving patched relocation words at bytes 8..32).
+            let archive = aries_mxq::MxqArchive::parse(&raw).unwrap();
+            for b in archive.bundles[0]
+                .static_blobs
+                .iter()
+                .filter(|b| b.kind == aries_mxq::BlobKind::ImemBootstrap)
+            {
+                let off = b.data_offset;
+                let len = b.data_len;
+                raw[off] = imem_marker;
+                let ck = mxq_byte_sum(&raw[off..off + len]);
+                raw[off + len..off + len + 4].copy_from_slice(&ck.to_le_bytes());
+            }
+            let file_ck = mxq_byte_sum(&raw[..20]).wrapping_add(mxq_byte_sum(&raw[24..]));
+            raw[20..24].copy_from_slice(&file_ck.to_le_bytes());
+            raw
+        };
+
+        let path_a = dir.join("model_a.mxq");
+        let path_b = dir.join("model_b.mxq");
+        std::fs::write(&path_a, build_tagged_v7(0xA5)).unwrap();
+        std::fs::write(&path_b, build_tagged_v7(0x5A)).unwrap();
+
+        let mock = Arc::new(MockDevice::new());
+        let seen_imem = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let seen_hook = seen_imem.clone();
+        mock.set_compute_hook(Arc::new(move |_sel, _cq, mem| {
+            let mut b = [0u8; 1];
+            mem.read(0x1_0880_0000, &mut b);
+            seen_hook.lock().unwrap().push(b[0]);
+        }));
+
+        let rt = AriesRuntime::from_device(mock.clone());
+        let model_a = rt.load_mxq(&path_a, Some(CoreMode::Global8)).unwrap();
+        // Loading Model B overwrites 0x1_0880_0000 & 0x1_1880_0000 with 0x5A
+        let model_b = rt.load_mxq(&path_b, Some(CoreMode::Global8)).unwrap();
+
+        let input = vec![0.25f32; 4 * 4 * 3];
+        // Alternate A -> B -> A -> A and verify on-chip IMEM matches the executing model every time!
+        let _ = model_a.infer_f32(&input, None, None).unwrap();
+        let _ = model_b.infer_f32(&input, None, None).unwrap();
+        let _ = model_a.infer_f32(&input, None, None).unwrap();
+        let _ = model_a.infer_f32(&input, None, None).unwrap();
+
+        assert_eq!(*seen_imem.lock().unwrap(), vec![0xA5, 0x5A, 0xA5, 0xA5]);
+
+        drop(model_a);
+        drop(model_b);
+        assert_eq!(mock.active_ddr_allocations(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

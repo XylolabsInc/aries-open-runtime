@@ -7,8 +7,14 @@ use crate::error::{Result, RuntimeError};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::io::Read;
+#[cfg(not(unix))]
+use std::io::{Seek, SeekFrom};
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
+use std::path::Path;
+#[cfg(not(unix))]
+use std::sync::Mutex;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SafeDtype {
@@ -43,20 +49,25 @@ struct RawEntry {
 
 /// On-demand `.safetensors` reader that loads only the requested rows (avoiding full-file RAM spikes).
 pub struct SafeTensorsReader {
-    path: PathBuf,
+    #[cfg(unix)]
+    file: File,
+    #[cfg(not(unix))]
+    file: Mutex<File>,
     data_base: u64,
     tensors: BTreeMap<String, TensorMeta>,
 }
 
 impl SafeTensorsReader {
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
-        let path_buf = path.as_ref().to_path_buf();
-        let mut f = File::open(&path_buf)?;
+        let mut f = File::open(path.as_ref())?;
+        let file_size = f.metadata()?.len();
         let mut len_buf = [0u8; 8];
         f.read_exact(&mut len_buf)?;
         let header_len = u64::from_le_bytes(len_buf);
         if header_len > 64 * 1024 * 1024 {
-            return Err(RuntimeError::Safetensors("header exceeds 64 MiB limit".into()));
+            return Err(RuntimeError::Safetensors(
+                "header exceeds 64 MiB limit".into(),
+            ));
         }
         let mut header_bytes = vec![0u8; header_len as usize];
         f.read_exact(&mut header_bytes)?;
@@ -76,19 +87,39 @@ impl SafeTensorsReader {
                 "BF16" => SafeDtype::Bf16,
                 _ => continue,
             };
+            let [start, end] = entry.data_offsets;
+            let bytes = entry
+                .shape
+                .iter()
+                .try_fold(dtype.elem_size() as u64, |n, &dim| {
+                    n.checked_mul(dim as u64)
+                });
+            if bytes.is_none()
+                || end.checked_sub(start) != bytes
+                || end
+                    .checked_add(8 + header_len)
+                    .is_none_or(|n| n > file_size)
+            {
+                return Err(RuntimeError::Safetensors(format!(
+                    "invalid data extent for '{name}'"
+                )));
+            }
             tensors.insert(
                 name,
                 TensorMeta {
                     dtype,
                     shape: entry.shape,
-                    data_start: entry.data_offsets[0],
-                    data_end: entry.data_offsets[1],
+                    data_start: start,
+                    data_end: end,
                 },
             );
         }
 
         Ok(Self {
-            path: path_buf,
+            #[cfg(unix)]
+            file: f,
+            #[cfg(not(unix))]
+            file: Mutex::new(f),
             data_base: 8 + header_len,
             tensors,
         })
@@ -134,15 +165,25 @@ impl SafeTensorsReader {
         let hidden = meta.shape[1];
         let row_bytes = hidden * meta.dtype.elem_size();
 
-        let mut file = File::open(&self.path)?;
         let mut raw_row = vec![0u8; row_bytes];
         let mut out = Vec::with_capacity(token_ids.len() * hidden);
 
         for &tok in token_ids {
-            let row = (tok as usize).min(vocab.saturating_sub(1));
+            let row = tok as usize;
+            if row >= vocab {
+                return Err(RuntimeError::Safetensors(format!(
+                    "token {tok} exceeds {vocab} embedding rows"
+                )));
+            }
             let off = self.data_base + meta.data_start + (row as u64) * (row_bytes as u64);
-            file.seek(SeekFrom::Start(off))?;
-            file.read_exact(&mut raw_row)?;
+            #[cfg(unix)]
+            self.file.read_exact_at(&mut raw_row, off)?;
+            #[cfg(not(unix))]
+            {
+                let mut file = self.file.lock().expect("safetensors file lock");
+                file.seek(SeekFrom::Start(off))?;
+                file.read_exact(&mut raw_row)?;
+            }
 
             match meta.dtype {
                 SafeDtype::F32 => {
@@ -160,6 +201,43 @@ impl SafeTensorsReader {
                     for &chunk in raw_row.as_chunks::<2>().0 {
                         out.push(f16_to_f32(u16::from_le_bytes(chunk)));
                     }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Read an entire tensor into FP32 (e.g. `model.visual.pos_embed.weight` `[2304, 1024]`).
+    pub fn read_all_f32(&self, tensor_name: &str) -> Result<Vec<f32>> {
+        let meta = self.tensors.get(tensor_name).ok_or_else(|| {
+            RuntimeError::Safetensors(format!("tensor '{tensor_name}' not found"))
+        })?;
+        let byte_len = (meta.data_end - meta.data_start) as usize;
+        let mut raw = vec![0u8; byte_len];
+        let off = self.data_base + meta.data_start;
+        #[cfg(unix)]
+        self.file.read_exact_at(&mut raw, off)?;
+        #[cfg(not(unix))]
+        {
+            let mut file = self.file.lock().expect("safetensors file lock");
+            file.seek(SeekFrom::Start(off))?;
+            file.read_exact(&mut raw)?;
+        }
+        let mut out = Vec::with_capacity(byte_len / meta.dtype.elem_size());
+        match meta.dtype {
+            SafeDtype::F32 => {
+                for &chunk in raw.as_chunks::<4>().0 {
+                    out.push(f32::from_le_bytes(chunk));
+                }
+            }
+            SafeDtype::Bf16 => {
+                for &chunk in raw.as_chunks::<2>().0 {
+                    out.push(f32::from_bits(u32::from(u16::from_le_bytes(chunk)) << 16));
+                }
+            }
+            SafeDtype::F16 => {
+                for &chunk in raw.as_chunks::<2>().0 {
+                    out.push(f16_to_f32(u16::from_le_bytes(chunk)));
                 }
             }
         }

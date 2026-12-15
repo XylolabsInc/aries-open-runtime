@@ -3,11 +3,16 @@
 
 //! Autoregressive LLM runner for Hugging Face `mobilint/*-aries-rb` bundles.
 
+mod plan;
+
 use crate::engine::{AriesRuntime, LoadedModel};
 use crate::error::{Result, RuntimeError};
+use crate::memory::PinnedHostBuffer;
 use crate::safetensors::SafeTensorsReader;
 use crate::tokenizer::SimpleTokenizer;
-use aries_mxq::{CoreMode, HfAriesConfig, MxqPackage};
+use aries_ioctl::{AriesDevice, DmaDirection};
+use aries_mxq::{CoreMode, HfAriesConfig, MxqPackage, RmiEntry};
+use plan::DecoderPlan;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Arc;
@@ -40,6 +45,9 @@ pub struct LlmStepTrace {
     pub seq_len: usize,
     pub cache_pos: usize,
     pub variant: Option<String>,
+    pub variant_idx: u32,
+    pub logits_min: f32,
+    pub logits_max: f32,
     pub elapsed_us: u64,
 }
 
@@ -49,6 +57,7 @@ pub struct LlmGenerationResult {
     pub prompt_tokens: Vec<u32>,
     pub generated_tokens: Vec<u32>,
     pub generated_text: String,
+    pub ttft_ms: f64,
     pub prefill_ms: f64,
     pub decode_ms: f64,
     pub decode_tok_per_sec: f64,
@@ -57,34 +66,66 @@ pub struct LlmGenerationResult {
     pub steps: Vec<LlmStepTrace>,
 }
 
+/// Relocated `@CAD` KV-cache range owned by the loaded model's DDR allocation.
+#[derive(Debug, Clone, Serialize)]
+pub struct KvRegion {
+    pub addr: u64,
+    pub byte_size: u64,
+}
+
 /// On-chip KV cache residency state tracked across `@CAD` buffers.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct KvCacheState {
     pub num_buffers: usize,
     pub total_bytes: u64,
     pub max_seq_len: usize,
     pub seen_tokens: usize,
+    pub regions: Vec<KvRegion>,
 }
 
-impl KvCacheState {
-    pub fn reset(&mut self) {
-        self.seen_tokens = 0;
+fn invalid(message: impl Into<String>) -> RuntimeError {
+    RuntimeError::InvalidConfig(message.into())
+}
+
+fn parse_eos_value(value: Option<&serde_json::Value>) -> Result<Vec<u32>> {
+    match value {
+        None => Ok(Vec::new()),
+        Some(v) if v.is_null() => Ok(Vec::new()),
+        Some(v) if v.is_array() => Ok(serde_json::from_value(v.clone())?),
+        Some(v) => Ok(vec![serde_json::from_value(v.clone())?]),
     }
 }
 
-/// Autoregressive LLM runner consuming `HF_RUNTIME_MANIFEST.json`, `config.json`, `decoder.mxq`,
-/// `model.safetensors`, and `tokenizer.json`.
+fn eos_ids(package: &MxqPackage, config: &HfAriesConfig) -> Result<Vec<u32>> {
+    // Union HF generation_config.json EOS IDs (e.g. <|im_end|>=27 on A.X-3.1-Light) with
+    // config.json EOS IDs (e.g. <|endoftext|>=0) so both chat and base completions stop cleanly.
+    let generation = match &package.generation_config {
+        Some(path) => serde_json::from_slice(&std::fs::read(path)?)?,
+        None => serde_json::Value::Null,
+    };
+    let mut ids = parse_eos_value(generation.get("eos_token_id"))?;
+    for id in parse_eos_value(config.eos_token_id.as_ref())? {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    Ok(ids)
+}
+
+/// Autoregressive batch-one LLM runner consuming `HF_RUNTIME_MANIFEST.json`, `config.json`,
+/// `generation_config.json`, `decoder.mxq`, `model.safetensors`, and `tokenizer.json`.
 pub struct LlmRunner {
     package: MxqPackage,
     config: HfAriesConfig,
     model: Arc<LoadedModel>,
-    embeddings: Option<(SafeTensorsReader, String)>,
+    device: Arc<dyn AriesDevice>,
+    embeddings: SafeTensorsReader,
+    embedding_name: String,
     tokenizer: SimpleTokenizer,
-    hidden_size: usize,
-    vocab_size: usize,
     eos_ids: Vec<u32>,
-    prefill_chunk_size: usize,
-    kv_cache: KvCacheState,
+    plan: DecoderPlan,
+    logits_buf: Vec<f32>,
+    cache_dirty: bool,
 }
 
 impl LlmRunner {
@@ -94,81 +135,111 @@ impl LlmRunner {
         mode_override: Option<CoreMode>,
     ) -> Result<Self> {
         let package = MxqPackage::open(bundle_dir)?;
-        let config = package.config.clone().unwrap_or(HfAriesConfig {
-            model_type: Some("mobilint-llm".into()),
-            architectures: Vec::new(),
-            vocab_size: None,
-            hidden_size: None,
-            intermediate_size: None,
-            num_hidden_layers: None,
-            num_attention_heads: None,
-            num_key_value_heads: None,
-            max_position_embeddings: Some(4096),
-            bos_token_id: None,
-            eos_token_id: None,
-            mxq_path: None,
-            target_device: Some("aries-rb".into()),
-            core_mode: None,
-            dev_no: Some(0),
-            max_batch_size: Some(1),
-            npu_prefill_chunk_size: Default::default(),
-            target_clusters: Vec::new(),
-        });
-
-        let requested_mode = mode_override.or_else(|| {
-            config
-                .core_mode
+        let config = package
+            .config
+            .as_ref()
+            .ok_or_else(|| invalid("missing config.json"))?
+            .effective_text_config();
+        let manifest = package.manifest.as_ref();
+        let profile = manifest.and_then(|m| m.profile.as_ref());
+        let placement = manifest.and_then(|m| m.runtime_placement.as_ref());
+        if config.max_batch_size.is_some_and(|n| n != 1)
+            || config
+                .target_device
                 .as_deref()
-                .and_then(CoreMode::from_str_name)
-        });
-        let model = runtime.load_mxq(&package.mxq_path, requested_mode)?;
-        let active_mode = model.mode();
+                .is_some_and(|d| d != "aries-rb")
+            || profile
+                .and_then(|p| p.target_device.as_deref())
+                .is_some_and(|d| d != "aries-rb")
+        {
+            return Err(invalid("expected a batch-one aries-rb package"));
+        }
 
-        let hidden_size = config
+        let mode = match mode_override {
+            Some(mode) => mode,
+            None => {
+                let name = config
+                    .core_mode
+                    .as_deref()
+                    .or_else(|| placement.and_then(|p| p.core_mode.as_deref()))
+                    .unwrap_or("global8");
+                CoreMode::from_str_name(name)
+                    .ok_or_else(|| invalid(format!("invalid core mode {name}")))?
+            }
+        };
+
+        let hidden = config
             .hidden_size
-            .or_else(|| model.input_descs().first().map(|d| d.orig_shape[2] as usize))
-            .ok_or_else(|| RuntimeError::InvalidConfig("cannot determine hidden_size".into()))?;
-        let vocab_size = config
+            .filter(|&n| n > 0)
+            .ok_or_else(|| invalid("invalid hidden_size"))?;
+        let vocab = config
             .vocab_size
-            .or_else(|| model.output_descs().first().map(|d| d.orig_shape[2] as usize))
-            .ok_or_else(|| RuntimeError::InvalidConfig("cannot determine vocab_size".into()))?;
+            .filter(|&n| n > 0)
+            .ok_or_else(|| invalid("invalid vocab_size"))?;
 
-        let embeddings = if let Some(st_path) = &package.embedding_safetensors {
-            let reader = SafeTensorsReader::open(st_path)?;
-            let name_opt = reader.find_embedding_tensor().map(ToOwned::to_owned);
-            name_opt.map(|name| (reader, name))
+        let embeddings = SafeTensorsReader::open(
+            package
+                .embedding_safetensors
+                .as_ref()
+                .ok_or_else(|| invalid("missing embedding safetensors"))?,
+        )?;
+        let embedding_name = embeddings
+            .find_embedding_tensor()
+            .ok_or_else(|| invalid("missing F32/F16/BF16 token embedding table"))?
+            .to_owned();
+        if !embeddings
+            .tensor_meta(&embedding_name)
+            .is_some_and(|m| m.shape == [vocab, hidden])
+        {
+            return Err(invalid("embedding shape must be [vocab_size, hidden_size]"));
+        }
+
+        let tokenizer = if let Some(ref tj) = package.tokenizer_json {
+            SimpleTokenizer::from_hf_json(tj)?
+        } else if let (Some(vj), Some(mt)) = (&package.vocab_json, &package.merges_txt) {
+            SimpleTokenizer::from_vocab_and_merges(
+                vj,
+                mt,
+                package.tokenizer_config_json.as_deref(),
+            )?
         } else {
-            None
+            return Err(invalid("missing tokenizer.json or vocab.json/merges.txt"));
         };
+        let eos_ids = eos_ids(&package, &config)?;
+        if tokenizer.max_id() as usize >= vocab
+            || eos_ids
+                .iter()
+                .chain(&config.bos_token_id)
+                .any(|&id| id as usize >= vocab)
+        {
+            return Err(invalid("tokenizer or special token ID exceeds vocabulary"));
+        }
 
-        let tokenizer = if let Some(tok_path) = &package.tokenizer_json {
-            SimpleTokenizer::from_hf_json(tok_path)?
-        } else {
-            SimpleTokenizer::ascii_fallback()
-        };
+        let (model, mut plan) =
+            runtime.load_checked(&package.mxq_path, Some(mode), |archive, mode| {
+                let plan = DecoderPlan::validate(archive, &config, mode, hidden, vocab)?;
+                archive.verify_checksums()?;
+                Ok(plan)
+            })?;
+        for region in &mut plan.cache.regions {
+            region.addr = model.translate_addr(region.addr);
+        }
 
-        let eos_ids = config.eos_token_ids();
-        let prefill_chunk_size = config.prefill_chunk_size(active_mode).max(1);
-        let summary = model.summary();
-        let kv_cache = KvCacheState {
-            num_buffers: summary.kv_cache_count,
-            total_bytes: summary.kv_cache_total_bytes,
-            max_seq_len: config.max_position_embeddings.unwrap_or(4096),
-            seen_tokens: 0,
-        };
-
-        Ok(Self {
+        let mut runner = Self {
             package,
             config,
             model,
+            device: runtime.device().clone(),
             embeddings,
+            embedding_name,
             tokenizer,
-            hidden_size,
-            vocab_size,
             eos_ids,
-            prefill_chunk_size,
-            kv_cache,
-        })
+            plan,
+            logits_buf: vec![0.0f32; vocab],
+            cache_dirty: true,
+        };
+        runner.reset_cache()?;
+        Ok(runner)
     }
 
     pub fn package(&self) -> &MxqPackage {
@@ -183,134 +254,339 @@ impl LlmRunner {
         &self.model
     }
 
+    pub fn tokenizer(&self) -> &SimpleTokenizer {
+        &self.tokenizer
+    }
+
+    pub fn hidden_size(&self) -> usize {
+        self.config.hidden_size.unwrap_or(0)
+    }
+
+    pub fn lookup_embeddings(&self, token_ids: &[u32]) -> Result<Vec<f32>> {
+        self.embeddings
+            .read_embedding_rows(&self.embedding_name, token_ids)
+    }
+
     pub fn kv_cache(&self) -> &KvCacheState {
-        &self.kv_cache
+        &self.plan.cache
     }
 
-    pub fn reset_cache(&mut self) {
-        self.kv_cache.reset();
-    }
-
-    fn embed_tokens(&self, token_ids: &[u32]) -> Result<Vec<f32>> {
-        if let Some((reader, tensor_name)) = &self.embeddings {
-            return reader.read_embedding_rows(tensor_name, token_ids);
-        }
-        // Deterministic trigonometric fallback embeddings for lightweight mock bundles without weights
-        let mut out = Vec::with_capacity(token_ids.len() * self.hidden_size);
-        for &tok in token_ids {
-            let base = tok as f32 * 0.013;
-            for d in 0..self.hidden_size {
-                out.push(((base + d as f32 * 0.007).sin()) * 0.05);
+    /// Clear only the active mode's translated `@CAD` ranges using one reusable 1 MiB pre-pinned
+    /// zero buffer (eliminating per-chunk IOMMU pin/unpin churn).
+    pub fn reset_cache(&mut self) -> Result<()> {
+        const CHUNK_BYTES: usize = 1024 * 1024;
+        let zeros =
+            PinnedHostBuffer::new(self.device.clone(), CHUNK_BYTES, DmaDirection::ToDevice)?;
+        for region in &self.plan.cache.regions {
+            let mut offset = 0u64;
+            while offset < region.byte_size {
+                let len = (region.byte_size - offset).min(CHUNK_BYTES as u64) as usize;
+                zeros.write_to_npu(region.addr + offset, len)?;
+                offset += len as u64;
             }
         }
-        Ok(out)
+        self.plan.cache.seen_tokens = 0;
+        self.cache_dirty = false;
+        Ok(())
     }
 
-    fn dispatch_step(
+    /// Encode raw prompt text with single-input `tokenizer.json` rules (no implicit chat template).
+    pub fn encode_prompt(&self, prompt: &str) -> Result<Vec<u32>> {
+        let mut ids = self.tokenizer.encode(prompt)?;
+        if ids.is_empty() {
+            ids.push(
+                self.config
+                    .bos_token_id
+                    .ok_or_else(|| invalid("empty prompt without begin-of-sequence token"))?,
+            );
+        }
+        Ok(ids)
+    }
+
+    fn dispatch_embeddings(
         &mut self,
         phase: &str,
-        tokens: &[u32],
-    ) -> Result<(Vec<f32>, LlmStepTrace)> {
-        let embeds = self.embed_tokens(tokens)?;
-        let selected = self
-            .model
-            .select_variant(tokens.len() as u64, self.kv_cache.seen_tokens as u64);
-        let variant_id = selected.as_ref().map(|(id, _)| *id);
-        let variant_name = selected.map(|(_, name)| name);
+        seq_len: usize,
+        embeddings: &[f32],
+    ) -> Result<LlmStepTrace> {
+        let cache_pos = self.plan.cache.seen_tokens;
+        let end = cache_pos
+            .checked_add(seq_len)
+            .filter(|&n| n <= self.plan.cache.max_seq_len)
+            .ok_or_else(|| invalid("KV cache exhausted"))?;
+        let (variant_id, variant_idx, variant_name) = match &self.plan.variants {
+            Some(table) => {
+                if let Some(v) = table.select(seq_len as u64, cache_pos as u64) {
+                    (Some(v.variant_idx), v.variant_idx, Some(v.name.clone()))
+                } else if self.plan.has_fallback_variant {
+                    let tail = table.variants.len() as u32;
+                    (Some(tail), tail, Some("prefill_fallback".to_owned()))
+                } else {
+                    return Err(invalid(format!(
+                        "no @IVG match for seq={seq_len}, cache={cache_pos}"
+                    )));
+                }
+            }
+            None => (None, 0, None),
+        };
+        self.cache_dirty = true;
 
-        let cache_pos = self.kv_cache.seen_tokens;
-        let reg_writes =
-            parse_dyn_reg_writes(self.model.mode(), tokens.len() as u32, cache_pos as u32);
+        let reg_writes = parse_dyn_reg_writes(
+            self.model.mode(),
+            self.model.rmi_entries(),
+            seq_len as u32,
+            cache_pos as u32,
+        );
+        let elapsed_us = self.model.infer_f32_with_regs_into(
+            embeddings,
+            variant_id,
+            &reg_writes,
+            &mut self.logits_buf,
+        )?;
 
-        let res = self
-            .model
-            .infer_f32_with_regs(&embeds, variant_id, variant_name.clone(), &reg_writes)?;
-        let logits = res
-            .outputs
-            .into_iter()
-            .next()
-            .unwrap_or_else(|| vec![0.0; self.vocab_size]);
+        let (mut min, mut max) = (f32::INFINITY, f32::NEG_INFINITY);
+        for &value in &self.logits_buf {
+            if !value.is_finite() {
+                return Err(invalid("non-finite decoder logits"));
+            }
+            min = min.min(value);
+            max = max.max(value);
+        }
+        if min >= max {
+            let label = variant_name.as_deref().unwrap_or("mxqv7-dynamic");
+            return Err(invalid(format!(
+                "constant or empty logits for {label} at cache position {cache_pos}"
+            )));
+        }
 
-        self.kv_cache.seen_tokens += tokens.len();
-
-        let trace = LlmStepTrace {
-            phase: phase.to_owned(),
-            seq_len: tokens.len(),
+        self.plan.cache.seen_tokens = end;
+        Ok(LlmStepTrace {
+            phase: phase.into(),
+            seq_len,
             cache_pos,
             variant: variant_name,
-            elapsed_us: res.elapsed_us,
+            variant_idx,
+            logits_min: min,
+            logits_max: max,
+            elapsed_us,
+        })
+    }
+
+    fn dispatch_step(&mut self, phase: &str, tokens: &[u32]) -> Result<LlmStepTrace> {
+        let embeddings = self
+            .embeddings
+            .read_embedding_rows(&self.embedding_name, tokens)?;
+        self.dispatch_embeddings(phase, tokens.len(), &embeddings)
+    }
+
+    fn select_prefill_chunk(&self, remaining: usize, pos: usize) -> Result<usize> {
+        let cap = remaining.min(self.plan.chunk_size);
+        match &self.plan.variants {
+            Some(table) => (1..=cap)
+                .rev()
+                .find(|&n| {
+                    table.select(n as u64, pos as u64).is_some() || self.plan.has_fallback_variant
+                })
+                .ok_or_else(|| invalid(format!("no prefill variant at cache position {pos}"))),
+            None => Ok(cap),
+        }
+    }
+
+    /// Run chunked prefill from pre-computed `[seq_len, hidden_size]` FP32 prompt embeddings
+    /// (for multimodal VLM/VLA runners that splice vision embeddings into text token embeddings),
+    /// followed by standard autoregressive text decode.
+    pub fn generate_from_embeddings(
+        &mut self,
+        prompt: &str,
+        prompt_tokens: Vec<u32>,
+        prompt_embeddings: &[f32],
+        params: &GenerationParams,
+    ) -> Result<LlmGenerationResult> {
+        let start = Instant::now();
+        let hidden = self.hidden_size();
+        let seq_total = prompt_tokens.len();
+        if hidden == 0 || prompt_embeddings.len() != seq_total.saturating_mul(hidden) {
+            return Err(invalid(format!(
+                "prompt_embeddings len {} does not match {} tokens x hidden {}",
+                prompt_embeddings.len(),
+                seq_total,
+                hidden
+            )));
+        }
+        let limit = params.max_new_tokens;
+        if seq_total
+            .checked_add(limit.saturating_sub(1))
+            .is_none_or(|n| n > self.plan.cache.max_seq_len)
+        {
+            return Err(invalid(format!(
+                "requested sequence exceeds {} KV positions",
+                self.plan.cache.max_seq_len
+            )));
+        }
+        if self.cache_dirty {
+            self.reset_cache()?;
+        }
+
+        let mut result = LlmGenerationResult {
+            prompt: prompt.into(),
+            prompt_tokens,
+            generated_tokens: Vec::with_capacity(limit),
+            generated_text: String::new(),
+            ttft_ms: 0.0,
+            prefill_ms: 0.0,
+            decode_ms: 0.0,
+            decode_tok_per_sec: 0.0,
+            core_mode: self.model.mode(),
+            kv_cache_buffers: self.plan.cache.num_buffers,
+            steps: Vec::new(),
         };
-        Ok((logits, trace))
+        if limit == 0 {
+            return Ok(result);
+        }
+
+        // 1. Chunked prefill from pre-merged embeddings
+        let prefill = Instant::now();
+        let mut cursor = 0usize;
+        while cursor < seq_total {
+            let pos = self.plan.cache.seen_tokens;
+            let n = self.select_prefill_chunk(seq_total - cursor, pos)?;
+            let slice = &prompt_embeddings[cursor * hidden..(cursor + n) * hidden];
+            let trace = self.dispatch_embeddings("prefill", n, slice)?;
+            result.steps.push(trace);
+            cursor += n;
+        }
+        result.prefill_ms = prefill.elapsed().as_secs_f64() * 1000.0;
+
+        let mut state = params.seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut next = sample_next_token(
+            &self.logits_buf,
+            params.temperature,
+            params.top_k,
+            params.top_p,
+            &mut state,
+        );
+        result.generated_tokens.push(next);
+        let first = Instant::now();
+        result.ttft_ms = first.duration_since(start).as_secs_f64() * 1000.0;
+
+        // 2. Autoregressive decode loop (zero heap allocation for logits/DMA buffers)
+        while result.generated_tokens.len() < limit && !self.eos_ids.contains(&next) {
+            let trace = self.dispatch_step("decode", &[next])?;
+            result.steps.push(trace);
+            next = sample_next_token(
+                &self.logits_buf,
+                params.temperature,
+                params.top_k,
+                params.top_p,
+                &mut state,
+            );
+            result.generated_tokens.push(next);
+        }
+
+        let decoded = result.generated_tokens.len() - 1;
+        if decoded > 0 {
+            let seconds = first.elapsed().as_secs_f64();
+            result.decode_ms = seconds * 1000.0;
+            if seconds > 0.0 {
+                result.decode_tok_per_sec = decoded as f64 / seconds;
+            }
+        }
+        result.generated_text = self.tokenizer.decode(&result.generated_tokens)?;
+        Ok(result)
     }
 
     /// Run chunked prefill followed by autoregressive token generation.
+    ///
+    /// TTFT measures from prompt encoding through the first sampled token; `decode_tok_per_sec`
+    /// measures subsequent autoregressive steps after the first token. Model load, initial DDR
+    /// clearing, and final string decoding are excluded.
     pub fn generate(
         &mut self,
         prompt: &str,
         params: &GenerationParams,
     ) -> Result<LlmGenerationResult> {
-        self.reset_cache();
-        let mut prompt_tokens = self.tokenizer.encode(prompt);
-        if prompt_tokens.is_empty() {
-            prompt_tokens.push(self.config.bos_token_id.unwrap_or(1));
+        let start = Instant::now();
+        let prompt_tokens = self.encode_prompt(prompt)?;
+        let limit = params.max_new_tokens;
+        if prompt_tokens
+            .len()
+            .checked_add(limit.saturating_sub(1))
+            .is_none_or(|n| n > self.plan.cache.max_seq_len)
+        {
+            return Err(invalid(format!(
+                "requested sequence exceeds {} KV positions",
+                self.plan.cache.max_seq_len
+            )));
+        }
+        if self.cache_dirty {
+            self.reset_cache()?;
         }
 
-        let mut steps = Vec::new();
-        let mut rng_state = params.seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
-
-        // 1. Chunked prefill
-        let prefill_start = Instant::now();
-        let mut last_logits = vec![0.0f32; self.vocab_size];
-        for chunk in prompt_tokens.chunks(self.prefill_chunk_size) {
-            let (logits, trace) = self.dispatch_step("prefill", chunk)?;
-            last_logits = logits;
-            steps.push(trace);
+        let mut result = LlmGenerationResult {
+            prompt: prompt.into(),
+            prompt_tokens,
+            generated_tokens: Vec::with_capacity(limit),
+            generated_text: String::new(),
+            ttft_ms: 0.0,
+            prefill_ms: 0.0,
+            decode_ms: 0.0,
+            decode_tok_per_sec: 0.0,
+            core_mode: self.model.mode(),
+            kv_cache_buffers: self.plan.cache.num_buffers,
+            steps: Vec::new(),
+        };
+        if limit == 0 {
+            return Ok(result);
         }
-        let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
 
-        // 2. Autoregressive decode loop
-        let decode_start = Instant::now();
-        let mut generated_tokens = Vec::with_capacity(params.max_new_tokens);
-        for _step in 0..params.max_new_tokens {
-            let next_tok = sample_next_token(
-                &last_logits,
+        // 1. Chunked prefill with automatic chunk shortening at high cache positions
+        let prefill = Instant::now();
+        let mut rest = result.prompt_tokens.as_slice();
+        while !rest.is_empty() {
+            let pos = self.plan.cache.seen_tokens;
+            let n = self.select_prefill_chunk(rest.len(), pos)?;
+            let trace = self.dispatch_step("prefill", &rest[..n])?;
+            result.steps.push(trace);
+            rest = &rest[n..];
+        }
+        result.prefill_ms = prefill.elapsed().as_secs_f64() * 1000.0;
+
+        let mut state = params.seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut next = sample_next_token(
+            &self.logits_buf,
+            params.temperature,
+            params.top_k,
+            params.top_p,
+            &mut state,
+        );
+        result.generated_tokens.push(next);
+        let first = Instant::now();
+        result.ttft_ms = first.duration_since(start).as_secs_f64() * 1000.0;
+
+        // 2. Autoregressive decode loop (zero heap allocation for logits/DMA buffers)
+        while result.generated_tokens.len() < limit && !self.eos_ids.contains(&next) {
+            let trace = self.dispatch_step("decode", &[next])?;
+            result.steps.push(trace);
+            next = sample_next_token(
+                &self.logits_buf,
                 params.temperature,
                 params.top_k,
                 params.top_p,
-                &mut rng_state,
+                &mut state,
             );
-            generated_tokens.push(next_tok);
-            if self.eos_ids.contains(&next_tok) {
-                break;
-            }
-            if generated_tokens.len() >= params.max_new_tokens {
-                break;
-            }
-            let (logits, trace) = self.dispatch_step("decode", &[next_tok])?;
-            last_logits = logits;
-            steps.push(trace);
+            result.generated_tokens.push(next);
         }
-        let decode_ms = decode_start.elapsed().as_secs_f64() * 1000.0;
-        let decode_tok_per_sec = if decode_ms > 0.0 && !generated_tokens.is_empty() {
-            (generated_tokens.len() as f64) / (decode_ms / 1000.0)
-        } else {
-            0.0
-        };
 
-        let generated_text = self.tokenizer.decode(&generated_tokens);
-
-        Ok(LlmGenerationResult {
-            prompt: prompt.to_owned(),
-            prompt_tokens,
-            generated_tokens,
-            generated_text,
-            prefill_ms,
-            decode_ms,
-            decode_tok_per_sec,
-            core_mode: self.model.mode(),
-            kv_cache_buffers: self.kv_cache.num_buffers,
-            steps,
-        })
+        let decoded = result.generated_tokens.len() - 1;
+        if decoded > 0 {
+            let seconds = first.elapsed().as_secs_f64();
+            result.decode_ms = seconds * 1000.0;
+            if seconds > 0.0 {
+                result.decode_tok_per_sec = decoded as f64 / seconds;
+            }
+        }
+        result.generated_text = self.tokenizer.decode(&result.generated_tokens)?;
+        Ok(result)
     }
 }
 
@@ -391,37 +667,60 @@ pub fn sample_next_token(
     probs.last().map(|(i, _)| *i as u32).unwrap_or(0)
 }
 
-fn parse_dyn_reg_writes(mode: CoreMode, seq_len: u32, cache_pos: u32) -> Vec<(u64, u32)> {
+pub(crate) fn parse_dyn_reg_writes(
+    mode: CoreMode,
+    rmi: &[RmiEntry],
+    seq_len: u32,
+    cache_pos: u32,
+) -> Vec<(u64, u32)> {
     let total_pos = cache_pos.saturating_add(seq_len);
+    let fill_base = |base: u64, out: &mut Vec<(u64, u32)>| {
+        if rmi.is_empty() {
+            out.extend_from_slice(&[
+                (base, 0),
+                (base + 4, 0),
+                (base + 8, seq_len),
+                (base + 12, total_pos),
+            ]);
+            return;
+        }
+        // Drive BAR4 dynamic parameter slots directly from the compiled @RMI table:
+        //   id=1  -> active sequence length (e.g. slot 2)
+        //   id=2  -> cumulative total sequence position (slot 3 on MXQv8 LLMs, slot 4 on Qwen2-VL)
+        //   id=16, 17 and auxiliary params -> 0
+        for entry in rmi {
+            let val = match entry.id {
+                1 => seq_len,
+                2 => total_pos,
+                _ => 0,
+            };
+            out.push((base + u64::from(entry.index) * 4, val));
+        }
+    };
+
     if let Ok(raw) = std::env::var("ARIES_DYN_REG_BASE") {
         let s = raw.trim().trim_start_matches("0x").trim_start_matches("0X");
         if s.is_empty() || s == "0" || s.eq_ignore_ascii_case("none") {
             return Vec::new();
         }
         if let Ok(base) = u64::from_str_radix(s, 16) {
-            return vec![
-                (base, 0),
-                (base + 4, 0),
-                (base + 8, seq_len),
-                (base + 12, total_pos),
-            ];
+            let mut writes = Vec::with_capacity(rmi.len().max(4));
+            fill_base(base, &mut writes);
+            return writes;
         }
     }
-    // Live-silicon verified BAR4 dynamic parameter table for ARIES MXQv8 (`0x77` slots 0..3):
-    // Cluster 0: 0x1_08c0_0000, Cluster 1: 0x1_18c0_0000.
-    let mut writes = vec![
-        (0x1_08c0_0000, 0),
-        (0x1_08c0_0004, 0),
-        (0x1_08c0_0008, seq_len),
-        (0x1_08c0_000c, total_pos),
-    ];
-    if mode == CoreMode::Global8 {
-        writes.extend_from_slice(&[
-            (0x1_18c0_0000, 0),
-            (0x1_18c0_0004, 0),
-            (0x1_18c0_0008, seq_len),
-            (0x1_18c0_000c, total_pos),
-        ]);
+    // Live-silicon verified BAR4 dynamic parameter table (`0x77` slots):
+    // - Single (C0.Core0):  0x1_00c0_0000
+    // - Global4 (C0.Global): 0x1_08c0_0000
+    // - Global8 (C0+C1):     0x1_08c0_0000 + 0x1_18c0_0000
+    let bases: &[u64] = match mode {
+        CoreMode::Single => &[0x1_00c0_0000],
+        CoreMode::Global4 | CoreMode::Multi => &[0x1_08c0_0000],
+        CoreMode::Global8 => &[0x1_08c0_0000, 0x1_18c0_0000],
+    };
+    let mut writes = Vec::with_capacity(bases.len() * rmi.len().max(4));
+    for &base in bases {
+        fill_base(base, &mut writes);
     }
     writes
 }

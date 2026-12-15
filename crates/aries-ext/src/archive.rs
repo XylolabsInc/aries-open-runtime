@@ -445,14 +445,15 @@ impl MxqPackArchive {
         })?;
         let raw = self.backing.as_slice();
         let start = entry.file_offset as usize;
-        let end = entry
-            .file_offset
-            .checked_add(entry.stored_len)
-            .ok_or(ExtRuntimeError::Truncated {
-                offset: entry.file_offset,
-                needed: entry.stored_len,
-                total: raw.len() as u64,
-            })? as usize;
+        let end =
+            entry
+                .file_offset
+                .checked_add(entry.stored_len)
+                .ok_or(ExtRuntimeError::Truncated {
+                    offset: entry.file_offset,
+                    needed: entry.stored_len,
+                    total: raw.len() as u64,
+                })? as usize;
         if end > raw.len() {
             return Err(ExtRuntimeError::Truncated {
                 offset: entry.file_offset,

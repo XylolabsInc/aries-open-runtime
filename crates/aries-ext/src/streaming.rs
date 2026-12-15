@@ -126,11 +126,8 @@ impl StreamingChunkUploader {
         };
         for ch in chunks {
             let decoded = archive.read_chunk(ch)?;
-            let xfers = self.dma_write_bounded(
-                device,
-                dst_npu_addr + ch.logical_offset,
-                &decoded,
-            )?;
+            let xfers =
+                self.dma_write_bounded(device, dst_npu_addr + ch.logical_offset, &decoded)?;
             stats.chunks_uploaded += 1;
             stats.dma_transfers += xfers;
             stats.raw_bytes_uploaded += decoded.len() as u64;
@@ -188,11 +185,7 @@ impl StreamingChunkUploader {
             for msg in rx {
                 match msg {
                     Ok((logical_off, comp_len, decoded)) => {
-                        match self.dma_write_bounded(
-                            device,
-                            dst_npu_addr + logical_off,
-                            &decoded,
-                        ) {
+                        match self.dma_write_bounded(device, dst_npu_addr + logical_off, &decoded) {
                             Ok(xfers) => {
                                 stats.chunks_uploaded += 1;
                                 stats.dma_transfers += xfers;
