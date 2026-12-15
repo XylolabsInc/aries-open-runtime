@@ -1104,13 +1104,15 @@ fn cmd_selftest(device: &Path, mock: bool) -> Result<(), String> {
     let v_pre = archive
         .select_variant(CoreMode::Global8, 32, 0)
         .map(|v| v.name.as_str());
-    if v_dec != Some("decode") || v_pre != Some("prefill_128") {
+    if v_dec != Some("decode") || v_pre != Some("prefill_cache_le_1024") {
         let _ = std::fs::remove_dir_all(&tmp_dir);
         return Err(format!(
             "unexpected variant selection: decode={v_dec:?}, prefill={v_pre:?}"
         ));
     }
-    println!("      PASS: MXQv8 parsed, {n_ck} checksums valid, variants=(decode, prefill_128)");
+    println!(
+        "      PASS: MXQv8 parsed, {n_ck} checksums valid, variants=(decode, prefill_cache_le_1024)"
+    );
 
     println!("[5/5] Testing end-to-end LLM prefill + decode loop (mock compute hook)...");
     let llm_rt = if mock {
