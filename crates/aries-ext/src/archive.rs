@@ -1,0 +1,753 @@
+// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Zero-copy memory-mapped `.mxqpack` (`MXQP` v1) archive reader and integrity verifier.
+
+use std::fs::File;
+use std::path::{Path, PathBuf};
+
+use memmap2::Mmap;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::error::{ExtRuntimeError, Result};
+use crate::schema::XyloExt;
+
+pub const MXQP_MAGIC: [u8; 4] = *b"MXQP";
+pub const MXQP_VERSION: u16 = 1;
+pub const MXQP_HEADER_SIZE: usize = 64;
+pub const TOC_ENTRY_SIZE: usize = 72;
+pub const PAYLOAD_ALIGN: u64 = 4096;
+pub const MAX_STREAM_CHUNK_BYTES: u64 = 64 * 1024 * 1024;
+
+pub const FLAG_HAS_STREAM_CHUNKS: u16 = 1 << 0;
+pub const FLAG_HAS_EXPERT_TABLE: u16 = 1 << 1;
+pub const FLAG_HAS_XYLO_EXT: u16 = 1 << 2;
+pub const FLAG_COMPRESSED_CHUNKS: u16 = 1 << 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CompressionKind {
+    #[default]
+    None,
+    Lz4,
+    Zstd,
+}
+
+impl CompressionKind {
+    pub fn from_code(code: u16) -> Result<Self> {
+        match code {
+            0 => Ok(Self::None),
+            1 => Ok(Self::Lz4),
+            2 => Ok(Self::Zstd),
+            other => Err(ExtRuntimeError::UnknownCompression(other)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EntryKind {
+    MxqSubgraph,
+    HostTensor,
+    Tokenizer,
+    ChatTemplate,
+    Config,
+    MoEExpert,
+    StreamChunk,
+    Custom,
+}
+
+impl EntryKind {
+    pub fn from_code(code: u16) -> Result<Self> {
+        match code {
+            0 => Ok(Self::MxqSubgraph),
+            1 => Ok(Self::HostTensor),
+            2 => Ok(Self::Tokenizer),
+            3 => Ok(Self::ChatTemplate),
+            4 => Ok(Self::Config),
+            5 => Ok(Self::MoEExpert),
+            6 => Ok(Self::StreamChunk),
+            7 => Ok(Self::Custom),
+            other => Err(ExtRuntimeError::UnknownEntryKind(other)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HostTensorDtype {
+    Fp32,
+    Fp16,
+    Bf16,
+    Q8,
+    Q4,
+    RawBytes,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MxqPackHeader {
+    pub magic: [u8; 4],
+    pub version: u16,
+    pub flags: u16,
+    pub manifest_offset: u64,
+    pub manifest_size: u64,
+    pub manifest_crc32: u32,
+    pub toc_count: u32,
+    pub toc_offset: u64,
+    pub payload_offset: u64,
+    pub total_size: u64,
+    pub reserved: u32,
+    pub header_crc32: u32,
+}
+
+impl MxqPackHeader {
+    pub fn parse(buf: &[u8]) -> Result<Self> {
+        if buf.len() < MXQP_HEADER_SIZE {
+            return Err(ExtRuntimeError::Truncated {
+                offset: 0,
+                needed: MXQP_HEADER_SIZE as u64,
+                total: buf.len() as u64,
+            });
+        }
+        let magic = [buf[0], buf[1], buf[2], buf[3]];
+        if magic != MXQP_MAGIC {
+            return Err(ExtRuntimeError::InvalidMagic(magic));
+        }
+        let version = u16::from_le_bytes([buf[4], buf[5]]);
+        if version != MXQP_VERSION {
+            return Err(ExtRuntimeError::UnsupportedVersion(version));
+        }
+        let header_crc32 = u32::from_le_bytes([buf[0x3C], buf[0x3D], buf[0x3E], buf[0x3F]]);
+        let computed = crc32fast::hash(&buf[0x00..0x3C]);
+        if header_crc32 != computed {
+            return Err(ExtRuntimeError::Crc32Mismatch {
+                context: "MXQP header".into(),
+                expected: header_crc32,
+                computed,
+            });
+        }
+        Ok(Self {
+            magic,
+            version,
+            flags: u16::from_le_bytes([buf[6], buf[7]]),
+            manifest_offset: u64::from_le_bytes(buf[0x08..0x10].try_into().expect("8B")),
+            manifest_size: u64::from_le_bytes(buf[0x10..0x18].try_into().expect("8B")),
+            manifest_crc32: u32::from_le_bytes(buf[0x18..0x1C].try_into().expect("4B")),
+            toc_count: u32::from_le_bytes(buf[0x1C..0x20].try_into().expect("4B")),
+            toc_offset: u64::from_le_bytes(buf[0x20..0x28].try_into().expect("8B")),
+            payload_offset: u64::from_le_bytes(buf[0x28..0x30].try_into().expect("8B")),
+            total_size: u64::from_le_bytes(buf[0x30..0x38].try_into().expect("8B")),
+            reserved: u32::from_le_bytes(buf[0x38..0x3C].try_into().expect("4B")),
+            header_crc32,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TocEntry {
+    pub entry_id: u32,
+    pub kind: EntryKind,
+    pub compression: CompressionKind,
+    pub file_offset: u64,
+    pub stored_len: u64,
+    pub raw_len: u64,
+    pub stored_crc32: u32,
+    pub raw_crc32: u32,
+    pub raw_sha256: [u8; 32],
+}
+
+impl TocEntry {
+    pub fn parse(buf: &[u8]) -> Result<Self> {
+        if buf.len() < TOC_ENTRY_SIZE {
+            return Err(ExtRuntimeError::Truncated {
+                offset: 0,
+                needed: TOC_ENTRY_SIZE as u64,
+                total: buf.len() as u64,
+            });
+        }
+        let mut raw_sha256 = [0u8; 32];
+        raw_sha256.copy_from_slice(&buf[0x28..0x48]);
+        Ok(Self {
+            entry_id: u32::from_le_bytes(buf[0x00..0x04].try_into().expect("4B")),
+            kind: EntryKind::from_code(u16::from_le_bytes([buf[0x04], buf[0x05]]))?,
+            compression: CompressionKind::from_code(u16::from_le_bytes([buf[0x06], buf[0x07]]))?,
+            file_offset: u64::from_le_bytes(buf[0x08..0x10].try_into().expect("8B")),
+            stored_len: u64::from_le_bytes(buf[0x10..0x18].try_into().expect("8B")),
+            raw_len: u64::from_le_bytes(buf[0x18..0x20].try_into().expect("8B")),
+            stored_crc32: u32::from_le_bytes(buf[0x20..0x24].try_into().expect("4B")),
+            raw_crc32: u32::from_le_bytes(buf[0x24..0x28].try_into().expect("4B")),
+            raw_sha256,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BundleEntryMeta {
+    pub toc_index: u32,
+    pub name: String,
+    pub kind: EntryKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dtype: Option<HostTensorDtype>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shape: Vec<u64>,
+    pub compression: CompressionKind,
+    pub raw_len: u64,
+    pub stored_len: u64,
+    pub crc32: u32,
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_range: Option<[u32; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub npu_ddr_addr: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamChunkDesc {
+    pub chunk_index: u32,
+    pub toc_index: u32,
+    pub entry_name: String,
+    pub logical_offset: u64,
+    pub file_offset: u64,
+    pub comp_len: u64,
+    pub raw_len: u64,
+    pub compression: CompressionKind,
+    pub crc32: u32,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamChunkTable {
+    pub max_chunk_bytes: u64,
+    pub chunks: Vec<StreamChunkDesc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExpertEntry {
+    pub layer_idx: u32,
+    pub expert_idx: u32,
+    pub toc_index: u32,
+    pub file_offset: u64,
+    pub comp_len: u64,
+    pub raw_len: u64,
+    pub npu_ddr_size: u64,
+    pub compression: CompressionKind,
+    pub crc32: u32,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExpertTable {
+    pub num_layers: u32,
+    pub num_experts_per_layer: u32,
+    pub hot_ddr_budget_bytes: u64,
+    pub slot_stride_bytes: u64,
+    pub experts: Vec<ExpertEntry>,
+}
+
+impl ExpertTable {
+    pub fn find(&self, layer_idx: u32, expert_idx: u32) -> Option<&ExpertEntry> {
+        self.experts
+            .iter()
+            .find(|e| e.layer_idx == layer_idx && e.expert_idx == expert_idx)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MxqPackManifest {
+    pub format_version: u16,
+    pub bundle_name: String,
+    pub default_chunk_bytes: u64,
+    pub xylo_ext: XyloExt,
+    pub entries: Vec<BundleEntryMeta>,
+    pub stream_chunks: StreamChunkTable,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expert_table: Option<ExpertTable>,
+}
+
+impl MxqPackManifest {
+    pub fn find_entry(&self, name: &str) -> Option<&BundleEntryMeta> {
+        self.entries.iter().find(|e| e.name == name)
+    }
+
+    pub fn chunks_for_entry(&self, name: &str) -> Vec<&StreamChunkDesc> {
+        let Some(meta) = self.find_entry(name) else {
+            return Vec::new();
+        };
+        if let Some([start, count]) = meta.chunk_range {
+            let s = start as usize;
+            let e = (s + count as usize).min(self.stream_chunks.chunks.len());
+            self.stream_chunks.chunks[s..e].iter().collect()
+        } else {
+            self.stream_chunks
+                .chunks
+                .iter()
+                .filter(|c| c.entry_name == name)
+                .collect()
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BundleVerifyReport {
+    pub toc_entries_verified: usize,
+    pub chunks_verified: usize,
+    pub experts_verified: usize,
+    pub entries_verified: usize,
+    pub total_raw_bytes: u64,
+    pub total_stored_bytes: u64,
+}
+
+enum ArchiveBacking {
+    Mmap(Mmap),
+    Owned(Vec<u8>),
+}
+
+impl ArchiveBacking {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Mmap(m) => m,
+            Self::Owned(v) => v,
+        }
+    }
+}
+
+/// Zero-copy `mmap`-backed `.mxqpack` (`MXQP` v1) bundle reader.
+pub struct MxqPackArchive {
+    path: Option<PathBuf>,
+    backing: ArchiveBacking,
+    header: MxqPackHeader,
+    toc: Vec<TocEntry>,
+    manifest: MxqPackManifest,
+}
+
+impl MxqPackArchive {
+    /// Open and memory-map a `.mxqpack` file from disk, verifying header and manifest CRC-32.
+    pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
+        let path_buf = path.as_ref().to_path_buf();
+        let file = File::open(&path_buf)?;
+        // SAFETY: The file is opened read-only and the Mmap lives for the lifetime of Self.
+        #[allow(unsafe_code)]
+        let mmap = unsafe { Mmap::map(&file)? };
+        Self::from_backing(Some(path_buf), ArchiveBacking::Mmap(mmap))
+    }
+
+    /// Construct an archive from an in-memory byte buffer.
+    pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
+        Self::from_backing(None, ArchiveBacking::Owned(bytes))
+    }
+
+    fn from_backing(path: Option<PathBuf>, backing: ArchiveBacking) -> Result<Self> {
+        let raw = backing.as_slice();
+        let header = MxqPackHeader::parse(raw)?;
+        if header.total_size != raw.len() as u64 {
+            return Err(ExtRuntimeError::TotalSizeMismatch {
+                header: header.total_size,
+                actual: raw.len() as u64,
+            });
+        }
+        if !header.payload_offset.is_multiple_of(PAYLOAD_ALIGN) {
+            return Err(ExtRuntimeError::UnalignedOffset {
+                context: "payload_offset".into(),
+                offset: header.payload_offset,
+            });
+        }
+
+        let m_start = header.manifest_offset as usize;
+        let m_end = header
+            .manifest_offset
+            .checked_add(header.manifest_size)
+            .ok_or(ExtRuntimeError::Truncated {
+                offset: header.manifest_offset,
+                needed: header.manifest_size,
+                total: raw.len() as u64,
+            })? as usize;
+        if m_end > raw.len() {
+            return Err(ExtRuntimeError::Truncated {
+                offset: header.manifest_offset,
+                needed: header.manifest_size,
+                total: raw.len() as u64,
+            });
+        }
+        let manifest_slice = &raw[m_start..m_end];
+        let m_crc = crc32fast::hash(manifest_slice);
+        if m_crc != header.manifest_crc32 {
+            return Err(ExtRuntimeError::Crc32Mismatch {
+                context: "MXQP manifest".into(),
+                expected: header.manifest_crc32,
+                computed: m_crc,
+            });
+        }
+        let manifest: MxqPackManifest = serde_json::from_slice(manifest_slice)?;
+
+        let toc_total = (header.toc_count as u64) * (TOC_ENTRY_SIZE as u64);
+        let t_start = header.toc_offset as usize;
+        let t_end = header
+            .toc_offset
+            .checked_add(toc_total)
+            .ok_or(ExtRuntimeError::Truncated {
+                offset: header.toc_offset,
+                needed: toc_total,
+                total: raw.len() as u64,
+            })? as usize;
+        if t_end > raw.len() {
+            return Err(ExtRuntimeError::Truncated {
+                offset: header.toc_offset,
+                needed: toc_total,
+                total: raw.len() as u64,
+            });
+        }
+
+        let mut toc = Vec::with_capacity(header.toc_count as usize);
+        for i in 0..(header.toc_count as usize) {
+            let off = t_start + i * TOC_ENTRY_SIZE;
+            toc.push(TocEntry::parse(&raw[off..off + TOC_ENTRY_SIZE])?);
+        }
+
+        Ok(Self {
+            path,
+            backing,
+            header,
+            toc,
+            manifest,
+        })
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    pub fn header(&self) -> &MxqPackHeader {
+        &self.header
+    }
+
+    pub fn toc(&self) -> &[TocEntry] {
+        &self.toc
+    }
+
+    pub fn manifest(&self) -> &MxqPackManifest {
+        &self.manifest
+    }
+
+    pub fn xylo_ext(&self) -> &XyloExt {
+        &self.manifest.xylo_ext
+    }
+
+    pub fn primary_mxq_name(&self) -> Option<&str> {
+        self.manifest
+            .entries
+            .iter()
+            .find(|e| e.kind == EntryKind::MxqSubgraph)
+            .map(|e| e.name.as_str())
+    }
+
+    pub fn toc_stored_slice(&self, toc_index: usize) -> Result<&[u8]> {
+        let entry = self.toc.get(toc_index).ok_or_else(|| {
+            ExtRuntimeError::Validation(format!("TOC index {toc_index} out of bounds"))
+        })?;
+        let raw = self.backing.as_slice();
+        let start = entry.file_offset as usize;
+        let end = entry
+            .file_offset
+            .checked_add(entry.stored_len)
+            .ok_or(ExtRuntimeError::Truncated {
+                offset: entry.file_offset,
+                needed: entry.stored_len,
+                total: raw.len() as u64,
+            })? as usize;
+        if end > raw.len() {
+            return Err(ExtRuntimeError::Truncated {
+                offset: entry.file_offset,
+                needed: entry.stored_len,
+                total: raw.len() as u64,
+            });
+        }
+        Ok(&raw[start..end])
+    }
+
+    /// Return a zero-copy slice directly into the `mmap` if the entry is uncompressed and single-span.
+    pub fn entry_zero_copy_slice(&self, name: &str) -> Result<Option<&[u8]>> {
+        let meta = self
+            .manifest
+            .find_entry(name)
+            .ok_or_else(|| ExtRuntimeError::EntryNotFound(name.to_owned()))?;
+        let single_span = meta
+            .chunk_range
+            .map(|[_, count]| count == 1)
+            .unwrap_or(true);
+        if single_span && meta.compression == CompressionKind::None {
+            Ok(Some(self.toc_stored_slice(meta.toc_index as usize)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Read and transparently decompress one streaming chunk, checking its CRC-32.
+    pub fn read_chunk(&self, chunk: &StreamChunkDesc) -> Result<Vec<u8>> {
+        let stored = self.toc_stored_slice(chunk.toc_index as usize)?;
+        let raw = decompress_bytes(stored, chunk.raw_len as usize, chunk.compression)?;
+        let crc = crc32fast::hash(&raw);
+        if crc != chunk.crc32 {
+            return Err(ExtRuntimeError::Crc32Mismatch {
+                context: format!("chunk[{}] ({})", chunk.chunk_index, chunk.entry_name),
+                expected: chunk.crc32,
+                computed: crc,
+            });
+        }
+        Ok(raw)
+    }
+
+    /// Read, reassemble, and decompress a named entry across all its chunks.
+    pub fn read_entry(&self, name: &str) -> Result<Vec<u8>> {
+        let meta = self
+            .manifest
+            .find_entry(name)
+            .ok_or_else(|| ExtRuntimeError::EntryNotFound(name.to_owned()))?;
+        let chunks = self.manifest.chunks_for_entry(name);
+        if chunks.is_empty() {
+            let toc_entry = self
+                .toc
+                .get(meta.toc_index as usize)
+                .ok_or_else(|| ExtRuntimeError::Validation("invalid entry toc_index".into()))?;
+            let stored = self.toc_stored_slice(meta.toc_index as usize)?;
+            return decompress_bytes(stored, toc_entry.raw_len as usize, toc_entry.compression);
+        }
+        let mut out = Vec::with_capacity(meta.raw_len as usize);
+        for ch in chunks {
+            out.extend_from_slice(&self.read_chunk(ch)?);
+        }
+        let crc = crc32fast::hash(&out);
+        if crc != meta.crc32 {
+            return Err(ExtRuntimeError::Crc32Mismatch {
+                context: format!("entry '{name}'"),
+                expected: meta.crc32,
+                computed: crc,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Read and decompress a specific MoE expert blob `(layer_idx, expert_idx)`.
+    pub fn read_expert(&self, layer_idx: u32, expert_idx: u32) -> Result<Vec<u8>> {
+        let et = self
+            .manifest
+            .expert_table
+            .as_ref()
+            .ok_or(ExtRuntimeError::ExpertNotFound {
+                layer: layer_idx,
+                expert: expert_idx,
+            })?;
+        let ex = et
+            .find(layer_idx, expert_idx)
+            .ok_or(ExtRuntimeError::ExpertNotFound {
+                layer: layer_idx,
+                expert: expert_idx,
+            })?;
+        let stored = self.toc_stored_slice(ex.toc_index as usize)?;
+        let raw = decompress_bytes(stored, ex.raw_len as usize, ex.compression)?;
+        let crc = crc32fast::hash(&raw);
+        if crc != ex.crc32 {
+            return Err(ExtRuntimeError::Crc32Mismatch {
+                context: format!("expert L{layer_idx}_E{expert_idx}"),
+                expected: ex.crc32,
+                computed: crc,
+            });
+        }
+        Ok(raw)
+    }
+
+    /// Deeply verify every TOC entry, 4 KiB alignment, CRC-32, SHA-256, chunk bound, and expert.
+    pub fn verify_all(&self) -> Result<BundleVerifyReport> {
+        if self.manifest.stream_chunks.max_chunk_bytes == 0
+            || self.manifest.stream_chunks.max_chunk_bytes > MAX_STREAM_CHUNK_BYTES
+        {
+            return Err(ExtRuntimeError::InvalidChunkSize {
+                bytes: self.manifest.stream_chunks.max_chunk_bytes,
+                max: MAX_STREAM_CHUNK_BYTES,
+            });
+        }
+
+        let mut total_raw_bytes = 0u64;
+        let mut total_stored_bytes = 0u64;
+
+        for (idx, toc) in self.toc.iter().enumerate() {
+            if !toc.file_offset.is_multiple_of(PAYLOAD_ALIGN) {
+                return Err(ExtRuntimeError::UnalignedOffset {
+                    context: format!("TOC[{idx}]"),
+                    offset: toc.file_offset,
+                });
+            }
+            if toc.file_offset < self.header.payload_offset {
+                return Err(ExtRuntimeError::Validation(format!(
+                    "TOC[{idx}] offset 0x{:x} precedes payload_offset 0x{:x}",
+                    toc.file_offset, self.header.payload_offset
+                )));
+            }
+            let stored = self.toc_stored_slice(idx)?;
+            let stored_crc = crc32fast::hash(stored);
+            if stored_crc != toc.stored_crc32 {
+                return Err(ExtRuntimeError::Crc32Mismatch {
+                    context: format!("TOC[{idx}] stored"),
+                    expected: toc.stored_crc32,
+                    computed: stored_crc,
+                });
+            }
+            let raw = decompress_bytes(stored, toc.raw_len as usize, toc.compression)?;
+            let raw_crc = crc32fast::hash(&raw);
+            if raw_crc != toc.raw_crc32 {
+                return Err(ExtRuntimeError::Crc32Mismatch {
+                    context: format!("TOC[{idx}] raw"),
+                    expected: toc.raw_crc32,
+                    computed: raw_crc,
+                });
+            }
+            let sha = sha256_bytes(&raw);
+            if sha != toc.raw_sha256 {
+                return Err(ExtRuntimeError::Sha256Mismatch {
+                    context: format!("TOC[{idx}] raw"),
+                    expected: hex_encode(&toc.raw_sha256),
+                    computed: hex_encode(&sha),
+                });
+            }
+            total_raw_bytes = total_raw_bytes.saturating_add(toc.raw_len);
+            total_stored_bytes = total_stored_bytes.saturating_add(toc.stored_len);
+        }
+
+        for ch in &self.manifest.stream_chunks.chunks {
+            if ch.raw_len > MAX_STREAM_CHUNK_BYTES {
+                return Err(ExtRuntimeError::InvalidChunkSize {
+                    bytes: ch.raw_len,
+                    max: MAX_STREAM_CHUNK_BYTES,
+                });
+            }
+            let toc = self.toc.get(ch.toc_index as usize).ok_or_else(|| {
+                ExtRuntimeError::Validation("chunk toc_index out of bounds".into())
+            })?;
+            if toc.file_offset != ch.file_offset
+                || toc.stored_len != ch.comp_len
+                || toc.raw_len != ch.raw_len
+                || toc.raw_crc32 != ch.crc32
+            {
+                return Err(ExtRuntimeError::Validation(format!(
+                    "chunk[{}] manifest/TOC mismatch",
+                    ch.chunk_index
+                )));
+            }
+            let expected_sha = hex_encode(&toc.raw_sha256);
+            if !expected_sha.eq_ignore_ascii_case(&ch.sha256) {
+                return Err(ExtRuntimeError::Sha256Mismatch {
+                    context: format!("chunk[{}]", ch.chunk_index),
+                    expected: ch.sha256.clone(),
+                    computed: expected_sha,
+                });
+            }
+        }
+
+        for ent in &self.manifest.entries {
+            let data = self.read_entry(&ent.name)?;
+            let sha = hex_encode(&sha256_bytes(&data));
+            if !sha.eq_ignore_ascii_case(&ent.sha256) {
+                return Err(ExtRuntimeError::Sha256Mismatch {
+                    context: format!("entry '{}'", ent.name),
+                    expected: ent.sha256.clone(),
+                    computed: sha,
+                });
+            }
+        }
+
+        let mut experts_verified = 0usize;
+        if let Some(et) = &self.manifest.expert_table {
+            for ex in &et.experts {
+                let toc = self.toc.get(ex.toc_index as usize).ok_or_else(|| {
+                    ExtRuntimeError::Validation("expert toc_index out of bounds".into())
+                })?;
+                if toc.file_offset != ex.file_offset
+                    || toc.stored_len != ex.comp_len
+                    || toc.raw_len != ex.raw_len
+                    || toc.raw_crc32 != ex.crc32
+                {
+                    return Err(ExtRuntimeError::Validation(format!(
+                        "expert L{}_E{} manifest/TOC mismatch",
+                        ex.layer_idx, ex.expert_idx
+                    )));
+                }
+                let expected_sha = hex_encode(&toc.raw_sha256);
+                if !expected_sha.eq_ignore_ascii_case(&ex.sha256) {
+                    return Err(ExtRuntimeError::Sha256Mismatch {
+                        context: format!("expert L{}_E{}", ex.layer_idx, ex.expert_idx),
+                        expected: ex.sha256.clone(),
+                        computed: expected_sha,
+                    });
+                }
+                experts_verified += 1;
+            }
+        }
+
+        Ok(BundleVerifyReport {
+            toc_entries_verified: self.toc.len(),
+            chunks_verified: self.manifest.stream_chunks.chunks.len(),
+            experts_verified,
+            entries_verified: self.manifest.entries.len(),
+            total_raw_bytes,
+            total_stored_bytes,
+        })
+    }
+}
+
+pub fn crc32_hash(data: &[u8]) -> u32 {
+    crc32fast::hash(data)
+}
+
+pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    let digest = Sha256::digest(data);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+pub fn hex_encode(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+pub fn decompress_bytes(stored: &[u8], raw_len: usize, kind: CompressionKind) -> Result<Vec<u8>> {
+    match kind {
+        CompressionKind::None => {
+            if stored.len() != raw_len {
+                return Err(ExtRuntimeError::Validation(format!(
+                    "uncompressed payload length mismatch: stored {}, expected {raw_len}",
+                    stored.len()
+                )));
+            }
+            Ok(stored.to_vec())
+        }
+        CompressionKind::Lz4 => {
+            if raw_len == 0 && stored.is_empty() {
+                return Ok(Vec::new());
+            }
+            lz4_flex::block::decompress(stored, raw_len).map_err(|e| {
+                ExtRuntimeError::Decompression {
+                    codec: "lz4",
+                    message: e.to_string(),
+                }
+            })
+        }
+        CompressionKind::Zstd => {
+            let out = zstd::bulk::decompress(stored, raw_len.max(1)).map_err(|e| {
+                ExtRuntimeError::Decompression {
+                    codec: "zstd",
+                    message: e.to_string(),
+                }
+            })?;
+            if out.len() != raw_len {
+                return Err(ExtRuntimeError::Decompression {
+                    codec: "zstd",
+                    message: format!("expected {raw_len} decoded bytes, got {}", out.len()),
+                });
+            }
+            Ok(out)
+        }
+    }
+}

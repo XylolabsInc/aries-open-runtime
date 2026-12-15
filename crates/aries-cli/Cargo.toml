@@ -12,6 +12,7 @@ name = "aries-rt"
 path = "src/main.rs"
 
 [dependencies]
+aries-ext.workspace = true
 aries-ioctl.workspace = true
 aries-mxq.workspace = true
 aries-rt.workspace = true

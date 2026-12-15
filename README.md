@@ -28,7 +28,8 @@ Pure-Rust runtime (Edition 2024) for Mobilint ARIES / MLA100 accelerators withou
 | `crates/aries-mxq` | Zero-copy `.mxq` v7/v8 and Hugging Face bundle parser, MsgPack `@MMA` decoder, byte-sum checksum check, and `@IVG` variant selector. |
 | `crates/aries-ioctl` | Safe Rust ioctl/mmap bindings for `/dev/aries*` (standard ABI plus `FAST_ABI v1` polled DMA and batched CQ) and a `MockDevice` simulator. |
 | `crates/aries-rt` | Multi-cluster (2 clusters x 4 local + 1 global cores) inference engine (`SingleCore`, `MultiCore`, `Global4`, `Global8`), DMA buffer pool, NPU DDR planner, telemetry reader, vision classifier, and autoregressive LLM runner (`#![forbid(unsafe_code)]`). |
-| `crates/aries-cli` | `aries-rt` CLI (`info`, `inspect`, `run`, `llm`, `bench`, `selftest`). |
+| `crates/aries-ext` | `@MMA` `xylo_ext` extractor, zero-copy `.mxqpack` (`MXQP` v1) archive reader, 64 MiB streaming chunk uploader, MoE LRU expert cache, BAR4 dynamic parameter writer, host ops and hybrid DAG executor, and multi-card mesh coordinator. |
+| `crates/aries-cli` | `aries-rt` CLI (`info`, `inspect`, `run`, `llm`, `bench`, `selftest`, `ext-inspect`, `bundle-inspect`, `bundle-run`). |
 | `crates/aries-ffi` | C ABI shared/static library (`libaries_open_rt`) and header (`include/aries_open_rt.h`). |
 
 ## Build and test
@@ -59,6 +60,11 @@ aries-rt llm Qwen2.5-0.5B-Instruct-aries-rb/ --mock --prompt "Hello" --max-token
 
 # Run multi-core throughput benchmark
 aries-rt bench alexnet_IMAGENET1K_V1.mxq --mock --mode multi --iters 50 --workers 4
+
+# Inspect @MMA xylo_ext metadata or verify and run a unified .mxqpack bundle
+aries-rt ext-inspect model_ext.mxq
+aries-rt bundle-inspect qwen3.mxqpack --verify
+aries-rt bundle-run qwen3.mxqpack --mock --mode global8 --iters 5
 ```
 
 ## License
