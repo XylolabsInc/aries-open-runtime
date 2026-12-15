@@ -167,4 +167,12 @@ pub trait AriesDevice: Send + Sync {
         let _ = (phys_addr, data);
         Ok(false)
     }
+
+    /// Write a batch of `(phys_addr, val)` 32-bit BAR4 words using cached WC `mmap` pages,
+    /// coalescing into a single WC fence and at most one PCIe readback per cluster.
+    /// Returns `Ok(true)` if all writes completed via BAR4 MMIO or `Ok(false)` to fall back.
+    fn bar4_write_regs_batch(&self, writes: &[(u64, u32)]) -> Result<bool> {
+        let _ = writes;
+        Ok(false)
+    }
 }
