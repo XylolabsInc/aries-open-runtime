@@ -10,9 +10,7 @@ use aries_ioctl::{
     CoreSelection, CqBatchOp, LockCoreMode, MockDevice,
 };
 use aries_mxq::{CoreMode, MXQ_MAGIC, MXQ_SENTINEL, MxqFile, MxqPackage, mxq_byte_sum};
-use aries_rt::{
-    AriesRuntime, AsyncInferencePool, GenerationParams, LlmRunner, VisionRunner,
-};
+use aries_rt::{AriesRuntime, GenerationParams, LlmRunner, VisionRunner};
 use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -538,31 +536,98 @@ fn cmd_bench(
             .first()
             .map(|d| d.logical_elements())
             .unwrap_or(1024);
+        let single_output_len = if loaded.output_descs().len() == 1 {
+            Some(loaded.output_descs()[0].logical_elements())
+        } else {
+            None
+        };
         let input: std::sync::Arc<[f32]> = std::sync::Arc::from(vec![0.1f32; in_len]);
-        let pool = AsyncInferencePool::new(workers);
+        let worker_count = workers.clamp(1, 16);
+        let next_iter = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sum_us_acc = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let first_err: std::sync::Arc<std::sync::Mutex<Option<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let start_barrier = std::sync::Arc::new(std::sync::Barrier::new(worker_count + 1));
+        let end_barrier = std::sync::Arc::new(std::sync::Barrier::new(worker_count + 1));
+        let warmup_per_worker = if mock { 1usize } else { 2usize };
+
+        let mut handles = Vec::with_capacity(worker_count);
+        for wi in 0..worker_count {
+            let model = loaded.clone();
+            let inp = input.clone();
+            let next = next_iter.clone();
+            let acc = sum_us_acc.clone();
+            let err_slot = first_err.clone();
+            let sb = start_barrier.clone();
+            let eb = end_barrier.clone();
+            let h = std::thread::Builder::new()
+                .name(format!("aries-bench-{wi}"))
+                .spawn(move || {
+                    let mut out_buf = single_output_len.map(|n| vec![0.0f32; n]);
+                    for _ in 0..warmup_per_worker {
+                        let wres = if let Some(ref mut buf) = out_buf {
+                            model.infer_f32_into(&inp, buf).map(|_| ())
+                        } else {
+                            model.infer_f32(&inp, None, None).map(|_| ())
+                        };
+                        if let Err(e) = wres {
+                            let mut g = err_slot.lock().expect("err lock");
+                            if g.is_none() {
+                                *g = Some(e.to_string());
+                            }
+                            break;
+                        }
+                    }
+                    sb.wait();
+                    let mut local_us = 0u64;
+                    loop {
+                        if next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= iters {
+                            break;
+                        }
+                        let jt = Instant::now();
+                        let res = if let Some(ref mut buf) = out_buf {
+                            model.infer_f32_into(&inp, buf).map(|_| ())
+                        } else {
+                            model.infer_f32(&inp, None, None).map(|_| ())
+                        };
+                        local_us += jt.elapsed().as_micros() as u64;
+                        if let Err(e) = res {
+                            let mut g = err_slot.lock().expect("err lock");
+                            if g.is_none() {
+                                *g = Some(e.to_string());
+                            }
+                            break;
+                        }
+                    }
+                    acc.fetch_add(local_us, std::sync::atomic::Ordering::Relaxed);
+                    eb.wait();
+                })
+                .map_err(|e| e.to_string())?;
+            handles.push(h);
+        }
+
+        start_barrier.wait();
         let t0 = Instant::now();
-        let mut futs = Vec::with_capacity(iters);
-        for _ in 0..iters {
-            futs.push(
-                pool.submit_shared(loaded.clone(), input.clone(), None)
-                    .map_err(|e| e.to_string())?,
-            );
-        }
-        let mut sum_us = 0u64;
-        for f in futs {
-            let r = f.wait().map_err(|e| e.to_string())?;
-            sum_us += r.elapsed_us;
-        }
+        end_barrier.wait();
         let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        for h in handles {
+            let _ = h.join();
+        }
+        if let Some(e) = first_err.lock().expect("err lock").take() {
+            return Err(e);
+        }
+        let sum_us = sum_us_acc.load(std::sync::atomic::Ordering::Relaxed);
         let ips = (iters as f64) / (wall_ms / 1000.0);
         let replicas = loaded.memory_stats().replica_count;
+        let ping_pong = loaded.memory_stats().ping_pong_arenas;
         if json {
             let out = serde_json::json!({
                 "model": path,
                 "mode": loaded.mode().to_string(),
                 "replicas": replicas,
+                "ping_pong_arenas": ping_pong,
                 "iters": iters,
-                "workers": workers,
+                "workers": worker_count,
                 "wall_ms": wall_ms,
                 "inferences_per_sec": ips,
                 "mean_job_us": sum_us as f64 / (iters.max(1) as f64),
@@ -573,11 +638,12 @@ fn cmd_bench(
             );
         } else {
             println!(
-                "Bench {} (mode={}, replicas={}, workers={}, iters={}): {:.2} ms wall | {:.1} inf/s | {:.1} us/job",
+                "Bench {} (mode={}, replicas={}, ping_pong={}, workers={}, iters={}): {:.2} ms wall | {:.1} inf/s | {:.1} us/job",
                 path.display(),
                 loaded.mode(),
                 replicas,
-                workers,
+                ping_pong,
+                worker_count,
                 iters,
                 wall_ms,
                 ips,

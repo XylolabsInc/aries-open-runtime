@@ -149,11 +149,50 @@ impl SimpleTokenizer {
             }
         }
         if self.byte_fallback {
-            raw
+            return raw;
+        }
+        let uses_gpt2_bpe = self.token_to_id.contains_key("Ġthe")
+            || self.token_to_id.contains_key("Ġ")
+            || self.token_to_id.contains_key("Ġa");
+        if uses_gpt2_bpe {
+            decode_gpt2_byte_bpe(&raw)
         } else {
-            raw.replace('Ġ', " ")
-                .replace('Ċ', "\n")
-                .replace('▁', " ")
+            raw.replace('▁', " ")
         }
     }
+}
+
+/// Invert the GPT-2/Qwen byte-level BPE Unicode table back to valid UTF-8.
+fn decode_gpt2_byte_bpe(s: &str) -> String {
+    let mut table = [0u8; 324];
+    let mut valid = [false; 324];
+    let mut n = 0usize;
+    for b in 0u16..=255u16 {
+        let is_direct = (33..=126).contains(&b)
+            || (161..=172).contains(&b)
+            || (174..=255).contains(&b);
+        let cp = if is_direct {
+            b as usize
+        } else {
+            let c = 256 + n;
+            n += 1;
+            c
+        };
+        if cp < table.len() {
+            table[cp] = b as u8;
+            valid[cp] = true;
+        }
+    }
+
+    let mut bytes = Vec::with_capacity(s.len());
+    for ch in s.chars() {
+        let cp = ch as usize;
+        if cp < table.len() && valid[cp] {
+            bytes.push(table[cp]);
+        } else {
+            let mut tmp = [0u8; 4];
+            bytes.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
 }

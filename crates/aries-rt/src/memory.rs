@@ -329,31 +329,43 @@ pub struct ReplicaArena {
     pub relocation_delta: i64,
 }
 
-/// One DDR arena + pre-relocated `0xFF14` IMEM bootstraps for `Global8` DMA/compute ping-pong.
+/// One DDR arena + pre-relocated `0xFF14` IMEM bootstraps for DMA/compute ping-pong.
 pub struct PingPongArena {
+    pub unit_idx: usize,
+    pub topology: ScheduleTopology,
     pub ddr_region: DdrAllocation,
     pub relocation_delta: i64,
     pub imem_blobs: Vec<(u64, Vec<u8>)>,
 }
 
-/// Two-arena ping-pong coordinator for `Global8` so Frame N+1's input DMA-write and Frame N-1's
-/// output DMA-read overlap 100% with Frame N's NPU execution.
+/// Multi-unit ping-pong coordinator (`Global8`: 1 unit x 2 arenas; `Global4`/`Multi`: 2 cluster
+/// units x 2 arenas = 4 arenas across 4 LPDDR4X banks) so Frame N+1's input DMA-write and
+/// Frame N-1's output DMA-read overlap 100% with Frame N's NPU execution.
 pub struct PingPongPool {
     arenas: Vec<PingPongArena>,
+    num_units: usize,
     free: Mutex<Vec<usize>>,
     cv: Condvar,
-    active: Mutex<Option<usize>>,
+    active_per_unit: Mutex<Vec<Option<usize>>>,
 }
 
 impl PingPongPool {
-    fn new(arenas: Vec<PingPongArena>) -> Self {
-        // Push in reverse order so index 0 is popped first (zero IMEM swaps on 1-in-flight!).
+    fn new(arenas: Vec<PingPongArena>, num_units: usize) -> Self {
+        // Push in reverse order so index 0 (unit 0, arena 0) is popped first (zero IMEM swaps
+        // on 1-in-flight), followed by index 1 (unit 1, arena 0) on 2-in-flight, etc.
         let free_ids: Vec<usize> = (0..arenas.len()).rev().collect();
+        let mut active = vec![None; num_units.max(1)];
+        for (idx, a) in arenas.iter().enumerate() {
+            if a.unit_idx < active.len() && active[a.unit_idx].is_none() {
+                active[a.unit_idx] = Some(idx);
+            }
+        }
         Self {
             arenas,
+            num_units: num_units.max(1),
             free: Mutex::new(free_ids),
             cv: Condvar::new(),
-            active: Mutex::new(Some(0)),
+            active_per_unit: Mutex::new(active),
         }
     }
 
@@ -365,7 +377,11 @@ impl PingPongPool {
         self.arenas.is_empty()
     }
 
-    /// Check out an exclusive DDR arena (blocks only if both arenas are simultaneously in use).
+    pub fn num_units(&self) -> usize {
+        self.num_units
+    }
+
+    /// Check out an exclusive DDR arena (blocks only if all arenas are simultaneously in use).
     pub fn acquire(&self) -> PingPongLease<'_> {
         let mut guard = self.free.lock().expect("ping-pong free lock");
         let idx = loop {
@@ -377,17 +393,21 @@ impl PingPongPool {
         PingPongLease { pool: self, idx }
     }
 
-    /// Ensure `arena_idx`'s `0xFF14` IMEM bootstraps are active on both clusters.
-    /// Must only be called while holding `CoreLease` (all cores idle).
+    /// Ensure `arena_idx`'s `0xFF14` IMEM bootstraps are active on its target execution unit.
+    /// Must only be called while holding `CoreLease` for `arena.topology()`.
     pub fn activate(&self, device: &dyn AriesDevice, arena_idx: usize) -> Result<()> {
-        let mut active = self.active.lock().expect("ping-pong active lock");
-        if *active == Some(arena_idx) {
+        let unit = self.arenas[arena_idx].unit_idx;
+        let mut active = self
+            .active_per_unit
+            .lock()
+            .expect("ping-pong active lock");
+        if active[unit] == Some(arena_idx) {
             return Ok(());
         }
         for (imem_addr, bytes) in &self.arenas[arena_idx].imem_blobs {
             upload_bytes(device, *imem_addr, bytes)?;
         }
-        *active = Some(arena_idx);
+        active[unit] = Some(arena_idx);
         Ok(())
     }
 }
@@ -401,6 +421,10 @@ pub struct PingPongLease<'a> {
 impl PingPongLease<'_> {
     pub fn index(&self) -> usize {
         self.idx
+    }
+
+    pub fn topology(&self) -> &ScheduleTopology {
+        &self.pool.arenas[self.idx].topology
     }
 
     pub fn relocation_delta(&self) -> i64 {
@@ -473,8 +497,16 @@ impl MxqMemoryPlan {
         let aligned_span = (span + 0xFFFF) & !0xFFFF;
         let original_base = ARIES_DRAM_BASE;
 
-        let use_ping_pong = can_ping_pong_global8(device.as_ref(), bundle, mode, aligned_span);
-        let replica_targets = if use_ping_pong {
+        let num_banks = device
+            .fast_info()
+            .ok()
+            .flatten()
+            .map(|fi| fi.ddr_banks as usize)
+            .filter(|&b| b > 0)
+            .unwrap_or(1);
+
+        let pp_plan = compute_ping_pong_plan(device.as_ref(), bundle, mode, aligned_span);
+        let replica_targets = if pp_plan.is_some() {
             vec![0]
         } else {
             compute_replica_targets(device.as_ref(), bundle, mode, aligned_span)
@@ -482,6 +514,7 @@ impl MxqMemoryPlan {
 
         let mut replicas = Vec::with_capacity(replica_targets.len());
         let mut ping_pong_arenas_vec = Vec::new();
+        let mut ping_pong_units = 0usize;
         let mut core_deltas = [None; 10];
         let mut static_blobs_loaded = 0usize;
         let mut static_bytes_loaded = 0u64;
@@ -497,11 +530,14 @@ impl MxqMemoryPlan {
             .iter()
             .chain(bundle.instruction_blobs.iter())
             .any(|b| b.kind == BlobKind::ImemBootstrap);
-        let replicated = replica_targets.len() > 1;
+        let replicated = replica_targets.len() > 1
+            || pp_plan.as_ref().is_some_and(|p| p.num_units > 1);
 
-        if use_ping_pong {
-            for arena_idx in 0..2usize {
-                let ddr_region = DdrAllocation::alloc(device.clone(), aligned_span, 16, None)?;
+        if let Some(plan) = pp_plan {
+            ping_pong_units = plan.num_units;
+            for spec in &plan.specs {
+                let ddr_region =
+                    alloc_ddr_in_bank(device.clone(), aligned_span, spec.bank_hint, num_banks)?;
                 let relocation_delta =
                     (ddr_region.phy_addr() as i128 - original_base as i128) as i64;
                 let mut imem_blobs = Vec::new();
@@ -536,6 +572,11 @@ impl MxqMemoryPlan {
                                 static_bytes_loaded += raw.len() as u64;
                             }
                         } else {
+                            let dst_imem = if let Some(core_override) = spec.imem_core_override {
+                                core_seq_to_imem_addr(core_override).unwrap_or(target_addr)
+                            } else {
+                                target_addr
+                            };
                             let bytes = if relocation_delta != 0
                                 && blob.kind == BlobKind::ImemBootstrap
                             {
@@ -551,31 +592,47 @@ impl MxqMemoryPlan {
                             } else {
                                 raw.to_vec()
                             };
-                            // Upload arena 0 immediately so it is live on entry; arena 1 swaps on demand.
-                            if arena_idx == 0 {
-                                upload_bytes(device.as_ref(), target_addr, &bytes)?;
-                                if let Some(seq) = imem_addr_to_core_seq(target_addr) {
+                            if spec.upload_imem_immediately {
+                                upload_bytes(device.as_ref(), dst_imem, &bytes)?;
+                                if let Some(seq) = imem_addr_to_core_seq(dst_imem) {
                                     dispatch_core_set.insert(seq);
                                 }
                                 imem_blobs_loaded += 1;
                             }
-                            imem_blobs.push((target_addr, bytes));
+                            imem_blobs.push((dst_imem, bytes));
                         }
                     }
                 }
 
-                if arena_idx == 0 {
-                    core_deltas[0] = Some(relocation_delta);
+                if spec.upload_imem_immediately {
+                    let core_key = spec.imem_core_override.unwrap_or(0);
+                    if core_key < core_deltas.len() {
+                        core_deltas[core_key] = Some(relocation_delta);
+                    }
                 }
                 ping_pong_arenas_vec.push(PingPongArena {
+                    unit_idx: spec.unit_idx,
+                    topology: spec.topology.clone(),
                     ddr_region,
                     relocation_delta,
                     imem_blobs,
                 });
             }
         } else {
-            for &replica_core in &replica_targets {
-                let ddr_region = DdrAllocation::alloc(device.clone(), aligned_span, 16, None)?;
+            // Stripe replicas across all available LPDDR4X banks so Cluster 0's 4 cores hit
+            // banks [0, 1, 2, 3] and Cluster 1's 4 cores hit banks [2, 3, 0, 1].
+            const SINGLE_BANK_ORDER: [usize; 8] = [0, 1, 2, 3, 2, 3, 0, 1];
+            for (rep_idx, &replica_core) in replica_targets.iter().enumerate() {
+                let ddr_region = if replicated && num_banks > 1 {
+                    let bank_hint = match mode {
+                        CoreMode::Single => SINGLE_BANK_ORDER[rep_idx % SINGLE_BANK_ORDER.len()],
+                        CoreMode::Global4 | CoreMode::Multi => (rep_idx * 2) % num_banks,
+                        CoreMode::Global8 => 0,
+                    };
+                    alloc_ddr_in_bank(device.clone(), aligned_span, bank_hint, num_banks)?
+                } else {
+                    DdrAllocation::alloc(device.clone(), aligned_span, 16, None)?
+                };
                 let relocation_delta =
                     (ddr_region.phy_addr() as i128 - original_base as i128) as i64;
 
@@ -718,7 +775,13 @@ impl MxqMemoryPlan {
                 let base = ping_pong_arenas_vec[0].ddr_region.phy_addr();
                 let delta = ping_pong_arenas_vec[0].relocation_delta;
                 let cnt = ping_pong_arenas_vec.len();
-                (base, delta, 1usize, cnt, Some(PingPongPool::new(ping_pong_arenas_vec)))
+                (
+                    base,
+                    delta,
+                    ping_pong_units.max(1),
+                    cnt,
+                    Some(PingPongPool::new(ping_pong_arenas_vec, ping_pong_units)),
+                )
             } else {
                 let p = &replicas[0];
                 (p.ddr_region.phy_addr(), p.relocation_delta, replicas.len(), 0usize, None)
@@ -832,20 +895,86 @@ fn build_topology(mode: CoreMode, dispatch_cores: &[usize], replicated: bool) ->
     }
 }
 
-/// Check whether a static `Global8` archive has complete mode-matched `@RLC` metadata and DDR
-/// headroom to run with two ping-pong DDR arenas (hiding host DMA completely behind NPU compute).
-fn can_ping_pong_global8(
+struct PingPongArenaSpec {
+    unit_idx: usize,
+    topology: ScheduleTopology,
+    imem_core_override: Option<usize>,
+    bank_hint: usize,
+    upload_imem_immediately: bool,
+}
+
+struct PingPongPlan {
+    num_units: usize,
+    specs: Vec<PingPongArenaSpec>,
+}
+
+/// Allocate an on-card DDR arena preferring `bank_hint` across the card's 4 GiB LPDDR4X banks
+/// (`0x8_0000_0000`, `0x9_0000_0000`, `0xA_0000_0000`, `0xB_0000_0000`), falling back cleanly
+/// to dynamic bank-agnostic allocation if those slots are already occupied.
+fn alloc_ddr_in_bank(
+    device: Arc<dyn AriesDevice>,
+    aligned_span: u64,
+    bank_hint: usize,
+    num_banks: usize,
+) -> Result<DdrAllocation> {
+    const BANK_STRIDE: u64 = 0x1_0000_0000;
+    if num_banks > 1 && aligned_span < BANK_STRIDE / 4 {
+        let bank = (bank_hint % num_banks) as u64;
+        let region_base = ARIES_DRAM_BASE + bank * BANK_STRIDE;
+        for slot in 0..4u64 {
+            let addr = region_base + slot * aligned_span;
+            if let Ok(alloc) = DdrAllocation::alloc(device.clone(), aligned_span, 16, Some(addr)) {
+                return Ok(alloc);
+            }
+        }
+    }
+    DdrAllocation::alloc(device, aligned_span, 16, None)
+}
+
+/// Build a bank-striped ping-pong plan for static relocatable `Global8` (2 arenas on banks 0 & 2)
+/// or `Global4`/`Multi` (4 arenas = 2 clusters x 2 arenas across all 4 banks 0, 2, 1, 3).
+fn compute_ping_pong_plan(
     device: &dyn AriesDevice,
     bundle: &SubgraphBundle,
     mode: CoreMode,
     aligned_span: u64,
-) -> bool {
-    if mode != CoreMode::Global8
-        || bundle.has_dynamic_seq
+) -> Option<PingPongPlan> {
+    if bundle.has_dynamic_seq
         || !bundle.instruction_blobs.is_empty()
         || bundle.reloc_groups.is_empty()
     {
-        return false;
+        return None;
+    }
+
+    let mut imem_addrs = Vec::new();
+    let mut reloc_targets = Vec::new();
+    for blob in &bundle.static_blobs {
+        if blob.kind != BlobKind::ImemBootstrap && blob.kind != BlobKind::Instruction {
+            continue;
+        }
+        for addr in blob.addrs_for_mode(mode) {
+            if blob.kind == BlobKind::ImemBootstrap {
+                imem_addrs.push(addr);
+            }
+            reloc_targets.push(addr);
+        }
+    }
+    if imem_addrs.is_empty() || reloc_targets.is_empty() {
+        return None;
+    }
+
+    let mode_nibble = mode.mode_nibble();
+    let all_relocatable = reloc_targets.iter().all(|&addr| {
+        bundle.reloc_groups.iter().any(|rg| {
+            !rg.patches.is_empty()
+                && rg
+                    .target_blobs
+                    .iter()
+                    .any(|tb| tb.blob_addr == addr && (tb.blob_slot & 0x0F) == mode_nibble)
+        })
+    });
+    if !all_relocatable {
+        return None;
     }
 
     let ddr_free = device
@@ -855,37 +984,79 @@ fn can_ping_pong_global8(
         .map(|fi| fi.ddr_free_bytes)
         .unwrap_or(4 * 1024 * 1024 * 1024);
     let budget = (ddr_free / 2).min(MAX_PINGPONG_DDR_BYTES);
-    if aligned_span.saturating_mul(2) > budget {
-        return false;
-    }
 
-    let mut imem_count = 0usize;
-    let mut reloc_targets = Vec::new();
-    for blob in &bundle.static_blobs {
-        if blob.kind != BlobKind::ImemBootstrap && blob.kind != BlobKind::Instruction {
-            continue;
-        }
-        for addr in blob.addrs_for_mode(mode) {
-            if blob.kind == BlobKind::ImemBootstrap {
-                imem_count += 1;
+    match mode {
+        CoreMode::Global8 => {
+            if aligned_span.saturating_mul(2) > budget {
+                return None;
             }
-            reloc_targets.push(addr);
+            Some(PingPongPlan {
+                num_units: 1,
+                specs: vec![
+                    PingPongArenaSpec {
+                        unit_idx: 0,
+                        topology: ScheduleTopology::GlobalAll,
+                        imem_core_override: None,
+                        bank_hint: 0,
+                        upload_imem_immediately: true,
+                    },
+                    PingPongArenaSpec {
+                        unit_idx: 0,
+                        topology: ScheduleTopology::GlobalAll,
+                        imem_core_override: None,
+                        bank_hint: 2,
+                        upload_imem_immediately: false,
+                    },
+                ],
+            })
         }
+        CoreMode::Global4 | CoreMode::Multi => {
+            if imem_addrs.len() != 1
+                || imem_addr_to_core_seq(imem_addrs[0]) != Some(0)
+                || aligned_span.saturating_mul(4) > budget
+            {
+                return None;
+            }
+            // Interleaved ordering [C0-slot0, C1-slot0, C0-slot1, C1-slot1] across banks [0, 2, 1, 3]:
+            // - 1-in-flight uses C0-slot0 (bank 0, 0 IMEM swaps)
+            // - 2-in-flight uses C0-slot0 + C1-slot0 (banks 0 & 2, 0 IMEM swaps)
+            // - 4+ workers saturate both clusters with overlapped DMA on banks 1 & 3
+            Some(PingPongPlan {
+                num_units: 2,
+                specs: vec![
+                    PingPongArenaSpec {
+                        unit_idx: 0,
+                        topology: ScheduleTopology::ClusterPool(vec![0]),
+                        imem_core_override: Some(0),
+                        bank_hint: 0,
+                        upload_imem_immediately: true,
+                    },
+                    PingPongArenaSpec {
+                        unit_idx: 1,
+                        topology: ScheduleTopology::ClusterPool(vec![5]),
+                        imem_core_override: Some(5),
+                        bank_hint: 2,
+                        upload_imem_immediately: true,
+                    },
+                    PingPongArenaSpec {
+                        unit_idx: 0,
+                        topology: ScheduleTopology::ClusterPool(vec![0]),
+                        imem_core_override: Some(0),
+                        bank_hint: 1,
+                        upload_imem_immediately: false,
+                    },
+                    PingPongArenaSpec {
+                        unit_idx: 1,
+                        topology: ScheduleTopology::ClusterPool(vec![5]),
+                        imem_core_override: Some(5),
+                        bank_hint: 3,
+                        upload_imem_immediately: false,
+                    },
+                ],
+            })
+        }
+        CoreMode::Single => None,
     }
-    if imem_count == 0 || reloc_targets.is_empty() {
-        return false;
-    }
-
-    let mode_nibble = mode.mode_nibble();
-    reloc_targets.iter().all(|&addr| {
-        bundle.reloc_groups.iter().any(|rg| {
-            !rg.patches.is_empty()
-                && rg
-                    .target_blobs
-                    .iter()
-                    .any(|tb| tb.blob_addr == addr && (tb.blob_slot & 0x0F) == mode_nibble)
-        })
-    })
 }
 
 /// Decide the primary core sequence IDs to instantiate for `mode`.

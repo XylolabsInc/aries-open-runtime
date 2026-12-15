@@ -367,12 +367,18 @@ mod tests {
         out.extend_from_slice(&0u32.to_le_bytes());
         out.extend_from_slice(&MXQ_SENTINEL);
 
-        // @BIN: 6 blobs (Single 0xFF40 + 0xFF14, Multi 0xFF40 + 0xFF14, Global4 0xFF40 + 0xFF14)
+        // @BIN: 9 blobs (Single, Multi, Global4, Global8)
         let make_instr = |addr_lo: u32| -> Vec<u8> {
             let mut b = vec![0u8; 64];
             // w[1].lo = addr_lo (L0 relocation word)
             b[8..12].copy_from_slice(&addr_lo.to_le_bytes());
             b[12..16].copy_from_slice(&0x2000_0008u32.to_le_bytes());
+            // w[2].lo = 0x6284_0801 (L1 DDR read bank nibble 0x8 in lo[11:8])
+            b[16..20].copy_from_slice(&0x6284_0801u32.to_le_bytes());
+            b[20..24].copy_from_slice(&0x0c02_0410u32.to_le_bytes());
+            // w[3].lo = 0x3700_0008 (L2 DDR write bank nibble 0x8 in lo[3:0])
+            b[24..28].copy_from_slice(&0x3700_0008u32.to_le_bytes());
+            b[28..32].copy_from_slice(&0x0cb4_8130u32.to_le_bytes());
             b
         };
         let push_bin = |out: &mut Vec<u8>, bid: u32, core: i16, mask: u32, addr: u64, data: &[u8]| {
@@ -410,19 +416,21 @@ mod tests {
         out.extend_from_slice(&0u32.to_le_bytes());
         out.extend_from_slice(&MXQ_SENTINEL);
 
-        // @RLC: 6 groups (both Multi slot 17 and Global4 slot 19 share 0x1_0880_0000!)
+        // @RLC: 9 groups with L0=[1], L1=[2], L2=[3] (Multi slot 17 & Global4 slot 19 share 0x1_0880_0000!)
         let push_rlc = |out: &mut Vec<u8>, targ_addr: u64, slot: u32| {
             out.extend_from_slice(&1u32.to_le_bytes()); // 1 region
             out.extend_from_slice(&ARIES_DRAM_BASE_ADDR.to_le_bytes());
             out.extend_from_slice(&0x10000u64.to_le_bytes());
             out.extend_from_slice(&1u32.to_le_bytes());
             out.extend_from_slice(&MXQ_SENTINEL);
-            out.extend_from_slice(&1u32.to_le_bytes()); // 1 patch at word 1 (L0)
+            out.extend_from_slice(&1u32.to_le_bytes()); // 1 patch: L0=[1], L1=[2], L2=[3]
             out.extend_from_slice(&ARIES_DRAM_BASE_ADDR.to_le_bytes());
             out.extend_from_slice(&1u32.to_le_bytes());
             out.extend_from_slice(&1u32.to_le_bytes());
-            out.extend_from_slice(&0u32.to_le_bytes());
-            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&2u32.to_le_bytes());
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&3u32.to_le_bytes());
             out.extend_from_slice(&MXQ_SENTINEL);
             out.extend_from_slice(&1u32.to_le_bytes()); // 1 target blob
             out.extend_from_slice(&targ_addr.to_le_bytes());
@@ -451,13 +459,18 @@ mod tests {
         let mock = Arc::new(MockDevice::new());
         let rt = AriesRuntime::from_device(mock.clone());
 
-        // 1. Single mode must replicate across all 8 local cores and relocate each 0xFF14 once
+        // 1. Single mode replicates across all 8 local cores striped across all 4 DDR banks
         let single = rt.load_mxq(&tmp, Some(CoreMode::Single)).expect("load single");
         assert_eq!(single.memory_stats().replica_count, 8);
         assert_eq!(single.memory_stats().imem_blobs_loaded, 8);
         assert_eq!(mock.active_ddr_allocations(), 8);
-        // 7 relocated replicas (replica 0 has delta=0) x 2 patches (0xFF40 + 0xFF14) = 14
-        assert_eq!(single.memory_stats().reloc_patches_applied, 14);
+        // Check Core 2 (seq 2, bank 1 -> 0x9) IMEM got L1=0x9 and L2=0x9 (relocated exactly once!)
+        let mut imem_s2 = [0u8; 64];
+        mock.dma_read(0x1_0180_0000, &mut imem_s2).unwrap();
+        let w2_lo = u32::from_le_bytes(imem_s2[16..20].try_into().unwrap());
+        let w3_lo = u32::from_le_bytes(imem_s2[24..28].try_into().unwrap());
+        assert_eq!((w2_lo >> 8) & 0xF, 0x9, "Single core 2 L1 bank nibble must be 0x9");
+        assert_eq!(w3_lo & 0xF, 0x9, "Single core 2 L2 bank nibble must be 0x9");
 
         // Verify zero-copy infer_f32_into works cleanly
         let input = vec![0.5f32; 4 * 4 * 3];
@@ -468,31 +481,34 @@ mod tests {
         drop(single);
         assert_eq!(mock.active_ddr_allocations(), 0);
 
-        // 2. Global4 mode must replicate across both clusters [0, 5] and apply ONLY slot 19 (not slot 17!)
+        // 2. Global4 mode allocates 4 bank-striped ping-pong arenas (2 clusters x 2 arenas on banks 0,2,1,3)
         let g4 = rt.load_mxq(&tmp, Some(CoreMode::Global4)).expect("load global4");
         assert_eq!(g4.memory_stats().replica_count, 2);
+        assert_eq!(g4.memory_stats().ping_pong_arenas, 4);
         assert_eq!(g4.memory_stats().imem_blobs_loaded, 2);
-        assert_eq!(mock.active_ddr_allocations(), 2);
-        // Replica 1 (delta != 0) must get EXACTLY 2 patches (1 for 0xFF40 slot 3, 1 for 0xFF14 slot 19)
-        assert_eq!(g4.memory_stats().reloc_patches_applied, 2);
+        assert_eq!(mock.active_ddr_allocations(), 4);
 
-        // Verify C1 IMEM (0x1_1880_0000) word 1 was shifted by delta ONCE (not doubled by slot 17!)
+        // Verify C1 IMEM (0x1_1880_0000, bank 2 -> 0xA) was patched ONCE by slot 19 (not slot 17!)
         let mut imem_c1 = [0u8; 64];
         mock.dma_read(0x1_1880_0000, &mut imem_c1).unwrap();
         let patched_lo = u32::from_le_bytes(imem_c1[8..12].try_into().unwrap());
-        let expected_lo = 0x4000u32.wrapping_add(g4.memory_stats().ddr_span_bytes as u32);
-        assert_eq!(patched_lo, expected_lo, "0xFF14 must be relocated exactly once");
+        let patched_l1 = (u32::from_le_bytes(imem_c1[16..20].try_into().unwrap()) >> 8) & 0xF;
+        let patched_l2 = u32::from_le_bytes(imem_c1[24..28].try_into().unwrap()) & 0xF;
+        assert_eq!(patched_lo, 0x4000u32, "Bank 2 base offset lo must remain 0x4000");
+        assert_eq!(patched_l1, 0xA, "C1 L1 bank nibble must be 0xA (patched once, not doubled)");
+        assert_eq!(patched_l2, 0xA, "C1 L2 bank nibble must be 0xA (patched once, not doubled)");
+        assert_eq!(g4.infer_f32_into(&input, &mut out_buf).unwrap(), 8);
 
         drop(g4);
         assert_eq!(mock.active_ddr_allocations(), 0);
 
-        // 3. Global8 mode must allocate 2 ping-pong arenas with mode-filtered slot-20 relocs
+        // 3. Global8 mode allocates 2 bank-striped ping-pong arenas (banks 0 & 2) with mode-filtered slot-20 relocs
         let g8 = rt.load_mxq(&tmp, Some(CoreMode::Global8)).expect("load global8");
         assert_eq!(g8.memory_stats().replica_count, 1);
         assert_eq!(g8.memory_stats().ping_pong_arenas, 2);
         assert_eq!(mock.active_ddr_allocations(), 2);
-        // Arena 1 gets 3 patches: 0xFF40 (slot 4) + C0 0xFF14 (slot 20) + C1 0xFF14 (slot 20)
-        assert_eq!(g8.memory_stats().reloc_patches_applied, 3);
+        // Arena 1 (bank 2 -> bank_delta=2) gets 3 blobs x 3 patches (L0 + L1 + L2) = 9
+        assert_eq!(g8.memory_stats().reloc_patches_applied, 9);
         let n = g8.infer_f32_into(&input, &mut out_buf).expect("g8 infer_into");
         assert_eq!(n, 8);
         let r = g8.infer_f32(&input, None, None).expect("g8 infer_f32");
