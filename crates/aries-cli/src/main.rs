@@ -217,8 +217,8 @@ fn load_input_tensor(
                 ));
             }
             let mut out = Vec::with_capacity(expected_elems);
-            for c in payload[..expected_elems * 4].chunks_exact(4) {
-                out.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+            for c in payload[..expected_elems * 4].as_chunks::<4>().0 {
+                out.push(f32::from_le_bytes(*c));
             }
             return Ok(out);
         }
@@ -236,8 +236,8 @@ fn load_input_tensor(
         ));
     }
     let mut out = Vec::with_capacity(expected_elems);
-    for c in bytes[..expected_elems * 4].chunks_exact(4) {
-        out.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+    for c in bytes[..expected_elems * 4].as_chunks::<4>().0 {
+        out.push(f32::from_le_bytes(*c));
     }
     Ok(out)
 }
@@ -536,15 +536,15 @@ fn cmd_bench(
         let in_len = loaded
             .input_descs()
             .first()
-            .map(|d| d.num_elements())
+            .map(|d| d.logical_elements())
             .unwrap_or(1024);
-        let input = vec![0.1f32; in_len];
+        let input: std::sync::Arc<[f32]> = std::sync::Arc::from(vec![0.1f32; in_len]);
         let pool = AsyncInferencePool::new(workers);
         let t0 = Instant::now();
         let mut futs = Vec::with_capacity(iters);
         for _ in 0..iters {
             futs.push(
-                pool.submit(loaded.clone(), input.clone(), None)
+                pool.submit_shared(loaded.clone(), input.clone(), None)
                     .map_err(|e| e.to_string())?,
             );
         }
@@ -555,10 +555,12 @@ fn cmd_bench(
         }
         let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let ips = (iters as f64) / (wall_ms / 1000.0);
+        let replicas = loaded.memory_stats().replica_count;
         if json {
             let out = serde_json::json!({
                 "model": path,
                 "mode": loaded.mode().to_string(),
+                "replicas": replicas,
                 "iters": iters,
                 "workers": workers,
                 "wall_ms": wall_ms,
@@ -571,9 +573,10 @@ fn cmd_bench(
             );
         } else {
             println!(
-                "Bench {} (mode={}, workers={}, iters={}): {:.2} ms wall | {:.1} inf/s | {:.1} us/job",
+                "Bench {} (mode={}, replicas={}, workers={}, iters={}): {:.2} ms wall | {:.1} inf/s | {:.1} us/job",
                 path.display(),
                 loaded.mode(),
+                replicas,
                 workers,
                 iters,
                 wall_ms,

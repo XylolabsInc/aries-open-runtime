@@ -1,17 +1,22 @@
 // Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Host DMA buffer pool, RAII NPU DDR allocations, and `.mxq` weight/instruction loader.
+//! Host DMA buffer pools, RAII NPU DDR allocations, and `.mxq` multi-replica loader.
 
 use crate::error::{Result, RuntimeError};
 use aries_ioctl::{AriesDevice, DmaDirection};
 use aries_mxq::{
     ARIES_DRAM_BASE, ARIES_INTERNAL_END, ARIES_INTERNAL_START, BlobKind, CoreMode, MxqArchive,
-    RelocGroup,
+    RelocGroup, SubgraphBundle,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+
+const MAX_REPLICATED_DDR_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB cap for auto-replication
+const MAX_PINGPONG_DDR_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB cap for Global8 2-arena ping-pong
+const MAX_PINNED_POOL_BYTES: usize = 64 * 1024 * 1024; // 64 MiB per-tensor pin pool cap
+const MAX_PINNED_POOL_SLOTS: usize = 16;
 
 /// Reusable host byte buffer pool minimizing per-inference heap churn.
 #[derive(Default)]
@@ -80,6 +85,10 @@ impl PinnedHostBuffer {
         })
     }
 
+    pub fn is_pinned(&self) -> bool {
+        self.pinned
+    }
+
     pub fn len(&self) -> usize {
         self.buf.len()
     }
@@ -136,6 +145,135 @@ impl Drop for PinnedHostBuffer {
     }
 }
 
+struct PinnedPoolState {
+    free: Vec<PinnedHostBuffer>,
+    allocated: usize,
+}
+
+/// Concurrent pool of pre-pinned `PinnedHostBuffer`s eliminating worker serialization.
+///
+/// Pre-pins `initial_slots` buffers at model load time and grows lazily up to `max_slots`
+/// under concurrent multi-worker load. The internal lock is only held for pointer pop/push,
+/// never during CPU quantize/dequantize or DMA I/O.
+pub struct PinnedBufferPool {
+    device: Arc<dyn AriesDevice>,
+    byte_len: usize,
+    dir: DmaDirection,
+    max_slots: usize,
+    state: Mutex<PinnedPoolState>,
+}
+
+impl PinnedBufferPool {
+    pub fn new(
+        device: Arc<dyn AriesDevice>,
+        byte_len: usize,
+        dir: DmaDirection,
+        initial_slots: usize,
+    ) -> Option<Arc<Self>> {
+        if byte_len == 0 {
+            return None;
+        }
+        let max_slots = (MAX_PINNED_POOL_BYTES / byte_len).clamp(1, MAX_PINNED_POOL_SLOTS);
+        let init = initial_slots.clamp(1, max_slots);
+        let mut free = Vec::with_capacity(init);
+        for _ in 0..init {
+            if let Ok(buf) = PinnedHostBuffer::new(device.clone(), byte_len, dir) {
+                free.push(buf);
+            } else {
+                break;
+            }
+        }
+        if free.is_empty() {
+            return None;
+        }
+        let allocated = free.len();
+        Some(Arc::new(Self {
+            device,
+            byte_len,
+            dir,
+            max_slots,
+            state: Mutex::new(PinnedPoolState { free, allocated }),
+        }))
+    }
+
+    pub fn byte_len(&self) -> usize {
+        self.byte_len
+    }
+
+    pub fn acquire(self: &Arc<Self>) -> Option<PinnedBufferGuard> {
+        let should_alloc = {
+            let mut st = self.state.lock().expect("pinned pool lock");
+            if let Some(buf) = st.free.pop() {
+                return Some(PinnedBufferGuard {
+                    pool: Arc::clone(self),
+                    buf: Some(buf),
+                });
+            }
+            if st.allocated < self.max_slots {
+                st.allocated += 1;
+                true
+            } else {
+                false
+            }
+        };
+
+        if !should_alloc {
+            return None;
+        }
+
+        match PinnedHostBuffer::new(self.device.clone(), self.byte_len, self.dir) {
+            Ok(buf) => Some(PinnedBufferGuard {
+                pool: Arc::clone(self),
+                buf: Some(buf),
+            }),
+            Err(_) => {
+                let mut st = self.state.lock().expect("pinned pool lock");
+                st.allocated = st.allocated.saturating_sub(1);
+                None
+            }
+        }
+    }
+}
+
+/// RAII lease of a `PinnedHostBuffer` checked out from `PinnedBufferPool`.
+pub struct PinnedBufferGuard {
+    pool: Arc<PinnedBufferPool>,
+    buf: Option<PinnedHostBuffer>,
+}
+
+impl PinnedBufferGuard {
+    pub fn as_slice(&self) -> &[u8] {
+        self.buf.as_ref().expect("guard active").as_slice()
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        self.buf.as_mut().expect("guard active").as_mut_slice()
+    }
+
+    pub fn write_to_npu(&self, npu_phy_addr: u64, len: usize) -> Result<()> {
+        self.buf
+            .as_ref()
+            .expect("guard active")
+            .write_to_npu(npu_phy_addr, len)
+    }
+
+    pub fn read_from_npu(&mut self, npu_phy_addr: u64, len: usize) -> Result<()> {
+        self.buf
+            .as_mut()
+            .expect("guard active")
+            .read_from_npu(npu_phy_addr, len)
+    }
+}
+
+impl Drop for PinnedBufferGuard {
+    fn drop(&mut self) {
+        if let Some(buf) = self.buf.take() {
+            let mut st = self.pool.state.lock().expect("pinned pool lock");
+            st.free.push(buf);
+        }
+    }
+}
+
 /// RAII handle for an on-card NPU DDR region allocated via `ARIES_IOC_ALLOC_NPU_DDR`.
 pub struct DdrAllocation {
     device: Arc<dyn AriesDevice>,
@@ -173,11 +311,126 @@ impl Drop for DdrAllocation {
     }
 }
 
+/// Execution scheduling topology derived from loaded `0xFF14` IMEM replicas.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScheduleTopology {
+    /// Any one of the loaded local cores (`[1,2,3,4,6,7,8,9]` for replicated `Single`).
+    SingleCorePool(Vec<usize>),
+    /// Any one of the loaded clusters (`[0, 5]` for replicated `Global4`/`Multi`, or `[0]`/`[5]`).
+    ClusterPool(Vec<usize>),
+    /// Both clusters together (`Global8` locking all 10 cores and triggering cores `{0, 5}`).
+    GlobalAll,
+}
+
+/// Per-replica on-card DDR arena and relocation offset.
+pub struct ReplicaArena {
+    pub primary_core: usize,
+    pub ddr_region: DdrAllocation,
+    pub relocation_delta: i64,
+}
+
+/// One DDR arena + pre-relocated `0xFF14` IMEM bootstraps for `Global8` DMA/compute ping-pong.
+pub struct PingPongArena {
+    pub ddr_region: DdrAllocation,
+    pub relocation_delta: i64,
+    pub imem_blobs: Vec<(u64, Vec<u8>)>,
+}
+
+/// Two-arena ping-pong coordinator for `Global8` so Frame N+1's input DMA-write and Frame N-1's
+/// output DMA-read overlap 100% with Frame N's NPU execution.
+pub struct PingPongPool {
+    arenas: Vec<PingPongArena>,
+    free: Mutex<Vec<usize>>,
+    cv: Condvar,
+    active: Mutex<Option<usize>>,
+}
+
+impl PingPongPool {
+    fn new(arenas: Vec<PingPongArena>) -> Self {
+        // Push in reverse order so index 0 is popped first (zero IMEM swaps on 1-in-flight!).
+        let free_ids: Vec<usize> = (0..arenas.len()).rev().collect();
+        Self {
+            arenas,
+            free: Mutex::new(free_ids),
+            cv: Condvar::new(),
+            active: Mutex::new(Some(0)),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.arenas.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.arenas.is_empty()
+    }
+
+    /// Check out an exclusive DDR arena (blocks only if both arenas are simultaneously in use).
+    pub fn acquire(&self) -> PingPongLease<'_> {
+        let mut guard = self.free.lock().expect("ping-pong free lock");
+        let idx = loop {
+            if let Some(id) = guard.pop() {
+                break id;
+            }
+            guard = self.cv.wait(guard).expect("ping-pong condvar");
+        };
+        PingPongLease { pool: self, idx }
+    }
+
+    /// Ensure `arena_idx`'s `0xFF14` IMEM bootstraps are active on both clusters.
+    /// Must only be called while holding `CoreLease` (all cores idle).
+    pub fn activate(&self, device: &dyn AriesDevice, arena_idx: usize) -> Result<()> {
+        let mut active = self.active.lock().expect("ping-pong active lock");
+        if *active == Some(arena_idx) {
+            return Ok(());
+        }
+        for (imem_addr, bytes) in &self.arenas[arena_idx].imem_blobs {
+            upload_bytes(device, *imem_addr, bytes)?;
+        }
+        *active = Some(arena_idx);
+        Ok(())
+    }
+}
+
+/// RAII lease of one ping-pong DDR arena.
+pub struct PingPongLease<'a> {
+    pool: &'a PingPongPool,
+    idx: usize,
+}
+
+impl PingPongLease<'_> {
+    pub fn index(&self) -> usize {
+        self.idx
+    }
+
+    pub fn relocation_delta(&self) -> i64 {
+        self.pool.arenas[self.idx].relocation_delta
+    }
+
+    pub fn translate_addr(&self, compiled_addr: u64) -> u64 {
+        if compiled_addr >= ARIES_DRAM_BASE {
+            apply_delta(compiled_addr, self.relocation_delta())
+        } else {
+            compiled_addr
+        }
+    }
+}
+
+impl Drop for PingPongLease<'_> {
+    fn drop(&mut self) {
+        let mut guard = self.pool.free.lock().expect("ping-pong free lock");
+        guard.push(self.idx);
+        self.pool.cv.notify_one();
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LoadedMemoryStats {
     pub ddr_base_addr: u64,
     pub ddr_span_bytes: u64,
     pub relocation_delta: i64,
+    pub replica_count: usize,
+    pub ping_pong_arenas: usize,
     pub static_blobs_loaded: usize,
     pub static_bytes_loaded: u64,
     pub instruction_blobs_loaded: usize,
@@ -188,21 +441,27 @@ pub struct LoadedMemoryStats {
     pub kv_cache_bytes: u64,
 }
 
-/// Loaded on-card NPU DDR allocation & address map for a compiled `.mxq` archive.
+/// Loaded on-card NPU DDR allocation(s) & address map for a compiled `.mxq` archive.
 pub struct MxqMemoryPlan {
-    pub ddr_region: DdrAllocation,
+    pub replicas: Vec<ReplicaArena>,
+    ping_pong: Option<PingPongPool>,
+    core_deltas: [Option<i64>; 10],
     pub original_base: u64,
     pub relocation_delta: i64,
     pub stats: LoadedMemoryStats,
     /// Flat core sequence indices (`0..10`) whose `0xFF14` IMEM bootstrap was loaded for this mode.
     pub dispatch_cores: Vec<usize>,
+    /// Exact scheduling topology matching the loaded replicas.
+    pub topology: ScheduleTopology,
     /// Per-variant `0xFF14` IMEM bootstrap blobs for MXQv8 dynamic switching (`variant_id -> [(imem_addr, bytes)]`).
     variant_imem: BTreeMap<u32, Vec<(u64, Vec<u8>)>>,
     active_variant: Mutex<Option<u32>>,
 }
 
 impl MxqMemoryPlan {
-    /// Allocate on-card NPU DDR, relocate instruction addresses if needed, and DMA-upload blobs.
+    /// Allocate on-card NPU DDR (replicating static `Single`/`Multi`/`Global4` models across
+    /// all available cores/clusters when `@RLC` relocation metadata is complete), relocate
+    /// instruction addresses, and DMA-upload all blobs.
     pub fn load(
         device: Arc<dyn AriesDevice>,
         archive: &MxqArchive<'_>,
@@ -212,10 +471,18 @@ impl MxqMemoryPlan {
         let span = archive.ddr_required_bytes(mode).max(64 * 1024);
         // Align NPU DDR region to 64 KiB boundary (2^16)
         let aligned_span = (span + 0xFFFF) & !0xFFFF;
-        let ddr_region = DdrAllocation::alloc(device.clone(), aligned_span, 16, None)?;
         let original_base = ARIES_DRAM_BASE;
-        let relocation_delta = (ddr_region.phy_addr() as i128 - original_base as i128) as i64;
 
+        let use_ping_pong = can_ping_pong_global8(device.as_ref(), bundle, mode, aligned_span);
+        let replica_targets = if use_ping_pong {
+            vec![0]
+        } else {
+            compute_replica_targets(device.as_ref(), bundle, mode, aligned_span)
+        };
+
+        let mut replicas = Vec::with_capacity(replica_targets.len());
+        let mut ping_pong_arenas_vec = Vec::new();
+        let mut core_deltas = [None; 10];
         let mut static_blobs_loaded = 0usize;
         let mut static_bytes_loaded = 0u64;
         let mut instruction_blobs_loaded = 0usize;
@@ -224,103 +491,204 @@ impl MxqMemoryPlan {
         let mut reloc_patches_applied = 0usize;
         let mut variant_imem: BTreeMap<u32, Vec<(u64, Vec<u8>)>> = BTreeMap::new();
         let mut dispatch_core_set: BTreeSet<usize> = BTreeSet::new();
+
         let archive_has_imem = bundle
             .static_blobs
             .iter()
             .chain(bundle.instruction_blobs.iter())
             .any(|b| b.kind == BlobKind::ImemBootstrap);
+        let replicated = replica_targets.len() > 1;
 
-        // Upload static blobs (@BIN) matching `mode` ONLY (never overwrite with other modes)
-        for blob in &bundle.static_blobs {
-            let addrs = blob.addrs_for_mode(mode);
-            if addrs.is_empty() {
-                continue;
-            }
-            let raw = archive.blob_bytes(blob);
-            for target_addr in addrs {
-                if target_addr >= ARIES_DRAM_BASE {
-                    let dst = apply_delta(target_addr, relocation_delta);
-                    if relocation_delta != 0 && blob.kind == BlobKind::Instruction {
-                        let mut patched = raw.to_vec();
-                        for rg in &bundle.reloc_groups {
-                            if rg.target_blobs.iter().any(|tb| tb.blob_addr == target_addr) {
-                                reloc_patches_applied +=
-                                    apply_reloc_group(&mut patched, rg, relocation_delta);
+        if use_ping_pong {
+            for arena_idx in 0..2usize {
+                let ddr_region = DdrAllocation::alloc(device.clone(), aligned_span, 16, None)?;
+                let relocation_delta =
+                    (ddr_region.phy_addr() as i128 - original_base as i128) as i64;
+                let mut imem_blobs = Vec::new();
+
+                for blob in &bundle.static_blobs {
+                    let addrs = blob.addrs_for_mode(mode);
+                    if addrs.is_empty() {
+                        continue;
+                    }
+                    let raw = archive.blob_bytes(blob);
+                    for target_addr in addrs {
+                        if target_addr >= ARIES_DRAM_BASE {
+                            let dst = apply_delta(target_addr, relocation_delta);
+                            if relocation_delta != 0 && blob.kind == BlobKind::Instruction {
+                                let mut patched = raw.to_vec();
+                                reloc_patches_applied += apply_matching_relocs(
+                                    &mut patched,
+                                    &bundle.reloc_groups,
+                                    target_addr,
+                                    mode,
+                                    relocation_delta,
+                                );
+                                upload_bytes(device.as_ref(), dst, &patched)?;
+                            } else {
+                                upload_bytes(device.as_ref(), dst, raw)?;
                             }
-                        }
-                        upload_bytes(device.as_ref(), dst, &patched)?;
-                    } else {
-                        upload_bytes(device.as_ref(), dst, raw)?;
-                    }
-                    if blob.kind == BlobKind::Instruction {
-                        instruction_blobs_loaded += 1;
-                        instruction_bytes_loaded += raw.len() as u64;
-                    } else {
-                        static_blobs_loaded += 1;
-                        static_bytes_loaded += raw.len() as u64;
-                    }
-                } else {
-                    // Internal NPU IMEM bootstrap (0xFF14)
-                    if relocation_delta != 0 && blob.kind == BlobKind::ImemBootstrap {
-                        let mut patched = raw.to_vec();
-                        for rg in &bundle.reloc_groups {
-                            if rg.target_blobs.iter().any(|tb| tb.blob_addr == target_addr) {
-                                reloc_patches_applied +=
-                                    apply_reloc_group(&mut patched, rg, relocation_delta);
+                            if blob.kind == BlobKind::Instruction {
+                                instruction_blobs_loaded += 1;
+                                instruction_bytes_loaded += raw.len() as u64;
+                            } else {
+                                static_blobs_loaded += 1;
+                                static_bytes_loaded += raw.len() as u64;
                             }
+                        } else {
+                            let bytes = if relocation_delta != 0
+                                && blob.kind == BlobKind::ImemBootstrap
+                            {
+                                let mut patched = raw.to_vec();
+                                reloc_patches_applied += apply_matching_relocs(
+                                    &mut patched,
+                                    &bundle.reloc_groups,
+                                    target_addr,
+                                    mode,
+                                    relocation_delta,
+                                );
+                                patched
+                            } else {
+                                raw.to_vec()
+                            };
+                            // Upload arena 0 immediately so it is live on entry; arena 1 swaps on demand.
+                            if arena_idx == 0 {
+                                upload_bytes(device.as_ref(), target_addr, &bytes)?;
+                                if let Some(seq) = imem_addr_to_core_seq(target_addr) {
+                                    dispatch_core_set.insert(seq);
+                                }
+                                imem_blobs_loaded += 1;
+                            }
+                            imem_blobs.push((target_addr, bytes));
                         }
-                        upload_bytes(device.as_ref(), target_addr, &patched)?;
-                    } else {
-                        upload_bytes(device.as_ref(), target_addr, raw)?;
                     }
-                    if let Some(seq) = imem_addr_to_core_seq(target_addr) {
-                        dispatch_core_set.insert(seq);
-                    }
-                    imem_blobs_loaded += 1;
                 }
-            }
-        }
 
-        // Upload dynamic instruction blobs (@INB) for MXQv8 models matching `mode` ONLY
-        for blob in &bundle.instruction_blobs {
-            let addrs = blob.addrs_for_mode(mode);
-            if addrs.is_empty() {
-                continue;
-            }
-            let raw = archive.blob_bytes(blob);
-            for target_addr in addrs {
-                let maybe_patched = if relocation_delta != 0
-                    && let Some(rg) = &blob.inline_reloc
-                {
-                    let mut patched = raw.to_vec();
-                    reloc_patches_applied += apply_reloc_group(&mut patched, rg, relocation_delta);
-                    Some(patched)
-                } else {
-                    None
-                };
-                let bytes: &[u8] = maybe_patched.as_deref().unwrap_or(raw);
-
-                if target_addr >= ARIES_DRAM_BASE {
-                    let dst = apply_delta(target_addr, relocation_delta);
-                    upload_bytes(device.as_ref(), dst, bytes)?;
-                    instruction_blobs_loaded += 1;
-                    instruction_bytes_loaded += bytes.len() as u64;
-                } else if let Some(vid) = blob.variant_id {
-                    if let Some(seq) = imem_addr_to_core_seq(target_addr) {
-                        dispatch_core_set.insert(seq);
-                    }
-                    variant_imem
-                        .entry(vid)
-                        .or_default()
-                        .push((target_addr, bytes.to_vec()));
-                    imem_blobs_loaded += 1;
-                } else {
-                    if let Some(seq) = imem_addr_to_core_seq(target_addr) {
-                        dispatch_core_set.insert(seq);
-                    }
-                    upload_bytes(device.as_ref(), target_addr, bytes)?;
-                    imem_blobs_loaded += 1;
+                if arena_idx == 0 {
+                    core_deltas[0] = Some(relocation_delta);
                 }
+                ping_pong_arenas_vec.push(PingPongArena {
+                    ddr_region,
+                    relocation_delta,
+                    imem_blobs,
+                });
+            }
+        } else {
+            for &replica_core in &replica_targets {
+                let ddr_region = DdrAllocation::alloc(device.clone(), aligned_span, 16, None)?;
+                let relocation_delta =
+                    (ddr_region.phy_addr() as i128 - original_base as i128) as i64;
+
+                // Upload static blobs (@BIN) matching `mode` ONLY (never overwrite with other modes)
+                for blob in &bundle.static_blobs {
+                    let addrs = blob.addrs_for_mode(mode);
+                    if addrs.is_empty() {
+                        continue;
+                    }
+                    let raw = archive.blob_bytes(blob);
+                    for target_addr in addrs {
+                        if target_addr >= ARIES_DRAM_BASE {
+                            let dst = apply_delta(target_addr, relocation_delta);
+                            if relocation_delta != 0 && blob.kind == BlobKind::Instruction {
+                                let mut patched = raw.to_vec();
+                                reloc_patches_applied += apply_matching_relocs(
+                                    &mut patched,
+                                    &bundle.reloc_groups,
+                                    target_addr,
+                                    mode,
+                                    relocation_delta,
+                                );
+                                upload_bytes(device.as_ref(), dst, &patched)?;
+                            } else {
+                                upload_bytes(device.as_ref(), dst, raw)?;
+                            }
+                            if blob.kind == BlobKind::Instruction {
+                                instruction_blobs_loaded += 1;
+                                instruction_bytes_loaded += raw.len() as u64;
+                            } else {
+                                static_blobs_loaded += 1;
+                                static_bytes_loaded += raw.len() as u64;
+                            }
+                        } else {
+                            // Internal NPU IMEM bootstrap (0xFF14)
+                            let dst_imem = if replicated {
+                                core_seq_to_imem_addr(replica_core).unwrap_or(target_addr)
+                            } else {
+                                target_addr
+                            };
+                            if relocation_delta != 0 && blob.kind == BlobKind::ImemBootstrap {
+                                let mut patched = raw.to_vec();
+                                reloc_patches_applied += apply_matching_relocs(
+                                    &mut patched,
+                                    &bundle.reloc_groups,
+                                    target_addr,
+                                    mode,
+                                    relocation_delta,
+                                );
+                                upload_bytes(device.as_ref(), dst_imem, &patched)?;
+                            } else {
+                                upload_bytes(device.as_ref(), dst_imem, raw)?;
+                            }
+                            if let Some(seq) = imem_addr_to_core_seq(dst_imem) {
+                                dispatch_core_set.insert(seq);
+                            }
+                            imem_blobs_loaded += 1;
+                        }
+                    }
+                }
+
+                // Upload dynamic instruction blobs (@INB) for MXQv8 models (always single replica)
+                for blob in &bundle.instruction_blobs {
+                    let addrs = blob.addrs_for_mode(mode);
+                    if addrs.is_empty() {
+                        continue;
+                    }
+                    let raw = archive.blob_bytes(blob);
+                    for target_addr in addrs {
+                        let maybe_patched = if relocation_delta != 0
+                            && let Some(rg) = &blob.inline_reloc
+                        {
+                            let mut patched = raw.to_vec();
+                            reloc_patches_applied +=
+                                apply_reloc_group(&mut patched, rg, relocation_delta);
+                            Some(patched)
+                        } else {
+                            None
+                        };
+                        let bytes: &[u8] = maybe_patched.as_deref().unwrap_or(raw);
+
+                        if target_addr >= ARIES_DRAM_BASE {
+                            let dst = apply_delta(target_addr, relocation_delta);
+                            upload_bytes(device.as_ref(), dst, bytes)?;
+                            instruction_blobs_loaded += 1;
+                            instruction_bytes_loaded += bytes.len() as u64;
+                        } else if let Some(vid) = blob.variant_id {
+                            if let Some(seq) = imem_addr_to_core_seq(target_addr) {
+                                dispatch_core_set.insert(seq);
+                            }
+                            variant_imem
+                                .entry(vid)
+                                .or_default()
+                                .push((target_addr, bytes.to_vec()));
+                            imem_blobs_loaded += 1;
+                        } else {
+                            if let Some(seq) = imem_addr_to_core_seq(target_addr) {
+                                dispatch_core_set.insert(seq);
+                            }
+                            upload_bytes(device.as_ref(), target_addr, bytes)?;
+                            imem_blobs_loaded += 1;
+                        }
+                    }
+                }
+
+                if replica_core < core_deltas.len() {
+                    core_deltas[replica_core] = Some(relocation_delta);
+                }
+                replicas.push(ReplicaArena {
+                    primary_core: replica_core,
+                    ddr_region,
+                    relocation_delta,
+                });
             }
         }
 
@@ -342,13 +710,28 @@ impl MxqMemoryPlan {
             None
         };
 
+        let dispatch_cores: Vec<usize> = dispatch_core_set.into_iter().collect();
+        let topology = build_topology(mode, &dispatch_cores, replicated);
+
+        let (primary_base, primary_delta, replica_count, ping_pong_count, ping_pong) =
+            if !ping_pong_arenas_vec.is_empty() {
+                let base = ping_pong_arenas_vec[0].ddr_region.phy_addr();
+                let delta = ping_pong_arenas_vec[0].relocation_delta;
+                let cnt = ping_pong_arenas_vec.len();
+                (base, delta, 1usize, cnt, Some(PingPongPool::new(ping_pong_arenas_vec)))
+            } else {
+                let p = &replicas[0];
+                (p.ddr_region.phy_addr(), p.relocation_delta, replicas.len(), 0usize, None)
+            };
         let kv_cache_buffers = bundle.kv_cache_buffers.len();
         let kv_cache_bytes = bundle.kv_cache_buffers.iter().map(|c| c.byte_size).sum();
 
         let stats = LoadedMemoryStats {
-            ddr_base_addr: ddr_region.phy_addr(),
+            ddr_base_addr: primary_base,
             ddr_span_bytes: aligned_span,
-            relocation_delta,
+            relocation_delta: primary_delta,
+            replica_count,
+            ping_pong_arenas: ping_pong_count,
             static_blobs_loaded,
             static_bytes_loaded,
             instruction_blobs_loaded,
@@ -360,14 +743,25 @@ impl MxqMemoryPlan {
         };
 
         Ok(Self {
-            ddr_region,
+            relocation_delta: primary_delta,
+            replicas,
+            ping_pong,
+            core_deltas,
             original_base,
-            relocation_delta,
             stats,
-            dispatch_cores: dispatch_core_set.into_iter().collect(),
+            dispatch_cores,
+            topology,
             variant_imem,
             active_variant: Mutex::new(initial_variant),
         })
+    }
+
+    pub fn replica_count(&self) -> usize {
+        self.stats.replica_count
+    }
+
+    pub fn ping_pong_pool(&self) -> Option<&PingPongPool> {
+        self.ping_pong.as_ref()
     }
 
     /// Ensure the `0xFF14` IMEM bootstrap for MXQv8 `variant_id` is currently loaded.
@@ -393,6 +787,219 @@ impl MxqMemoryPlan {
             compiled_addr
         }
     }
+
+    /// Translate a compiled DDR address into the NPU physical DDR arena bound to `core_seq`.
+    #[inline]
+    pub fn translate_addr_for_core(&self, compiled_addr: u64, core_seq: usize) -> u64 {
+        if compiled_addr < ARIES_DRAM_BASE {
+            return compiled_addr;
+        }
+        let delta = self
+            .core_deltas
+            .get(core_seq)
+            .copied()
+            .flatten()
+            .unwrap_or(self.relocation_delta);
+        apply_delta(compiled_addr, delta)
+    }
+}
+
+fn build_topology(mode: CoreMode, dispatch_cores: &[usize], replicated: bool) -> ScheduleTopology {
+    if dispatch_cores.is_empty() {
+        return match mode {
+            CoreMode::Single => ScheduleTopology::SingleCorePool(vec![1]),
+            CoreMode::Multi => ScheduleTopology::SingleCorePool(vec![1, 2, 3, 4, 6, 7, 8, 9]),
+            CoreMode::Global4 => ScheduleTopology::ClusterPool(vec![0]),
+            CoreMode::Global8 => ScheduleTopology::GlobalAll,
+        };
+    }
+
+    let has_c0_global = dispatch_cores.contains(&0);
+    let has_c1_global = dispatch_cores.contains(&5);
+
+    if has_c0_global && has_c1_global {
+        if mode == CoreMode::Global8 && !replicated {
+            ScheduleTopology::GlobalAll
+        } else {
+            ScheduleTopology::ClusterPool(vec![0, 5])
+        }
+    } else if has_c0_global {
+        ScheduleTopology::ClusterPool(vec![0])
+    } else if has_c1_global {
+        ScheduleTopology::ClusterPool(vec![5])
+    } else {
+        ScheduleTopology::SingleCorePool(dispatch_cores.to_vec())
+    }
+}
+
+/// Check whether a static `Global8` archive has complete mode-matched `@RLC` metadata and DDR
+/// headroom to run with two ping-pong DDR arenas (hiding host DMA completely behind NPU compute).
+fn can_ping_pong_global8(
+    device: &dyn AriesDevice,
+    bundle: &SubgraphBundle,
+    mode: CoreMode,
+    aligned_span: u64,
+) -> bool {
+    if mode != CoreMode::Global8
+        || bundle.has_dynamic_seq
+        || !bundle.instruction_blobs.is_empty()
+        || bundle.reloc_groups.is_empty()
+    {
+        return false;
+    }
+
+    let ddr_free = device
+        .fast_info()
+        .ok()
+        .flatten()
+        .map(|fi| fi.ddr_free_bytes)
+        .unwrap_or(4 * 1024 * 1024 * 1024);
+    let budget = (ddr_free / 2).min(MAX_PINGPONG_DDR_BYTES);
+    if aligned_span.saturating_mul(2) > budget {
+        return false;
+    }
+
+    let mut imem_count = 0usize;
+    let mut reloc_targets = Vec::new();
+    for blob in &bundle.static_blobs {
+        if blob.kind != BlobKind::ImemBootstrap && blob.kind != BlobKind::Instruction {
+            continue;
+        }
+        for addr in blob.addrs_for_mode(mode) {
+            if blob.kind == BlobKind::ImemBootstrap {
+                imem_count += 1;
+            }
+            reloc_targets.push(addr);
+        }
+    }
+    if imem_count == 0 || reloc_targets.is_empty() {
+        return false;
+    }
+
+    let mode_nibble = mode.mode_nibble();
+    reloc_targets.iter().all(|&addr| {
+        bundle.reloc_groups.iter().any(|rg| {
+            !rg.patches.is_empty()
+                && rg
+                    .target_blobs
+                    .iter()
+                    .any(|tb| tb.blob_addr == addr && (tb.blob_slot & 0x0F) == mode_nibble)
+        })
+    })
+}
+
+/// Decide the primary core sequence IDs to instantiate for `mode`.
+///
+/// Static `Single` models replicate across all 8 local cores (`1,2,3,4,6,7,8,9`) and static
+/// `Multi`/`Global4` models replicate across both clusters (`0, 5`) whenever complete mode-matched
+/// `@RLC` relocation groups are present and on-card DDR has headroom.
+fn compute_replica_targets(
+    device: &dyn AriesDevice,
+    bundle: &SubgraphBundle,
+    mode: CoreMode,
+    aligned_span: u64,
+) -> Vec<usize> {
+    let default_primary = match mode {
+        CoreMode::Single => 1,
+        CoreMode::Multi | CoreMode::Global4 | CoreMode::Global8 => 0,
+    };
+
+    if mode == CoreMode::Global8
+        || bundle.has_dynamic_seq
+        || !bundle.instruction_blobs.is_empty()
+        || bundle.reloc_groups.is_empty()
+    {
+        return vec![default_primary];
+    }
+
+    // Collect every 0xFF14 and 0xFF40 target address for `mode` and verify 100% mode-matched @RLC coverage.
+    let mut imem_addrs = Vec::new();
+    let mut reloc_targets = Vec::new();
+    for blob in &bundle.static_blobs {
+        if blob.kind != BlobKind::ImemBootstrap && blob.kind != BlobKind::Instruction {
+            continue;
+        }
+        for addr in blob.addrs_for_mode(mode) {
+            if blob.kind == BlobKind::ImemBootstrap {
+                imem_addrs.push(addr);
+            }
+            reloc_targets.push(addr);
+        }
+    }
+
+    if imem_addrs.len() != 1 || reloc_targets.is_empty() {
+        return vec![default_primary];
+    }
+
+    let mode_nibble = mode.mode_nibble();
+    let all_relocatable = reloc_targets.iter().all(|&addr| {
+        bundle.reloc_groups.iter().any(|rg| {
+            !rg.patches.is_empty()
+                && rg
+                    .target_blobs
+                    .iter()
+                    .any(|tb| tb.blob_addr == addr && (tb.blob_slot & 0x0F) == mode_nibble)
+        })
+    });
+    if !all_relocatable {
+        return vec![default_primary];
+    }
+
+    let candidate_cores: &[usize] = match (mode, imem_addr_to_core_seq(imem_addrs[0])) {
+        (CoreMode::Single, Some(1)) => &[1, 2, 3, 4, 6, 7, 8, 9],
+        (CoreMode::Global4 | CoreMode::Multi, Some(0)) => &[0, 5],
+        _ => return vec![default_primary],
+    };
+
+    let ddr_free = device
+        .fast_info()
+        .ok()
+        .flatten()
+        .map(|fi| fi.ddr_free_bytes)
+        .unwrap_or(4 * 1024 * 1024 * 1024);
+    let budget = (ddr_free / 2).min(MAX_REPLICATED_DDR_BYTES);
+    let max_fit = (budget / aligned_span.max(1)) as usize;
+    let count = max_fit.clamp(1, candidate_cores.len());
+    candidate_cores[..count].to_vec()
+}
+
+fn apply_matching_relocs(
+    patched: &mut [u8],
+    reloc_groups: &[RelocGroup],
+    target_addr: u64,
+    mode: CoreMode,
+    delta: i64,
+) -> usize {
+    let mode_nibble = mode.mode_nibble();
+    let mut applied = 0usize;
+    let mut matched_mode = false;
+
+    for rg in reloc_groups {
+        if rg
+            .target_blobs
+            .iter()
+            .any(|tb| tb.blob_addr == target_addr && (tb.blob_slot & 0x0F) == mode_nibble)
+        {
+            applied += apply_reloc_group(patched, rg, delta);
+            matched_mode = true;
+        }
+    }
+
+    // Fallback for synthetic/legacy archives that leave blob_slot = 0 for all modes
+    if !matched_mode {
+        for rg in reloc_groups {
+            if rg
+                .target_blobs
+                .iter()
+                .any(|tb| tb.blob_addr == target_addr)
+            {
+                applied += apply_reloc_group(patched, rg, delta);
+                break;
+            }
+        }
+    }
+
+    applied
 }
 
 fn apply_delta(addr: u64, delta: i64) -> u64 {
@@ -415,6 +1022,17 @@ pub fn imem_addr_to_core_seq(addr: u64) -> Option<usize> {
         0..=3 => Some(cluster * 5 + 1 + core_slot),
         _ => None,
     }
+}
+
+/// Map a flat core index (`0..10`) to its BAR4 internal IMEM base address.
+pub fn core_seq_to_imem_addr(seq: usize) -> Option<u64> {
+    if seq >= 10 {
+        return None;
+    }
+    let cluster = (seq / 5) as u64;
+    let local = seq % 5;
+    let slot = if local == 0 { 8u64 } else { (local - 1) as u64 };
+    Some(ARIES_INTERNAL_START | (cluster << 28) | (slot << 24) | 0x0080_0000)
 }
 
 fn upload_bytes(device: &dyn AriesDevice, dst_addr: u64, data: &[u8]) -> Result<()> {

@@ -4,6 +4,7 @@
 //! Multi-cluster (2 clusters x 4 local + 1 global cores) allocation scheduler.
 
 use crate::error::Result;
+use crate::memory::ScheduleTopology;
 use aries_ioctl::{AriesDevice, CoreLockGrant, CoreSelection, LockCoreMode};
 use aries_mxq::CoreMode;
 use std::sync::Arc;
@@ -71,6 +72,79 @@ impl CoreScheduler {
         }
     }
 
+    /// Acquire the next available core or cluster replica matching `topology` using kernel-level
+    /// dynamic FIFO selection (zero user-space round-robin head-of-line blocking).
+    pub fn acquire_topology(
+        &self,
+        mode: CoreMode,
+        topology: &ScheduleTopology,
+    ) -> Result<CoreLease> {
+        match topology {
+            ScheduleTopology::GlobalAll => {
+                let grant = self
+                    .device
+                    .lock_cores(CoreSelection::all(), LockCoreMode::All)?;
+                let mut dispatch = CoreSelection::none();
+                dispatch.cores[0] = true;
+                dispatch.cores[5] = true;
+                Ok(CoreLease {
+                    device: self.device.clone(),
+                    grant,
+                    mode,
+                    dispatch,
+                    primary_core: 0,
+                })
+            }
+            ScheduleTopology::ClusterPool(globals) => {
+                let mut requested = CoreSelection::none();
+                if globals.contains(&0) {
+                    for slot in requested.cores.iter_mut().take(5) {
+                        *slot = true;
+                    }
+                }
+                if globals.contains(&5) {
+                    for slot in requested.cores.iter_mut().skip(5) {
+                        *slot = true;
+                    }
+                }
+                if !requested.cores[0] && !requested.cores[5] {
+                    requested = CoreSelection::cluster(0);
+                }
+                let grant = self.device.lock_cores(requested, LockCoreMode::Cluster)?;
+                let primary_core = if grant.selection.cores[0] { 0 } else { 5 };
+                Ok(CoreLease {
+                    device: self.device.clone(),
+                    grant,
+                    mode,
+                    dispatch: CoreSelection::single_core(primary_core),
+                    primary_core,
+                })
+            }
+            ScheduleTopology::SingleCorePool(cores) => {
+                let mut requested = CoreSelection::none();
+                for &seq in cores {
+                    if seq < requested.cores.len() {
+                        requested.cores[seq] = true;
+                    }
+                }
+                let grant = self.device.lock_cores(requested, LockCoreMode::Single)?;
+                let primary_core = grant
+                    .selection
+                    .cores
+                    .iter()
+                    .position(|&b| b)
+                    .unwrap_or_else(|| cores.first().copied().unwrap_or(1));
+                Ok(CoreLease {
+                    device: self.device.clone(),
+                    grant,
+                    mode,
+                    dispatch: CoreSelection::single_core(primary_core),
+                    primary_core,
+                })
+            }
+        }
+    }
+
     /// Acquire cores strictly matching the `0xFF14` IMEM targets loaded for this model,
     /// falling back to `acquire(mode)` when no IMEM targets exist (e.g. synthetic mock tests).
     pub fn acquire_for_cores(
@@ -85,40 +159,20 @@ impl CoreScheduler {
         let has_c0_global = dispatch_cores.contains(&0);
         let has_c1_global = dispatch_cores.contains(&5);
 
-        let (requested, lock_mode, dispatch, primary_core) = if has_c0_global && has_c1_global {
-            let mut disp = CoreSelection::none();
-            disp.cores[0] = true;
-            disp.cores[5] = true;
-            (CoreSelection::all(), LockCoreMode::All, disp, 0)
+        let topology = if has_c0_global && has_c1_global {
+            if mode == CoreMode::Global8 {
+                ScheduleTopology::GlobalAll
+            } else {
+                ScheduleTopology::ClusterPool(vec![0, 5])
+            }
         } else if has_c0_global {
-            (
-                CoreSelection::cluster(0),
-                LockCoreMode::Cluster,
-                CoreSelection::single_core(0),
-                0,
-            )
+            ScheduleTopology::ClusterPool(vec![0])
         } else if has_c1_global {
-            (
-                CoreSelection::cluster(1),
-                LockCoreMode::Cluster,
-                CoreSelection::single_core(5),
-                5,
-            )
+            ScheduleTopology::ClusterPool(vec![5])
         } else {
-            let idx = self.local_rr.fetch_add(1, Ordering::Relaxed) % dispatch_cores.len();
-            let seq = dispatch_cores[idx];
-            let sel = CoreSelection::single_core(seq);
-            (sel, LockCoreMode::Single, sel, seq)
+            ScheduleTopology::SingleCorePool(dispatch_cores.to_vec())
         };
-
-        let grant = self.device.lock_cores(requested, lock_mode)?;
-        Ok(CoreLease {
-            device: self.device.clone(),
-            grant,
-            mode,
-            dispatch,
-            primary_core,
-        })
+        self.acquire_topology(mode, &topology)
     }
 
     pub fn acquire(&self, mode: CoreMode) -> Result<CoreLease> {
