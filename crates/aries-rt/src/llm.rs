@@ -673,7 +673,11 @@ pub(crate) fn parse_dyn_reg_writes(
     seq_len: u32,
     cache_pos: u32,
 ) -> Vec<(u64, u32)> {
-    let total_pos = cache_pos.saturating_add(seq_len);
+    let total_pos = if std::env::var_os("ARIES_ID2_IS_CACHE_POS").is_some() {
+        cache_pos
+    } else {
+        cache_pos.saturating_add(seq_len)
+    };
     let fill_base = |base: u64, out: &mut Vec<(u64, u32)>| {
         if rmi.is_empty() {
             out.extend_from_slice(&[

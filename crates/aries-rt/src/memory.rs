@@ -282,6 +282,10 @@ pub struct PinnedImemBlob {
     pub imem_addr: u64,
     buf: PinnedHostBuffer,
     use_mmap: bool,
+    /// Legacy compiler `0xFF14` bootstraps (> 128 B, e.g. 320 B) overwrite IMEM at `0x0880_0000`
+    /// with the main `0xFF40` program without restoring an entry trampoline on halt, so they must
+    /// be re-uploaded before each execution. Modern 128 B bootstraps stay reusable (`false`).
+    pub always_reload: bool,
 }
 
 impl PinnedImemBlob {
@@ -289,10 +293,12 @@ impl PinnedImemBlob {
         let mut buf = PinnedHostBuffer::new(device, bytes.len(), DmaDirection::ToDevice)?;
         buf.as_mut_slice().copy_from_slice(bytes);
         let use_mmap = std::env::var_os("ARIES_MMAP_IMEM").is_some();
+        let always_reload = bytes.len() > 128;
         Ok(Self {
             imem_addr,
             buf,
             use_mmap,
+            always_reload,
         })
     }
 
@@ -670,7 +676,10 @@ impl PingPongPool {
     ) -> Result<()> {
         let tag = ImemTracker::make_tag(model_uid, 0x8000_0000 | (arena_idx as u32));
         for blob in &self.arenas[arena_idx].imem_blobs {
-            if !tracker.is_resident(blob.imem_addr, tag) {
+            if blob.always_reload {
+                blob.upload(device)?;
+                tracker.record_upload(blob.imem_addr, 0);
+            } else if !tracker.is_resident(blob.imem_addr, tag) {
                 blob.upload(device)?;
                 tracker.record_upload(blob.imem_addr, tag);
             }
@@ -1233,7 +1242,10 @@ impl MxqMemoryPlan {
                 if self.replicated && imem_addr_to_core_seq(blob.imem_addr) != Some(core_seq) {
                     continue;
                 }
-                if !tracker.is_resident(blob.imem_addr, tag) {
+                if blob.always_reload {
+                    blob.upload(device)?;
+                    tracker.record_upload(blob.imem_addr, 0);
+                } else if !tracker.is_resident(blob.imem_addr, tag) {
                     blob.upload(device)?;
                     tracker.record_upload(blob.imem_addr, tag);
                 }
@@ -1680,7 +1692,9 @@ fn build_aligned_region_template(
         entries.push((addr, addr + size, rel_off));
     }
     let total_span = ((cursor + 0xFFFF) & !0xFFFF).max(64 * 1024);
-    if total_span >= 0x1_0000_0000 {
+    // Keep per-region AXI4 repacking focused on compact vision models (<= 128 MiB); large VLM/ASR
+    // encoders keep their native compiled DDR layout when loaded at delta == 0.
+    if total_span > 128 * 1024 * 1024 {
         return None;
     }
 
