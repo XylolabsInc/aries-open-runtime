@@ -219,7 +219,8 @@ impl LlmRunner {
         let variant_name = selected.map(|(_, name)| name);
 
         let cache_pos = self.kv_cache.seen_tokens;
-        let reg_writes = parse_dyn_reg_writes(tokens.len() as u32, cache_pos as u32);
+        let reg_writes =
+            parse_dyn_reg_writes(self.model.mode(), tokens.len() as u32, cache_pos as u32);
 
         let res = self
             .model
@@ -390,18 +391,37 @@ pub fn sample_next_token(
     probs.last().map(|(i, _)| *i as u32).unwrap_or(0)
 }
 
-fn parse_dyn_reg_writes(seq_len: u32, cache_pos: u32) -> Vec<(u64, u32)> {
-    let Ok(raw) = std::env::var("ARIES_DYN_REG_BASE") else {
-        return Vec::new();
-    };
-    let s = raw.trim().trim_start_matches("0x").trim_start_matches("0X");
-    let Ok(base) = u64::from_str_radix(s, 16) else {
-        return Vec::new();
-    };
-    vec![
-        (base, 0),
-        (base + 4, 0),
-        (base + 8, seq_len),
-        (base + 12, cache_pos),
-    ]
+fn parse_dyn_reg_writes(mode: CoreMode, seq_len: u32, cache_pos: u32) -> Vec<(u64, u32)> {
+    let total_pos = cache_pos.saturating_add(seq_len);
+    if let Ok(raw) = std::env::var("ARIES_DYN_REG_BASE") {
+        let s = raw.trim().trim_start_matches("0x").trim_start_matches("0X");
+        if s.is_empty() || s == "0" || s.eq_ignore_ascii_case("none") {
+            return Vec::new();
+        }
+        if let Ok(base) = u64::from_str_radix(s, 16) {
+            return vec![
+                (base, 0),
+                (base + 4, 0),
+                (base + 8, seq_len),
+                (base + 12, total_pos),
+            ];
+        }
+    }
+    // Live-silicon verified BAR4 dynamic parameter table for ARIES MXQv8 (`0x77` slots 0..3):
+    // Cluster 0: 0x1_08c0_0000, Cluster 1: 0x1_18c0_0000.
+    let mut writes = vec![
+        (0x1_08c0_0000, 0),
+        (0x1_08c0_0004, 0),
+        (0x1_08c0_0008, seq_len),
+        (0x1_08c0_000c, total_pos),
+    ];
+    if mode == CoreMode::Global8 {
+        writes.extend_from_slice(&[
+            (0x1_18c0_0000, 0),
+            (0x1_18c0_0004, 0),
+            (0x1_18c0_0008, seq_len),
+            (0x1_18c0_000c, total_pos),
+        ]);
+    }
+    writes
 }

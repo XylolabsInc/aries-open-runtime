@@ -616,8 +616,8 @@ fn parse_tensor_section(
         let scale_count = if per_channel { channels } else { 1 };
         let scale_bytes = c.read_slice(scale_count.saturating_mul(4), "tensor scales")?;
         let mut scales = Vec::with_capacity(scale_count);
-        for chunk in scale_bytes.chunks_exact(4) {
-            let val = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        for chunk in scale_bytes.as_chunks::<4>().0 {
+            let val = f32::from_le_bytes(*chunk);
             if val.is_finite() && val > 0.0 {
                 scales.push(val);
             } else {

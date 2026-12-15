@@ -263,6 +263,38 @@ pub unsafe extern "C" fn aries_open_rt_unload_model(model: *mut AriesOpenModel) 
 }
 
 /// # Safety
+/// `model` must be a valid pointer returned by `aries_open_rt_load_model`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aries_open_rt_output_count(model: *const AriesOpenModel) -> i32 {
+    if model.is_null() {
+        set_last_error("null model pointer");
+        return ARIES_OPEN_ERR_NULL_PTR;
+    }
+    let model_ref = unsafe { &*model };
+    model_ref.inner.output_descs().len() as i32
+}
+
+/// # Safety
+/// `model` must be a valid pointer returned by `aries_open_rt_load_model`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aries_open_rt_output_len(
+    model: *const AriesOpenModel,
+    output_index: usize,
+) -> usize {
+    if model.is_null() {
+        set_last_error("null model pointer");
+        return 0;
+    }
+    let model_ref = unsafe { &*model };
+    model_ref
+        .inner
+        .output_descs()
+        .get(output_index)
+        .map(|d| d.logical_elements())
+        .unwrap_or(0)
+}
+
+/// # Safety
 /// `model`, `input`, and `output` must be valid pointers with at least `input_len` / `output_cap` floats.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aries_open_rt_infer_f32(
@@ -278,6 +310,77 @@ pub unsafe extern "C" fn aries_open_rt_infer_f32(
         return ARIES_OPEN_ERR_NULL_PTR;
     }
     let model_ref = unsafe { &*model };
+    let need = model_ref
+        .inner
+        .output_descs()
+        .first()
+        .map(|d| d.logical_elements())
+        .unwrap_or(0);
+    if need > output_cap {
+        set_last_error(format!(
+            "output buffer too small: need {need}, cap {output_cap}"
+        ));
+        return ARIES_OPEN_ERR_BUF_TOO_SMALL;
+    }
+    let in_slice = unsafe { std::slice::from_raw_parts(input, input_len) };
+    let out_slice = unsafe { std::slice::from_raw_parts_mut(output, need) };
+    let written = match model_ref.inner.infer_f32_into(in_slice, out_slice) {
+        Ok(n) => n,
+        Err(e) => {
+            set_last_error(e.to_string());
+            return ARIES_OPEN_ERR_RUNTIME;
+        }
+    };
+    if !out_written.is_null() {
+        unsafe {
+            *out_written = written;
+        }
+    }
+    ARIES_OPEN_OK
+}
+
+/// # Safety
+/// `model`, `input`, `outputs`, and `output_caps` must be valid pointers for `num_outputs` buffers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aries_open_rt_infer_f32_multi(
+    model: *const AriesOpenModel,
+    input: *const f32,
+    input_len: usize,
+    outputs: *const *mut f32,
+    output_caps: *const usize,
+    num_outputs: usize,
+    out_written: *mut usize,
+) -> i32 {
+    if model.is_null() || input.is_null() || outputs.is_null() || output_caps.is_null() {
+        set_last_error("null pointer argument");
+        return ARIES_OPEN_ERR_NULL_PTR;
+    }
+    let model_ref = unsafe { &*model };
+    let descs = model_ref.inner.output_descs();
+    if num_outputs < descs.len() {
+        set_last_error(format!(
+            "not enough output buffers: need {}, got {num_outputs}",
+            descs.len()
+        ));
+        return ARIES_OPEN_ERR_BUF_TOO_SMALL;
+    }
+    let ptrs = unsafe { std::slice::from_raw_parts(outputs, descs.len()) };
+    let caps = unsafe { std::slice::from_raw_parts(output_caps, descs.len()) };
+    for (i, d) in descs.iter().enumerate() {
+        if ptrs[i].is_null() {
+            set_last_error(format!("null output buffer pointer at index {i}"));
+            return ARIES_OPEN_ERR_NULL_PTR;
+        }
+        let need = d.logical_elements();
+        if caps[i] < need {
+            set_last_error(format!(
+                "output[{i}] buffer too small: need {need}, cap {}",
+                caps[i]
+            ));
+            return ARIES_OPEN_ERR_BUF_TOO_SMALL;
+        }
+    }
+
     let in_slice = unsafe { std::slice::from_raw_parts(input, input_len) };
     let res = match model_ref.inner.infer_f32(in_slice, None, None) {
         Ok(r) => r,
@@ -286,20 +389,24 @@ pub unsafe extern "C" fn aries_open_rt_infer_f32(
             return ARIES_OPEN_ERR_RUNTIME;
         }
     };
-    let first = res.outputs.first().map(Vec::as_slice).unwrap_or(&[]);
-    if first.len() > output_cap {
-        set_last_error(format!(
-            "output buffer too small: need {}, cap {}",
-            first.len(),
-            output_cap
-        ));
-        return ARIES_OPEN_ERR_BUF_TOO_SMALL;
-    }
-    let out_slice = unsafe { std::slice::from_raw_parts_mut(output, first.len()) };
-    out_slice.copy_from_slice(first);
-    if !out_written.is_null() {
-        unsafe {
-            *out_written = first.len();
+    let mut written_slice = if out_written.is_null() {
+        None
+    } else {
+        Some(unsafe { std::slice::from_raw_parts_mut(out_written, descs.len()) })
+    };
+    for (i, tensor) in res.outputs.iter().enumerate().take(descs.len()) {
+        if tensor.len() > caps[i] {
+            set_last_error(format!(
+                "output[{i}] buffer too small: need {}, cap {}",
+                tensor.len(),
+                caps[i]
+            ));
+            return ARIES_OPEN_ERR_BUF_TOO_SMALL;
+        }
+        let dst = unsafe { std::slice::from_raw_parts_mut(ptrs[i], tensor.len()) };
+        dst.copy_from_slice(tensor);
+        if let Some(ref mut ws) = written_slice {
+            ws[i] = tensor.len();
         }
     }
     ARIES_OPEN_OK

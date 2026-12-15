@@ -4,7 +4,9 @@
 //! Linux `/dev/aries<N>` character device backend using safe wrappers over `aries_open.ko`.
 
 use crate::abi::*;
-use crate::device::{AriesDevice, CoreLockGrant, DmaDirection, HardwareTelemetry};
+#[cfg(target_os = "linux")]
+use crate::device::DmaDirection;
+use crate::device::{AriesDevice, CoreLockGrant, HardwareTelemetry};
 use crate::error::{IoctlError, Result};
 use std::path::{Path, PathBuf};
 

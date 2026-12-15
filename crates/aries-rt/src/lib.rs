@@ -3,12 +3,13 @@
 
 //! Pure-Rust inference runtime for Mobilint ARIES / MLA100 accelerators.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 pub mod engine;
 pub mod error;
 pub mod llm;
 pub mod memory;
+pub mod quant;
 pub mod safetensors;
 pub mod scheduler;
 pub mod tokenizer;
@@ -20,7 +21,11 @@ pub use engine::{
 };
 pub use error::{Result, RuntimeError};
 pub use llm::{GenerationParams, KvCacheState, LlmGenerationResult, LlmRunner, LlmStepTrace};
-pub use memory::{DdrAllocation, DmaBufferPool, LoadedMemoryStats, MxqMemoryPlan};
+pub use memory::{
+    DdrAllocation, DmaBufferPool, LoadedMemoryStats, MxqMemoryPlan, PingPongArena, PingPongLease,
+    PingPongPool, PinnedBufferGuard, PinnedBufferPool, ReplicaArena, ScheduleTopology,
+    core_seq_to_imem_addr, imem_addr_to_core_seq,
+};
 pub use safetensors::{SafeDtype, SafeTensorsReader};
 pub use scheduler::{CoreLease, CoreScheduler, LOCAL_CORE_INDICES};
 pub use tokenizer::SimpleTokenizer;
@@ -29,7 +34,7 @@ pub use vision::{TopKPrediction, VisionResult, VisionRunner, softmax_top_k};
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aries_ioctl::{ARIES_DRAM_BASE_ADDR, MockDevice};
+    use aries_ioctl::{ARIES_DRAM_BASE_ADDR, AriesDevice, MockDevice};
     use aries_mxq::{CoreMode, MXQ_MAGIC, MXQ_SENTINEL, mxq_byte_sum};
     use std::sync::Arc;
 
@@ -246,6 +251,255 @@ mod tests {
             .read_embedding_rows("model.embed_tokens.weight", &[1, 0])
             .unwrap();
         assert_eq!(rows, vec![-0.25, 3.0, 0.0, 1.5, 1.0, -2.0, 0.5, 4.0]);
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    fn write_relocatable_test_mxq(path: &std::path::Path) {
+        let mut out = Vec::new();
+        out.extend_from_slice(&MXQ_MAGIC);
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&7u16.to_le_bytes());
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.push(4);
+        out.push(1);
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0x12345678u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+
+        let mp = vec![0x81, 0xa4, b'i', b'n', b'f', b'o', 0x80];
+        out.extend_from_slice(b"@MMA");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&0x1fe0u32.to_le_bytes());
+        out.extend_from_slice(&(mp.len() as u32).to_le_bytes());
+        out.extend_from_slice(&mp);
+        out.extend_from_slice(&mxq_byte_sum(&mp).to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(&MXQ_SENTINEL);
+
+        out.extend_from_slice(b"@BDY");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(b"@MTA");
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+
+        // @CRE: Single (0x20), Multi (0x01), Global4 (0x03), Global8 (0x04)
+        out.extend_from_slice(b"@CRE");
+        out.extend_from_slice(&4u32.to_le_bytes());
+        for (core, cl, mask) in [
+            (1i16, 1u16, 0x20u32),
+            (-2, 1, 0x01),
+            (-2, 1, 0x03),
+            (-2, 1, 0x04),
+        ] {
+            out.extend_from_slice(&core.to_le_bytes());
+            out.extend_from_slice(&cl.to_le_bytes());
+            out.extend_from_slice(&mask.to_le_bytes());
+            out.extend_from_slice(&MXQ_SENTINEL);
+        }
+        out.extend_from_slice(&MXQ_SENTINEL);
+
+        // @IPT: 4x4x3 (all 4 modes at 0x8_0000_0000)
+        out.extend_from_slice(b"@IPT");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(b"in");
+        out.extend_from_slice(&4u32.to_le_bytes());
+        for (core, mask) in [(1i16, 0x20u32), (-2, 0x01), (-2, 0x03), (-2, 0x04)] {
+            out.extend_from_slice(&core.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&mask.to_le_bytes());
+            out.extend_from_slice(&0x3fu32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&ARIES_DRAM_BASE_ADDR.to_le_bytes());
+        }
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&7u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        for d in [4u32, 4, 3, 4, 4, 3, 4, 4, 3] {
+            out.extend_from_slice(&d.to_le_bytes());
+        }
+        for d in [-1i32, -1, -1] {
+            out.extend_from_slice(&d.to_le_bytes());
+        }
+        out.extend_from_slice(&0u32.to_le_bytes());
+        let sc = 0.05f32.to_le_bytes();
+        out.extend_from_slice(&sc);
+        out.extend_from_slice(&mxq_byte_sum(&sc).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(&MXQ_SENTINEL);
+
+        // @OPT: 1x1x8 at 0x8_0000_1000
+        out.extend_from_slice(b"@OPT");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(b"out");
+        out.extend_from_slice(&4u32.to_le_bytes());
+        for (core, mask) in [(1i16, 0x20u32), (-2, 0x01), (-2, 0x03), (-2, 0x04)] {
+            out.extend_from_slice(&core.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&mask.to_le_bytes());
+            out.extend_from_slice(&0x3fu32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&(ARIES_DRAM_BASE_ADDR + 0x1000).to_le_bytes());
+        }
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&7u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        for d in [1u32, 1, 8, 1, 1, 8, 1, 1, 8] {
+            out.extend_from_slice(&d.to_le_bytes());
+        }
+        for d in [-1i32, -1, -1] {
+            out.extend_from_slice(&d.to_le_bytes());
+        }
+        out.extend_from_slice(&0u32.to_le_bytes());
+        let osc = 0.25f32.to_le_bytes();
+        out.extend_from_slice(&osc);
+        out.extend_from_slice(&mxq_byte_sum(&osc).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(&MXQ_SENTINEL);
+
+        out.extend_from_slice(b"@SQL");
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+
+        // @BIN: 6 blobs (Single 0xFF40 + 0xFF14, Multi 0xFF40 + 0xFF14, Global4 0xFF40 + 0xFF14)
+        let make_instr = |addr_lo: u32| -> Vec<u8> {
+            let mut b = vec![0u8; 64];
+            // w[1].lo = addr_lo (L0 relocation word)
+            b[8..12].copy_from_slice(&addr_lo.to_le_bytes());
+            b[12..16].copy_from_slice(&0x2000_0008u32.to_le_bytes());
+            b
+        };
+        let push_bin = |out: &mut Vec<u8>, bid: u32, core: i16, mask: u32, addr: u64, data: &[u8]| {
+            out.extend_from_slice(&bid.to_le_bytes());
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&core.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&mask.to_le_bytes());
+            out.extend_from_slice(&0x3fu32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&addr.to_le_bytes());
+            out.extend_from_slice(&(data.len() as u64).to_le_bytes());
+            out.extend_from_slice(data);
+            out.extend_from_slice(&mxq_byte_sum(data).to_le_bytes());
+            out.extend_from_slice(&MXQ_SENTINEL);
+        };
+
+        out.extend_from_slice(b"@BIN");
+        out.extend_from_slice(&9u32.to_le_bytes());
+        push_bin(&mut out, 0xFF40, 1, 0x20, ARIES_DRAM_BASE_ADDR + 0x2000, &make_instr(0x0000));
+        push_bin(&mut out, 0xFF14, 1, 0x20, 0x1_0080_0000, &make_instr(0x2000));
+        push_bin(&mut out, 0xFF40, -2, 0x01, ARIES_DRAM_BASE_ADDR + 0x3000, &make_instr(0x0000));
+        push_bin(&mut out, 0xFF14, -2, 0x01, 0x1_0880_0000, &make_instr(0x3000));
+        push_bin(&mut out, 0xFF40, -2, 0x03, ARIES_DRAM_BASE_ADDR + 0x4000, &make_instr(0x0000));
+        push_bin(&mut out, 0xFF14, -2, 0x03, 0x1_0880_0000, &make_instr(0x4000));
+        push_bin(&mut out, 0xFF40, -2, 0x04, ARIES_DRAM_BASE_ADDR + 0x5000, &make_instr(0x0000));
+        push_bin(&mut out, 0xFF14, -2, 0x04, 0x1_0880_0000, &make_instr(0x5000));
+        push_bin(&mut out, 0xFF14, -2, 0x04, 0x1_1880_0000, &make_instr(0x5000));
+        out.extend_from_slice(&MXQ_SENTINEL);
+
+        out.extend_from_slice(b"@RMI");
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(b"@CAD");
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+
+        // @RLC: 6 groups (both Multi slot 17 and Global4 slot 19 share 0x1_0880_0000!)
+        let push_rlc = |out: &mut Vec<u8>, targ_addr: u64, slot: u32| {
+            out.extend_from_slice(&1u32.to_le_bytes()); // 1 region
+            out.extend_from_slice(&ARIES_DRAM_BASE_ADDR.to_le_bytes());
+            out.extend_from_slice(&0x10000u64.to_le_bytes());
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&MXQ_SENTINEL);
+            out.extend_from_slice(&1u32.to_le_bytes()); // 1 patch at word 1 (L0)
+            out.extend_from_slice(&ARIES_DRAM_BASE_ADDR.to_le_bytes());
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&MXQ_SENTINEL);
+            out.extend_from_slice(&1u32.to_le_bytes()); // 1 target blob
+            out.extend_from_slice(&targ_addr.to_le_bytes());
+            out.extend_from_slice(&slot.to_le_bytes());
+        };
+        out.extend_from_slice(b"@RLC");
+        out.extend_from_slice(&9u32.to_le_bytes());
+        push_rlc(&mut out, ARIES_DRAM_BASE_ADDR + 0x2000, 0);
+        push_rlc(&mut out, 0x1_0080_0000, 16);
+        push_rlc(&mut out, ARIES_DRAM_BASE_ADDR + 0x3000, 1);
+        push_rlc(&mut out, 0x1_0880_0000, 17);
+        push_rlc(&mut out, ARIES_DRAM_BASE_ADDR + 0x4000, 3);
+        push_rlc(&mut out, 0x1_0880_0000, 19);
+        push_rlc(&mut out, ARIES_DRAM_BASE_ADDR + 0x5000, 4);
+        push_rlc(&mut out, 0x1_0880_0000, 20);
+        push_rlc(&mut out, 0x1_1880_0000, 20);
+
+        std::fs::write(path, out).expect("write relocatable mxq");
+    }
+
+    #[test]
+    fn multi_replica_single_and_global4_with_mode_filtered_relocs() {
+        let tmp = std::env::temp_dir().join("aries_rt_test_replicas.mxq");
+        write_relocatable_test_mxq(&tmp);
+
+        let mock = Arc::new(MockDevice::new());
+        let rt = AriesRuntime::from_device(mock.clone());
+
+        // 1. Single mode must replicate across all 8 local cores and relocate each 0xFF14 once
+        let single = rt.load_mxq(&tmp, Some(CoreMode::Single)).expect("load single");
+        assert_eq!(single.memory_stats().replica_count, 8);
+        assert_eq!(single.memory_stats().imem_blobs_loaded, 8);
+        assert_eq!(mock.active_ddr_allocations(), 8);
+        // 7 relocated replicas (replica 0 has delta=0) x 2 patches (0xFF40 + 0xFF14) = 14
+        assert_eq!(single.memory_stats().reloc_patches_applied, 14);
+
+        // Verify zero-copy infer_f32_into works cleanly
+        let input = vec![0.5f32; 4 * 4 * 3];
+        let mut out_buf = vec![0.0f32; 8];
+        let n = single.infer_f32_into(&input, &mut out_buf).expect("infer_into");
+        assert_eq!(n, 8);
+
+        drop(single);
+        assert_eq!(mock.active_ddr_allocations(), 0);
+
+        // 2. Global4 mode must replicate across both clusters [0, 5] and apply ONLY slot 19 (not slot 17!)
+        let g4 = rt.load_mxq(&tmp, Some(CoreMode::Global4)).expect("load global4");
+        assert_eq!(g4.memory_stats().replica_count, 2);
+        assert_eq!(g4.memory_stats().imem_blobs_loaded, 2);
+        assert_eq!(mock.active_ddr_allocations(), 2);
+        // Replica 1 (delta != 0) must get EXACTLY 2 patches (1 for 0xFF40 slot 3, 1 for 0xFF14 slot 19)
+        assert_eq!(g4.memory_stats().reloc_patches_applied, 2);
+
+        // Verify C1 IMEM (0x1_1880_0000) word 1 was shifted by delta ONCE (not doubled by slot 17!)
+        let mut imem_c1 = [0u8; 64];
+        mock.dma_read(0x1_1880_0000, &mut imem_c1).unwrap();
+        let patched_lo = u32::from_le_bytes(imem_c1[8..12].try_into().unwrap());
+        let expected_lo = 0x4000u32.wrapping_add(g4.memory_stats().ddr_span_bytes as u32);
+        assert_eq!(patched_lo, expected_lo, "0xFF14 must be relocated exactly once");
+
+        drop(g4);
+        assert_eq!(mock.active_ddr_allocations(), 0);
+
+        // 3. Global8 mode must allocate 2 ping-pong arenas with mode-filtered slot-20 relocs
+        let g8 = rt.load_mxq(&tmp, Some(CoreMode::Global8)).expect("load global8");
+        assert_eq!(g8.memory_stats().replica_count, 1);
+        assert_eq!(g8.memory_stats().ping_pong_arenas, 2);
+        assert_eq!(mock.active_ddr_allocations(), 2);
+        // Arena 1 gets 3 patches: 0xFF40 (slot 4) + C0 0xFF14 (slot 20) + C1 0xFF14 (slot 20)
+        assert_eq!(g8.memory_stats().reloc_patches_applied, 3);
+        let n = g8.infer_f32_into(&input, &mut out_buf).expect("g8 infer_into");
+        assert_eq!(n, 8);
+        let r = g8.infer_f32(&input, None, None).expect("g8 infer_f32");
+        assert_eq!(r.outputs[0].len(), 8);
+
+        drop(g8);
+        assert_eq!(mock.active_ddr_allocations(), 0);
         let _ = std::fs::remove_file(&tmp);
     }
 }

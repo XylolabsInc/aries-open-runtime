@@ -93,6 +93,10 @@ AriesOpenModel *aries_open_rt_load_model(const AriesOpenRuntime *rt,
 /* Unload a model and free its on-card NPU DDR allocation. */
 void aries_open_rt_unload_model(AriesOpenModel *model);
 
+/* Query output tensor count and per-tensor logical float32 element count. */
+int32_t aries_open_rt_output_count(const AriesOpenModel *model);
+size_t  aries_open_rt_output_len(const AriesOpenModel *model, size_t output_index);
+
 /* Run synchronous FP32 inference (quantize -> DMA -> NPU -> DMA -> dequantize). */
 int32_t aries_open_rt_infer_f32(const AriesOpenModel *model,
                                 const float *input,
@@ -100,6 +104,15 @@ int32_t aries_open_rt_infer_f32(const AriesOpenModel *model,
                                 float *output,
                                 size_t output_cap,
                                 size_t *out_written);
+
+/* Run synchronous FP32 inference returning all output tensors into caller-provided buffers. */
+int32_t aries_open_rt_infer_f32_multi(const AriesOpenModel *model,
+                                      const float *input,
+                                      size_t input_len,
+                                      float *const *outputs,
+                                      const size_t *output_caps,
+                                      size_t num_outputs,
+                                      size_t *out_written);
 
 #ifdef __cplusplus
 }

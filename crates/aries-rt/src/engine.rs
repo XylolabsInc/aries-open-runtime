@@ -4,21 +4,27 @@
 //! Core ARIES inference runtime engine (sync + async multi-cluster execution).
 
 use crate::error::{Result, RuntimeError};
-use crate::memory::{DmaBufferPool, LoadedMemoryStats, MxqMemoryPlan, PinnedHostBuffer};
+use crate::memory::{
+    DmaBufferPool, LoadedMemoryStats, MxqMemoryPlan, PinnedBufferGuard, PinnedBufferPool,
+};
+use crate::quant::{
+    dequantize_i8_to_f32_into, dequantize_i8_to_f32_sg_into, quantize_f32_to_i8_sg,
+};
 use crate::scheduler::CoreScheduler;
 use aries_ioctl::{
     ARIES_OPEN_OP_WAIT_DONE, AriesDevice, CqBatchOp, DmaDirection, DriverInfo, FastInfo,
     HardwareTelemetry, LinuxDevice, MockDevice,
 };
 use aries_mxq::{
-    CoreMode, ModeVariantTable, MxqFile, MxqSummary, ScatterGatherMap, TensorDesc,
-    select_variant_from_tables,
+    CoreMode, ModeVariantTable, MxqFile, MxqSummary, TensorDesc, select_variant_from_tables,
 };
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Instant;
+
+pub use crate::quant::{dequantize_i8_to_f32, quantize_f32_to_i8};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeviceTelemetry {
@@ -88,7 +94,7 @@ impl AriesRuntime {
 
     pub fn from_device(device: Arc<dyn AriesDevice>) -> Self {
         let scheduler = Arc::new(CoreScheduler::new(device.clone()));
-        let dma_pool = Arc::new(DmaBufferPool::new(16));
+        let dma_pool = Arc::new(DmaBufferPool::new(32));
         Self {
             device,
             scheduler,
@@ -142,30 +148,30 @@ impl AriesRuntime {
         let inputs = bundle.inputs.clone();
         let outputs = bundle.outputs.clone();
         let variant_tables = bundle.variant_tables.clone();
-        let in_inv_scales: Vec<f32> = inputs
-            .first()
-            .map(|d| d.scales.iter().map(|&s| 1.0 / s).collect())
-            .unwrap_or_default();
         let summary = archive.summary();
         let memory_plan = MxqMemoryPlan::load(self.device.clone(), &archive, mode)?;
-        let pinned_in = inputs
+        let initial_slots = memory_plan.replica_count().max(4);
+
+        let in_pool = inputs
             .first()
             .filter(|d| !d.has_dynamic_axis())
             .and_then(|d| {
                 let len = input_dma_len(d);
-                PinnedHostBuffer::new(self.device.clone(), len, DmaDirection::ToDevice).ok()
-            })
-            .map(Mutex::new);
-        let pinned_outs: Vec<Option<Mutex<PinnedHostBuffer>>> = outputs
+                PinnedBufferPool::new(self.device.clone(), len, DmaDirection::ToDevice, initial_slots)
+            });
+        let out_pools: Vec<Option<Arc<PinnedBufferPool>>> = outputs
             .iter()
             .map(|d| {
                 if d.has_dynamic_axis() {
                     return None;
                 }
                 let len = output_dma_len(d);
-                PinnedHostBuffer::new(self.device.clone(), len, DmaDirection::FromDevice)
-                    .ok()
-                    .map(Mutex::new)
+                PinnedBufferPool::new(
+                    self.device.clone(),
+                    len,
+                    DmaDirection::FromDevice,
+                    initial_slots,
+                )
             })
             .collect();
 
@@ -175,11 +181,10 @@ impl AriesRuntime {
             summary,
             inputs,
             outputs,
-            in_inv_scales,
             variant_tables,
             memory_plan,
-            pinned_in,
-            pinned_outs,
+            in_pool,
+            out_pools,
             device: self.device.clone(),
             scheduler: self.scheduler.clone(),
             dma_pool: self.dma_pool.clone(),
@@ -195,6 +200,69 @@ pub struct InferenceResult {
     pub variant: Option<String>,
 }
 
+enum IoBuffer {
+    Pinned(PinnedBufferGuard),
+    Pooled(Vec<u8>),
+}
+
+impl IoBuffer {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Pinned(g) => g.as_slice(),
+            Self::Pooled(v) => v.as_slice(),
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        match self {
+            Self::Pinned(g) => g.as_mut_slice(),
+            Self::Pooled(v) => v.as_mut_slice(),
+        }
+    }
+
+    fn write_to_npu(&self, device: &dyn AriesDevice, npu_phy_addr: u64, len: usize) -> Result<()> {
+        match self {
+            Self::Pinned(g) => g.write_to_npu(npu_phy_addr, len),
+            Self::Pooled(v) => {
+                let slice = &v[..len.min(v.len())];
+                if slice.len() <= 65_536 {
+                    device.dma_write_fast(npu_phy_addr, slice, 20_000)?;
+                } else {
+                    device.dma_write(npu_phy_addr, slice)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn read_from_npu(
+        &mut self,
+        device: &dyn AriesDevice,
+        npu_phy_addr: u64,
+        len: usize,
+    ) -> Result<()> {
+        match self {
+            Self::Pinned(g) => g.read_from_npu(npu_phy_addr, len),
+            Self::Pooled(v) => {
+                let n = len.min(v.len());
+                let slice = &mut v[..n];
+                if slice.len() <= 65_536 {
+                    device.dma_read_fast(npu_phy_addr, slice, 20_000)?;
+                } else {
+                    device.dma_read(npu_phy_addr, slice)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn release(self, pool: &DmaBufferPool) {
+        if let Self::Pooled(v) = self {
+            pool.release(v);
+        }
+    }
+}
+
 /// Loaded `.mxq` model resident in on-card NPU DDR, ready for sync or async inference.
 pub struct LoadedModel {
     file: MxqFile,
@@ -202,11 +270,10 @@ pub struct LoadedModel {
     summary: MxqSummary,
     inputs: Vec<TensorDesc>,
     outputs: Vec<TensorDesc>,
-    in_inv_scales: Vec<f32>,
     variant_tables: Vec<ModeVariantTable>,
     memory_plan: MxqMemoryPlan,
-    pinned_in: Option<Mutex<PinnedHostBuffer>>,
-    pinned_outs: Vec<Option<Mutex<PinnedHostBuffer>>>,
+    in_pool: Option<Arc<PinnedBufferPool>>,
+    out_pools: Vec<Option<Arc<PinnedBufferPool>>>,
     device: Arc<dyn AriesDevice>,
     scheduler: Arc<CoreScheduler>,
     dma_pool: Arc<DmaBufferPool>,
@@ -245,6 +312,75 @@ impl LoadedModel {
         select_variant_from_tables(&self.variant_tables, self.mode, seq_len, cache_len)
     }
 
+    fn resolve_tensor_addr(&self, desc: &TensorDesc, core_seq: usize) -> u64 {
+        let compiled = if self.memory_plan.replica_count() > 1 {
+            desc.addr_for_mode(self.mode)
+        } else {
+            desc.addr_for_mode_and_core(self.mode, core_seq)
+        }
+        .unwrap_or(aries_mxq::ARIES_DRAM_BASE);
+        self.memory_plan.translate_addr_for_core(compiled, core_seq)
+    }
+
+    fn prepare_input_buf(&self, in_desc: &TensorDesc, input: &[f32]) -> (IoBuffer, usize) {
+        let use_sg = !in_desc.has_dynamic_axis() && in_desc.sg_map.is_some();
+        let dma_len = if use_sg {
+            input_dma_len(in_desc)
+        } else {
+            input.len()
+        };
+
+        let mut in_buf = if let Some(ref pool) = self.in_pool
+            && pool.byte_len() >= dma_len
+            && let Some(guard) = pool.acquire()
+        {
+            IoBuffer::Pinned(guard)
+        } else {
+            let mut v = self.dma_pool.acquire(dma_len);
+            if use_sg {
+                v.fill(0);
+            }
+            IoBuffer::Pooled(v)
+        };
+
+        if let (true, Some(sg)) = (use_sg, &in_desc.sg_map) {
+            quantize_f32_to_i8_sg(
+                input,
+                &in_desc.scales,
+                in_desc.zero_point,
+                sg,
+                &mut in_buf.as_mut_slice()[..dma_len],
+            );
+        } else {
+            quantize_f32_to_i8(
+                input,
+                &in_desc.scales,
+                in_desc.zero_point,
+                &mut in_buf.as_mut_slice()[..dma_len],
+            );
+        }
+
+        (in_buf, dma_len)
+    }
+
+    fn acquire_output_buf(&self, out_idx: usize, out_desc: &TensorDesc) -> (IoBuffer, usize) {
+        let dma_len = if !out_desc.has_dynamic_axis() && out_desc.sg_map.is_some() {
+            output_dma_len(out_desc)
+        } else {
+            out_desc.logical_elements()
+        };
+
+        let buf = if let Some(Some(pool)) = self.out_pools.get(out_idx)
+            && pool.byte_len() >= dma_len
+            && let Some(guard) = pool.acquire()
+        {
+            IoBuffer::Pinned(guard)
+        } else {
+            IoBuffer::Pooled(self.dma_pool.acquire(dma_len))
+        };
+        (buf, dma_len)
+    }
+
     /// Execute one synchronous inference pass with FP32 input tensor(s), handling quantization & DMA.
     pub fn infer_f32(
         &self,
@@ -253,6 +389,118 @@ impl LoadedModel {
         variant_name: Option<String>,
     ) -> Result<InferenceResult> {
         self.infer_f32_with_regs(input, variant_id, variant_name, &[])
+    }
+
+    /// Execute one synchronous inference pass writing output tensor 0 directly into `out_first`
+    /// with zero intermediate `Vec<f32>` allocation (ideal for low-latency C FFI callers).
+    pub fn infer_f32_into(&self, input: &[f32], out_first: &mut [f32]) -> Result<usize> {
+        let in_desc = self
+            .inputs
+            .first()
+            .ok_or_else(|| RuntimeError::InvalidConfig("model declares no inputs".into()))?;
+        let expected_in = in_desc.logical_elements();
+        if !in_desc.has_dynamic_axis() && input.len() != expected_in {
+            return Err(RuntimeError::InputSizeMismatch {
+                expected: expected_in,
+                actual: input.len(),
+            });
+        }
+        let Some(out_desc) = self.outputs.first() else {
+            return Ok(0);
+        };
+        let logical_out = out_desc.logical_elements();
+        if out_first.len() < logical_out {
+            return Err(RuntimeError::InvalidConfig(format!(
+                "output buffer too small: need {logical_out}, cap {}",
+                out_first.len()
+            )));
+        }
+
+        // 1. CPU SIMD quantize BEFORE locking any NPU core/cluster
+        let (in_buf, in_dma_len) = self.prepare_input_buf(in_desc, input);
+        let (mut out_buf, out_dma_len) = self.acquire_output_buf(0, out_desc);
+
+        // 2. Minimal NPU critical section
+        if let Some(pp) = self.memory_plan.ping_pong_pool() {
+            let arena = pp.acquire();
+            let in_addr = arena.translate_addr(
+                in_desc
+                    .addr_for_mode(self.mode)
+                    .unwrap_or(aries_mxq::ARIES_DRAM_BASE),
+            );
+            let out_addr = arena.translate_addr(
+                out_desc
+                    .addr_for_mode(self.mode)
+                    .unwrap_or(aries_mxq::ARIES_DRAM_BASE),
+            );
+
+            // Upload input to this exclusive arena BEFORE acquiring CoreLease
+            let write_res = in_buf.write_to_npu(self.device.as_ref(), in_addr, in_dma_len);
+            in_buf.release(&self.dma_pool);
+            write_res?;
+
+            let lease = self
+                .scheduler
+                .acquire_topology(self.mode, &self.memory_plan.topology)?;
+            pp.activate(self.device.as_ref(), arena.index())?;
+            let dispatch = lease.dispatch_selection();
+            let op = CqBatchOp {
+                core_mask: dispatch.to_bitmask(),
+                cq_value: 0,
+                flags: ARIES_OPEN_OP_WAIT_DONE,
+                timeout_ms: 10_000,
+            };
+            self.device.submit_batch(&[op])?;
+            // Release NPU cores BEFORE reading output from this exclusive arena
+            drop(lease);
+
+            out_buf.read_from_npu(self.device.as_ref(), out_addr, out_dma_len)?;
+            drop(arena);
+        } else {
+            let lease = self
+                .scheduler
+                .acquire_topology(self.mode, &self.memory_plan.topology)?;
+            let core_seq = lease.primary_core();
+            let in_addr = self.resolve_tensor_addr(in_desc, core_seq);
+            let out_addr = self.resolve_tensor_addr(out_desc, core_seq);
+
+            let write_res = in_buf.write_to_npu(self.device.as_ref(), in_addr, in_dma_len);
+            in_buf.release(&self.dma_pool);
+            write_res?;
+
+            let dispatch = lease.dispatch_selection();
+            let op = CqBatchOp {
+                core_mask: dispatch.to_bitmask(),
+                cq_value: 0,
+                flags: ARIES_OPEN_OP_WAIT_DONE,
+                timeout_ms: 10_000,
+            };
+            self.device.submit_batch(&[op])?;
+            out_buf.read_from_npu(self.device.as_ref(), out_addr, out_dma_len)?;
+            drop(lease);
+        }
+
+        // 3. CPU SIMD dequantize directly into caller slice AFTER releasing the NPU
+        if !out_desc.has_dynamic_axis()
+            && let Some(sg) = &out_desc.sg_map
+        {
+            dequantize_i8_to_f32_sg_into(
+                &out_buf.as_slice()[..out_dma_len],
+                sg,
+                &out_desc.scales,
+                out_desc.zero_point,
+                &mut out_first[..logical_out],
+            );
+        } else {
+            dequantize_i8_to_f32_into(
+                &out_buf.as_slice()[..logical_out],
+                &out_desc.scales,
+                out_desc.zero_point,
+                &mut out_first[..logical_out],
+            );
+        }
+        out_buf.release(&self.dma_pool);
+        Ok(logical_out)
     }
 
     /// Execute one synchronous inference pass with optional dynamic register writes prior to launch.
@@ -276,155 +524,121 @@ impl LoadedModel {
             });
         }
 
-        let lease = self
-            .scheduler
-            .acquire_for_cores(self.mode, &self.memory_plan.dispatch_cores)?;
-        let core_seq = lease.primary_core();
-        let in_addr = self.translate_addr(
-            in_desc
-                .addr_for_mode_and_core(self.mode, core_seq)
-                .unwrap_or(aries_mxq::ARIES_DRAM_BASE),
-        );
-        if let Some(vid) = variant_id {
-            self.memory_plan.activate_variant(self.device.as_ref(), vid)?;
-        }
-
-        // Quantize input FP32 -> INT8 and upload via pre-pinned DMA buffer when available
-        if let Some(ref pinned_lock) = self.pinned_in {
-            let mut pbuf = pinned_lock.lock().expect("pinned_in lock");
-            let dma_len = input_dma_len(in_desc);
-            if !in_desc.has_dynamic_axis()
-                && let Some(sg) = &in_desc.sg_map
-            {
-                // Pre-pinned buffer is zero-initialized once; scatter-quantize active slices in place.
-                quantize_f32_to_i8_sg_inv(
-                    input,
-                    &self.in_inv_scales,
-                    in_desc.zero_point,
-                    sg,
-                    &mut pbuf.as_mut_slice()[..dma_len],
-                );
-                pbuf.write_to_npu(in_addr, dma_len)?;
-            } else {
-                let len = input.len();
-                quantize_f32_to_i8_inv(
-                    input,
-                    &self.in_inv_scales,
-                    in_desc.zero_point,
-                    &mut pbuf.as_mut_slice()[..len],
-                );
-                pbuf.write_to_npu(in_addr, len)?;
-            }
-        } else if !in_desc.has_dynamic_axis()
-            && let Some(sg) = &in_desc.sg_map
-        {
-            let dma_len = input_dma_len(in_desc);
-            let mut packed = self.dma_pool.acquire(dma_len);
-            packed.fill(0);
-            quantize_f32_to_i8_sg_inv(
-                input,
-                &self.in_inv_scales,
-                in_desc.zero_point,
-                sg,
-                &mut packed,
-            );
-            if packed.len() <= 65_536 {
-                self.device.dma_write_fast(in_addr, &packed, 20_000)?;
-            } else {
-                self.device.dma_write(in_addr, &packed)?;
-            }
-            self.dma_pool.release(packed);
-        } else {
-            let mut q_buf = self.dma_pool.acquire(input.len());
-            quantize_f32_to_i8_inv(input, &self.in_inv_scales, in_desc.zero_point, &mut q_buf);
-            if q_buf.len() <= 65_536 {
-                self.device.dma_write_fast(in_addr, &q_buf, 20_000)?;
-            } else {
-                self.device.dma_write(in_addr, &q_buf)?;
-            }
-            self.dma_pool.release(q_buf);
-        }
-
-        for &(reg_addr, reg_val) in reg_writes {
-            self.device.reg_write32(reg_addr, reg_val)?;
-        }
-
-        let dispatch = lease.dispatch_selection();
-        let op = CqBatchOp {
-            core_mask: dispatch.to_bitmask(),
-            cq_value: 0,
-            flags: ARIES_OPEN_OP_WAIT_DONE,
-            timeout_ms: 10_000,
-        };
-        self.device.submit_batch(&[op])?;
-
-        let mut decoded_outputs = Vec::with_capacity(self.outputs.len());
+        // 1. Quantize input and check out output DMA buffers BEFORE locking the NPU
+        let (in_buf, in_dma_len) = self.prepare_input_buf(in_desc, input);
+        let mut out_bufs = Vec::with_capacity(self.outputs.len());
         for (out_idx, out_desc) in self.outputs.iter().enumerate() {
-            let out_addr = self.translate_addr(
-                out_desc
-                    .addr_for_mode_and_core(self.mode, core_seq)
+            out_bufs.push(self.acquire_output_buf(out_idx, out_desc));
+        }
+
+        // 2. Minimal NPU critical section
+        if variant_id.is_none()
+            && reg_writes.is_empty()
+            && let Some(pp) = self.memory_plan.ping_pong_pool()
+        {
+            let arena = pp.acquire();
+            let in_addr = arena.translate_addr(
+                in_desc
+                    .addr_for_mode(self.mode)
                     .unwrap_or(aries_mxq::ARIES_DRAM_BASE),
             );
-            let pinned_slot = self.pinned_outs.get(out_idx).and_then(Option::as_ref);
-            let f32_out = if !out_desc.has_dynamic_axis()
-                && let Some(sg) = &out_desc.sg_map
-            {
-                let dma_len = output_dma_len(out_desc);
-                let logical_len = out_desc.logical_elements();
-                if let Some(plock) = pinned_slot {
-                    let mut pbuf = plock.lock().expect("pinned_out lock");
-                    pbuf.read_from_npu(out_addr, dma_len)?;
-                    dequantize_i8_to_f32_sg(
-                        &pbuf.as_slice()[..dma_len],
-                        sg,
-                        logical_len,
-                        &out_desc.scales,
-                        out_desc.zero_point,
-                    )
-                } else {
-                    let mut raw_buf = self.dma_pool.acquire(dma_len);
-                    if raw_buf.len() <= 65_536 {
-                        self.device.dma_read_fast(out_addr, &mut raw_buf, 20_000)?;
-                    } else {
-                        self.device.dma_read(out_addr, &mut raw_buf)?;
-                    }
-                    let out_f32 = dequantize_i8_to_f32_sg(
-                        &raw_buf,
-                        sg,
-                        logical_len,
-                        &out_desc.scales,
-                        out_desc.zero_point,
-                    );
-                    self.dma_pool.release(raw_buf);
-                    out_f32
-                }
-            } else {
-                let out_elems = out_desc.logical_elements();
-                if let Some(plock) = pinned_slot {
-                    let mut pbuf = plock.lock().expect("pinned_out lock");
-                    pbuf.read_from_npu(out_addr, out_elems)?;
-                    dequantize_i8_to_f32(
-                        &pbuf.as_slice()[..out_elems],
-                        &out_desc.scales,
-                        out_desc.zero_point,
-                    )
-                } else {
-                    let mut out_buf = self.dma_pool.acquire(out_elems);
-                    if out_buf.len() <= 65_536 {
-                        self.device.dma_read_fast(out_addr, &mut out_buf, 20_000)?;
-                    } else {
-                        self.device.dma_read(out_addr, &mut out_buf)?;
-                    }
-                    let out_f32 =
-                        dequantize_i8_to_f32(&out_buf, &out_desc.scales, out_desc.zero_point);
-                    self.dma_pool.release(out_buf);
-                    out_f32
-                }
+
+            // Overlapped DMA-write into this exclusive arena BEFORE acquiring CoreLease
+            let write_res = in_buf.write_to_npu(self.device.as_ref(), in_addr, in_dma_len);
+            in_buf.release(&self.dma_pool);
+            write_res?;
+
+            let lease = self
+                .scheduler
+                .acquire_topology(self.mode, &self.memory_plan.topology)?;
+            pp.activate(self.device.as_ref(), arena.index())?;
+
+            let dispatch = lease.dispatch_selection();
+            let op = CqBatchOp {
+                core_mask: dispatch.to_bitmask(),
+                cq_value: 0,
+                flags: ARIES_OPEN_OP_WAIT_DONE,
+                timeout_ms: 10_000,
             };
-            decoded_outputs.push(f32_out);
+            self.device.submit_batch(&[op])?;
+
+            // Release NPU cores BEFORE reading outputs from this exclusive arena
+            drop(lease);
+
+            for (out_idx, out_desc) in self.outputs.iter().enumerate() {
+                let out_addr = arena.translate_addr(
+                    out_desc
+                        .addr_for_mode(self.mode)
+                        .unwrap_or(aries_mxq::ARIES_DRAM_BASE),
+                );
+                let (ref mut buf, dma_len) = out_bufs[out_idx];
+                buf.read_from_npu(self.device.as_ref(), out_addr, dma_len)?;
+            }
+            drop(arena);
+        } else {
+            let lease = self
+                .scheduler
+                .acquire_topology(self.mode, &self.memory_plan.topology)?;
+            let core_seq = lease.primary_core();
+            let in_addr = self.resolve_tensor_addr(in_desc, core_seq);
+
+            if let Some(vid) = variant_id {
+                self.memory_plan.activate_variant(self.device.as_ref(), vid)?;
+            }
+
+            let write_res = in_buf.write_to_npu(self.device.as_ref(), in_addr, in_dma_len);
+            in_buf.release(&self.dma_pool);
+            write_res?;
+
+            for &(reg_addr, reg_val) in reg_writes {
+                self.device.reg_write32(reg_addr, reg_val)?;
+            }
+
+            let dispatch = lease.dispatch_selection();
+            let op = CqBatchOp {
+                core_mask: dispatch.to_bitmask(),
+                cq_value: 0,
+                flags: ARIES_OPEN_OP_WAIT_DONE,
+                timeout_ms: 10_000,
+            };
+            self.device.submit_batch(&[op])?;
+
+            for (out_idx, out_desc) in self.outputs.iter().enumerate() {
+                let out_addr = self.resolve_tensor_addr(out_desc, core_seq);
+                let (ref mut buf, dma_len) = out_bufs[out_idx];
+                buf.read_from_npu(self.device.as_ref(), out_addr, dma_len)?;
+            }
+
+            // Release core/cluster lease BEFORE CPU dequantization
+            drop(lease);
         }
 
-        drop(lease);
+        // 3. Dequantize outputs on CPU while the next queued job already owns the NPU
+        let mut decoded_outputs = Vec::with_capacity(self.outputs.len());
+        for (out_desc, (buf, dma_len)) in self.outputs.iter().zip(out_bufs) {
+            let logical_len = out_desc.logical_elements();
+            let mut f32_out = vec![0.0f32; logical_len];
+            if !out_desc.has_dynamic_axis()
+                && let Some(sg) = &out_desc.sg_map
+            {
+                dequantize_i8_to_f32_sg_into(
+                    &buf.as_slice()[..dma_len],
+                    sg,
+                    &out_desc.scales,
+                    out_desc.zero_point,
+                    &mut f32_out,
+                );
+            } else {
+                dequantize_i8_to_f32_into(
+                    &buf.as_slice()[..logical_len],
+                    &out_desc.scales,
+                    out_desc.zero_point,
+                    &mut f32_out,
+                );
+            }
+            buf.release(&self.dma_pool);
+            decoded_outputs.push(f32_out);
+        }
 
         Ok(InferenceResult {
             outputs: decoded_outputs,
@@ -447,18 +661,10 @@ impl LoadedModel {
 
         let lease = self
             .scheduler
-            .acquire_for_cores(self.mode, &self.memory_plan.dispatch_cores)?;
+            .acquire_topology(self.mode, &self.memory_plan.topology)?;
         let core_seq = lease.primary_core();
-        let in_addr = self.translate_addr(
-            in_desc
-                .addr_for_mode_and_core(self.mode, core_seq)
-                .unwrap_or(aries_mxq::ARIES_DRAM_BASE),
-        );
-        let out_addr = self.translate_addr(
-            out_desc
-                .addr_for_mode_and_core(self.mode, core_seq)
-                .unwrap_or(aries_mxq::ARIES_DRAM_BASE),
-        );
+        let in_addr = self.resolve_tensor_addr(in_desc, core_seq);
+        let out_addr = self.resolve_tensor_addr(out_desc, core_seq);
         if input_bytes.len() <= 65_536 {
             self.device.dma_write_fast(in_addr, input_bytes, 20_000)?;
         } else {
@@ -468,7 +674,7 @@ impl LoadedModel {
         self.device.post_infer(dispatch)?;
         self.device.wait_done(dispatch, 10_000)?;
 
-        let mut out = vec![0u8; out_desc.num_elements()];
+        let mut out = vec![0u8; out_desc.logical_elements()];
         if out.len() <= 65_536 {
             self.device.dma_read_fast(out_addr, &mut out, 20_000)?;
         } else {
@@ -486,7 +692,7 @@ pub struct AsyncInferencePool {
 
 struct AsyncJob {
     model: Arc<LoadedModel>,
-    input: Vec<f32>,
+    input: Arc<[f32]>,
     cq_value: Option<u32>,
     reply: mpsc::Sender<Result<InferenceResult>>,
 }
@@ -505,7 +711,7 @@ impl InferenceFuture {
 
 impl AsyncInferencePool {
     pub fn new(num_workers: usize) -> Self {
-        let count = num_workers.clamp(1, 8);
+        let count = num_workers.clamp(1, 16);
         let (tx, rx) = mpsc::channel::<AsyncJob>();
         let shared_rx = Arc::new(std::sync::Mutex::new(rx));
         let mut workers = Vec::with_capacity(count);
@@ -543,6 +749,16 @@ impl AsyncInferencePool {
         &self,
         model: Arc<LoadedModel>,
         input: Vec<f32>,
+        cq_value: Option<u32>,
+    ) -> Result<InferenceFuture> {
+        self.submit_shared(model, Arc::from(input), cq_value)
+    }
+
+    /// Submit an inference job referencing a shared immutable FP32 input buffer without cloning.
+    pub fn submit_shared(
+        &self,
+        model: Arc<LoadedModel>,
+        input: Arc<[f32]>,
         cq_value: Option<u32>,
     ) -> Result<InferenceFuture> {
         let tx = self.tx.as_ref().ok_or(RuntimeError::WorkerDisconnected)?;
@@ -585,183 +801,4 @@ fn output_dma_len(d: &TensorDesc) -> usize {
     } else {
         d.logical_elements()
     }
-}
-
-fn quantize_f32_to_i8_inv(input: &[f32], inv_scales: &[f32], zero_point: i32, dst: &mut [u8]) {
-    let n_scales = inv_scales.len();
-    let zp = zero_point as f32;
-    if n_scales <= 1 {
-        let inv = if n_scales == 1 { inv_scales[0] } else { 1.0 };
-        for (o, &v) in dst.iter_mut().zip(input.iter()) {
-            let q = (v * inv).round_ties_even() + zp;
-            *o = q.clamp(-128.0, 127.0) as i8 as u8;
-        }
-    } else {
-        for (in_chunk, out_chunk) in input
-            .chunks(n_scales)
-            .zip(dst.chunks_mut(n_scales))
-        {
-            for ((o, &v), &inv) in out_chunk
-                .iter_mut()
-                .zip(in_chunk.iter())
-                .zip(inv_scales.iter())
-            {
-                let q = (v * inv).round_ties_even() + zp;
-                *o = q.clamp(-128.0, 127.0) as i8 as u8;
-            }
-        }
-    }
-}
-
-fn quantize_f32_to_i8_sg_inv(
-    input: &[f32],
-    inv_scales: &[f32],
-    zero_point: i32,
-    sg: &ScatterGatherMap,
-    dst: &mut [u8],
-) {
-    let n_scales = inv_scales.len();
-    let zp = zero_point as f32;
-    if n_scales <= 1 {
-        let inv = if n_scales == 1 { inv_scales[0] } else { 1.0 };
-        for ((&so, &len), &doff) in sg
-            .src_offsets
-            .iter()
-            .zip(sg.lengths.iter())
-            .zip(sg.dst_offsets.iter())
-        {
-            let (s, d, l) = (so as usize, doff as usize, len as usize);
-            if s.saturating_add(l) <= input.len() && d.saturating_add(l) <= dst.len() {
-                for (o, &v) in dst[d..d + l].iter_mut().zip(input[s..s + l].iter()) {
-                    let q = (v * inv).round_ties_even() + zp;
-                    *o = q.clamp(-128.0, 127.0) as i8 as u8;
-                }
-            }
-        }
-    } else {
-        for ((&so, &len), &doff) in sg
-            .src_offsets
-            .iter()
-            .zip(sg.lengths.iter())
-            .zip(sg.dst_offsets.iter())
-        {
-            let (s, d, l) = (so as usize, doff as usize, len as usize);
-            if s.saturating_add(l) <= input.len() && d.saturating_add(l) <= dst.len() {
-                if s.is_multiple_of(n_scales) {
-                    for (in_ch, out_ch) in input[s..s + l]
-                        .chunks(n_scales)
-                        .zip(dst[d..d + l].chunks_mut(n_scales))
-                    {
-                        for ((o, &v), &inv) in out_ch
-                            .iter_mut()
-                            .zip(in_ch.iter())
-                            .zip(inv_scales.iter())
-                        {
-                            let q = (v * inv).round_ties_even() + zp;
-                            *o = q.clamp(-128.0, 127.0) as i8 as u8;
-                        }
-                    }
-                } else {
-                    let mut sc_i = s % n_scales;
-                    for (o, &v) in dst[d..d + l].iter_mut().zip(input[s..s + l].iter()) {
-                        let q = (v * inv_scales[sc_i]).round_ties_even() + zp;
-                        *o = q.clamp(-128.0, 127.0) as i8 as u8;
-                        sc_i += 1;
-                        if sc_i == n_scales {
-                            sc_i = 0;
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-pub fn quantize_f32_to_i8(input: &[f32], scales: &[f32], zero_point: i32, dst: &mut [u8]) {
-    let inv_scales: Vec<f32> = scales.iter().map(|&s| 1.0 / s).collect();
-    quantize_f32_to_i8_inv(input, &inv_scales, zero_point, dst);
-}
-
-fn dequantize_i8_to_f32_sg(
-    raw: &[u8],
-    sg: &ScatterGatherMap,
-    logical_len: usize,
-    scales: &[f32],
-    zero_point: i32,
-) -> Vec<f32> {
-    let n_scales = scales.len();
-    let mut out = vec![0.0f32; logical_len];
-    if n_scales <= 1 {
-        let scale = if n_scales == 1 { scales[0] } else { 1.0 };
-        for ((&so, &len), &doff) in sg
-            .src_offsets
-            .iter()
-            .zip(sg.lengths.iter())
-            .zip(sg.dst_offsets.iter())
-        {
-            let (s, d, l) = (so as usize, doff as usize, len as usize);
-            if s.saturating_add(l) <= raw.len() && d.saturating_add(l) <= logical_len {
-                for (o, &b) in out[d..d + l].iter_mut().zip(raw[s..s + l].iter()) {
-                    *o = (i32::from(b as i8) - zero_point) as f32 * scale;
-                }
-            }
-        }
-    } else {
-        for ((&so, &len), &doff) in sg
-            .src_offsets
-            .iter()
-            .zip(sg.lengths.iter())
-            .zip(sg.dst_offsets.iter())
-        {
-            let (s, d, l) = (so as usize, doff as usize, len as usize);
-            if s.saturating_add(l) <= raw.len() && d.saturating_add(l) <= logical_len {
-                if d.is_multiple_of(n_scales) {
-                    for (in_ch, out_ch) in raw[s..s + l]
-                        .chunks(n_scales)
-                        .zip(out[d..d + l].chunks_mut(n_scales))
-                    {
-                        for ((o, &b), &scale) in out_ch
-                            .iter_mut()
-                            .zip(in_ch.iter())
-                            .zip(scales.iter())
-                        {
-                            *o = (i32::from(b as i8) - zero_point) as f32 * scale;
-                        }
-                    }
-                } else {
-                    let mut sc_i = d % n_scales;
-                    for (o, &b) in out[d..d + l].iter_mut().zip(raw[s..s + l].iter()) {
-                        *o = (i32::from(b as i8) - zero_point) as f32 * scales[sc_i];
-                        sc_i += 1;
-                        if sc_i == n_scales {
-                            sc_i = 0;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    out
-}
-
-pub fn dequantize_i8_to_f32(raw: &[u8], scales: &[f32], zero_point: i32) -> Vec<f32> {
-    let n_scales = scales.len();
-    let mut out = vec![0.0f32; raw.len()];
-    if n_scales <= 1 {
-        let scale = if n_scales == 1 { scales[0] } else { 1.0 };
-        for (o, &b) in out.iter_mut().zip(raw.iter()) {
-            *o = (i32::from(b as i8) - zero_point) as f32 * scale;
-        }
-    } else {
-        for (in_chunk, out_chunk) in raw.chunks(n_scales).zip(out.chunks_mut(n_scales)) {
-            for ((o, &b), &scale) in out_chunk
-                .iter_mut()
-                .zip(in_chunk.iter())
-                .zip(scales.iter())
-            {
-                *o = (i32::from(b as i8) - zero_point) as f32 * scale;
-            }
-        }
-    }
-    out
 }
