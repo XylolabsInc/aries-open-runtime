@@ -581,6 +581,7 @@ fn cmd_bench(
         let sum_us_acc = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let first_err: std::sync::Arc<std::sync::Mutex<Option<String>>> =
             std::sync::Arc::new(std::sync::Mutex::new(None));
+        let warmup_barrier = std::sync::Arc::new(std::sync::Barrier::new(worker_count + 1));
         let start_barrier = std::sync::Arc::new(std::sync::Barrier::new(worker_count + 1));
         let end_barrier = std::sync::Arc::new(std::sync::Barrier::new(worker_count + 1));
         let warmup_per_worker = if mock { 1usize } else { 2usize };
@@ -596,6 +597,7 @@ fn cmd_bench(
             let next = next_iter.clone();
             let acc = sum_us_acc.clone();
             let err_slot = first_err.clone();
+            let wb = warmup_barrier.clone();
             let sb = start_barrier.clone();
             let eb = end_barrier.clone();
             let h = std::thread::Builder::new()
@@ -616,6 +618,7 @@ fn cmd_bench(
                             break;
                         }
                     }
+                    wb.wait();
                     sb.wait();
                     let mut local_us = 0u64;
                     if use_pipelined && let Some(ref mut buf) = out_buf {
@@ -694,10 +697,33 @@ fn cmd_bench(
             handles.push(h);
         }
 
+        warmup_barrier.wait();
+        loaded.reset_stage_profile();
         start_barrier.wait();
         let t0 = Instant::now();
         end_barrier.wait();
         let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if aries_rt::stage_profiling_enabled() {
+            let p = loaded.stage_profile_snapshot();
+            eprintln!(
+                "STAGE_PROFILE mode={} pp={} serial={} quant={:.1}us dma_w={:.1}us imem={:.1}us rmi={:.1}us npu={:.1}us (a0={:.1}us a1={:.1}us) dma_r={:.1}us deq={:.1}us bar4_imem={}/{} zb={}",
+                loaded.mode(),
+                p.pp_calls,
+                p.serial_calls,
+                p.quant_us,
+                p.dma_w_us,
+                p.imem_us,
+                p.rmi_us,
+                p.npu_us,
+                p.arena0_npu_us,
+                p.arena1_npu_us,
+                p.dma_r_us,
+                p.dequant_us,
+                p.bar4_imem_hits,
+                p.bar4_imem_fallbacks,
+                p.zero_bubble_launches,
+            );
+        }
         for h in handles {
             let _ = h.join();
         }

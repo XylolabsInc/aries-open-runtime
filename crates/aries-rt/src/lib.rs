@@ -30,8 +30,8 @@ pub use llm::{
 pub use memory::{
     AddressMap, DdrAllocation, DmaBufferPool, LoadedMemoryStats, MxqMemoryPlan, PingPongArena,
     PingPongLease, PingPongPool, PinnedBufferGuard, PinnedBufferPool, PinnedHostBuffer,
-    PinnedImemBlob, ReplicaArena, ScheduleTopology, UnitTicket, core_seq_to_imem_addr,
-    imem_addr_to_core_seq,
+    PinnedImemBlob, ReplicaArena, ScheduleTopology, StageProfile, StageProfileSnapshot, UnitTicket,
+    core_seq_to_imem_addr, core_seq_to_rmi_base, imem_addr_to_core_seq, stage_profiling_enabled,
 };
 pub use qwen3_vl::{
     Qwen3VlImageFeatures, Qwen3VlRunner, build_text_mrope_rotate_tensor,
@@ -1423,6 +1423,133 @@ mod tests {
 
         drop(model_a);
         drop(model_b);
+        assert_eq!(mock.active_ddr_allocations(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn inject_static_rmi_16_17(raw: &[u8]) -> Vec<u8> {
+        let needle = b"@RMI\x00\x00\x00\x00";
+        let pos = raw
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .expect("find empty @RMI");
+        let mut out = Vec::with_capacity(raw.len() + 40);
+        out.extend_from_slice(&raw[..pos]);
+        out.extend_from_slice(b"@RMI");
+        out.extend_from_slice(&2u32.to_le_bytes());
+        for (id, idx) in [(16u32, 0u32), (17u32, 1u32)] {
+            out.extend_from_slice(&id.to_le_bytes());
+            out.extend_from_slice(&idx.to_le_bytes());
+            out.extend_from_slice(&1.0f32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&MXQ_SENTINEL);
+        }
+        out.extend_from_slice(&raw[pos + needle.len()..]);
+        let file_ck = mxq_byte_sum(&out[..20]).wrapping_add(mxq_byte_sum(&out[24..]));
+        out[20..24].copy_from_slice(&file_ck.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn ping_pong_active_with_static_rmi_and_imem_switch() {
+        let dir = std::env::temp_dir().join(format!("aries_pp_rmi_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let base_path = dir.join("base.mxq");
+        write_relocatable_test_mxq(&base_path);
+        let base_raw = inject_static_rmi_16_17(&std::fs::read(&base_path).unwrap());
+
+        let build_tagged = |imem_marker: u8| -> Vec<u8> {
+            let mut raw = base_raw.clone();
+            let archive = aries_mxq::MxqArchive::parse(&raw).unwrap();
+            for b in archive.bundles[0]
+                .static_blobs
+                .iter()
+                .filter(|b| b.kind == aries_mxq::BlobKind::ImemBootstrap)
+            {
+                let off = b.data_offset;
+                let len = b.data_len;
+                raw[off] = imem_marker;
+                let ck = mxq_byte_sum(&raw[off..off + len]);
+                raw[off + len..off + len + 4].copy_from_slice(&ck.to_le_bytes());
+            }
+            let file_ck = mxq_byte_sum(&raw[..20]).wrapping_add(mxq_byte_sum(&raw[24..]));
+            raw[20..24].copy_from_slice(&file_ck.to_le_bytes());
+            raw
+        };
+
+        let path_a = dir.join("rmi_a.mxq");
+        let path_b = dir.join("rmi_b.mxq");
+        std::fs::write(&path_a, build_tagged(0xA5)).unwrap();
+        std::fs::write(&path_b, build_tagged(0x5A)).unwrap();
+
+        let mock = Arc::new(MockDevice::new());
+        let seen_imem = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let seen_hook = seen_imem.clone();
+        mock.set_compute_hook(Arc::new(move |_sel, _cq, mem| {
+            let mut b = [0u8; 1];
+            mem.read(0x1_0880_0000, &mut b);
+            seen_hook.lock().unwrap().push(b[0]);
+        }));
+
+        let rt = AriesRuntime::from_device(mock.clone());
+        let model_a = rt.load_mxq(&path_a, Some(CoreMode::Global8)).unwrap();
+        assert_eq!(model_a.memory_stats().ping_pong_arenas, 2);
+        assert!(
+            model_a.supports_pipelined(),
+            "static @RMI id=16,17 model must keep PingPongPool & pipelining active"
+        );
+        let model_b = rt.load_mxq(&path_b, Some(CoreMode::Global8)).unwrap();
+
+        let input = vec![0.25f32; 4 * 4 * 3];
+        let mut out_buf = vec![0.0f32; 8];
+        // Both ping-pong infer_f32, infer_f32_into, and explicit reg_writes fallback must reload Model A IMEM!
+        let _ = model_a.infer_f32(&input, None, None).unwrap();
+        let _ = model_b.infer_f32(&input, None, None).unwrap();
+        let _ = model_a.infer_f32_into(&input, &mut out_buf).unwrap();
+        let _ = model_b.infer_f32(&input, None, None).unwrap();
+        let _ = model_a
+            .infer_f32_with_regs(&input, None, None, &[(0x1_08c0_0000, 0)])
+            .unwrap();
+        assert_eq!(
+            *seen_imem.lock().unwrap(),
+            vec![0xA5, 0x5A, 0xA5, 0x5A, 0xA5]
+        );
+
+        // Also stress 8 concurrent workers across Global8, Global4, and Single with @RMI id=16,17
+        drop(model_a);
+        drop(model_b);
+        for mode in [CoreMode::Global8, CoreMode::Global4, CoreMode::Single] {
+            let m = rt.load_mxq(&path_a, Some(mode)).unwrap();
+            assert!(m.supports_pipelined());
+            let mut handles = Vec::new();
+            for _ in 0..8 {
+                let mc = m.clone();
+                let inp = input.clone();
+                handles.push(std::thread::spawn(move || {
+                    let mut ob = vec![0.0f32; 8];
+                    if mode == CoreMode::Single {
+                        let mut prev: Option<PendingInfer> = None;
+                        for _ in 0..16 {
+                            let cur = mc.submit_f32_pipelined(&inp).unwrap();
+                            if let Some(p) = prev.take() {
+                                assert_eq!(p.wait_into(&mut ob).unwrap(), 8);
+                            }
+                            prev = Some(cur);
+                        }
+                        if let Some(p) = prev {
+                            assert_eq!(p.wait_into(&mut ob).unwrap(), 8);
+                        }
+                    } else {
+                        for _ in 0..16 {
+                            assert_eq!(mc.infer_f32_into(&inp, &mut ob).unwrap(), 8);
+                        }
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+        }
         assert_eq!(mock.active_ddr_allocations(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }

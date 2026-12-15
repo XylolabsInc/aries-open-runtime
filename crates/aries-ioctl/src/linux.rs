@@ -918,6 +918,60 @@ mod imp {
             }
             Ok(true)
         }
+
+        fn bar4_write_blocks_batch(&self, writes: &[(u64, &[u8])]) -> Result<bool> {
+            if writes.is_empty() {
+                return Ok(true);
+            }
+            // Validate all blocks up front before issuing any MMIO writes.
+            let mut resolved: [(usize, *mut u32, &[u8]); 10] = [(0, std::ptr::null_mut(), &[]); 10];
+            if writes.len() > resolved.len() {
+                return Ok(false);
+            }
+            for (idx, &(phys_addr, data)) in writes.iter().enumerate() {
+                if data.is_empty()
+                    || (phys_addr & 3) != 0
+                    || (data.len() & 3) != 0
+                    || phys_addr < BAR4_START
+                {
+                    return Ok(false);
+                }
+                let page_base = phys_addr & !(BAR4_PAGE_SIZE - 1);
+                let page_off = (phys_addr - page_base) as usize;
+                if page_off + data.len() > BAR4_PAGE_SIZE as usize
+                    || page_base + BAR4_PAGE_SIZE > BAR4_END
+                {
+                    return Ok(false);
+                }
+                let Some(base_ptr) = self.bar4_page_ptr(page_base) else {
+                    return Ok(false);
+                };
+                let cl = usize::from(((phys_addr - BAR4_START) >> 28) != 0);
+                // SAFETY: `page_off + data.len() <= 4096` and 4-byte aligned on valid BAR4 page.
+                let dst = unsafe { base_ptr.add(page_off) as *mut u32 };
+                resolved[idx] = (cl, dst, data);
+            }
+            let mut last_readback: [*const u32; 2] = [std::ptr::null(); 2];
+            // SAFETY: Every pointer and byte slice was validated above against its 4 KiB BAR4 page.
+            unsafe {
+                for &(cl, dst, data) in &resolved[..writes.len()] {
+                    for (i, chunk) in data.as_chunks::<4>().0.iter().enumerate() {
+                        std::ptr::write_volatile(dst.add(i), u32::from_le_bytes(*chunk));
+                    }
+                    last_readback[cl] = dst as *const u32;
+                }
+                #[cfg(target_arch = "x86_64")]
+                std::arch::x86_64::_mm_sfence();
+                #[cfg(not(target_arch = "x86_64"))]
+                std::sync::atomic::fence(Ordering::SeqCst);
+                for ptr in last_readback {
+                    if !ptr.is_null() {
+                        let _ = std::ptr::read_volatile(ptr);
+                    }
+                }
+            }
+            Ok(true)
+        }
     }
 }
 
