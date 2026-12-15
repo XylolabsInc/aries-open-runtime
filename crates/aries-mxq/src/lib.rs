@@ -108,7 +108,7 @@ mod tests {
         // 68B header
         out.extend_from_slice(&0u32.to_le_bytes());
         out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(&3u32.to_le_bytes()); // per-channel
+        out.extend_from_slice(&1u32.to_le_bytes()); // per-channel, no sg_map
         out.extend_from_slice(&7u16.to_le_bytes());
         out.extend_from_slice(&1u16.to_le_bytes());
         for d in [224u32, 224, 3, 224, 224, 3, 224, 256, 3] {
@@ -118,10 +118,13 @@ mod tests {
             out.extend_from_slice(&d.to_le_bytes());
         }
         out.extend_from_slice(&0u32.to_le_bytes());
+        let in_scale_start = out.len();
         for s in [0.017f32, 0.019f32, 0.021f32] {
             out.extend_from_slice(&s.to_le_bytes());
         }
-        out.extend_from_slice(&MXQ_SENTINEL);
+        let in_scale_ck = mxq_byte_sum(&out[in_scale_start..]);
+        out.extend_from_slice(&in_scale_ck.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // zp_ck (no zero_point)
         out.extend_from_slice(&MXQ_SENTINEL);
         out.extend_from_slice(&MXQ_SENTINEL);
 
@@ -139,7 +142,7 @@ mod tests {
         out.extend_from_slice(&(ARIES_DRAM_BASE + 0x2a000).to_le_bytes());
         out.extend_from_slice(&0u32.to_le_bytes());
         out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(&0x2u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // per-tensor, no sg_map
         out.extend_from_slice(&7u16.to_le_bytes());
         out.extend_from_slice(&1u16.to_le_bytes());
         for d in [1u32, 1, 1000, 1, 1, 1000, 1, 1, 1024] {
@@ -149,8 +152,10 @@ mod tests {
             out.extend_from_slice(&d.to_le_bytes());
         }
         out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(&0.25f32.to_le_bytes());
-        out.extend_from_slice(&MXQ_SENTINEL);
+        let out_scale_bytes = 0.25f32.to_le_bytes();
+        out.extend_from_slice(&out_scale_bytes);
+        out.extend_from_slice(&mxq_byte_sum(&out_scale_bytes).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // zp_ck
         out.extend_from_slice(&MXQ_SENTINEL);
         out.extend_from_slice(&MXQ_SENTINEL);
 

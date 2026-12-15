@@ -51,8 +51,9 @@ mod imp {
 
         fn ioctl_raw(&self, req: u32, arg: usize, op: &'static str) -> Result<i32> {
             // SAFETY: File descriptor is owned by self and valid for the duration of the syscall.
+            // POSIX ioctl returns -1 on error (values like GET_CRC 0xCCCCxxxx have bit 31 set).
             let rc = unsafe { libc::ioctl(self.file.as_raw_fd(), req as libc::Ioctl, arg) };
-            if rc < 0 {
+            if rc == -1 {
                 let err = std::io::Error::last_os_error();
                 let errno = err.raw_os_error().unwrap_or(0);
                 if errno == libc::ENODEV {
@@ -264,12 +265,18 @@ mod imp {
                 extra_current_ma: self
                     .ioctl_raw(ARIES_IOC_GET_EXTRA_CURRENT, 0, "GET_EXTRA_CURRENT")
                     .unwrap_or(0),
-                npu_clock_mhz: self
-                    .ioctl_raw(ARIES_IOC_GET_CLOCK_NPU, 0, "GET_CLOCK_NPU")
-                    .unwrap_or(0),
-                noc_clock_mhz: self
-                    .ioctl_raw(ARIES_IOC_GET_CLOCK_NOC, 0, "GET_CLOCK_NOC")
-                    .unwrap_or(0),
+                npu_clock_mhz: {
+                    let raw = self
+                        .ioctl_raw(ARIES_IOC_GET_CLOCK_NPU, 0, "GET_CLOCK_NPU")
+                        .unwrap_or(0);
+                    if raw > 100_000 { raw / 1_000_000 } else { raw }
+                },
+                noc_clock_mhz: {
+                    let raw = self
+                        .ioctl_raw(ARIES_IOC_GET_CLOCK_NOC, 0, "GET_CLOCK_NOC")
+                        .unwrap_or(0);
+                    if raw > 100_000 { raw / 1_000_000 } else { raw }
+                },
                 fan_duty_percent: self
                     .ioctl_raw(ARIES_IOC_GET_FAN_DUTY, 0, "GET_FAN_DUTY")
                     .unwrap_or(0),
@@ -318,25 +325,43 @@ mod imp {
         }
 
         fn dma_write(&self, npu_phy_addr: u64, src: &[u8]) -> Result<()> {
-            let use_poll = self.poll_threshold > 0 && src.len() <= self.poll_threshold as usize;
-            self.dma_transfer_buf(
-                npu_phy_addr,
-                src.as_ptr() as u64,
-                src.len() as u64,
-                DMA_TO_DEVICE,
-                use_poll.then_some(20_000),
-            )
+            const MAX_CHUNK: usize = 64 * 1024 * 1024;
+            let mut offset = 0usize;
+            while offset < src.len() {
+                let len = (src.len() - offset).min(MAX_CHUNK);
+                let chunk = &src[offset..offset + len];
+                let use_poll =
+                    self.poll_threshold > 0 && chunk.len() <= self.poll_threshold as usize;
+                self.dma_transfer_buf(
+                    npu_phy_addr + offset as u64,
+                    chunk.as_ptr() as u64,
+                    chunk.len() as u64,
+                    DMA_TO_DEVICE,
+                    use_poll.then_some(20_000),
+                )?;
+                offset += len;
+            }
+            Ok(())
         }
 
         fn dma_read(&self, npu_phy_addr: u64, dst: &mut [u8]) -> Result<()> {
-            let use_poll = self.poll_threshold > 0 && dst.len() <= self.poll_threshold as usize;
-            self.dma_transfer_buf(
-                npu_phy_addr,
-                dst.as_mut_ptr() as u64,
-                dst.len() as u64,
-                DMA_FROM_DEVICE,
-                use_poll.then_some(20_000),
-            )
+            const MAX_CHUNK: usize = 64 * 1024 * 1024;
+            let mut offset = 0usize;
+            while offset < dst.len() {
+                let len = (dst.len() - offset).min(MAX_CHUNK);
+                let chunk = &mut dst[offset..offset + len];
+                let use_poll =
+                    self.poll_threshold > 0 && chunk.len() <= self.poll_threshold as usize;
+                self.dma_transfer_buf(
+                    npu_phy_addr + offset as u64,
+                    chunk.as_mut_ptr() as u64,
+                    chunk.len() as u64,
+                    DMA_FROM_DEVICE,
+                    use_poll.then_some(20_000),
+                )?;
+                offset += len;
+            }
+            Ok(())
         }
 
         fn dma_write_fast(&self, npu_phy_addr: u64, src: &[u8], poll_timeout_us: u32) -> Result<()> {

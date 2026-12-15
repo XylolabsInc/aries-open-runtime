@@ -74,6 +74,11 @@ impl AriesRuntime {
         Ok(Self::from_device(Arc::new(dev)))
     }
 
+    pub fn open_monitor<P: AsRef<Path>>(path: P) -> Result<Self> {
+        let dev = LinuxDevice::open(path, true)?;
+        Ok(Self::from_device(Arc::new(dev)))
+    }
+
     pub fn open_mock() -> Self {
         Self::from_device(Arc::new(MockDevice::new()))
     }
@@ -212,7 +217,7 @@ impl LoadedModel {
             .inputs
             .first()
             .ok_or_else(|| RuntimeError::InvalidConfig("model declares no inputs".into()))?;
-        let expected_in = in_desc.num_elements();
+        let expected_in = in_desc.logical_elements();
         if !in_desc.has_dynamic_axis() && input.len() != expected_in {
             return Err(RuntimeError::InputSizeMismatch {
                 expected: expected_in,
@@ -220,17 +225,34 @@ impl LoadedModel {
             });
         }
 
-        // Quantize input FP32 -> INT8 into pooled DMA buffer
-        let mut in_buf = self.dma_pool.acquire(input.len());
-        quantize_f32_to_i8(input, &in_desc.scales, in_desc.zero_point, &mut in_buf);
+        // Quantize input FP32 -> INT8 and apply scatter-gather layout packing when present
+        let mut q_buf = self.dma_pool.acquire(input.len());
+        quantize_f32_to_i8(input, &in_desc.scales, in_desc.zero_point, &mut q_buf);
+        let in_buf = if !in_desc.has_dynamic_axis()
+            && let Some(sg) = &in_desc.sg_map
+        {
+            let dma_len = in_desc.padded_elements().max(sg.max_dst_end());
+            let mut packed = self.dma_pool.acquire(dma_len);
+            packed.fill(0);
+            sg.apply(&q_buf, &mut packed);
+            self.dma_pool.release(q_buf);
+            packed
+        } else {
+            q_buf
+        };
 
+        let lease = self
+            .scheduler
+            .acquire_for_cores(self.mode, &self.memory_plan.dispatch_cores)?;
+        let core_seq = lease.primary_core();
         let in_addr = self.translate_addr(
             in_desc
-                .addr_for_mode(self.mode)
+                .addr_for_mode_and_core(self.mode, core_seq)
                 .unwrap_or(aries_mxq::ARIES_DRAM_BASE),
         );
-
-        let lease = self.scheduler.acquire(self.mode)?;
+        if let Some(vid) = cq_value {
+            self.memory_plan.activate_variant(self.device.as_ref(), vid)?;
+        }
         if in_buf.len() <= 65_536 {
             self.device.dma_write_fast(in_addr, &in_buf, 20_000)?;
         } else {
@@ -254,20 +276,45 @@ impl LoadedModel {
 
         let mut decoded_outputs = Vec::with_capacity(self.outputs.len());
         for out_desc in &self.outputs {
-            let out_elems = out_desc.num_elements();
             let out_addr = self.translate_addr(
                 out_desc
-                    .addr_for_mode(self.mode)
+                    .addr_for_mode_and_core(self.mode, core_seq)
                     .unwrap_or(aries_mxq::ARIES_DRAM_BASE),
             );
-            let mut out_buf = self.dma_pool.acquire(out_elems);
-            if out_buf.len() <= 65_536 {
-                self.device.dma_read_fast(out_addr, &mut out_buf, 20_000)?;
+            let f32_out = if !out_desc.has_dynamic_axis()
+                && let Some(sg) = &out_desc.sg_map
+            {
+                let dma_len = out_desc.padded_elements().max(sg.max_src_end());
+                let mut raw_buf = self.dma_pool.acquire(dma_len);
+                if raw_buf.len() <= 65_536 {
+                    self.device.dma_read_fast(out_addr, &mut raw_buf, 20_000)?;
+                } else {
+                    self.device.dma_read(out_addr, &mut raw_buf)?;
+                }
+                let logical_len = out_desc.logical_elements().max(sg.max_dst_end());
+                let mut gathered = self.dma_pool.acquire(logical_len);
+                gathered.fill(0);
+                sg.apply(&raw_buf, &mut gathered);
+                let out_f32 = dequantize_i8_to_f32(
+                    &gathered[..out_desc.logical_elements()],
+                    &out_desc.scales,
+                    out_desc.zero_point,
+                );
+                self.dma_pool.release(gathered);
+                self.dma_pool.release(raw_buf);
+                out_f32
             } else {
-                self.device.dma_read(out_addr, &mut out_buf)?;
-            }
-            let f32_out = dequantize_i8_to_f32(&out_buf, &out_desc.scales, out_desc.zero_point);
-            self.dma_pool.release(out_buf);
+                let out_elems = out_desc.logical_elements();
+                let mut out_buf = self.dma_pool.acquire(out_elems);
+                if out_buf.len() <= 65_536 {
+                    self.device.dma_read_fast(out_addr, &mut out_buf, 20_000)?;
+                } else {
+                    self.device.dma_read(out_addr, &mut out_buf)?;
+                }
+                let out_f32 = dequantize_i8_to_f32(&out_buf, &out_desc.scales, out_desc.zero_point);
+                self.dma_pool.release(out_buf);
+                out_f32
+            };
             decoded_outputs.push(f32_out);
         }
 
@@ -292,18 +339,20 @@ impl LoadedModel {
             .first()
             .ok_or_else(|| RuntimeError::InvalidConfig("model declares no outputs".into()))?;
 
+        let lease = self
+            .scheduler
+            .acquire_for_cores(self.mode, &self.memory_plan.dispatch_cores)?;
+        let core_seq = lease.primary_core();
         let in_addr = self.translate_addr(
             in_desc
-                .addr_for_mode(self.mode)
+                .addr_for_mode_and_core(self.mode, core_seq)
                 .unwrap_or(aries_mxq::ARIES_DRAM_BASE),
         );
         let out_addr = self.translate_addr(
             out_desc
-                .addr_for_mode(self.mode)
+                .addr_for_mode_and_core(self.mode, core_seq)
                 .unwrap_or(aries_mxq::ARIES_DRAM_BASE),
         );
-
-        let lease = self.scheduler.acquire(self.mode)?;
         if input_bytes.len() <= 65_536 {
             self.device.dma_write_fast(in_addr, input_bytes, 20_000)?;
         } else {

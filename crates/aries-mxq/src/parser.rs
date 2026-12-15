@@ -220,30 +220,38 @@ impl<'a> MxqArchive<'a> {
         modes.into_iter().collect()
     }
 
-    /// Estimate the total NPU DDR span required by static blobs, instructions, I/O, and KV cache.
+    /// Estimate the total NPU DDR span from `ARIES_DRAM_BASE` required by static blobs,
+    /// instructions, I/O buffers, KV caches, and relocation regions for `mode`.
     pub fn ddr_required_bytes(&self, mode: CoreMode) -> u64 {
-        let mut min_addr = u64::MAX;
-        let mut max_end = 0u64;
+        let mut max_end = ARIES_DRAM_BASE;
 
         let mut track = |addr: u64, len: u64| {
             if addr >= ARIES_DRAM_BASE {
-                min_addr = min_addr.min(addr);
                 max_end = max_end.max(addr.saturating_add(len));
             }
         };
 
         for b in &self.bundles {
             for blob in b.static_blobs.iter().chain(b.instruction_blobs.iter()) {
-                if let Some(addr) = blob
-                    .addr_for_mode(mode)
-                    .or_else(|| blob.locations.first().map(|l| l.npu_addr))
-                {
+                let addrs = blob.addrs_for_mode(mode);
+                if addrs.is_empty() {
+                    continue;
+                }
+                for addr in addrs {
                     track(addr, blob.data_len as u64);
+                }
+                if let Some(ref rg) = blob.inline_reloc {
+                    for reg in &rg.regions {
+                        track(reg.addr, reg.size);
+                    }
                 }
             }
             for t in b.inputs.iter().chain(b.outputs.iter()) {
-                if let Some(addr) = t.addr_for_mode(mode) {
-                    track(addr, (t.padded_elements() as u64).max(4096));
+                let sz = (t.padded_elements() as u64)
+                    .max(t.logical_elements() as u64)
+                    .max(4096);
+                for addr in t.addrs_for_mode(mode) {
+                    track(addr, sz);
                 }
             }
             for c in &b.kv_cache_buffers {
@@ -258,7 +266,7 @@ impl<'a> MxqArchive<'a> {
             }
         }
 
-        max_end.saturating_sub(min_addr)
+        max_end.saturating_sub(ARIES_DRAM_BASE)
     }
 
     /// Select the matching `@IVG` instruction variant for `(mode, seq_len, cache_len)`.
@@ -602,42 +610,101 @@ fn parse_tensor_section(
         ];
         let quant_mode = c.read_u32("quant_mode")?;
 
-        // Variable scales + stride table up to sentinel
-        let tail_start = c.pos;
-        let sentinel_pos = c.find_next_sentinel(label)?;
-        let tail = &c.raw[tail_start..sentinel_pos];
-        c.pos = sentinel_pos + 4;
-
-        // Consume extra sentinel delimiters after each tensor record (typically 1-2 extra)
-        while c.peek_sentinel() {
-            c.expect_sentinel()?;
-        }
-
-        // Extract quantization scales (per-channel when flag bit 0 is set, else per-tensor)
-        let channels = orig_shape[2] as usize;
-        let per_channel = (tensor_flags & 0x01) != 0 && channels > 0 && tail.len() >= channels * 4;
-        let scale_count = if per_channel {
-            channels
-        } else if tail.len() >= 4 {
-            1
-        } else {
-            0
-        };
+        // Deterministic parsing of scales + zero_point + optional scatter-gather map
+        let channels = logical_shape[2] as usize;
+        let per_channel = (tensor_flags & 0x01) != 0 && channels > 0;
+        let scale_count = if per_channel { channels } else { 1 };
+        let scale_bytes = c.read_slice(scale_count.saturating_mul(4), "tensor scales")?;
         let mut scales = Vec::with_capacity(scale_count);
-        for i in 0..scale_count {
-            let off = i * 4;
-            let val = f32::from_le_bytes([tail[off], tail[off + 1], tail[off + 2], tail[off + 3]]);
+        for chunk in scale_bytes.chunks_exact(4) {
+            let val = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
             if val.is_finite() && val > 0.0 {
                 scales.push(val);
             } else {
                 scales.push(1.0);
             }
         }
-        let zero_point = if (tensor_flags & 0x2000) != 0 && tail.len() >= 9 {
-            i32::from(tail[8] as i8)
+        let scales_ck = c.read_u32("tensor scales checksum")?;
+        let calc_scales_ck = mxq_byte_sum(scale_bytes);
+        if calc_scales_ck != scales_ck {
+            return Err(MxqError::ChecksumMismatch {
+                section: format!("{label}({name}).scales"),
+                expected: scales_ck,
+                computed: calc_scales_ck,
+            });
+        }
+
+        let (zero_point, zp_bytes_sum) = if (tensor_flags & 0x2000) != 0 {
+            let b = c.read_u8("tensor zero_point")?;
+            (i32::from(b as i8), u32::from(b))
         } else {
-            0
+            (0, 0)
         };
+        let zp_ck = c.read_u32("tensor zero_point checksum")?;
+        if zp_bytes_sum != zp_ck {
+            return Err(MxqError::ChecksumMismatch {
+                section: format!("{label}({name}).zero_point"),
+                expected: zp_ck,
+                computed: zp_bytes_sum,
+            });
+        }
+
+        let sg_map = if (tensor_flags & 0x0002) != 0 {
+            let map_count = c.read_u32("sg_map count")? as usize;
+            let mut first_map = None;
+            for _ in 0..map_count {
+                let seg_count = c.read_u32("sg_map seg_count")? as usize;
+                let sg_raw = c.read_slice(seg_count.saturating_mul(12), "sg_map arrays")?;
+                let sg_ck = c.read_u32("sg_map checksum")?;
+                let calc_sg_ck = mxq_byte_sum(sg_raw);
+                if calc_sg_ck != sg_ck {
+                    return Err(MxqError::ChecksumMismatch {
+                        section: format!("{label}({name}).sg_map"),
+                        expected: sg_ck,
+                        computed: calc_sg_ck,
+                    });
+                }
+                c.expect_sentinel()?;
+                if first_map.is_none() && seg_count > 0 {
+                    let mut src_offsets = Vec::with_capacity(seg_count);
+                    let mut lengths = Vec::with_capacity(seg_count);
+                    let mut dst_offsets = Vec::with_capacity(seg_count);
+                    let stride = seg_count * 4;
+                    for i in 0..seg_count {
+                        let o = i * 4;
+                        src_offsets.push(u32::from_le_bytes([
+                            sg_raw[o],
+                            sg_raw[o + 1],
+                            sg_raw[o + 2],
+                            sg_raw[o + 3],
+                        ]));
+                        lengths.push(u32::from_le_bytes([
+                            sg_raw[stride + o],
+                            sg_raw[stride + o + 1],
+                            sg_raw[stride + o + 2],
+                            sg_raw[stride + o + 3],
+                        ]));
+                        dst_offsets.push(u32::from_le_bytes([
+                            sg_raw[2 * stride + o],
+                            sg_raw[2 * stride + o + 1],
+                            sg_raw[2 * stride + o + 2],
+                            sg_raw[2 * stride + o + 3],
+                        ]));
+                    }
+                    first_map = Some(ScatterGatherMap {
+                        src_offsets,
+                        lengths,
+                        dst_offsets,
+                    });
+                }
+            }
+            first_map
+        } else {
+            None
+        };
+
+        // Per-tensor sentinel
+        c.expect_sentinel()?;
 
         out.push(TensorDesc {
             name,
@@ -652,9 +719,12 @@ fn parse_tensor_section(
             quant_mode,
             scales,
             zero_point,
+            sg_map,
         });
     }
 
+    // Section-closing sentinel (matches @IPT / @OPT trailing sentinel)
+    c.expect_sentinel()?;
     Ok(out)
 }
 
@@ -925,17 +995,6 @@ impl<'a> Cursor<'a> {
             });
         }
         Ok(())
-    }
-
-    fn find_next_sentinel(&self, context: &'static str) -> Result<usize> {
-        self.raw[self.pos..]
-            .windows(4)
-            .position(|w| w == MXQ_SENTINEL)
-            .map(|rel| self.pos + rel)
-            .ok_or(MxqError::UnexpectedEof {
-                offset: self.pos,
-                context,
-            })
     }
 
     fn advance_to_tag(&mut self, tag: &[u8; 4], context: &'static str) -> Result<()> {
