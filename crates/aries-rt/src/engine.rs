@@ -6,7 +6,7 @@
 use crate::error::{Result, RuntimeError};
 use crate::memory::{
     DmaBufferPool, ImemTracker, LoadedMemoryStats, MxqMemoryPlan, PingPongLease, PinnedBufferGuard,
-    PinnedBufferPool, UnitTicket,
+    PinnedBufferPool, StageProfile, StageProfileSnapshot, UnitTicket, stage_profiling_enabled,
 };
 use crate::quant::{
     argmax_i8_min_max, dequantize_i8_to_f32_into, dequantize_i8_to_f32_last_token_into,
@@ -182,12 +182,14 @@ impl AriesRuntime {
         let variant_tables = bundle.variant_tables.clone();
         let summary = archive.summary();
         let model_uid = NEXT_MODEL_UID.fetch_add(1, Ordering::Relaxed);
+        let stage_profile = Arc::new(StageProfile::default());
         let memory_plan = MxqMemoryPlan::load(
             self.device.clone(),
             &archive,
             mode,
             model_uid,
             &self.imem_tracker,
+            Arc::clone(&stage_profile),
         )?;
         let initial_slots = memory_plan
             .replica_count()
@@ -246,6 +248,7 @@ impl AriesRuntime {
                 scheduler: self.scheduler.clone(),
                 dma_pool: self.dma_pool.clone(),
                 imem_tracker: self.imem_tracker.clone(),
+                stage_profile,
             }),
             plan,
         ))
@@ -360,17 +363,32 @@ impl PendingInfer {
             .first()
             .ok_or_else(|| RuntimeError::InvalidConfig("model declares no outputs".into()))?;
         let (mut out_buf, out_dma_len) = self.model.acquire_output_buf(0, out_desc, self.seq_len);
+        let prof = stage_profiling_enabled();
+        let tr = if prof { Some(Instant::now()) } else { None };
         let read_res =
             out_buf.read_from_npu(self.model.device.as_ref(), self.out_addr, out_dma_len);
+        if let Some(ts) = tr {
+            self.model
+                .stage_profile
+                .dma_r_ns
+                .fetch_add(ts.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
         // Release ping-pong arena BEFORE CPU dequantization so the next frame can upload immediately.
         drop(self.arena);
         read_res?;
+        let td = if prof { Some(Instant::now()) } else { None };
         dequantize_output_into(
             out_desc,
             &out_buf.as_slice()[..out_dma_len],
             self.seq_len,
             &mut out_first[..self.logical_out],
         );
+        if let Some(ts) = td {
+            self.model
+                .stage_profile
+                .dequant_ns
+                .fetch_add(ts.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
         out_buf.release(&self.model.dma_pool);
         Ok(self.logical_out)
     }
@@ -394,6 +412,7 @@ pub struct LoadedModel {
     scheduler: Arc<CoreScheduler>,
     dma_pool: Arc<DmaBufferPool>,
     imem_tracker: Arc<ImemTracker>,
+    stage_profile: Arc<StageProfile>,
 }
 
 impl LoadedModel {
@@ -434,12 +453,19 @@ impl LoadedModel {
     }
 
     pub fn supports_pipelined(&self) -> bool {
-        self.static_rmi_writes.is_empty()
-            && self.outputs.len() == 1
+        self.outputs.len() == 1
             && self
                 .memory_plan
                 .ping_pong_pool()
                 .is_some_and(|pp| pp.len() > pp.num_units())
+    }
+
+    pub fn reset_stage_profile(&self) {
+        self.stage_profile.reset();
+    }
+
+    pub fn stage_profile_snapshot(&self) -> StageProfileSnapshot {
+        self.stage_profile.snapshot()
     }
 
     /// Acquire a session-scoped `CoreLease` to amortize `LOCK_CORES` / `UNLOCK_CORES` across an
@@ -611,11 +637,6 @@ impl LoadedModel {
         let pp = self.memory_plan.ping_pong_pool().ok_or_else(|| {
             RuntimeError::InvalidConfig("model does not have ping-pong arenas".into())
         })?;
-        if !self.static_rmi_writes.is_empty() {
-            return Err(RuntimeError::InvalidConfig(
-                "pipelined submit requires static non-RMI model".into(),
-            ));
-        }
         let in_desc = self
             .inputs
             .first()
@@ -634,8 +655,18 @@ impl LoadedModel {
         let logical_out = out_desc.logical_elements();
         let seq_len = infer_seq_len(in_desc, input.len());
 
+        let prof = stage_profiling_enabled();
+        let tq = if prof { Some(Instant::now()) } else { None };
         let (in_buf, in_dma_len) = self.prepare_input_buf(0, in_desc, input);
+        if let Some(ts) = tq {
+            self.stage_profile
+                .quant_ns
+                .fetch_add(ts.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
         let mut arena = pp.acquire();
+        if prof {
+            self.stage_profile.pp_calls.fetch_add(1, Ordering::Relaxed);
+        }
         let in_addr = arena.translate_addr(
             in_desc
                 .addr_for_mode(self.mode)
@@ -646,7 +677,13 @@ impl LoadedModel {
                 .addr_for_mode(self.mode)
                 .unwrap_or(aries_mxq::ARIES_DRAM_BASE),
         );
+        let tw = if prof { Some(Instant::now()) } else { None };
         let write_res = in_buf.write_to_npu(self.device.as_ref(), in_addr, in_dma_len);
+        if let Some(ts) = tw {
+            self.stage_profile
+                .dma_w_ns
+                .fetch_add(ts.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
         in_buf.release(&self.dma_pool);
         write_res?;
 
@@ -704,15 +741,23 @@ impl LoadedModel {
         }
 
         // 1. CPU SIMD quantize BEFORE locking any NPU core/cluster
+        let prof = stage_profiling_enabled();
         let seq_len = infer_seq_len(in_desc, input.len());
+        let tq = if prof { Some(Instant::now()) } else { None };
         let (in_buf, in_dma_len) = self.prepare_input_buf(0, in_desc, input);
+        if let Some(ts) = tq {
+            self.stage_profile
+                .quant_ns
+                .fetch_add(ts.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
 
         // 2. Minimal NPU critical section
         let mut out_buf;
         let out_dma_len;
-        if self.static_rmi_writes.is_empty()
-            && let Some(pp) = self.memory_plan.ping_pong_pool()
-        {
+        if let Some(pp) = self.memory_plan.ping_pong_pool() {
+            if prof {
+                self.stage_profile.pp_calls.fetch_add(1, Ordering::Relaxed);
+            }
             let mut arena = pp.acquire();
             let in_addr = arena.translate_addr(
                 in_desc
@@ -726,7 +771,13 @@ impl LoadedModel {
             );
 
             // Upload input to this exclusive arena BEFORE acquiring CoreLease
+            let tw = if prof { Some(Instant::now()) } else { None };
             let write_res = in_buf.write_to_npu(self.device.as_ref(), in_addr, in_dma_len);
+            if let Some(ts) = tw {
+                self.stage_profile
+                    .dma_w_ns
+                    .fetch_add(ts.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
             in_buf.release(&self.dma_pool);
             write_res?;
 
@@ -740,9 +791,21 @@ impl LoadedModel {
             )?;
 
             (out_buf, out_dma_len) = self.acquire_output_buf(0, out_desc, seq_len);
-            out_buf.read_from_npu(self.device.as_ref(), out_addr, out_dma_len)?;
+            let tr = if prof { Some(Instant::now()) } else { None };
+            let read_res = out_buf.read_from_npu(self.device.as_ref(), out_addr, out_dma_len);
+            if let Some(ts) = tr {
+                self.stage_profile
+                    .dma_r_ns
+                    .fetch_add(ts.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
             drop(arena);
+            read_res?;
         } else {
+            if prof {
+                self.stage_profile
+                    .serial_calls
+                    .fetch_add(1, Ordering::Relaxed);
+            }
             (out_buf, out_dma_len) = self.acquire_output_buf(0, out_desc, seq_len);
             let lease = self
                 .scheduler
@@ -759,7 +822,13 @@ impl LoadedModel {
                 &self.imem_tracker,
             )?;
 
+            let tw = if prof { Some(Instant::now()) } else { None };
             let write_res = in_buf.write_to_npu(self.device.as_ref(), in_addr, in_dma_len);
+            if let Some(ts) = tw {
+                self.stage_profile
+                    .dma_w_ns
+                    .fetch_add(ts.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
             in_buf.release(&self.dma_pool);
             write_res?;
 
@@ -772,18 +841,36 @@ impl LoadedModel {
                 flags: ARIES_OPEN_OP_WAIT_DONE,
                 timeout_ms: 10_000,
             };
+            let tn = if prof { Some(Instant::now()) } else { None };
             self.device.submit_batch(&[op])?;
+            if let Some(ts) = tn {
+                self.stage_profile
+                    .npu_ns
+                    .fetch_add(ts.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+            let tr = if prof { Some(Instant::now()) } else { None };
             out_buf.read_from_npu(self.device.as_ref(), out_addr, out_dma_len)?;
+            if let Some(ts) = tr {
+                self.stage_profile
+                    .dma_r_ns
+                    .fetch_add(ts.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
             drop(lease);
         }
 
         // 3. CPU SIMD dequantize directly into caller slice AFTER releasing the NPU
+        let td = if prof { Some(Instant::now()) } else { None };
         dequantize_output_into(
             out_desc,
             &out_buf.as_slice()[..out_dma_len],
             seq_len,
             &mut out_first[..logical_out],
         );
+        if let Some(ts) = td {
+            self.stage_profile
+                .dequant_ns
+                .fetch_add(ts.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
         out_buf.release(&self.dma_pool);
         Ok(logical_out)
     }
@@ -1144,7 +1231,7 @@ impl LoadedModel {
 
         // 2. Minimal NPU critical section
         if variant_id.is_none()
-            && effective_regs.is_empty()
+            && reg_writes.is_empty()
             && let Some(pp) = self.memory_plan.ping_pong_pool()
         {
             let mut arena = pp.acquire();

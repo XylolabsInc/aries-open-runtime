@@ -5,17 +5,110 @@
 
 use crate::error::{Result, RuntimeError};
 use crate::scheduler::{CoreLease, CoreScheduler};
-use aries_ioctl::{ARIES_OPEN_OP_WAIT_DONE, AriesDevice, CqBatchOp, DmaDirection};
+use aries_ioctl::{ARIES_OPEN_OP_WAIT_DONE, AriesDevice, CoreSelection, CqBatchOp, DmaDirection};
 use aries_mxq::{
     ARIES_DRAM_BASE, ARIES_INTERNAL_END, ARIES_INTERNAL_START, BlobKind, CoreMode, MxqArchive,
-    RelocGroup, SubgraphBundle,
+    RelocGroup, RmiEntry, SubgraphBundle,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// True when `ARIES_PROFILE_STAGES=1` is set in the environment (cached once, zero overhead when off).
+#[inline]
+pub fn stage_profiling_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("ARIES_PROFILE_STAGES").is_some_and(|v| v != "0" && !v.is_empty())
+    })
+}
+
+/// Optional zero-overhead per-stage nanosecond counters for `ARIES_PROFILE_STAGES=1` diagnostics.
+#[derive(Default)]
+pub struct StageProfile {
+    pub pp_calls: AtomicU64,
+    pub serial_calls: AtomicU64,
+    pub quant_ns: AtomicU64,
+    pub dma_w_ns: AtomicU64,
+    pub imem_ns: AtomicU64,
+    pub rmi_ns: AtomicU64,
+    pub npu_ns: AtomicU64,
+    pub dma_r_ns: AtomicU64,
+    pub dequant_ns: AtomicU64,
+    pub arena0_npu_ns: AtomicU64,
+    pub arena0_cnt: AtomicU64,
+    pub arena1_npu_ns: AtomicU64,
+    pub arena1_cnt: AtomicU64,
+    pub bar4_imem_hits: AtomicU64,
+    pub bar4_imem_fallbacks: AtomicU64,
+    pub zero_bubble_launches: AtomicU64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StageProfileSnapshot {
+    pub pp_calls: u64,
+    pub serial_calls: u64,
+    pub quant_us: f64,
+    pub dma_w_us: f64,
+    pub imem_us: f64,
+    pub rmi_us: f64,
+    pub npu_us: f64,
+    pub dma_r_us: f64,
+    pub dequant_us: f64,
+    pub arena0_npu_us: f64,
+    pub arena1_npu_us: f64,
+    pub bar4_imem_hits: u64,
+    pub bar4_imem_fallbacks: u64,
+    pub zero_bubble_launches: u64,
+}
+
+impl StageProfile {
+    pub fn reset(&self) {
+        self.pp_calls.store(0, Ordering::Relaxed);
+        self.serial_calls.store(0, Ordering::Relaxed);
+        self.quant_ns.store(0, Ordering::Relaxed);
+        self.dma_w_ns.store(0, Ordering::Relaxed);
+        self.imem_ns.store(0, Ordering::Relaxed);
+        self.rmi_ns.store(0, Ordering::Relaxed);
+        self.npu_ns.store(0, Ordering::Relaxed);
+        self.dma_r_ns.store(0, Ordering::Relaxed);
+        self.dequant_ns.store(0, Ordering::Relaxed);
+        self.arena0_npu_ns.store(0, Ordering::Relaxed);
+        self.arena0_cnt.store(0, Ordering::Relaxed);
+        self.arena1_npu_ns.store(0, Ordering::Relaxed);
+        self.arena1_cnt.store(0, Ordering::Relaxed);
+        self.bar4_imem_hits.store(0, Ordering::Relaxed);
+        self.bar4_imem_fallbacks.store(0, Ordering::Relaxed);
+        self.zero_bubble_launches.store(0, Ordering::Relaxed);
+    }
+
+    pub fn snapshot(&self) -> StageProfileSnapshot {
+        let pp = self.pp_calls.load(Ordering::Relaxed);
+        let ser = self.serial_calls.load(Ordering::Relaxed);
+        let total = (pp + ser).max(1) as f64;
+        let a0 = self.arena0_cnt.load(Ordering::Relaxed).max(1) as f64;
+        let a1 = self.arena1_cnt.load(Ordering::Relaxed).max(1) as f64;
+        StageProfileSnapshot {
+            pp_calls: pp,
+            serial_calls: ser,
+            quant_us: self.quant_ns.load(Ordering::Relaxed) as f64 / (total * 1000.0),
+            dma_w_us: self.dma_w_ns.load(Ordering::Relaxed) as f64 / (total * 1000.0),
+            imem_us: self.imem_ns.load(Ordering::Relaxed) as f64 / (total * 1000.0),
+            rmi_us: self.rmi_ns.load(Ordering::Relaxed) as f64 / (total * 1000.0),
+            npu_us: self.npu_ns.load(Ordering::Relaxed) as f64 / (total * 1000.0),
+            dma_r_us: self.dma_r_ns.load(Ordering::Relaxed) as f64 / (total * 1000.0),
+            dequant_us: self.dequant_ns.load(Ordering::Relaxed) as f64 / (total * 1000.0),
+            arena0_npu_us: self.arena0_npu_ns.load(Ordering::Relaxed) as f64 / (a0 * 1000.0),
+            arena1_npu_us: self.arena1_npu_ns.load(Ordering::Relaxed) as f64 / (a1 * 1000.0),
+            bar4_imem_hits: self.bar4_imem_hits.load(Ordering::Relaxed),
+            bar4_imem_fallbacks: self.bar4_imem_fallbacks.load(Ordering::Relaxed),
+            zero_bubble_launches: self.zero_bubble_launches.load(Ordering::Relaxed),
+        }
+    }
+}
 
 /// Lock-free per-core on-chip `0xFF14` IMEM ownership tracker shared across all `LoadedModel`s
 /// on an `AriesRuntime`. Each slot corresponds to flat core index `0..10`; `CoreLease` serializes
@@ -47,6 +140,15 @@ impl ImemTracker {
     pub fn is_resident(&self, imem_addr: u64, tag: u64) -> bool {
         imem_addr_to_core_seq(imem_addr)
             .is_some_and(|seq| self.core_tags[seq].load(Ordering::Acquire) == tag)
+    }
+
+    #[inline]
+    pub fn is_same_model(&self, imem_addr: u64, model_uid: u64) -> bool {
+        let want_hi = model_uid & 0xFFFF_FFFF;
+        imem_addr_to_core_seq(imem_addr).is_some_and(|seq| {
+            let cur = self.core_tags[seq].load(Ordering::Acquire);
+            cur != 0 && (cur >> 32) == want_hi
+        })
     }
 
     #[inline]
@@ -670,6 +772,8 @@ impl UnitTicket {
 struct PingPongUnit {
     unit_idx: usize,
     topology: ScheduleTopology,
+    static_rmi_writes: Vec<(u64, u32)>,
+    always_write_rmi: bool,
     pending_npu: AtomicUsize,
     queued_count: AtomicUsize,
     worker_spawned: AtomicBool,
@@ -689,27 +793,166 @@ pub(crate) struct PingPongInner {
     units: Vec<Arc<PingPongUnit>>,
     free_state: Mutex<PoolFreeState>,
     free_cv: Condvar,
+    profile: Arc<StageProfile>,
+}
+
+fn write_bar4_regs_device(device: &dyn AriesDevice, writes: &[(u64, u32)]) -> Result<()> {
+    if writes.is_empty() {
+        return Ok(());
+    }
+    if device.bar4_write_regs_batch(writes)? {
+        return Ok(());
+    }
+    for &(reg_addr, reg_val) in writes {
+        let bytes = reg_val.to_le_bytes();
+        if !device.bar4_write_cached(reg_addr, &bytes)? {
+            device.reg_write32(reg_addr, reg_val)?;
+        }
+    }
+    Ok(())
+}
+
+fn static_rmi_writes_for_topology(
+    topology: &ScheduleTopology,
+    rmi_entries: &[RmiEntry],
+    legacy_local_rmi: bool,
+) -> Vec<(u64, u32)> {
+    if rmi_entries.is_empty() {
+        return Vec::new();
+    }
+    let indices: Vec<u32> = rmi_entries
+        .iter()
+        .filter(|e| matches!(e.id, 16 | 17))
+        .map(|e| e.index)
+        .collect();
+    if indices.is_empty() {
+        return Vec::new();
+    }
+    let core_seqs: Vec<usize> = if legacy_local_rmi {
+        match topology {
+            ScheduleTopology::GlobalAll => (0..10).collect(),
+            ScheduleTopology::ClusterPool(cs) => {
+                let mut v = Vec::new();
+                for &c in cs {
+                    if c < 5 {
+                        v.extend(0..5);
+                    } else {
+                        v.extend(5..10);
+                    }
+                }
+                v
+            }
+            ScheduleTopology::SingleCorePool(cs) => cs.clone(),
+        }
+    } else {
+        match topology {
+            ScheduleTopology::GlobalAll => vec![0, 5],
+            ScheduleTopology::ClusterPool(cs) | ScheduleTopology::SingleCorePool(cs) => cs.clone(),
+        }
+    };
+    let mut writes = Vec::with_capacity(core_seqs.len() * indices.len());
+    for seq in core_seqs {
+        if let Some(base) = core_seq_to_rmi_base(seq) {
+            for &index in &indices {
+                writes.push((base + u64::from(index) * 4, 0));
+            }
+        }
+    }
+    writes
 }
 
 impl PingPongInner {
+    /// Ensure `arena_idx`'s `0xFF14` IMEM bootstrap blobs are resident on-chip, coalescing
+    /// multi-cluster BAR4 WC writes into a single fence/readback. Returns `Ok(true)` when a
+    /// different model (or uninitialized core) previously owned IMEM so callers can re-zero
+    /// per-unit static RMI registers once on model switch.
     fn activate(
         &self,
         device: &dyn AriesDevice,
         arena_idx: usize,
         model_uid: u64,
         tracker: &ImemTracker,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        let prof = stage_profiling_enabled();
+        let t0 = if prof { Some(Instant::now()) } else { None };
         let tag = ImemTracker::make_tag(model_uid, 0x8000_0000 | (arena_idx as u32));
-        for blob in &self.arenas[arena_idx].imem_blobs {
-            if blob.always_reload {
-                blob.upload(device)?;
-                tracker.record_upload(blob.imem_addr, 0);
-            } else if !tracker.is_resident(blob.imem_addr, tag) {
-                blob.upload(device)?;
-                tracker.record_upload(blob.imem_addr, tag);
+        let blobs = &self.arenas[arena_idx].imem_blobs;
+
+        let mut model_changed = false;
+        let mut pending: [usize; 10] = [0; 10];
+        let mut pending_len = 0usize;
+        let mut all_use_mmap = true;
+
+        for (i, blob) in blobs.iter().enumerate() {
+            if !tracker.is_same_model(blob.imem_addr, model_uid) {
+                model_changed = true;
+            }
+            if blob.always_reload || !tracker.is_resident(blob.imem_addr, tag) {
+                if pending_len < pending.len() {
+                    pending[pending_len] = i;
+                    pending_len += 1;
+                    if !blob.use_mmap {
+                        all_use_mmap = false;
+                    }
+                } else {
+                    all_use_mmap = false;
+                }
             }
         }
-        Ok(())
+
+        if pending_len == 0 {
+            return Ok(model_changed);
+        }
+
+        let mut batched_ok = false;
+        if all_use_mmap && pending_len <= 10 {
+            let mut batch: [(u64, &[u8]); 10] = [(0, &[]); 10];
+            for k in 0..pending_len {
+                let b = &blobs[pending[k]];
+                batch[k] = (b.imem_addr, b.buf.as_slice());
+            }
+            if device.bar4_write_blocks_batch(&batch[..pending_len])? {
+                batched_ok = true;
+                if prof {
+                    self.profile
+                        .bar4_imem_hits
+                        .fetch_add(pending_len as u64, Ordering::Relaxed);
+                }
+                for k in 0..pending_len {
+                    let b = &blobs[pending[k]];
+                    tracker.record_upload(b.imem_addr, if b.always_reload { 0 } else { tag });
+                }
+            }
+        }
+
+        if !batched_ok {
+            for blob in blobs {
+                if blob.always_reload {
+                    blob.upload(device)?;
+                    tracker.record_upload(blob.imem_addr, 0);
+                    if prof {
+                        self.profile
+                            .bar4_imem_fallbacks
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                } else if !tracker.is_resident(blob.imem_addr, tag) {
+                    blob.upload(device)?;
+                    tracker.record_upload(blob.imem_addr, tag);
+                    if prof {
+                        self.profile
+                            .bar4_imem_fallbacks
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+
+        if let Some(ts) = t0 {
+            self.profile
+                .imem_ns
+                .fetch_add(ts.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        Ok(model_changed)
     }
 
     fn ensure_unit_worker(
@@ -750,6 +993,21 @@ impl PingPongInner {
     }
 }
 
+fn record_npu_timing(profile: &StageProfile, arena_idx: usize, elapsed_ns: u64) {
+    profile.npu_ns.fetch_add(elapsed_ns, Ordering::Relaxed);
+    if (arena_idx & 1) == 0 {
+        profile
+            .arena0_npu_ns
+            .fetch_add(elapsed_ns, Ordering::Relaxed);
+        profile.arena0_cnt.fetch_add(1, Ordering::Relaxed);
+    } else {
+        profile
+            .arena1_npu_ns
+            .fetch_add(elapsed_ns, Ordering::Relaxed);
+        profile.arena1_cnt.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 fn unit_worker_loop(
     inner: Arc<PingPongInner>,
     unit: Arc<PingPongUnit>,
@@ -759,25 +1017,52 @@ fn unit_worker_loop(
     model_uid: u64,
     mode: CoreMode,
 ) {
+    let prof = stage_profiling_enabled();
     let mut held_lease: Option<CoreLease> = None;
-    loop {
-        // Short lock-free spin while holding CoreLease and another worker is finishing DMA upload
-        // (~5-15 us) to avoid a futex sleep/wake hop between consecutive back-to-back frames.
-        if held_lease.is_some()
-            && unit.queued_count.load(Ordering::Acquire) == 0
-            && unit.pending_npu.load(Ordering::Acquire) > 0
-        {
-            for _ in 0..128 {
-                if unit.queued_count.load(Ordering::Acquire) > 0
-                    || unit.pending_npu.load(Ordering::Acquire) == 0
-                {
-                    break;
-                }
-                std::hint::spin_loop();
-            }
-        }
+    let mut rmi_primed = false;
+    let mut prev_done: Option<(Arc<UnitTicket>, Result<()>)> = None;
 
-        let ticket = {
+    loop {
+        // Zero-bubble fast path: if the previous frame succeeded and the next frame is ALREADY
+        // queued in `unit.exec`, pop it immediately and launch it on silicon BEFORE waking the
+        // previous frame's host worker (overlapping futex wake + 1 KiB output DMA with compute).
+        let next_immediate = if prev_done.as_ref().is_some_and(|(_, r)| r.is_ok())
+            && unit.queued_count.load(Ordering::Acquire) > 0
+        {
+            let mut st = unit.exec.lock().expect("unit exec lock");
+            if let Some(t) = st.queue.pop_front() {
+                unit.queued_count.fetch_sub(1, Ordering::AcqRel);
+                Some(t)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let ticket = if let Some(t) = next_immediate {
+            Some(t)
+        } else {
+            if let Some((pt, pres)) = prev_done.take() {
+                unit.pending_npu.fetch_sub(1, Ordering::AcqRel);
+                pt.complete(pres);
+            }
+            // Short lock-free spin while holding CoreLease and another worker is finishing DMA
+            // upload (~5-15 us) to avoid a futex sleep/wake hop between back-to-back frames.
+            if held_lease.is_some()
+                && unit.queued_count.load(Ordering::Acquire) == 0
+                && unit.pending_npu.load(Ordering::Acquire) > 0
+            {
+                for _ in 0..128 {
+                    if unit.queued_count.load(Ordering::Acquire) > 0
+                        || unit.pending_npu.load(Ordering::Acquire) == 0
+                    {
+                        break;
+                    }
+                    std::hint::spin_loop();
+                }
+            }
+
             let mut st = unit.exec.lock().expect("unit exec lock");
             loop {
                 if let Some(t) = st.queue.pop_front() {
@@ -791,6 +1076,7 @@ fn unit_worker_loop(
                     if unit.pending_npu.load(Ordering::Acquire) == 0 {
                         drop(st);
                         held_lease = None;
+                        rmi_primed = false;
                         st = unit.exec.lock().expect("unit exec lock");
                         continue;
                     }
@@ -802,6 +1088,7 @@ fn unit_worker_loop(
                     if wait_res.timed_out() && st.queue.is_empty() {
                         drop(st);
                         held_lease = None;
+                        rmi_primed = false;
                         st = unit.exec.lock().expect("unit exec lock");
                     }
                 } else {
@@ -815,28 +1102,82 @@ fn unit_worker_loop(
             break;
         };
 
-        let res = (|| -> Result<()> {
+        let prep_res: Result<CoreSelection> = (|| {
             if held_lease.is_none() {
                 held_lease = Some(scheduler.acquire_topology(mode, &unit.topology)?);
+                rmi_primed = false;
             }
             let lease = held_lease.as_ref().expect("core lease active");
-            inner.activate(device.as_ref(), ticket.arena_idx, model_uid, &imem_tracker)?;
-            let dispatch = lease.dispatch_selection();
-            let op = CqBatchOp {
-                core_mask: dispatch.to_bitmask(),
-                cq_value: 0,
-                flags: ARIES_OPEN_OP_WAIT_DONE,
-                timeout_ms: 10_000,
-            };
-            device.submit_batch(&[op])?;
-            Ok(())
+            let model_changed =
+                inner.activate(device.as_ref(), ticket.arena_idx, model_uid, &imem_tracker)?;
+            if !unit.static_rmi_writes.is_empty()
+                && (!rmi_primed || unit.always_write_rmi || model_changed)
+            {
+                let tr = if prof { Some(Instant::now()) } else { None };
+                write_bar4_regs_device(device.as_ref(), &unit.static_rmi_writes)?;
+                if let Some(ts) = tr {
+                    inner
+                        .profile
+                        .rmi_ns
+                        .fetch_add(ts.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
+                rmi_primed = true;
+            }
+            Ok(lease.dispatch_selection())
         })();
+
+        let res = match prep_res {
+            Err(e) => {
+                if let Some((pt, pres)) = prev_done.take() {
+                    unit.pending_npu.fetch_sub(1, Ordering::AcqRel);
+                    pt.complete(pres);
+                }
+                Err(e)
+            }
+            Ok(dispatch) => {
+                let tn = if prof { Some(Instant::now()) } else { None };
+                let exec_res: Result<()> = if let Some((pt, pres)) = prev_done.take() {
+                    let post_res = device.post_infer(dispatch);
+                    unit.pending_npu.fetch_sub(1, Ordering::AcqRel);
+                    pt.complete(pres);
+                    if prof {
+                        inner
+                            .profile
+                            .zero_bubble_launches
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    match post_res {
+                        Ok(()) => device.wait_done(dispatch, 10_000).map_err(Into::into),
+                        Err(e) => Err(e.into()),
+                    }
+                } else {
+                    let op = CqBatchOp {
+                        core_mask: dispatch.to_bitmask(),
+                        cq_value: 0,
+                        flags: ARIES_OPEN_OP_WAIT_DONE,
+                        timeout_ms: 10_000,
+                    };
+                    device.submit_batch(&[op]).map(|_| ()).map_err(Into::into)
+                };
+                if let Some(ts) = tn {
+                    record_npu_timing(
+                        &inner.profile,
+                        ticket.arena_idx,
+                        ts.elapsed().as_nanos() as u64,
+                    );
+                }
+                exec_res
+            }
+        };
 
         if res.is_err() {
             held_lease = None;
+            rmi_primed = false;
+            unit.pending_npu.fetch_sub(1, Ordering::AcqRel);
+            ticket.complete(res);
+        } else {
+            prev_done = Some((ticket, Ok(())));
         }
-        unit.pending_npu.fetch_sub(1, Ordering::AcqRel);
-        ticket.complete(res);
     }
 }
 
@@ -848,7 +1189,13 @@ pub struct PingPongPool {
 }
 
 impl PingPongPool {
-    fn new(arenas: Vec<PingPongArena>, num_units: usize) -> Self {
+    fn new(
+        arenas: Vec<PingPongArena>,
+        num_units: usize,
+        rmi_entries: &[RmiEntry],
+        legacy_local_rmi: bool,
+        profile: Arc<StageProfile>,
+    ) -> Self {
         let num_units = num_units.max(1);
         let mut unit_topologies: Vec<Option<ScheduleTopology>> = vec![None; num_units];
         let mut unit_free_slots: Vec<Vec<usize>> = vec![Vec::new(); num_units];
@@ -869,9 +1216,13 @@ impl PingPongPool {
                 let topology = unit_topologies[u]
                     .clone()
                     .unwrap_or(ScheduleTopology::GlobalAll);
+                let static_rmi_writes =
+                    static_rmi_writes_for_topology(&topology, rmi_entries, legacy_local_rmi);
                 Arc::new(PingPongUnit {
                     unit_idx: u,
                     topology,
+                    static_rmi_writes,
+                    always_write_rmi: legacy_local_rmi,
                     pending_npu: AtomicUsize::new(0),
                     queued_count: AtomicUsize::new(0),
                     worker_spawned: AtomicBool::new(false),
@@ -895,6 +1246,7 @@ impl PingPongPool {
                     rr_cursor: 0,
                 }),
                 free_cv: Condvar::new(),
+                profile,
             }),
         }
     }
@@ -1000,10 +1352,22 @@ impl PingPongPool {
         if !unit.worker_spawned.load(Ordering::Acquire)
             && unit.pending_npu.load(Ordering::Acquire) <= 1
         {
+            let prof = stage_profiling_enabled();
             let core_lease = scheduler.acquire_topology(mode, &unit.topology)?;
             let res = (|| -> Result<()> {
-                self.inner
-                    .activate(device.as_ref(), lease.idx, model_uid, imem_tracker)?;
+                let model_changed =
+                    self.inner
+                        .activate(device.as_ref(), lease.idx, model_uid, imem_tracker)?;
+                if !unit.static_rmi_writes.is_empty() && (unit.always_write_rmi || model_changed) {
+                    let tr = if prof { Some(Instant::now()) } else { None };
+                    write_bar4_regs_device(device.as_ref(), &unit.static_rmi_writes)?;
+                    if let Some(ts) = tr {
+                        self.inner
+                            .profile
+                            .rmi_ns
+                            .fetch_add(ts.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    }
+                }
                 let dispatch = core_lease.dispatch_selection();
                 let op = CqBatchOp {
                     core_mask: dispatch.to_bitmask(),
@@ -1011,7 +1375,15 @@ impl PingPongPool {
                     flags: ARIES_OPEN_OP_WAIT_DONE,
                     timeout_ms: 10_000,
                 };
+                let tn = if prof { Some(Instant::now()) } else { None };
                 device.submit_batch(&[op])?;
+                if let Some(ts) = tn {
+                    record_npu_timing(
+                        &self.inner.profile,
+                        lease.idx,
+                        ts.elapsed().as_nanos() as u64,
+                    );
+                }
                 Ok(())
             })();
             drop(core_lease);
@@ -1038,7 +1410,36 @@ impl PingPongPool {
         model_uid: u64,
         tracker: &ImemTracker,
     ) -> Result<()> {
-        self.inner.activate(device, arena_idx, model_uid, tracker)
+        self.inner
+            .activate(device, arena_idx, model_uid, tracker)
+            .map(|_| ())
+    }
+
+    /// Ensure slot-0 IMEM for `core_seq` (defense-in-depth for non-ping-pong callers such as
+    /// `infer_f32_with_regs` on a model that allocated ping-pong arenas).
+    pub fn activate_slot0_for_core(
+        &self,
+        device: &dyn AriesDevice,
+        core_seq: usize,
+        model_uid: u64,
+        tracker: &ImemTracker,
+    ) -> Result<()> {
+        let arena_idx = self
+            .inner
+            .arenas
+            .iter()
+            .position(|a| {
+                a.imem_blobs
+                    .iter()
+                    .any(|b| imem_addr_to_core_seq(b.imem_addr) == Some(core_seq))
+            })
+            .unwrap_or(0);
+        if arena_idx < self.inner.arenas.len() {
+            self.inner
+                .activate(device, arena_idx, model_uid, tracker)
+                .map(|_| ())?;
+        }
+        Ok(())
     }
 }
 
@@ -1164,8 +1565,11 @@ impl MxqMemoryPlan {
         mode: CoreMode,
         model_uid: u64,
         imem_tracker: &ImemTracker,
+        profile: Arc<StageProfile>,
     ) -> Result<Self> {
         let bundle = archive.bundles.first().ok_or(RuntimeError::EmptyModel)?;
+        let legacy_local_rmi =
+            archive.header.compiler_major == 1 && archive.header.compiler_minor < 4;
         let bank_spans = archive.ddr_bank_spans(mode);
         let multi_bank = bank_spans[1..].iter().any(|&s| s > 0);
         let aligned_template = if multi_bank {
@@ -1548,7 +1952,13 @@ impl MxqMemoryPlan {
                     map,
                     ping_pong_units.max(1),
                     cnt,
-                    Some(PingPongPool::new(ping_pong_arenas_vec, ping_pong_units)),
+                    Some(PingPongPool::new(
+                        ping_pong_arenas_vec,
+                        ping_pong_units,
+                        &bundle.rmi_entries,
+                        legacy_local_rmi,
+                        profile,
+                    )),
                 )
             } else {
                 let p = &replicas[0];
@@ -1644,6 +2054,8 @@ impl MxqMemoryPlan {
                     tracker.record_upload(blob.imem_addr, tag);
                 }
             }
+        } else if let Some(ref pp) = self.ping_pong {
+            pp.activate_slot0_for_core(device, core_seq, model_uid, tracker)?;
         }
         Ok(())
     }
@@ -2202,6 +2614,17 @@ pub fn core_seq_to_imem_addr(seq: usize) -> Option<u64> {
     let local = seq % 5;
     let slot = if local == 0 { 8u64 } else { (local - 1) as u64 };
     Some(ARIES_INTERNAL_START | (cluster << 28) | (slot << 24) | 0x0080_0000)
+}
+
+/// Map a flat core index (`0..10`) to its BAR4 internal RMI register base (`0x1_xxc0_0000`).
+pub fn core_seq_to_rmi_base(seq: usize) -> Option<u64> {
+    if seq >= 10 {
+        return None;
+    }
+    let cluster = (seq / 5) as u64;
+    let local = seq % 5;
+    let slot = if local == 0 { 8u64 } else { (local - 1) as u64 };
+    Some(ARIES_INTERNAL_START | (cluster << 28) | (slot << 24) | 0x00C0_0000)
 }
 
 fn upload_bytes(device: &dyn AriesDevice, dst_addr: u64, data: &[u8]) -> Result<()> {
