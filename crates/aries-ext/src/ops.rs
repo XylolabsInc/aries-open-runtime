@@ -189,9 +189,9 @@ impl PrePostProcessor {
 
         let mut kept: Vec<YoloDetection> = Vec::new();
         for cand in candidates {
-            let suppressed = kept.iter().any(|k| {
-                k.class_id == cand.class_id && box_iou(k, &cand) > hint.iou_threshold
-            });
+            let suppressed = kept
+                .iter()
+                .any(|k| k.class_id == cand.class_id && box_iou(k, &cand) > hint.iou_threshold);
             if !suppressed {
                 kept.push(cand);
                 if kept.len() >= hint.max_detections as usize {
@@ -214,8 +214,11 @@ impl PrePostProcessor {
         }
         let mut out = vec![0.0f32; x.len()];
         for (row_in, row_out) in x.chunks_exact(d).zip(out.chunks_exact_mut(d)) {
-            let mean_sq: f64 =
-                row_in.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>() / (d as f64);
+            let mean_sq: f64 = row_in
+                .iter()
+                .map(|&v| f64::from(v) * f64::from(v))
+                .sum::<f64>()
+                / (d as f64);
             let inv_rms = (mean_sq + f64::from(eps)).sqrt().recip() as f32;
             for i in 0..d {
                 row_out[i] = row_in[i] * inv_rms * weight[i];
@@ -614,10 +617,9 @@ fn execute_host_op(
     attrs: &BTreeMap<String, serde_json::Value>,
     inputs: &[&[f32]],
 ) -> Result<Vec<Vec<f32>>> {
-    let first = inputs
-        .first()
-        .copied()
-        .ok_or_else(|| ExtRuntimeError::InvalidGraph(format!("node '{node_id}' needs >= 1 input")))?;
+    let first = inputs.first().copied().ok_or_else(|| {
+        ExtRuntimeError::InvalidGraph(format!("node '{node_id}' needs >= 1 input"))
+    })?;
 
     match op {
         HostOpKind::RmsNorm => {
@@ -641,7 +643,9 @@ fn execute_host_op(
                 &default_w
             };
             let bias = inputs.get(2).copied();
-            Ok(vec![PrePostProcessor::layer_norm(first, weight, bias, eps)?])
+            Ok(vec![PrePostProcessor::layer_norm(
+                first, weight, bias, eps,
+            )?])
         }
         HostOpKind::RoPE => {
             let head_dim = attr_usize(attrs, "head_dim", first.len());
@@ -676,7 +680,8 @@ fn execute_host_op(
         }
         HostOpKind::YoloNms => {
             let num_classes = attr_usize(attrs, "num_classes", 80) as u32;
-            let num_boxes = attr_usize(attrs, "num_boxes", first.len() / (4 + num_classes as usize));
+            let num_boxes =
+                attr_usize(attrs, "num_boxes", first.len() / (4 + num_classes as usize));
             let hint = YoloDecodeHint {
                 num_classes,
                 conf_threshold: attr_f32(attrs, "conf_threshold", 0.25),

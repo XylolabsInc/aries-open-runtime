@@ -26,11 +26,7 @@ fn quantize_scalar_n(input: &[f32], scales: &[f32], zero_point: i32, dst: &mut [
     let n_scales = scales.len();
     let zp = zero_point as f32;
     for (in_chunk, out_chunk) in input.chunks(n_scales).zip(dst.chunks_mut(n_scales)) {
-        for ((o, &v), &scale) in out_chunk
-            .iter_mut()
-            .zip(in_chunk.iter())
-            .zip(scales.iter())
-        {
+        for ((o, &v), &scale) in out_chunk.iter_mut().zip(in_chunk.iter()).zip(scales.iter()) {
             *o = quant_scalar_one(v, scale, zp);
         }
     }
@@ -64,11 +60,7 @@ fn dequantize_scalar_1_into(raw: &[u8], scale: f32, zero_point: i32, out: &mut [
 fn dequantize_scalar_n_into(raw: &[u8], scales: &[f32], zero_point: i32, out: &mut [f32]) {
     let n_scales = scales.len();
     for (in_chunk, out_chunk) in raw.chunks(n_scales).zip(out.chunks_mut(n_scales)) {
-        for ((o, &b), &scale) in out_chunk
-            .iter_mut()
-            .zip(in_chunk.iter())
-            .zip(scales.iter())
-        {
+        for ((o, &b), &scale) in out_chunk.iter_mut().zip(in_chunk.iter()).zip(scales.iter()) {
             *o = (i32::from(b as i8) - zero_point) as f32 * scale;
         }
     }
@@ -100,7 +92,13 @@ mod avx2 {
     /// Convert 8 clamped f32 values (`v / scale`) into 8 `i32`s in `[-128, 127]` using exact
     /// round-to-nearest-even (`vcvtps2dq`).
     #[inline(always)]
-    unsafe fn quant8(v: __m256, vscale: __m256, vmin: __m256, vmax: __m256, vzp: __m256i) -> __m256i {
+    unsafe fn quant8(
+        v: __m256,
+        vscale: __m256,
+        vmin: __m256,
+        vmax: __m256,
+        vzp: __m256i,
+    ) -> __m256i {
         // SAFETY: Caller guarantees AVX2 target feature.
         unsafe {
             let qf = _mm256_div_ps(v, vscale);
@@ -160,8 +158,20 @@ mod avx2 {
             unsafe {
                 let q0 = quant8(_mm256_loadu_ps(src_ptr.add(i)), vscale, vmin, vmax, vzp);
                 let q1 = quant8(_mm256_loadu_ps(src_ptr.add(i + 8)), vscale, vmin, vmax, vzp);
-                let q2 = quant8(_mm256_loadu_ps(src_ptr.add(i + 16)), vscale, vmin, vmax, vzp);
-                let q3 = quant8(_mm256_loadu_ps(src_ptr.add(i + 24)), vscale, vmin, vmax, vzp);
+                let q2 = quant8(
+                    _mm256_loadu_ps(src_ptr.add(i + 16)),
+                    vscale,
+                    vmin,
+                    vmax,
+                    vzp,
+                );
+                let q3 = quant8(
+                    _mm256_loadu_ps(src_ptr.add(i + 24)),
+                    vscale,
+                    vmin,
+                    vmax,
+                    vzp,
+                );
                 let out32 = pack32_i32_to_i8(q0, q1, q2, q3, perm);
                 _mm256_storeu_si256(dst_ptr.add(i) as *mut __m256i, out32);
             }
@@ -430,12 +440,7 @@ pub fn quantize_f32_to_i8_sg(
                         // SAFETY: Runtime feature check confirmed AVX2 support.
                         #[allow(unsafe_code)]
                         unsafe {
-                            avx2::quantize_3(
-                                &input[s..s + l],
-                                rgb,
-                                zero_point,
-                                &mut dst[d..d + l],
-                            );
+                            avx2::quantize_3(&input[s..s + l], rgb, zero_point, &mut dst[d..d + l]);
                         }
                         continue;
                     }
@@ -638,6 +643,205 @@ pub fn dequantize_i8_to_f32_sg(
     out
 }
 
+#[inline(always)]
+fn quant_i16_scalar_one(v: f32, scale: f32, zp: f32) -> i16 {
+    let q = (v / scale).round_ties_even() + zp;
+    q.clamp(-32768.0, 32767.0) as i16
+}
+
+/// Quantize FP32 elements into signed 16-bit little-endian integers (`dtype_code == 0x8003`).
+pub fn quantize_f32_to_i16(input: &[f32], scales: &[f32], zero_point: i32, dst_bytes: &mut [u8]) {
+    let n = input.len().min(dst_bytes.len() / 2);
+    let zp = zero_point as f32;
+    let n_scales = scales.len().max(1);
+    if n_scales == 1 {
+        let scale = scales.first().copied().unwrap_or(1.0);
+        for (idx, &v) in input[..n].iter().enumerate() {
+            let le = quant_i16_scalar_one(v, scale, zp).to_le_bytes();
+            dst_bytes[idx * 2] = le[0];
+            dst_bytes[idx * 2 + 1] = le[1];
+        }
+    } else {
+        for (idx, &v) in input[..n].iter().enumerate() {
+            let scale = scales[idx % n_scales];
+            let le = quant_i16_scalar_one(v, scale, zp).to_le_bytes();
+            dst_bytes[idx * 2] = le[0];
+            dst_bytes[idx * 2 + 1] = le[1];
+        }
+    }
+}
+
+/// Quantize dynamic `[seq_len, channels]` FP32 embeddings into INT16 LE, optionally tiled into
+/// `[channels / tile_elems, seq_len, tile_elems]` (pass `tile_elems = 0` for linear row-major).
+pub fn quantize_f32_to_i16_tiled(
+    input: &[f32],
+    scales: &[f32],
+    zero_point: i32,
+    seq_len: usize,
+    channels: usize,
+    tile_elems: usize,
+    dst_bytes: &mut [u8],
+) {
+    if tile_elems == 0 || seq_len <= 1 || !channels.is_multiple_of(tile_elems) {
+        quantize_f32_to_i16(input, scales, zero_point, dst_bytes);
+        return;
+    }
+    let blocks = channels / tile_elems;
+    let zp = zero_point as f32;
+    let n_scales = scales.len().max(1);
+    for t in 0..seq_len {
+        let row = &input[t * channels..(t + 1) * channels];
+        for blk in 0..blocks {
+            let c0 = blk * tile_elems;
+            let dst_elem_base = (blk * seq_len + t) * tile_elems;
+            for k in 0..tile_elems {
+                let c = c0 + k;
+                let scale = if n_scales == 1 {
+                    scales.first().copied().unwrap_or(1.0)
+                } else {
+                    scales[c % n_scales]
+                };
+                let le = quant_i16_scalar_one(row[c], scale, zp).to_le_bytes();
+                let byte_off = (dst_elem_base + k) * 2;
+                if byte_off + 2 <= dst_bytes.len() {
+                    dst_bytes[byte_off] = le[0];
+                    dst_bytes[byte_off + 1] = le[1];
+                }
+            }
+        }
+    }
+}
+
+/// Dequantize signed 16-bit little-endian integers (`dtype_code == 0x8003`) into FP32.
+pub fn dequantize_i16_to_f32_into(
+    raw_bytes: &[u8],
+    scales: &[f32],
+    zero_point: i32,
+    out: &mut [f32],
+) {
+    let n = (raw_bytes.len() / 2).min(out.len());
+    let n_scales = scales.len().max(1);
+    if n_scales == 1 {
+        let scale = scales.first().copied().unwrap_or(1.0);
+        for (idx, dst) in out[..n].iter_mut().enumerate() {
+            let q = i16::from_le_bytes([raw_bytes[idx * 2], raw_bytes[idx * 2 + 1]]);
+            *dst = (i32::from(q) - zero_point) as f32 * scale;
+        }
+    } else {
+        for (idx, dst) in out[..n].iter_mut().enumerate() {
+            let q = i16::from_le_bytes([raw_bytes[idx * 2], raw_bytes[idx * 2 + 1]]);
+            *dst = (i32::from(q) - zero_point) as f32 * scales[idx % n_scales];
+        }
+    }
+}
+
+/// Dequantize ALL `seq_len` rows of a dynamic `[seq_len, channels]` INT8 buffer (supporting
+/// both 64-channel tiled `[C/64, seq_len, 64]` and linear `[seq_len, C]`) into row-major FP32.
+pub fn dequantize_i8_to_f32_tiled64_all_into(
+    raw: &[u8],
+    scales: &[f32],
+    zero_point: i32,
+    seq_len: usize,
+    channels: usize,
+    tiled64: bool,
+    out: &mut [f32],
+) {
+    let total = seq_len.saturating_mul(channels);
+    if !tiled64 || seq_len <= 1 || channels < 64 || !channels.is_multiple_of(64) {
+        let n = total.min(raw.len()).min(out.len());
+        dequantize_i8_to_f32_into(&raw[..n], scales, zero_point, &mut out[..n]);
+        return;
+    }
+    let blocks = channels / 64;
+    let n_scales = scales.len().max(1);
+    for blk in 0..blocks {
+        let c0 = blk * 64;
+        for t in 0..seq_len {
+            let src_off = (blk * seq_len + t) * 64;
+            let dst_off = t * channels + c0;
+            if src_off + 64 <= raw.len() && dst_off + 64 <= out.len() {
+                if n_scales == 1 {
+                    dequantize_i8_to_f32_into(
+                        &raw[src_off..src_off + 64],
+                        scales,
+                        zero_point,
+                        &mut out[dst_off..dst_off + 64],
+                    );
+                } else {
+                    dequantize_scalar_n_offset_into(
+                        &raw[src_off..src_off + 64],
+                        scales,
+                        c0,
+                        zero_point,
+                        &mut out[dst_off..dst_off + 64],
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Extract and dequantize the last token (`seq_len - 1`) from a dynamic `[seq_len, channels]` INT8
+/// output buffer (supporting both 64-channel tiled `[C/64, seq_len, 64]` and linear `[seq_len, C]`).
+pub fn dequantize_i8_to_f32_last_token_into(
+    raw: &[u8],
+    scales: &[f32],
+    zero_point: i32,
+    seq_len: usize,
+    channels: usize,
+    tiled64: bool,
+    out: &mut [f32],
+) {
+    if seq_len <= 1 {
+        let out_len = channels.min(out.len());
+        dequantize_i8_to_f32_into(
+            &raw[..channels.min(raw.len())],
+            scales,
+            zero_point,
+            &mut out[..out_len],
+        );
+        return;
+    }
+    let last_t = seq_len - 1;
+    if tiled64 && channels >= 64 && channels.is_multiple_of(64) {
+        let blocks = channels / 64;
+        let n_scales = scales.len().max(1);
+        for blk in 0..blocks {
+            let src_off = (blk * seq_len + last_t) * 64;
+            let dst_off = blk * 64;
+            if src_off + 64 <= raw.len() && dst_off + 64 <= out.len() {
+                if n_scales == 1 {
+                    dequantize_i8_to_f32_into(
+                        &raw[src_off..src_off + 64],
+                        scales,
+                        zero_point,
+                        &mut out[dst_off..dst_off + 64],
+                    );
+                } else {
+                    dequantize_scalar_n_offset_into(
+                        &raw[src_off..src_off + 64],
+                        scales,
+                        dst_off,
+                        zero_point,
+                        &mut out[dst_off..dst_off + 64],
+                    );
+                }
+            }
+        }
+    } else {
+        let src_off = last_t * channels;
+        let out_len = channels.min(out.len());
+        if src_off + channels <= raw.len() {
+            dequantize_i8_to_f32_into(
+                &raw[src_off..src_off + channels],
+                scales,
+                zero_point,
+                &mut out[..out_len],
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -646,7 +850,9 @@ mod tests {
         let mut s: u64 = 0x1234_5678_9ABC_DEF0;
         (0..n)
             .map(|_| {
-                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
                 let u = ((s >> 40) as f32) / ((1u32 << 24) as f32);
                 lo + u * (hi - lo)
             })
@@ -758,5 +964,44 @@ mod tests {
                 assert_eq!(tiled[off], expected, "tiled64 mismatch at t={t} c={c}");
             }
         }
+
+        // 6) Signed INT16 (dtype 0x8003) quantization, dequantization, and tiled32 packing
+        let i16_scale = 0.0004754384f32;
+        let i16_in = vec![-16.0, -1.5 * i16_scale, 0.0, 2.5 * i16_scale, 0.05, 16.0];
+        let mut i16_raw = vec![0u8; i16_in.len() * 2];
+        quantize_f32_to_i16(&i16_in, &[i16_scale], 0, &mut i16_raw);
+        let mut i16_back = vec![0.0f32; i16_in.len()];
+        dequantize_i16_to_f32_into(&i16_raw, &[i16_scale], 0, &mut i16_back);
+        assert_eq!(i16::from_le_bytes([i16_raw[0], i16_raw[1]]), -32768);
+        assert_eq!(i16::from_le_bytes([i16_raw[2], i16_raw[3]]), -2); // ties to even
+        assert_eq!(i16::from_le_bytes([i16_raw[6], i16_raw[7]]), 2); // ties to even
+        assert_eq!(i16::from_le_bytes([i16_raw[10], i16_raw[11]]), 32767);
+        assert!((i16_back[4] - 0.05).abs() < i16_scale);
+
+        // 7) Tiled32 INT16 dynamic prefill packing and dynamic tiled64 last-token extraction
+        let mut i16_seq = vec![0.0f32; 3 * 64];
+        for t in 0..3 {
+            for c in 0..64 {
+                i16_seq[t * 64 + c] = ((t * 100 + c) as f32) * i16_scale;
+            }
+        }
+        let mut i16_tiled = vec![0u8; 3 * 64 * 2];
+        quantize_f32_to_i16_tiled(&i16_seq, &[i16_scale], 0, 3, 64, 32, &mut i16_tiled);
+        let off = (3 + 2) * 32 * 2 + 5 * 2; // blk=1, t=2, k=5 => c=37
+        assert_eq!(
+            i16::from_le_bytes([i16_tiled[off], i16_tiled[off + 1]]),
+            237
+        );
+
+        let mut dyn_out = vec![0u8; 3 * 128];
+        for blk in 0..2 {
+            for k in 0..64 {
+                dyn_out[(blk * 3 + 2) * 64 + k] = ((blk * 64 + k) as i8) as u8;
+            }
+        }
+        let mut last = vec![0.0f32; 128];
+        dequantize_i8_to_f32_last_token_into(&dyn_out, &[0.25], 0, 3, 128, true, &mut last);
+        assert_eq!(last[0], 0.0);
+        assert_eq!(last[70], 70.0 * 0.25);
     }
 }

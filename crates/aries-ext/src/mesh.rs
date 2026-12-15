@@ -69,10 +69,7 @@ impl MeshPlan {
                 .get(c as usize)
                 .cloned()
                 .unwrap_or_else(|| format!("/dev/aries{c}"));
-            let budget = spec
-                .per_card_budgets
-                .iter()
-                .find(|b| b.card_index == c);
+            let budget = spec.per_card_budgets.iter().find(|b| b.card_index == c);
             let assigned_layers = budget.map(|b| b.assigned_layers).unwrap_or([0, 0]);
             let ddr_budget_bytes = budget.map(|b| b.total_used_bytes()).unwrap_or(0);
             partitions.push(CardPartition {
@@ -202,12 +199,7 @@ impl MeshCoordinator {
 
     /// Transfer an FP32 activation buffer from `src_card` to `dst_card` (staging via NPU DDR
     /// round-trip on the destination device to mirror host-mediated PCIe P2P transfer).
-    pub fn send_recv(
-        &self,
-        src_card: usize,
-        dst_card: usize,
-        payload: &[f32],
-    ) -> Result<Vec<f32>> {
+    pub fn send_recv(&self, src_card: usize, dst_card: usize, payload: &[f32]) -> Result<Vec<f32>> {
         if src_card >= self.devices.len() || dst_card >= self.devices.len() {
             return Err(ExtRuntimeError::InvalidMesh(format!(
                 "send_recv card index out of range: src={src_card}, dst={dst_card}, cards={}",
@@ -273,11 +265,7 @@ impl MeshCoordinator {
     }
 
     /// Execute a Tensor-Parallel collective and replicate the reduced tensor across all TP ranks.
-    pub fn execute_tp_step(
-        &self,
-        shards: &[Vec<f32>],
-        op: CollectiveOp,
-    ) -> Result<Vec<Vec<f32>>> {
+    pub fn execute_tp_step(&self, shards: &[Vec<f32>], op: CollectiveOp) -> Result<Vec<Vec<f32>>> {
         let reduced = match op {
             CollectiveOp::AllReduceSum => self.all_reduce_sum(shards)?,
             CollectiveOp::AllReduceAvg => self.all_reduce_avg(shards)?,

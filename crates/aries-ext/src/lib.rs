@@ -118,7 +118,10 @@ mod tests {
             self.inner.free_ddr(phy_addr)
         }
         fn dma_write(&self, npu_phy_addr: u64, src: &[u8]) -> aries_ioctl::Result<()> {
-            self.observed_dma_sizes.lock().expect("lock").push(src.len());
+            self.observed_dma_sizes
+                .lock()
+                .expect("lock")
+                .push(src.len());
             self.inner.dma_write(npu_phy_addr, src)
         }
         fn dma_read(&self, npu_phy_addr: u64, dst: &mut [u8]) -> aries_ioctl::Result<()> {
@@ -137,7 +140,11 @@ mod tests {
         fn post_infer(&self, selection: CoreSelection) -> aries_ioctl::Result<()> {
             self.inner.post_infer(selection)
         }
-        fn post_infer_cq(&self, selection: CoreSelection, cq_value: u32) -> aries_ioctl::Result<()> {
+        fn post_infer_cq(
+            &self,
+            selection: CoreSelection,
+            cq_value: u32,
+        ) -> aries_ioctl::Result<()> {
             self.inner.post_infer_cq(selection, cq_value)
         }
         fn wait_done(&self, selection: CoreSelection, timeout_ms: u64) -> aries_ioctl::Result<()> {
@@ -400,11 +407,10 @@ mod tests {
     #[test]
     fn dyn_param_writer_writes_exact_bar4_slots() {
         let dev = RecordingDevice::new(None);
-        let spec = XyloDynParams::aries_mla100_default()
-            .with_named_slot("active_expert_id", 0x10, 0x1); // cluster 0 only
+        let spec =
+            XyloDynParams::aries_mla100_default().with_named_slot("active_expert_id", 0x10, 0x1); // cluster 0 only
         let writer = DynParamWriter::new(spec);
-        let vals = DynParamValues::new(0x1000, 0x2000, 128, 512)
-            .with_named("active_expert_id", 7);
+        let vals = DynParamValues::new(0x1000, 0x2000, 128, 512).with_named("active_expert_id", 7);
 
         let writes = writer.write_to_device(&dev, &vals).expect("write bar4");
         assert_eq!(writes, dev.reg_writes());
@@ -429,7 +435,13 @@ mod tests {
         let payload: Vec<u8> = (0..(96 * 1024))
             .map(|i| ((i * 13 + 7) & 0xFF) as u8)
             .collect();
-        let pack = build_test_mxqpack("weights.bin", &payload, 32 * 1024, CompressionKind::Lz4, &[]);
+        let pack = build_test_mxqpack(
+            "weights.bin",
+            &payload,
+            32 * 1024,
+            CompressionKind::Lz4,
+            &[],
+        );
         let archive = MxqPackArchive::from_bytes(pack).expect("parse archive");
         archive.verify_all().expect("verify archive");
 
@@ -478,9 +490,19 @@ mod tests {
             (0, 2, vec![0x33u8; 4096]),
             (1, 0, vec![0x44u8; 4096]),
         ];
-        let pack = build_test_mxqpack("meta.bin", &[1, 2, 3, 4], 4096, CompressionKind::Zstd, &experts);
+        let pack = build_test_mxqpack(
+            "meta.bin",
+            &[1, 2, 3, 4],
+            4096,
+            CompressionKind::Zstd,
+            &experts,
+        );
         let archive = MxqPackArchive::from_bytes(pack).expect("parse");
-        let table = archive.manifest().expert_table.as_ref().expect("expert table");
+        let table = archive
+            .manifest()
+            .expert_table
+            .as_ref()
+            .expect("expert table");
 
         let mock = Arc::new(MockDevice::new());
         {
@@ -578,7 +600,8 @@ mod tests {
         let expected_rms = (25.0f32 / 2.0).sqrt();
         assert!((rms[0] - 3.0 / expected_rms).abs() < 1e-5);
 
-        let ln = PrePostProcessor::layer_norm(&[1.0, 3.0], &[1.0, 1.0], Some(&[0.0, 0.0]), 1e-5).unwrap();
+        let ln = PrePostProcessor::layer_norm(&[1.0, 3.0], &[1.0, 1.0], Some(&[0.0, 0.0]), 1e-5)
+            .unwrap();
         assert!((ln[0] + 1.0).abs() < 1e-4 && (ln[1] - 1.0).abs() < 1e-4);
 
         let mut q = vec![1.0f32, 0.0, 0.0, 1.0];
@@ -725,7 +748,10 @@ mod tests {
 
         let ddr = coord.card_ddr_summary().expect("ddr summary");
         assert_eq!(ddr.len(), 4);
-        assert!(ddr.iter().all(|&(_, tot, _)| tot == ARIES_DEFAULT_CARD_DDR_BYTES));
+        assert!(
+            ddr.iter()
+                .all(|&(_, tot, _)| tot == ARIES_DEFAULT_CARD_DDR_BYTES)
+        );
 
         let sum = coord
             .execute_collective(
@@ -751,7 +777,10 @@ mod tests {
         assert_eq!(sent, vec![1.5, -2.5, 3.25, 0.0]);
 
         let tp_out = coord
-            .execute_tp_step(&[vec![1.0, 2.0], vec![3.0, 4.0]], CollectiveOp::AllReduceSum)
+            .execute_tp_step(
+                &[vec![1.0, 2.0], vec![3.0, 4.0]],
+                CollectiveOp::AllReduceSum,
+            )
             .expect("tp step");
         assert_eq!(tp_out, vec![vec![4.0, 6.0], vec![4.0, 6.0]]);
     }

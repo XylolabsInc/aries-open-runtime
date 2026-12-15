@@ -3,9 +3,7 @@
 
 //! Hardware-agnostic trait for ARIES device backends (`LinuxDevice` and `MockDevice`).
 
-use crate::abi::{
-    CoreSelection, CqBatchOp, DriverInfo, FastInfo, LockCoreMode, ProcessInfo,
-};
+use crate::abi::{CoreSelection, CqBatchOp, DriverInfo, FastInfo, LockCoreMode, ProcessInfo};
 use crate::error::Result;
 use serde::{Deserialize, Serialize};
 
