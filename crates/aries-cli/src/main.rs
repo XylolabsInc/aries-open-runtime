@@ -585,6 +585,10 @@ fn cmd_bench(
         let end_barrier = std::sync::Arc::new(std::sync::Barrier::new(worker_count + 1));
         let warmup_per_worker = if mock { 1usize } else { 2usize };
 
+        let use_pipelined = single_output_len.is_some()
+            && loaded.supports_pipelined()
+            && worker_count.saturating_mul(2) <= loaded.memory_stats().ping_pong_arenas
+            && std::env::var_os("ARIES_NO_PIPELINE_BENCH").is_none();
         let mut handles = Vec::with_capacity(worker_count);
         for wi in 0..worker_count {
             let model = loaded.clone();
@@ -614,23 +618,73 @@ fn cmd_bench(
                     }
                     sb.wait();
                     let mut local_us = 0u64;
-                    loop {
-                        if next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= iters {
-                            break;
-                        }
-                        let jt = Instant::now();
-                        let res = if let Some(ref mut buf) = out_buf {
-                            model.infer_f32_into(&inp, buf).map(|_| ())
-                        } else {
-                            model.infer_f32(&inp, None, None).map(|_| ())
-                        };
-                        local_us += jt.elapsed().as_micros() as u64;
-                        if let Err(e) = res {
-                            let mut g = err_slot.lock().expect("err lock");
-                            if g.is_none() {
-                                *g = Some(e.to_string());
+                    if use_pipelined && let Some(ref mut buf) = out_buf {
+                        // Depth-2 per-worker pipelining: submit frame k while frame k-1 runs on
+                        // the NPU so all execution units (including 8 single cores) stay fed with
+                        // zero DMA bubble.
+                        let mut prev: Option<(aries_rt::PendingInfer, Instant)> = None;
+                        loop {
+                            let cur = if next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                                < iters
+                            {
+                                let jt = Instant::now();
+                                match model.submit_f32_pipelined(&inp) {
+                                    Ok(p) => Some((p, jt)),
+                                    Err(e) => {
+                                        let mut g = err_slot.lock().expect("err lock");
+                                        if g.is_none() {
+                                            *g = Some(e.to_string());
+                                        }
+                                        break;
+                                    }
+                                }
+                            } else {
+                                None
+                            };
+                            if let Some((pending, jt)) = prev.take() {
+                                if let Err(e) = pending.wait_into(buf) {
+                                    let mut g = err_slot.lock().expect("err lock");
+                                    if g.is_none() {
+                                        *g = Some(e.to_string());
+                                    }
+                                    break;
+                                }
+                                local_us += jt.elapsed().as_micros() as u64;
                             }
-                            break;
+                            if cur.is_none() {
+                                break;
+                            }
+                            prev = cur;
+                        }
+                        if let Some((pending, jt)) = prev {
+                            if let Err(e) = pending.wait_into(buf) {
+                                let mut g = err_slot.lock().expect("err lock");
+                                if g.is_none() {
+                                    *g = Some(e.to_string());
+                                }
+                            } else {
+                                local_us += jt.elapsed().as_micros() as u64;
+                            }
+                        }
+                    } else {
+                        loop {
+                            if next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= iters {
+                                break;
+                            }
+                            let jt = Instant::now();
+                            let res = if let Some(ref mut buf) = out_buf {
+                                model.infer_f32_into(&inp, buf).map(|_| ())
+                            } else {
+                                model.infer_f32(&inp, None, None).map(|_| ())
+                            };
+                            local_us += jt.elapsed().as_micros() as u64;
+                            if let Err(e) = res {
+                                let mut g = err_slot.lock().expect("err lock");
+                                if g.is_none() {
+                                    *g = Some(e.to_string());
+                                }
+                                break;
+                            }
                         }
                     }
                     acc.fetch_add(local_us, std::sync::atomic::Ordering::Relaxed);

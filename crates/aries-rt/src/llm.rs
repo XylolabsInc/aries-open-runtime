@@ -9,6 +9,7 @@ use crate::engine::{AriesRuntime, LoadedModel};
 use crate::error::{Result, RuntimeError};
 use crate::memory::PinnedHostBuffer;
 use crate::safetensors::SafeTensorsReader;
+use crate::scheduler::CoreLease;
 use crate::tokenizer::SimpleTokenizer;
 use aries_ioctl::{AriesDevice, DmaDirection};
 use aries_mxq::{CoreMode, HfAriesConfig, MxqPackage, RmiEntry};
@@ -17,6 +18,112 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
+
+/// Pre-computed BAR4 dynamic register template avoiding per-token env lookups and heap allocs.
+pub(crate) struct DynRegPlan {
+    id2_is_cache_pos: bool,
+    slots: Vec<(u64, u32)>, // (bar4_addr, rmi_id: 1=seq_len, 2=total_pos, other=0)
+}
+
+impl DynRegPlan {
+    pub(crate) fn new(mode: CoreMode, rmi: &[RmiEntry]) -> Self {
+        let id2_is_cache_pos = std::env::var_os("ARIES_ID2_IS_CACHE_POS").is_some();
+        let legacy_extended = rmi.len() > 4;
+        let mut slots = Vec::new();
+        let push_base = |base: u64, out: &mut Vec<(u64, u32)>| {
+            if rmi.is_empty() {
+                out.extend_from_slice(&[(base, 0), (base + 4, 0), (base + 8, 1), (base + 12, 2)]);
+                return;
+            }
+            for entry in rmi {
+                if legacy_extended && !matches!(entry.id, 1 | 2 | 16 | 17) {
+                    continue;
+                }
+                let kind = match entry.id {
+                    1 => 1,
+                    2 => 2,
+                    _ => 0,
+                };
+                out.push((base + u64::from(entry.index) * 4, kind));
+            }
+        };
+
+        if let Ok(raw) = std::env::var("ARIES_DYN_REG_BASE") {
+            let s = raw.trim().trim_start_matches("0x").trim_start_matches("0X");
+            if s.is_empty() || s == "0" || s.eq_ignore_ascii_case("none") {
+                return Self {
+                    id2_is_cache_pos,
+                    slots,
+                };
+            }
+            if let Ok(base) = u64::from_str_radix(s, 16) {
+                push_base(base, &mut slots);
+                return Self {
+                    id2_is_cache_pos,
+                    slots,
+                };
+            }
+        }
+
+        let bases: &[u64] = if legacy_extended {
+            match mode {
+                CoreMode::Single => &[0x1_00c0_0000],
+                CoreMode::Global4 | CoreMode::Multi => &[
+                    0x1_00c0_0000,
+                    0x1_01c0_0000,
+                    0x1_02c0_0000,
+                    0x1_03c0_0000,
+                    0x1_08c0_0000,
+                ],
+                CoreMode::Global8 => &[
+                    0x1_00c0_0000,
+                    0x1_01c0_0000,
+                    0x1_02c0_0000,
+                    0x1_03c0_0000,
+                    0x1_08c0_0000,
+                    0x1_10c0_0000,
+                    0x1_11c0_0000,
+                    0x1_12c0_0000,
+                    0x1_13c0_0000,
+                    0x1_18c0_0000,
+                ],
+            }
+        } else {
+            match mode {
+                CoreMode::Single => &[0x1_00c0_0000],
+                CoreMode::Global4 | CoreMode::Multi => &[0x1_08c0_0000],
+                CoreMode::Global8 => &[0x1_08c0_0000, 0x1_18c0_0000],
+            }
+        };
+        slots.reserve(bases.len() * 4);
+        for &base in bases {
+            push_base(base, &mut slots);
+        }
+        Self {
+            id2_is_cache_pos,
+            slots,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn fill_into(&self, seq_len: u32, cache_pos: u32, out: &mut Vec<(u64, u32)>) {
+        let total_pos = if self.id2_is_cache_pos {
+            cache_pos
+        } else {
+            cache_pos.saturating_add(seq_len)
+        };
+        out.clear();
+        out.reserve(self.slots.len());
+        for &(addr, kind) in &self.slots {
+            let val = match kind {
+                1 => seq_len,
+                2 => total_pos,
+                _ => 0,
+            };
+            out.push((addr, val));
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GenerationParams {
@@ -124,7 +231,11 @@ pub struct LlmRunner {
     tokenizer: SimpleTokenizer,
     eos_ids: Vec<u32>,
     plan: DecoderPlan,
+    dyn_regs: DynRegPlan,
+    reg_scratch: Vec<(u64, u32)>,
+    embed_buf: Vec<f32>,
     logits_buf: Vec<f32>,
+    zero_dma_buf: Option<PinnedHostBuffer>,
     cache_dirty: bool,
 }
 
@@ -225,6 +336,8 @@ impl LlmRunner {
             region.addr = model.translate_addr(region.addr);
         }
 
+        let dyn_regs = DynRegPlan::new(model.mode(), model.rmi_entries());
+        let reg_scratch = Vec::with_capacity(dyn_regs.slots.len());
         let mut runner = Self {
             package,
             config,
@@ -235,7 +348,11 @@ impl LlmRunner {
             tokenizer,
             eos_ids,
             plan,
+            dyn_regs,
+            reg_scratch,
+            embed_buf: Vec::with_capacity(hidden),
             logits_buf: vec![0.0f32; vocab],
+            zero_dma_buf: None,
             cache_dirty: true,
         };
         runner.reset_cache()?;
@@ -271,12 +388,21 @@ impl LlmRunner {
         &self.plan.cache
     }
 
-    /// Clear only the active mode's translated `@CAD` ranges using one reusable 1 MiB pre-pinned
-    /// zero buffer (eliminating per-chunk IOMMU pin/unpin churn).
+    /// Clear only the active mode's translated `@CAD` ranges using one cached 1 MiB pre-pinned
+    /// zero buffer (eliminating per-turn IOMMU pin/unpin churn).
     pub fn reset_cache(&mut self) -> Result<()> {
         const CHUNK_BYTES: usize = 1024 * 1024;
-        let zeros =
-            PinnedHostBuffer::new(self.device.clone(), CHUNK_BYTES, DmaDirection::ToDevice)?;
+        if self.zero_dma_buf.is_none() {
+            self.zero_dma_buf = Some(PinnedHostBuffer::new(
+                self.device.clone(),
+                CHUNK_BYTES,
+                DmaDirection::ToDevice,
+            )?);
+        }
+        let zeros = self
+            .zero_dma_buf
+            .as_ref()
+            .expect("zero_dma_buf initialized");
         for region in &self.plan.cache.regions {
             let mut offset = 0u64;
             while offset < region.byte_size {
@@ -303,44 +429,76 @@ impl LlmRunner {
         Ok(ids)
     }
 
-    fn dispatch_embeddings(
+    fn select_variant_for(
+        &self,
+        seq_len: usize,
+        cache_pos: usize,
+    ) -> Result<(Option<u32>, u32, Option<String>)> {
+        match &self.plan.variants {
+            Some(table) => {
+                if let Some(v) = table.select(seq_len as u64, cache_pos as u64) {
+                    Ok((Some(v.variant_idx), v.variant_idx, Some(v.name.clone())))
+                } else if self.plan.has_fallback_variant {
+                    let tail = table.variants.len() as u32;
+                    Ok((Some(tail), tail, Some("prefill_fallback".to_owned())))
+                } else {
+                    Err(invalid(format!(
+                        "no @IVG match for seq={seq_len}, cache={cache_pos}"
+                    )))
+                }
+            }
+            None => Ok((None, 0, None)),
+        }
+    }
+
+    fn dispatch_embeddings_leased(
         &mut self,
+        lease: &CoreLease,
         phase: &str,
         seq_len: usize,
         embeddings: &[f32],
-    ) -> Result<LlmStepTrace> {
+        greedy_fast: bool,
+    ) -> Result<(LlmStepTrace, Option<u32>)> {
         let cache_pos = self.plan.cache.seen_tokens;
         let end = cache_pos
             .checked_add(seq_len)
             .filter(|&n| n <= self.plan.cache.max_seq_len)
             .ok_or_else(|| invalid("KV cache exhausted"))?;
-        let (variant_id, variant_idx, variant_name) = match &self.plan.variants {
-            Some(table) => {
-                if let Some(v) = table.select(seq_len as u64, cache_pos as u64) {
-                    (Some(v.variant_idx), v.variant_idx, Some(v.name.clone()))
-                } else if self.plan.has_fallback_variant {
-                    let tail = table.variants.len() as u32;
-                    (Some(tail), tail, Some("prefill_fallback".to_owned()))
-                } else {
-                    return Err(invalid(format!(
-                        "no @IVG match for seq={seq_len}, cache={cache_pos}"
-                    )));
-                }
-            }
-            None => (None, 0, None),
-        };
+        let (variant_id, variant_idx, variant_name) =
+            self.select_variant_for(seq_len, cache_pos)?;
         self.cache_dirty = true;
 
-        let reg_writes = parse_dyn_reg_writes(
-            self.model.mode(),
-            self.model.rmi_entries(),
-            seq_len as u32,
-            cache_pos as u32,
-        );
-        let elapsed_us = self.model.infer_f32_with_regs_into(
+        self.dyn_regs
+            .fill_into(seq_len as u32, cache_pos as u32, &mut self.reg_scratch);
+
+        if greedy_fast && self.model.supports_greedy_i8_output() {
+            let out = self.model.infer_greedy_i8_with_regs_leased(
+                lease,
+                embeddings,
+                variant_id,
+                &self.reg_scratch,
+            )?;
+            self.plan.cache.seen_tokens = end;
+            return Ok((
+                LlmStepTrace {
+                    phase: phase.into(),
+                    seq_len,
+                    cache_pos,
+                    variant: variant_name,
+                    variant_idx,
+                    logits_min: out.logits_min,
+                    logits_max: out.logits_max,
+                    elapsed_us: out.elapsed_us,
+                },
+                Some(out.token_id),
+            ));
+        }
+
+        let elapsed_us = self.model.infer_f32_with_regs_leased_into(
+            lease,
             embeddings,
             variant_id,
-            &reg_writes,
+            &self.reg_scratch,
             &mut self.logits_buf,
         )?;
 
@@ -360,23 +518,39 @@ impl LlmRunner {
         }
 
         self.plan.cache.seen_tokens = end;
-        Ok(LlmStepTrace {
-            phase: phase.into(),
-            seq_len,
-            cache_pos,
-            variant: variant_name,
-            variant_idx,
-            logits_min: min,
-            logits_max: max,
-            elapsed_us,
-        })
+        Ok((
+            LlmStepTrace {
+                phase: phase.into(),
+                seq_len,
+                cache_pos,
+                variant: variant_name,
+                variant_idx,
+                logits_min: min,
+                logits_max: max,
+                elapsed_us,
+            },
+            None,
+        ))
     }
 
-    fn dispatch_step(&mut self, phase: &str, tokens: &[u32]) -> Result<LlmStepTrace> {
-        let embeddings = self
-            .embeddings
-            .read_embedding_rows(&self.embedding_name, tokens)?;
-        self.dispatch_embeddings(phase, tokens.len(), &embeddings)
+    fn dispatch_step_leased(
+        &mut self,
+        lease: &CoreLease,
+        phase: &str,
+        tokens: &[u32],
+        greedy_fast: bool,
+    ) -> Result<(LlmStepTrace, Option<u32>)> {
+        let mut buf = std::mem::take(&mut self.embed_buf);
+        let read_res =
+            self.embeddings
+                .read_embedding_rows_into(&self.embedding_name, tokens, &mut buf);
+        if let Err(e) = read_res {
+            self.embed_buf = buf;
+            return Err(e);
+        }
+        let res = self.dispatch_embeddings_leased(lease, phase, tokens.len(), &buf, greedy_fast);
+        self.embed_buf = buf;
+        res
     }
 
     fn select_prefill_chunk(&self, remaining: usize, pos: usize) -> Result<usize> {
@@ -444,44 +618,63 @@ impl LlmRunner {
             return Ok(result);
         }
 
+        // Hold one session CoreLease across prefill + decode (eliminates LOCK/UNLOCK per token).
+        let session_lease = self.model.acquire_session_lease()?;
+        let greedy_fast = params.temperature <= 1e-5;
+
         // 1. Chunked prefill from pre-merged embeddings
         let prefill = Instant::now();
         let mut cursor = 0usize;
+        let mut last_greedy = None;
         while cursor < seq_total {
             let pos = self.plan.cache.seen_tokens;
             let n = self.select_prefill_chunk(seq_total - cursor, pos)?;
             let slice = &prompt_embeddings[cursor * hidden..(cursor + n) * hidden];
-            let trace = self.dispatch_embeddings("prefill", n, slice)?;
+            let is_last_chunk = cursor + n >= seq_total;
+            let (trace, tok) = self.dispatch_embeddings_leased(
+                &session_lease,
+                "prefill",
+                n,
+                slice,
+                greedy_fast || !is_last_chunk,
+            )?;
             result.steps.push(trace);
+            last_greedy = tok;
             cursor += n;
         }
         result.prefill_ms = prefill.elapsed().as_secs_f64() * 1000.0;
 
         let mut state = params.seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut next = sample_next_token(
-            &self.logits_buf,
-            params.temperature,
-            params.top_k,
-            params.top_p,
-            &mut state,
-        );
-        result.generated_tokens.push(next);
-        let first = Instant::now();
-        result.ttft_ms = first.duration_since(start).as_secs_f64() * 1000.0;
-
-        // 2. Autoregressive decode loop (zero heap allocation for logits/DMA buffers)
-        while result.generated_tokens.len() < limit && !self.eos_ids.contains(&next) {
-            let trace = self.dispatch_step("decode", &[next])?;
-            result.steps.push(trace);
-            next = sample_next_token(
+        let mut next = last_greedy.unwrap_or_else(|| {
+            sample_next_token(
                 &self.logits_buf,
                 params.temperature,
                 params.top_k,
                 params.top_p,
                 &mut state,
-            );
+            )
+        });
+        result.generated_tokens.push(next);
+        let first = Instant::now();
+        result.ttft_ms = first.duration_since(start).as_secs_f64() * 1000.0;
+
+        // 2. Autoregressive decode loop (zero heap allocation, zero LOCK/UNLOCK per token)
+        while result.generated_tokens.len() < limit && !self.eos_ids.contains(&next) {
+            let (trace, tok) =
+                self.dispatch_step_leased(&session_lease, "decode", &[next], greedy_fast)?;
+            result.steps.push(trace);
+            next = tok.unwrap_or_else(|| {
+                sample_next_token(
+                    &self.logits_buf,
+                    params.temperature,
+                    params.top_k,
+                    params.top_p,
+                    &mut state,
+                )
+            });
             result.generated_tokens.push(next);
         }
+        drop(session_lease);
 
         let decoded = result.generated_tokens.len() - 1;
         if decoded > 0 {
@@ -539,43 +732,61 @@ impl LlmRunner {
             return Ok(result);
         }
 
+        // Hold one session CoreLease across prefill + decode (eliminates LOCK/UNLOCK per token).
+        let session_lease = self.model.acquire_session_lease()?;
+        let greedy_fast = params.temperature <= 1e-5;
+
         // 1. Chunked prefill with automatic chunk shortening at high cache positions
         let prefill = Instant::now();
         let mut rest = result.prompt_tokens.as_slice();
+        let mut last_greedy = None;
         while !rest.is_empty() {
             let pos = self.plan.cache.seen_tokens;
             let n = self.select_prefill_chunk(rest.len(), pos)?;
-            let trace = self.dispatch_step("prefill", &rest[..n])?;
+            let is_last_chunk = n >= rest.len();
+            let (trace, tok) = self.dispatch_step_leased(
+                &session_lease,
+                "prefill",
+                &rest[..n],
+                greedy_fast || !is_last_chunk,
+            )?;
             result.steps.push(trace);
+            last_greedy = tok;
             rest = &rest[n..];
         }
         result.prefill_ms = prefill.elapsed().as_secs_f64() * 1000.0;
 
         let mut state = params.seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut next = sample_next_token(
-            &self.logits_buf,
-            params.temperature,
-            params.top_k,
-            params.top_p,
-            &mut state,
-        );
-        result.generated_tokens.push(next);
-        let first = Instant::now();
-        result.ttft_ms = first.duration_since(start).as_secs_f64() * 1000.0;
-
-        // 2. Autoregressive decode loop (zero heap allocation for logits/DMA buffers)
-        while result.generated_tokens.len() < limit && !self.eos_ids.contains(&next) {
-            let trace = self.dispatch_step("decode", &[next])?;
-            result.steps.push(trace);
-            next = sample_next_token(
+        let mut next = last_greedy.unwrap_or_else(|| {
+            sample_next_token(
                 &self.logits_buf,
                 params.temperature,
                 params.top_k,
                 params.top_p,
                 &mut state,
-            );
+            )
+        });
+        result.generated_tokens.push(next);
+        let first = Instant::now();
+        result.ttft_ms = first.duration_since(start).as_secs_f64() * 1000.0;
+
+        // 2. Autoregressive decode loop (zero heap allocation, zero LOCK/UNLOCK per token)
+        while result.generated_tokens.len() < limit && !self.eos_ids.contains(&next) {
+            let (trace, tok) =
+                self.dispatch_step_leased(&session_lease, "decode", &[next], greedy_fast)?;
+            result.steps.push(trace);
+            next = tok.unwrap_or_else(|| {
+                sample_next_token(
+                    &self.logits_buf,
+                    params.temperature,
+                    params.top_k,
+                    params.top_p,
+                    &mut state,
+                )
+            });
             result.generated_tokens.push(next);
         }
+        drop(session_lease);
 
         let decoded = result.generated_tokens.len() - 1;
         if decoded > 0 {
@@ -618,8 +829,11 @@ pub fn sample_next_token(
         .enumerate()
         .map(|(i, &v)| (i, v / temperature))
         .collect();
+    if k < pairs.len() {
+        pairs.select_nth_unstable_by(k - 1, |a, b| b.1.total_cmp(&a.1));
+        pairs.truncate(k);
+    }
     pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
-    pairs.truncate(k);
 
     let max_v = pairs[0].1;
     let mut probs: Vec<(usize, f32)> = Vec::with_capacity(pairs.len());
