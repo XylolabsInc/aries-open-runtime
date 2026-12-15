@@ -10,8 +10,9 @@ use crate::memory::{
 };
 use crate::quant::{
     dequantize_i8_to_f32_into, dequantize_i8_to_f32_last_token_into, dequantize_i8_to_f32_sg_into,
-    dequantize_i8_to_f32_tiled64_all_into, dequantize_i16_to_f32_into, quantize_f32_to_i8_sg,
-    quantize_f32_to_i8_tiled64, quantize_f32_to_i16, quantize_f32_to_i16_tiled,
+    dequantize_i8_to_f32_tiled64_all_into, dequantize_i16_to_f32_into,
+    dequantize_i16_to_f32_tiled_into, quantize_f32_to_i8_sg, quantize_f32_to_i8_tiled64,
+    quantize_f32_to_i16, quantize_f32_to_i16_tiled,
 };
 use crate::scheduler::CoreScheduler;
 use aries_ioctl::{
@@ -407,7 +408,7 @@ impl LoadedModel {
                 let tile_elems = std::env::var("ARIES_I16_TILE_ELEMS")
                     .ok()
                     .and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or(32);
+                    .unwrap_or(64);
                 quantize_f32_to_i16_tiled(
                     input,
                     &in_desc.scales,
@@ -1086,12 +1087,34 @@ fn infer_seq_len(in_desc: &TensorDesc, input_elems: usize) -> usize {
 fn dequantize_output_into(out_desc: &TensorDesc, raw: &[u8], seq_len: usize, out_f32: &mut [f32]) {
     let logical_len = out_desc.logical_elements().min(out_f32.len());
     if out_desc.is_int16() {
-        dequantize_i16_to_f32_into(
-            raw,
-            &out_desc.scales,
-            out_desc.zero_point,
-            &mut out_f32[..logical_len],
-        );
+        let channels = out_desc.logical_shape[2] as usize;
+        let tokens = if channels > 0 && logical_len.is_multiple_of(channels) {
+            logical_len / channels
+        } else {
+            1
+        };
+        if (out_desc.tensor_flags & 0x08) != 0 && tokens > 1 && channels >= 64 {
+            let tile_elems = std::env::var("ARIES_I16_TILE_ELEMS")
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(64);
+            dequantize_i16_to_f32_tiled_into(
+                raw,
+                &out_desc.scales,
+                out_desc.zero_point,
+                tokens,
+                channels,
+                tile_elems,
+                &mut out_f32[..logical_len],
+            );
+        } else {
+            dequantize_i16_to_f32_into(
+                raw,
+                &out_desc.scales,
+                out_desc.zero_point,
+                &mut out_f32[..logical_len],
+            );
+        }
     } else if out_desc.has_dynamic_axis() && seq_len > 1 {
         let tiled64 = std::env::var("ARIES_OUT_LINEAR").is_err();
         dequantize_i8_to_f32_last_token_into(
