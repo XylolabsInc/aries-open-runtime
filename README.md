@@ -66,3 +66,7 @@ aries-rt bench alexnet_IMAGENET1K_V1.mxq --mock --mode multi --iters 50 --worker
 Dual-licensed under `MIT` or `Apache-2.0`. See [LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE), and [ORIGINS.md](ORIGINS.md).
 
 Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.).
+
+## Trademarks
+
+Independent community project; not affiliated with, endorsed by, or sponsored by Mobilint, Inc. Mobilint and ARIES are trademarks or registered trademarks of Mobilint, Inc.
