@@ -296,6 +296,7 @@ pub struct FastInfo {
     pub active_fds: u32,
     pub monitor_fds: u32,
     pub hwmon_registered: u32,
+    /// Maximum DMA registration and transaction size, or zero on older drivers.
     pub max_dma_bytes: u32,
     pub reserved: [u32; 4],
 }
@@ -399,6 +400,7 @@ mod tests {
         assert_eq!(size_of::<AriesDmaMemory>(), 32);
         assert_eq!(size_of::<AriesDmaJob>(), 40);
         assert_eq!(size_of::<FastInfo>(), 72);
+        assert_eq!(std::mem::offset_of!(FastInfo, max_dma_bytes), 52);
         assert_eq!(size_of::<DmaPollJob>(), 40);
         assert_eq!(size_of::<CqBatchOp>(), 16);
         assert_eq!(size_of::<CqBatch>(), 16 + 16 * 32);

@@ -51,7 +51,7 @@ mod tests {
     use aries_mxq::{CoreMode, MXQ_MAGIC, MXQ_SENTINEL, mxq_byte_sum};
     use std::sync::Arc;
 
-    fn write_test_mxq(path: &std::path::Path) {
+    fn write_test_mxq(path: &std::path::Path, weight_len: usize) {
         let mut out = Vec::new();
         out.extend_from_slice(&MXQ_MAGIC);
         out.extend_from_slice(&0u16.to_le_bytes());
@@ -159,7 +159,7 @@ mod tests {
 
         out.extend_from_slice(b"@BIN");
         out.extend_from_slice(&1u32.to_le_bytes());
-        let w = vec![7u8; 512];
+        let w = vec![7u8; weight_len];
         out.extend_from_slice(&0xFF4Cu32.to_le_bytes());
         out.extend_from_slice(&1u32.to_le_bytes());
         out.extend_from_slice(&1i16.to_le_bytes());
@@ -191,7 +191,7 @@ mod tests {
     #[test]
     fn vision_runner_and_async_pool_on_mock_device() {
         let tmp = std::env::temp_dir().join("aries_rt_test_vision.mxq");
-        write_test_mxq(&tmp);
+        write_test_mxq(&tmp, 512);
 
         let mock = Arc::new(MockDevice::new());
         // Simulate class 3 having highest score in output buffer at DDR + 0x1000
@@ -233,6 +233,29 @@ mod tests {
         drop(model);
         assert_eq!(mock.active_ddr_allocations(), 0);
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn model_loader_uploads_weight_blob_in_chunks() {
+        let tmp = std::env::temp_dir().join(format!("aries_rt_chunked_{}.mxq", std::process::id()));
+        let weight_len = 150_001;
+        write_test_mxq(&tmp, weight_len);
+        let mock = Arc::new(MockDevice::new());
+        mock.set_dma_limits(65_536, 131_072, Some(131_072), 0)
+            .unwrap();
+        let rt = AriesRuntime::from_device(mock.clone());
+        let model = rt.load_mxq(&tmp, Some(CoreMode::Single)).unwrap();
+        let stats = mock.stats();
+        assert_eq!(stats.dma_writes, 3);
+        assert_eq!(stats.dma_pin_count, 2);
+        assert_eq!(stats.dma_bytes_written, weight_len as u64);
+        let mut card = vec![0; weight_len];
+        mock.dma_read(ARIES_DRAM_BASE_ADDR + 0x2000, &mut card)
+            .unwrap();
+        assert_eq!(card, vec![7; weight_len]);
+        drop(model);
+        assert_eq!(mock.active_ddr_allocations(), 0);
+        std::fs::remove_file(tmp).unwrap();
     }
 
     #[test]
