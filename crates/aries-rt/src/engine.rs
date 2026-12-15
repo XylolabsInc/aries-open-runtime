@@ -9,6 +9,7 @@ use crate::memory::{
 };
 use crate::quant::{
     dequantize_i8_to_f32_into, dequantize_i8_to_f32_sg_into, quantize_f32_to_i8_sg,
+    quantize_f32_to_i8_tiled64,
 };
 use crate::scheduler::CoreScheduler;
 use aries_ioctl::{
@@ -150,7 +151,10 @@ impl AriesRuntime {
         let variant_tables = bundle.variant_tables.clone();
         let summary = archive.summary();
         let memory_plan = MxqMemoryPlan::load(self.device.clone(), &archive, mode)?;
-        let initial_slots = memory_plan.replica_count().max(4);
+        let initial_slots = memory_plan
+            .replica_count()
+            .max(memory_plan.stats.ping_pong_arenas)
+            .max(16);
 
         let in_pool = inputs
             .first()
@@ -351,6 +355,30 @@ impl LoadedModel {
                 sg,
                 &mut in_buf.as_mut_slice()[..dma_len],
             );
+        } else if in_desc.has_dynamic_axis() {
+            let channels = in_desc.logical_shape[2] as usize;
+            if channels >= 64
+                && channels.is_multiple_of(64)
+                && input.len() > channels
+                && input.len().is_multiple_of(channels)
+            {
+                let seq_len = input.len() / channels;
+                quantize_f32_to_i8_tiled64(
+                    input,
+                    &in_desc.scales,
+                    in_desc.zero_point,
+                    seq_len,
+                    channels,
+                    &mut in_buf.as_mut_slice()[..dma_len],
+                );
+            } else {
+                quantize_f32_to_i8(
+                    input,
+                    &in_desc.scales,
+                    in_desc.zero_point,
+                    &mut in_buf.as_mut_slice()[..dma_len],
+                );
+            }
         } else {
             quantize_f32_to_i8(
                 input,
@@ -441,7 +469,7 @@ impl LoadedModel {
 
             let lease = self
                 .scheduler
-                .acquire_topology(self.mode, &self.memory_plan.topology)?;
+                .acquire_topology(self.mode, arena.topology())?;
             pp.activate(self.device.as_ref(), arena.index())?;
             let dispatch = lease.dispatch_selection();
             let op = CqBatchOp {
@@ -550,7 +578,7 @@ impl LoadedModel {
 
             let lease = self
                 .scheduler
-                .acquire_topology(self.mode, &self.memory_plan.topology)?;
+                .acquire_topology(self.mode, arena.topology())?;
             pp.activate(self.device.as_ref(), arena.index())?;
 
             let dispatch = lease.dispatch_selection();

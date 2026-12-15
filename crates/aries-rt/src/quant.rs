@@ -333,6 +333,52 @@ pub fn quantize_f32_to_i8(input: &[f32], scales: &[f32], zero_point: i32, dst: &
     }
 }
 
+/// Quantize a `[seq_len, channels]` FP32 embedding matrix into the 64-channel tiled INT8 layout
+/// `[channels / 64, seq_len, 64]` expected by MXQv8 dynamic-sequence LLM/VLM graphs.
+///
+/// Offset formula verified on live ARIES silicon:
+/// `dst[(c / 64) * (seq_len * 64) + t * 64 + (c % 64)] = quant(input[t * channels + c], scales[c])`.
+pub fn quantize_f32_to_i8_tiled64(
+    input: &[f32],
+    scales: &[f32],
+    zero_point: i32,
+    seq_len: usize,
+    channels: usize,
+    dst: &mut [u8],
+) {
+    if seq_len <= 1 || channels == 0 || !channels.is_multiple_of(64) {
+        quantize_f32_to_i8(input, scales, zero_point, dst);
+        return;
+    }
+    let tiles = channels / 64;
+    let tile_stride = seq_len * 64;
+    let per_channel = scales.len() >= channels;
+    let uniform_scale = if scales.is_empty() { 1.0 } else { scales[0] };
+    let zp = zero_point as f32;
+
+    for t in 0..seq_len {
+        let row_src = t * channels;
+        for tile in 0..tiles {
+            let c0 = tile * 64;
+            let src_slice = &input[row_src + c0..row_src + c0 + 64];
+            let dst_off = tile * tile_stride + t * 64;
+            let dst_slice = &mut dst[dst_off..dst_off + 64];
+            if per_channel {
+                let sc_slice = &scales[c0..c0 + 64];
+                for ((o, &v), &s) in dst_slice
+                    .iter_mut()
+                    .zip(src_slice.iter())
+                    .zip(sc_slice.iter())
+                {
+                    *o = quant_scalar_one(v, s, zp);
+                }
+            } else {
+                quantize_f32_to_i8(src_slice, &[uniform_scale], zero_point, dst_slice);
+            }
+        }
+    }
+}
+
 /// Scatter-quantize FP32 logical tensor into a padded INT8 DMA buffer according to `sg`.
 pub fn quantize_f32_to_i8_sg(
     input: &[f32],
@@ -692,5 +738,25 @@ mod tests {
             );
         }
         assert_eq!(yolo_simd, yolo_ref, "80-channel YOLO dequant mismatch");
+
+        // 5) 64-channel tiled [C/64, seq_len, 64] dynamic-seq LLM prefill packing
+        let seq_len = 5usize;
+        let channels = 128usize;
+        let llm_scales: Vec<f32> = (0..channels).map(|c| 0.01 + (c as f32) * 0.001).collect();
+        let mut llm_in = vec![0.0f32; seq_len * channels];
+        for t in 0..seq_len {
+            for c in 0..channels {
+                llm_in[t * channels + c] = ((t * 17 + c) as f32 - 40.0) * llm_scales[c];
+            }
+        }
+        let mut tiled = vec![0u8; seq_len * channels];
+        quantize_f32_to_i8_tiled64(&llm_in, &llm_scales, 0, seq_len, channels, &mut tiled);
+        for t in 0..seq_len {
+            for c in 0..channels {
+                let off = (c / 64) * (seq_len * 64) + t * 64 + (c % 64);
+                let expected = quant_scalar_one(llm_in[t * channels + c], llm_scales[c], 0.0);
+                assert_eq!(tiled[off], expected, "tiled64 mismatch at t={t} c={c}");
+            }
+        }
     }
 }
