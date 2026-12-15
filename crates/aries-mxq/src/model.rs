@@ -241,15 +241,16 @@ pub struct TensorDesc {
 impl TensorDesc {
     /// Signed 8-bit integer tensor element encoding (`0x0007`).
     pub const DTYPE_INT8: u16 = 0x0007;
-    /// Signed 16-bit integer tensor element encoding (`0x8003`, e.g. multimodal vision-to-text embeddings).
-    pub const DTYPE_INT16: u16 = 0x8003;
+    /// IEEE-754 binary16 (FP16) tensor element encoding (`0x8003`, e.g. multimodal encoder
+    /// outputs and decoder `inputs_embeds`).
+    pub const DTYPE_FP16: u16 = 0x8003;
 
-    pub fn is_int16(&self) -> bool {
-        self.dtype_code == Self::DTYPE_INT16
+    pub fn is_fp16(&self) -> bool {
+        self.dtype_code == Self::DTYPE_FP16
     }
 
     pub fn elem_bytes(&self) -> usize {
-        if self.is_int16() { 2 } else { 1 }
+        if self.is_fp16() { 2 } else { 1 }
     }
 
     pub fn num_elements(&self) -> usize {
