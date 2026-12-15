@@ -1,0 +1,24 @@
+[package]
+name = "aries-ext"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Runtime support for @MMA xylo_ext metadata, .mxqpack streaming/MoE bundles, hybrid host ops, and multi-card ARIES meshes"
+
+[dependencies]
+aries-ioctl.workspace = true
+aries-mxq.workspace = true
+aries-rt.workspace = true
+crc32fast.workspace = true
+lz4_flex.workspace = true
+memmap2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+zstd.workspace = true
+
+[lints]
+workspace = true

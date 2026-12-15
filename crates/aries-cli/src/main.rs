@@ -5,6 +5,10 @@
 
 #![forbid(unsafe_code)]
 
+use aries_ext::{
+    AriesSubgraphRunner, DynParamValues, DynParamWriter, HybridGraphExecutor, MxqPackArchive,
+    extract_xylo_ext_from_file,
+};
 use aries_ioctl::{
     ARIES_DRAM_BASE_ADDR, ARIES_OPEN_OP_USE_CQ, ARIES_OPEN_OP_WAIT_DONE,
     CoreSelection, CqBatchOp, LockCoreMode, MockDevice,
@@ -104,6 +108,34 @@ enum Command {
         device: PathBuf,
         #[arg(long)]
         mock: bool,
+    },
+    /// Inspect @MMA xylo_ext metadata embedded inside an .mxq file
+    ExtInspect {
+        file: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect and optionally verify a .mxqpack (MXQP v1) unified bundle
+    BundleInspect {
+        file: PathBuf,
+        #[arg(long)]
+        verify: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Load and execute a .mxqpack (MXQP v1) unified bundle on hardware or MockDevice
+    BundleRun {
+        file: PathBuf,
+        #[arg(long, default_value = "/dev/aries0")]
+        device: PathBuf,
+        #[arg(long)]
+        mock: bool,
+        #[arg(long)]
+        mode: Option<String>,
+        #[arg(long, default_value_t = 5)]
+        iters: usize,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -1113,6 +1145,16 @@ fn main() -> ExitCode {
             json,
         } => cmd_bench(model.as_deref(), &device, mock, &mode, iters, workers, json),
         Command::Selftest { device, mock } => cmd_selftest(&device, mock),
+        Command::ExtInspect { file, json } => cmd_ext_inspect(&file, json),
+        Command::BundleInspect { file, verify, json } => cmd_bundle_inspect(&file, verify, json),
+        Command::BundleRun {
+            file,
+            device,
+            mock,
+            mode,
+            iters,
+            json,
+        } => cmd_bundle_run(&file, &device, mock, &mode, iters, json),
     };
 
     match res {
@@ -1122,4 +1164,282 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn cmd_ext_inspect(file: &Path, json: bool) -> Result<(), String> {
+    let ext_opt = extract_xylo_ext_from_file(file).map_err(|e| e.to_string())?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&ext_opt).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+    match ext_opt {
+        Some(ext) => {
+            println!("File:          {}", file.display());
+            println!("Schema:        xylo_ext v{}", ext.schema_version);
+            if let Some(ref arch) = ext.xylo_arch {
+                println!(
+                    "Architecture:  {:?} (model={:?}, layers={:?}, hidden={:?}, vocab={:?})",
+                    arch.family,
+                    arch.model_name,
+                    arch.num_hidden_layers,
+                    arch.hidden_size,
+                    arch.vocab_size
+                );
+            }
+            if let Some(ref dp) = ext.xylo_dyn_params {
+                println!(
+                    "DynParams:     {} clusters, {} BAR4 slots",
+                    dp.clusters.len(),
+                    dp.slots.len()
+                );
+            }
+            if let Some(ref io) = ext.xylo_io_hints {
+                println!(
+                    "IO Hints:      in={:?} out={:?} rgb={} yolo={} cls={} mel={}",
+                    io.input_layout,
+                    io.output_layout,
+                    io.rgb_normalize.is_some(),
+                    io.yolo_decode.is_some(),
+                    io.classification.is_some(),
+                    io.audio_mel.is_some()
+                );
+            }
+            if let Some(ref q) = ext.xylo_quant {
+                println!(
+                    "Quant:         {:?} (W{}A{}, group={}, {} layers)",
+                    q.scheme,
+                    q.default_weight_bits,
+                    q.default_act_bits,
+                    q.default_group_size,
+                    q.layers.len()
+                );
+            }
+            if let Some(ref m) = ext.xylo_mesh {
+                println!(
+                    "Mesh:          {} cards (TP={} x PP={}, {} collectives)",
+                    m.cards,
+                    m.tp,
+                    m.pp,
+                    m.collectives.len()
+                );
+            }
+            if let Some(ref h) = ext.xylo_hybrid {
+                println!(
+                    "Hybrid DAG:    {} nodes (inputs={:?}, outputs={:?})",
+                    h.nodes.len(),
+                    h.inputs,
+                    h.outputs
+                );
+            }
+        }
+        None => {
+            println!("No @MMA xylo_ext metadata found in {}", file.display());
+        }
+    }
+    Ok(())
+}
+
+fn cmd_bundle_inspect(file: &Path, verify: bool, json: bool) -> Result<(), String> {
+    let archive = MxqPackArchive::open(file).map_err(|e| e.to_string())?;
+    let report = if verify {
+        Some(archive.verify_all().map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+
+    if json {
+        let out = serde_json::json!({
+            "path": file,
+            "header": archive.header(),
+            "manifest": archive.manifest(),
+            "verified": report,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+
+    let hdr = archive.header();
+    let man = archive.manifest();
+    println!(
+        "Bundle:        {} ({:.2} MiB)",
+        file.display(),
+        hdr.total_size as f64 / (1024.0 * 1024.0)
+    );
+    println!(
+        "Header:        MXQP v{} | flags=0x{:04x} | toc={} | payload_off=0x{:x} | crc32=0x{:08x}",
+        hdr.version, hdr.flags, hdr.toc_count, hdr.payload_offset, hdr.header_crc32
+    );
+    println!(
+        "Manifest:      name={:?} | max_chunk={} MiB | entries={} | chunks={} | experts={}",
+        man.bundle_name,
+        man.stream_chunks.max_chunk_bytes / (1024 * 1024),
+        man.entries.len(),
+        man.stream_chunks.chunks.len(),
+        man.expert_table
+            .as_ref()
+            .map(|e| e.experts.len())
+            .unwrap_or(0)
+    );
+    if let Some(ref arch) = man.xylo_ext.xylo_arch {
+        println!(
+            "Architecture:  {:?} (model={:?}, layers={:?}, hidden={:?})",
+            arch.family, arch.model_name, arch.num_hidden_layers, arch.hidden_size
+        );
+    }
+    for ent in &man.entries {
+        println!(
+            "  Entry {:?}: kind={:?} compress={:?} raw={}B stored={}B crc32=0x{:08x}",
+            ent.name, ent.kind, ent.compression, ent.raw_len, ent.stored_len, ent.crc32
+        );
+    }
+    if let Some(rep) = report {
+        println!(
+            "Verify:        PASS (toc={}, chunks={}, experts={}, entries={}, raw={}B, stored={}B)",
+            rep.toc_entries_verified,
+            rep.chunks_verified,
+            rep.experts_verified,
+            rep.entries_verified,
+            rep.total_raw_bytes,
+            rep.total_stored_bytes
+        );
+    }
+    Ok(())
+}
+
+fn cmd_bundle_run(
+    file: &Path,
+    device: &Path,
+    mock: bool,
+    mode: &Option<String>,
+    iters: usize,
+    json: bool,
+) -> Result<(), String> {
+    let archive = MxqPackArchive::open(file).map_err(|e| e.to_string())?;
+    let primary_name = archive
+        .primary_mxq_name()
+        .ok_or_else(|| "bundle contains no MxqSubgraph entry".to_owned())?
+        .to_owned();
+    let mxq_bytes = archive.read_entry(&primary_name).map_err(|e| e.to_string())?;
+
+    let tmp_path = std::env::temp_dir().join(format!(
+        "aries_rt_bundle_run_{}_{}.mxq",
+        std::process::id(),
+        Instant::now().elapsed().as_nanos()
+    ));
+    std::fs::write(&tmp_path, &mxq_bytes).map_err(|e| e.to_string())?;
+    let _guard = TempFileGuard(tmp_path.clone());
+
+    let rt = open_runtime(device, mock)?;
+    let core_mode = parse_mode_opt(mode)?;
+    let loaded = rt
+        .load_mxq(&tmp_path, core_mode)
+        .map_err(|e| e.to_string())?;
+
+    // Write declarative BAR4 dynamic parameters when present in xylo_ext.
+    let dyn_writes = if let Some(ref dp) = archive.xylo_ext().xylo_dyn_params {
+        let writer = DynParamWriter::new(dp.clone());
+        let vals = DynParamValues::new(0, 0, 1, 0);
+        writer
+            .write_to_device(rt.device().as_ref(), &vals)
+            .map(|w| w.len())
+            .unwrap_or(0)
+    } else {
+        0
+    };
+
+    let in_len = loaded
+        .input_descs()
+        .first()
+        .map(|d| d.logical_elements())
+        .unwrap_or(64);
+    let input = vec![0.25f32; in_len];
+    let n_iters = iters.max(1);
+
+    let mut total_us = 0u64;
+    let mut last_out_len = 0usize;
+    let mut used_hybrid = false;
+
+    if let Some(ref hybrid) = archive.xylo_ext().xylo_hybrid
+        && hybrid.inputs.len() == 1
+        && hybrid.nodes.iter().all(|n| match &n.node {
+            aries_ext::HybridNodeKind::NpuSubgraph { component, .. } => component == &primary_name,
+            aries_ext::HybridNodeKind::HostOp { .. } => true,
+        })
+    {
+        let mut runner = AriesSubgraphRunner::new();
+        runner.register(primary_name.clone(), loaded.clone());
+        let exec = HybridGraphExecutor::new(hybrid.clone());
+        let in_key = hybrid.inputs[0].clone();
+        for _ in 0..n_iters {
+            let t0 = Instant::now();
+            let mut init = std::collections::BTreeMap::new();
+            init.insert(in_key.clone(), input.clone());
+            let outs = exec.execute(&runner, init).map_err(|e| e.to_string())?;
+            total_us += t0.elapsed().as_micros() as u64;
+            last_out_len = outs.values().next().map(Vec::len).unwrap_or(0);
+        }
+        used_hybrid = true;
+    } else {
+        for _ in 0..n_iters {
+            let r = loaded
+                .infer_f32(&input, None, None)
+                .map_err(|e| e.to_string())?;
+            total_us += r.elapsed_us;
+            last_out_len = r.outputs.first().map(Vec::len).unwrap_or(0);
+        }
+    }
+
+    let avg_us = total_us as f64 / (n_iters as f64);
+    let arch_family = archive
+        .xylo_ext()
+        .xylo_arch
+        .as_ref()
+        .map(|a| format!("{:?}", a.family));
+
+    if json {
+        let out = serde_json::json!({
+            "bundle": file,
+            "subgraph": primary_name,
+            "arch_family": arch_family,
+            "mode": loaded.mode().to_string(),
+            "iters": n_iters,
+            "avg_us": avg_us,
+            "output_elements": last_out_len,
+            "dyn_param_writes": dyn_writes,
+            "hybrid_dag": used_hybrid,
+            "memory": loaded.memory_stats(),
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "Ran bundle {} [{}] in {} mode ({} iters, hybrid={}): avg {:.1} us | DDR {:.2} MiB | bar4_writes={} | output={} elems",
+            file.display(),
+            primary_name,
+            loaded.mode(),
+            n_iters,
+            used_hybrid,
+            avg_us,
+            loaded.memory_stats().ddr_span_bytes as f64 / (1024.0 * 1024.0),
+            dyn_writes,
+            last_out_len
+        );
+    }
+    Ok(())
 }
