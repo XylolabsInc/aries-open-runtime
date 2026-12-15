@@ -39,6 +39,19 @@ pub enum IoctlError {
     #[error("DMA buffer 0x{ptr:x} is not registered")]
     DmaNotRegistered { ptr: u64 },
 
+    #[error(
+        "DMA resource limit: requested transfer {requested} bytes; staging attempt {staging} bytes; {limits}; {cause}"
+    )]
+    DmaResource {
+        requested: usize,
+        staging: usize,
+        limits: String,
+        cause: String,
+    },
+
+    #[error("DMA failed: {transfer}; registration release also failed: {release}")]
+    DmaCleanup { transfer: String, release: String },
+
     #[error("device is offline or removed")]
     DeviceRemoved,
 }
