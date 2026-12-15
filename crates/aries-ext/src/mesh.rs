@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Multi-card (`/dev/aries0..N`, 1-8 MLA100 cards) Tensor-Parallel and Pipeline-Parallel

@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Full in-process `MockDevice` backend simulating Mobilint ARIES / MLA100 silicon.

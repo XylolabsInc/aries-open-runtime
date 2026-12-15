@@ -1,5 +1,5 @@
 <!-- SPDX-License-Identifier: Apache-2.0
-     Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.) -->
+     Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc. -->
 
 <p align="center">
   <picture>
@@ -89,7 +89,7 @@ ARIES_DMA_CHUNK_BYTES=67108864 cargo run --release -p aries-ioctl \
 
 Licensed under `Apache-2.0`. See [LICENSE](LICENSE) and [ORIGINS.md](ORIGINS.md).
 
-Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.).
+Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
 ## Trademarks
 

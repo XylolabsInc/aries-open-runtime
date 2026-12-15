@@ -2,7 +2,7 @@
 /*
  * Mobilint ARIES Open Runtime - C ABI Header (libaries_open_rt)
  *
- * Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+ * Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
  */
 
 #ifndef ARIES_OPEN_RT_H

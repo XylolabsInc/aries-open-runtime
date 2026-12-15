@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Sequential and pipelined `<= 64 MiB` streaming chunk DMA uploader honoring `FAST_INFO.max_dma_bytes`.
