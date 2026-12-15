@@ -176,6 +176,50 @@ impl TargetLocation {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScatterGatherMap {
+    pub src_offsets: Vec<u32>,
+    pub lengths: Vec<u32>,
+    pub dst_offsets: Vec<u32>,
+}
+
+impl ScatterGatherMap {
+    pub fn max_src_end(&self) -> usize {
+        self.src_offsets
+            .iter()
+            .zip(self.lengths.iter())
+            .map(|(&s, &l)| (s as usize).saturating_add(l as usize))
+            .max()
+            .unwrap_or(0)
+    }
+
+    pub fn max_dst_end(&self) -> usize {
+        self.dst_offsets
+            .iter()
+            .zip(self.lengths.iter())
+            .map(|(&d, &l)| (d as usize).saturating_add(l as usize))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Copy slices from `src` to `dst` using `(src_offsets, lengths, dst_offsets)`.
+    pub fn apply(&self, src: &[u8], dst: &mut [u8]) {
+        for ((&so, &len), &doff) in self
+            .src_offsets
+            .iter()
+            .zip(self.lengths.iter())
+            .zip(self.dst_offsets.iter())
+        {
+            let s = so as usize;
+            let d = doff as usize;
+            let l = len as usize;
+            if s.saturating_add(l) <= src.len() && d.saturating_add(l) <= dst.len() {
+                dst[d..d + l].copy_from_slice(&src[s..s + l]);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TensorDesc {
     pub name: String,
     pub locations: Vec<TargetLocation>,
@@ -189,11 +233,18 @@ pub struct TensorDesc {
     pub quant_mode: u32,
     pub scales: Vec<f32>,
     pub zero_point: i32,
+    pub sg_map: Option<ScatterGatherMap>,
 }
 
 impl TensorDesc {
     pub fn num_elements(&self) -> usize {
         self.orig_shape[0] as usize * self.orig_shape[1] as usize * self.orig_shape[2] as usize
+    }
+
+    pub fn logical_elements(&self) -> usize {
+        self.logical_shape[0] as usize
+            * self.logical_shape[1] as usize
+            * self.logical_shape[2] as usize
     }
 
     pub fn padded_elements(&self) -> usize {
@@ -212,6 +263,38 @@ impl TensorDesc {
             .find(|l| l.core_mode() == Some(mode))
             .or_else(|| self.locations.first())
             .map(|l| l.npu_addr)
+    }
+
+    pub fn addrs_for_mode(&self, mode: CoreMode) -> Vec<u64> {
+        let matched: Vec<u64> = self
+            .locations
+            .iter()
+            .filter(|l| l.core_mode() == Some(mode))
+            .map(|l| l.npu_addr)
+            .collect();
+        if matched.is_empty() {
+            self.locations.first().map(|l| l.npu_addr).into_iter().collect()
+        } else {
+            matched
+        }
+    }
+
+    pub fn addr_for_mode_and_core(&self, mode: CoreMode, core_seq: usize) -> Option<u64> {
+        let cluster_id = (core_seq / 5 + 1) as u16;
+        let core_id = if core_seq.is_multiple_of(5) {
+            -2i16
+        } else {
+            (core_seq % 5) as i16
+        };
+        self.locations
+            .iter()
+            .find(|l| {
+                l.core_mode() == Some(mode)
+                    && l.cluster_id == cluster_id
+                    && l.core_id == core_id
+            })
+            .map(|l| l.npu_addr)
+            .or_else(|| self.addr_for_mode(mode))
     }
 }
 
@@ -282,6 +365,14 @@ impl BlobDesc {
             .iter()
             .find(|l| l.core_mode() == Some(mode))
             .map(|l| l.npu_addr)
+    }
+
+    pub fn addrs_for_mode(&self, mode: CoreMode) -> Vec<u64> {
+        self.locations
+            .iter()
+            .filter(|l| l.core_mode() == Some(mode))
+            .map(|l| l.npu_addr)
+            .collect()
     }
 }
 

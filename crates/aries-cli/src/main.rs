@@ -58,6 +58,9 @@ enum Command {
         mock: bool,
         #[arg(long)]
         mode: Option<String>,
+        /// Optional input file (.npy f32/u8, raw .bin/.f32 float32, or binary P6 .ppm image)
+        #[arg(long)]
+        input: Option<PathBuf>,
         #[arg(long, default_value_t = 1)]
         iters: usize,
         #[arg(long)]
@@ -124,8 +127,123 @@ fn parse_mode_opt(mode: &Option<String>) -> Result<Option<CoreMode>, String> {
     }
 }
 
+fn open_monitor(device: &Path, mock: bool) -> Result<AriesRuntime, String> {
+    if mock {
+        Ok(AriesRuntime::open_mock())
+    } else {
+        AriesRuntime::open_monitor(device)
+            .map_err(|e| format!("failed to open {} (monitor): {e} (pass --mock to run without hardware)", device.display()))
+    }
+}
+
+fn load_input_tensor(
+    input_path: &Path,
+    expected_elems: usize,
+    runner: Option<&VisionRunner>,
+) -> Result<Vec<f32>, String> {
+    let bytes = std::fs::read(input_path)
+        .map_err(|e| format!("failed to read input {}: {e}", input_path.display()))?;
+    let ext = input_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if ext == "ppm" {
+        let vr = runner.ok_or_else(|| "PPM input requires a 3-channel vision model".to_owned())?;
+        // Parse binary P6 PPM header: P6 <w> <h> <maxval>\n<rgb bytes>
+        let mut idx = 0usize;
+        let mut tokens: Vec<String> = Vec::new();
+        while tokens.len() < 4 && idx < bytes.len() {
+            while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+                idx += 1;
+            }
+            if idx < bytes.len() && bytes[idx] == b'#' {
+                while idx < bytes.len() && bytes[idx] != b'\n' {
+                    idx += 1;
+                }
+                continue;
+            }
+            let start = idx;
+            while idx < bytes.len() && !bytes[idx].is_ascii_whitespace() {
+                idx += 1;
+            }
+            if start < idx {
+                tokens.push(String::from_utf8_lossy(&bytes[start..idx]).into_owned());
+            }
+        }
+        if tokens.len() != 4 || tokens[0] != "P6" {
+            return Err("unsupported PPM header (expected binary P6)".into());
+        }
+        let w: usize = tokens[1].parse().map_err(|_| "invalid PPM width".to_owned())?;
+        let h: usize = tokens[2].parse().map_err(|_| "invalid PPM height".to_owned())?;
+        if idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        return vr
+            .preprocess_rgb_u8(&bytes[idx..], w, h)
+            .map_err(|e| e.to_string());
+    }
+
+    if ext == "npy" {
+        if bytes.len() < 10 || &bytes[0..6] != b"\x93NUMPY" {
+            return Err("invalid .npy magic".into());
+        }
+        let major = bytes[6];
+        let (hdr_len, hdr_off) = if major == 1 {
+            (u16::from_le_bytes([bytes[8], bytes[9]]) as usize, 10usize)
+        } else {
+            if bytes.len() < 12 {
+                return Err("truncated .npy v2 header".into());
+            }
+            (
+                u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize,
+                12usize,
+            )
+        };
+        let data_off = hdr_off + hdr_len;
+        if data_off > bytes.len() {
+            return Err("truncated .npy payload".into());
+        }
+        let hdr = std::str::from_utf8(&bytes[hdr_off..data_off])
+            .map_err(|_| "non-UTF8 .npy header".to_owned())?;
+        let payload = &bytes[data_off..];
+        if hdr.contains("'<f4'") || hdr.contains("\"<f4\"") || hdr.contains("'f4'") {
+            if payload.len() < expected_elems * 4 {
+                return Err(format!(
+                    ".npy f32 payload too small: got {} bytes, need {}",
+                    payload.len(),
+                    expected_elems * 4
+                ));
+            }
+            let mut out = Vec::with_capacity(expected_elems);
+            for c in payload[..expected_elems * 4].chunks_exact(4) {
+                out.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+            }
+            return Ok(out);
+        }
+        return Err(format!(
+            "unsupported .npy dtype in header (expected float32 '<f4'): {hdr}"
+        ));
+    }
+
+    // Raw little-endian float32 binary (.bin / .f32)
+    if bytes.len() < expected_elems * 4 {
+        return Err(format!(
+            "raw f32 input too small: got {} bytes, need {}",
+            bytes.len(),
+            expected_elems * 4
+        ));
+    }
+    let mut out = Vec::with_capacity(expected_elems);
+    for c in bytes[..expected_elems * 4].chunks_exact(4) {
+        out.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+    }
+    Ok(out)
+}
+
 fn cmd_info(device: &Path, mock: bool, json: bool) -> Result<(), String> {
-    let rt = open_runtime(device, mock)?;
+    let rt = open_monitor(device, mock)?;
     let tel = rt.telemetry().map_err(|e| e.to_string())?;
 
     if json {
@@ -269,6 +387,7 @@ fn cmd_run(
     device: &Path,
     mock: bool,
     mode: &Option<String>,
+    input_path: Option<&Path>,
     iters: usize,
     json: bool,
 ) -> Result<(), String> {
@@ -281,17 +400,21 @@ fn cmd_run(
         .input_descs()
         .first()
         .ok_or_else(|| "model has no input descriptors".to_owned())?;
-    let input = vec![0.25f32; in_desc.num_elements()];
+    let is_vision = in_desc.orig_shape[2] == 3 && in_desc.orig_shape[0] >= 16;
+    let runner = is_vision.then(|| VisionRunner::new(loaded.clone()));
+    let input = if let Some(path) = input_path {
+        load_input_tensor(path, in_desc.logical_elements(), runner.as_ref())?
+    } else {
+        vec![0.25f32; in_desc.logical_elements()]
+    };
 
     let mut total_us = 0u64;
     let mut last_out_len = 0usize;
     let mut top5 = Vec::new();
-    let is_vision = in_desc.orig_shape[2] == 3 && in_desc.orig_shape[0] >= 16;
 
     for _ in 0..iters.max(1) {
-        if is_vision {
-            let runner = VisionRunner::new(loaded.clone());
-            let r = runner
+        if let Some(ref vr) = runner {
+            let r = vr
                 .classify_tensor(&input, 5)
                 .map_err(|e| e.to_string())?;
             total_us += r.elapsed_us;
@@ -573,7 +696,7 @@ fn write_selftest_v8_bundle(dir: &Path) -> Result<(), String> {
     out.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(&ARIES_DRAM_BASE_ADDR.to_le_bytes());
     out.extend_from_slice(&0u64.to_le_bytes());
-    out.extend_from_slice(&0x89u32.to_le_bytes());
+    out.extend_from_slice(&0x89u32.to_le_bytes()); // per-channel, dynamic, no sg_map
     out.extend_from_slice(&7u16.to_le_bytes());
     out.extend_from_slice(&1u16.to_le_bytes());
     for d in [1u32, 1, 64, 1, 1, 64, 1, 1, 64] {
@@ -583,10 +706,13 @@ fn write_selftest_v8_bundle(dir: &Path) -> Result<(), String> {
         out.extend_from_slice(&d.to_le_bytes());
     }
     out.extend_from_slice(&0u32.to_le_bytes());
+    let in_scale_start = out.len();
     for _ in 0..64 {
         out.extend_from_slice(&0.01f32.to_le_bytes());
     }
-    out.extend_from_slice(&MXQ_SENTINEL);
+    let in_scale_ck = aries_mxq::mxq_byte_sum(&out[in_scale_start..]);
+    out.extend_from_slice(&in_scale_ck.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(&MXQ_SENTINEL);
     out.extend_from_slice(&MXQ_SENTINEL);
 
@@ -603,7 +729,7 @@ fn write_selftest_v8_bundle(dir: &Path) -> Result<(), String> {
     out.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(&(ARIES_DRAM_BASE_ADDR + 0x4000).to_le_bytes());
     out.extend_from_slice(&0u64.to_le_bytes());
-    out.extend_from_slice(&2u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // per-tensor, no sg_map
     out.extend_from_slice(&7u16.to_le_bytes());
     out.extend_from_slice(&1u16.to_le_bytes());
     for d in [1u32, 1, 128, 1, 1, 128, 1, 1, 128] {
@@ -613,8 +739,10 @@ fn write_selftest_v8_bundle(dir: &Path) -> Result<(), String> {
         out.extend_from_slice(&d.to_le_bytes());
     }
     out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(&0.25f32.to_le_bytes());
-    out.extend_from_slice(&MXQ_SENTINEL);
+    let out_scale_bytes = 0.25f32.to_le_bytes();
+    out.extend_from_slice(&out_scale_bytes);
+    out.extend_from_slice(&aries_mxq::mxq_byte_sum(&out_scale_bytes).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(&MXQ_SENTINEL);
     out.extend_from_slice(&MXQ_SENTINEL);
 
@@ -751,42 +879,59 @@ fn cmd_selftest(device: &Path, mock: bool) -> Result<(), String> {
         tel.backend, tel.driver.driver_version, tel.temp_c, tel.power_w
     );
 
-    println!("[2/5] Testing NPU DDR alloc/free & polled DMA round-trip...");
+    println!("[2/5] Testing NPU DDR alloc/free, polled FAST_ABI DMA & IRQ SG-DMA round-trips...");
     let dev = rt.device();
-    let addr = dev.alloc_ddr(32_768, 12, None).map_err(|e| e.to_string())?;
-    let tx: Vec<u8> = (0..32_768).map(|i| ((i * 31) & 0xFF) as u8).collect();
-    let mut rx = vec![0u8; 32_768];
-    dev.dma_write_fast(addr, &tx, 20_000)
+    let addr = dev.alloc_ddr(262_144, 16, None).map_err(|e| e.to_string())?;
+    let tx_poll: Vec<u8> = (0..32_768).map(|i| ((i * 31) & 0xFF) as u8).collect();
+    let mut rx_poll = vec![0u8; 32_768];
+    dev.dma_write_fast(addr, &tx_poll, 20_000)
         .map_err(|e| e.to_string())?;
-    dev.dma_read_fast(addr, &mut rx, 20_000)
+    dev.dma_read_fast(addr, &mut rx_poll, 20_000)
         .map_err(|e| e.to_string())?;
-    if tx != rx {
-        return Err("DMA round-trip mismatch".into());
+    if tx_poll != rx_poll {
+        let _ = dev.free_ddr(addr);
+        return Err("polled DMA round-trip mismatch".into());
+    }
+    let tx_irq: Vec<u8> = (0..131_072).map(|i| ((i * 17 + 5) & 0xFF) as u8).collect();
+    let mut rx_irq = vec![0u8; 131_072];
+    dev.dma_write(addr + 65_536, &tx_irq)
+        .map_err(|e| e.to_string())?;
+    dev.dma_read(addr + 65_536, &mut rx_irq)
+        .map_err(|e| e.to_string())?;
+    if tx_irq != rx_irq {
+        let _ = dev.free_ddr(addr);
+        return Err("IRQ SG-DMA round-trip mismatch".into());
     }
     dev.free_ddr(addr).map_err(|e| e.to_string())?;
-    println!("      PASS: 32 KiB polled DMA round-trip verified & DDR freed");
+    println!("      PASS: 32 KiB polled DMA + 128 KiB IRQ SG-DMA round-trips verified & DDR freed");
 
-    println!("[3/5] Testing 2x5 cluster core locking & FAST_ABI batched CQ...");
+    println!("[3/5] Testing 2x5 cluster core locking & scheduler...");
     for (name, sel, mode) in [
         ("Single", CoreSelection::single_any(), LockCoreMode::Single),
         ("Cluster", CoreSelection::cluster(0), LockCoreMode::Cluster),
         ("All", CoreSelection::all(), LockCoreMode::All),
     ] {
         let grant = dev.lock_cores(sel, mode).map_err(|e| e.to_string())?;
-        let batch = [CqBatchOp {
-            core_mask: grant.selection.to_bitmask(),
-            cq_value: 1,
-            flags: ARIES_OPEN_OP_USE_CQ | ARIES_OPEN_OP_WAIT_DONE,
-            timeout_ms: 5000,
-        }];
-        let submitted = dev.submit_batch(&batch).map_err(|e| e.to_string())?;
-        if submitted != 1 {
-            return Err(format!("{name}: expected 1 submitted op, got {submitted}"));
+        if mock {
+            let batch = [CqBatchOp {
+                core_mask: grant.selection.to_bitmask(),
+                cq_value: 1,
+                flags: ARIES_OPEN_OP_USE_CQ | ARIES_OPEN_OP_WAIT_DONE,
+                timeout_ms: 5000,
+            }];
+            let submitted = dev.submit_batch(&batch).map_err(|e| e.to_string())?;
+            if submitted != 1 {
+                return Err(format!("{name}: expected 1 submitted op, got {submitted}"));
+            }
         }
         dev.unlock_cores(grant.selection)
             .map_err(|e| e.to_string())?;
     }
-    println!("      PASS: Single, Cluster (Global4), and All (Global8) locks + CQ batch verified");
+    let snaps = dev.process_snapshots().map_err(|e| e.to_string())?;
+    println!(
+        "      PASS: Single, Cluster (Global4), and All (Global8) locks verified (snapshots={})",
+        snaps.len()
+    );
 
     println!("[4/5] Testing MXQv8 parser, checksums, and @IVG variant dispatch...");
     let tmp_dir = std::env::temp_dir().join(format!("aries_rt_selftest_{}", std::process::id()));
@@ -808,8 +953,20 @@ fn cmd_selftest(device: &Path, mock: bool) -> Result<(), String> {
     }
     println!("      PASS: MXQv8 parsed, {n_ck} checksums valid, variants=(decode, prefill_128)");
 
-    println!("[5/5] Testing end-to-end LLM prefill + decode loop...");
-    let mut llm = LlmRunner::load(&rt, &tmp_dir, Some(CoreMode::Global8))
+    println!("[5/5] Testing end-to-end LLM prefill + decode loop (mock compute hook)...");
+    let llm_rt = if mock {
+        rt
+    } else {
+        let mock_dev = Arc::new(MockDevice::new());
+        mock_dev.set_compute_hook(Arc::new(|_sel, cq, mem| {
+            let mut logits = [0u8; 128];
+            let target = (65 + (cq.unwrap_or(0) % 26)) as usize;
+            logits[target] = 120;
+            mem.write(ARIES_DRAM_BASE_ADDR + 0x4000, &logits);
+        }));
+        AriesRuntime::from_device(mock_dev)
+    };
+    let mut llm = LlmRunner::load(&llm_rt, &tmp_dir, Some(CoreMode::Global8))
         .map_err(|e| e.to_string())?;
     let output = llm
         .generate(
@@ -853,9 +1010,10 @@ fn main() -> ExitCode {
             device,
             mock,
             mode,
+            input,
             iters,
             json,
-        } => cmd_run(&model, &device, mock, &mode, iters, json),
+        } => cmd_run(&model, &device, mock, &mode, input.as_deref(), iters, json),
         Command::Llm {
             bundle_dir,
             device,

@@ -6,10 +6,11 @@
 use crate::error::{Result, RuntimeError};
 use aries_ioctl::AriesDevice;
 use aries_mxq::{
-    ARIES_DRAM_BASE, BlobDesc, CoreMode, MxqArchive, RelocGroup,
+    ARIES_DRAM_BASE, ARIES_INTERNAL_END, ARIES_INTERNAL_START, BlobKind, CoreMode, MxqArchive,
+    RelocGroup,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 /// Reusable host byte buffer pool minimizing per-inference heap churn.
@@ -111,6 +112,11 @@ pub struct MxqMemoryPlan {
     pub original_base: u64,
     pub relocation_delta: i64,
     pub stats: LoadedMemoryStats,
+    /// Flat core sequence indices (`0..10`) whose `0xFF14` IMEM bootstrap was loaded for this mode.
+    pub dispatch_cores: Vec<usize>,
+    /// Per-variant `0xFF14` IMEM bootstrap blobs for MXQv8 dynamic switching (`variant_id -> [(imem_addr, bytes)]`).
+    variant_imem: BTreeMap<u32, Vec<(u64, Vec<u8>)>>,
+    active_variant: Mutex<Option<u32>>,
 }
 
 impl MxqMemoryPlan {
@@ -134,60 +140,125 @@ impl MxqMemoryPlan {
         let mut instruction_bytes_loaded = 0u64;
         let mut imem_blobs_loaded = 0usize;
         let mut reloc_patches_applied = 0usize;
+        let mut variant_imem: BTreeMap<u32, Vec<(u64, Vec<u8>)>> = BTreeMap::new();
+        let mut dispatch_core_set: BTreeSet<usize> = BTreeSet::new();
+        let archive_has_imem = bundle
+            .static_blobs
+            .iter()
+            .chain(bundle.instruction_blobs.iter())
+            .any(|b| b.kind == BlobKind::ImemBootstrap);
 
-        // Upload static blobs (@BIN) matching `mode` (or shared blobs)
+        // Upload static blobs (@BIN) matching `mode` ONLY (never overwrite with other modes)
         for blob in &bundle.static_blobs {
-            let Some(target_addr) = select_blob_addr(blob, mode) else {
+            let addrs = blob.addrs_for_mode(mode);
+            if addrs.is_empty() {
                 continue;
-            };
+            }
             let raw = archive.blob_bytes(blob);
-            if target_addr >= ARIES_DRAM_BASE {
-                let dst = apply_delta(target_addr, relocation_delta);
-                if relocation_delta != 0 && blob.kind == aries_mxq::BlobKind::Instruction {
-                    let mut patched = raw.to_vec();
-                    for rg in &bundle.reloc_groups {
-                        if rg.target_blobs.iter().any(|tb| tb.blob_addr == target_addr) {
-                            reloc_patches_applied +=
-                                apply_reloc_group(&mut patched, rg, relocation_delta);
+            for target_addr in addrs {
+                if target_addr >= ARIES_DRAM_BASE {
+                    let dst = apply_delta(target_addr, relocation_delta);
+                    if relocation_delta != 0 && blob.kind == BlobKind::Instruction {
+                        let mut patched = raw.to_vec();
+                        for rg in &bundle.reloc_groups {
+                            if rg.target_blobs.iter().any(|tb| tb.blob_addr == target_addr) {
+                                reloc_patches_applied +=
+                                    apply_reloc_group(&mut patched, rg, relocation_delta);
+                            }
                         }
+                        upload_bytes(device.as_ref(), dst, &patched)?;
+                    } else {
+                        upload_bytes(device.as_ref(), dst, raw)?;
                     }
-                    upload_bytes(device.as_ref(), dst, &patched)?;
+                    if blob.kind == BlobKind::Instruction {
+                        instruction_blobs_loaded += 1;
+                        instruction_bytes_loaded += raw.len() as u64;
+                    } else {
+                        static_blobs_loaded += 1;
+                        static_bytes_loaded += raw.len() as u64;
+                    }
                 } else {
-                    upload_bytes(device.as_ref(), dst, raw)?;
+                    // Internal NPU IMEM bootstrap (0xFF14)
+                    if relocation_delta != 0 && blob.kind == BlobKind::ImemBootstrap {
+                        let mut patched = raw.to_vec();
+                        for rg in &bundle.reloc_groups {
+                            if rg.target_blobs.iter().any(|tb| tb.blob_addr == target_addr) {
+                                reloc_patches_applied +=
+                                    apply_reloc_group(&mut patched, rg, relocation_delta);
+                            }
+                        }
+                        upload_bytes(device.as_ref(), target_addr, &patched)?;
+                    } else {
+                        upload_bytes(device.as_ref(), target_addr, raw)?;
+                    }
+                    if let Some(seq) = imem_addr_to_core_seq(target_addr) {
+                        dispatch_core_set.insert(seq);
+                    }
+                    imem_blobs_loaded += 1;
                 }
-                static_blobs_loaded += 1;
-                static_bytes_loaded += raw.len() as u64;
-            } else {
-                // Internal NPU IMEM bootstrap (BAR4 window)
-                upload_bytes(device.as_ref(), target_addr, raw)?;
-                imem_blobs_loaded += 1;
             }
         }
 
-        // Upload dynamic instruction blobs (@INB) for MXQv8 models
+        // Upload dynamic instruction blobs (@INB) for MXQv8 models matching `mode` ONLY
         for blob in &bundle.instruction_blobs {
-            let Some(target_addr) = select_blob_addr(blob, mode) else {
+            let addrs = blob.addrs_for_mode(mode);
+            if addrs.is_empty() {
                 continue;
-            };
+            }
             let raw = archive.blob_bytes(blob);
-            if target_addr >= ARIES_DRAM_BASE {
-                let dst = apply_delta(target_addr, relocation_delta);
-                if relocation_delta != 0
+            for target_addr in addrs {
+                let maybe_patched = if relocation_delta != 0
                     && let Some(rg) = &blob.inline_reloc
                 {
                     let mut patched = raw.to_vec();
                     reloc_patches_applied += apply_reloc_group(&mut patched, rg, relocation_delta);
-                    upload_bytes(device.as_ref(), dst, &patched)?;
+                    Some(patched)
                 } else {
-                    upload_bytes(device.as_ref(), dst, raw)?;
+                    None
+                };
+                let bytes: &[u8] = maybe_patched.as_deref().unwrap_or(raw);
+
+                if target_addr >= ARIES_DRAM_BASE {
+                    let dst = apply_delta(target_addr, relocation_delta);
+                    upload_bytes(device.as_ref(), dst, bytes)?;
+                    instruction_blobs_loaded += 1;
+                    instruction_bytes_loaded += bytes.len() as u64;
+                } else if let Some(vid) = blob.variant_id {
+                    if let Some(seq) = imem_addr_to_core_seq(target_addr) {
+                        dispatch_core_set.insert(seq);
+                    }
+                    variant_imem
+                        .entry(vid)
+                        .or_default()
+                        .push((target_addr, bytes.to_vec()));
+                    imem_blobs_loaded += 1;
+                } else {
+                    if let Some(seq) = imem_addr_to_core_seq(target_addr) {
+                        dispatch_core_set.insert(seq);
+                    }
+                    upload_bytes(device.as_ref(), target_addr, bytes)?;
+                    imem_blobs_loaded += 1;
                 }
-                instruction_blobs_loaded += 1;
-                instruction_bytes_loaded += raw.len() as u64;
-            } else {
-                upload_bytes(device.as_ref(), target_addr, raw)?;
-                imem_blobs_loaded += 1;
             }
         }
+
+        if archive_has_imem && imem_blobs_loaded == 0 {
+            return Err(RuntimeError::InvalidConfig(format!(
+                "no 0xFF14 IMEM bootstrap blob matched core mode {mode}"
+            )));
+        }
+
+        // Pre-activate variant 0 (typically `decode`) if MXQv8 IMEM bootstraps were recorded
+        let initial_variant = if let Some(first_vid) = variant_imem.keys().next().copied() {
+            if let Some(entries) = variant_imem.get(&first_vid) {
+                for (imem_addr, bytes) in entries {
+                    upload_bytes(device.as_ref(), *imem_addr, bytes)?;
+                }
+            }
+            Some(first_vid)
+        } else {
+            None
+        };
 
         let kv_cache_buffers = bundle.kv_cache_buffers.len();
         let kv_cache_bytes = bundle.kv_cache_buffers.iter().map(|c| c.byte_size).sum();
@@ -211,7 +282,26 @@ impl MxqMemoryPlan {
             original_base,
             relocation_delta,
             stats,
+            dispatch_cores: dispatch_core_set.into_iter().collect(),
+            variant_imem,
+            active_variant: Mutex::new(initial_variant),
         })
+    }
+
+    /// Ensure the `0xFF14` IMEM bootstrap for MXQv8 `variant_id` is currently loaded.
+    pub fn activate_variant(&self, device: &dyn AriesDevice, variant_id: u32) -> Result<()> {
+        let Some(entries) = self.variant_imem.get(&variant_id) else {
+            return Ok(());
+        };
+        let mut active = self.active_variant.lock().expect("variant lock");
+        if *active == Some(variant_id) {
+            return Ok(());
+        }
+        for (imem_addr, bytes) in entries {
+            upload_bytes(device, *imem_addr, bytes)?;
+        }
+        *active = Some(variant_id);
+        Ok(())
     }
 
     pub fn translate_addr(&self, compiled_addr: u64) -> u64 {
@@ -223,13 +313,26 @@ impl MxqMemoryPlan {
     }
 }
 
-fn select_blob_addr(blob: &BlobDesc, mode: CoreMode) -> Option<u64> {
-    blob.addr_for_mode(mode)
-        .or_else(|| (blob.locations.len() == 1).then(|| blob.locations[0].npu_addr))
-}
-
 fn apply_delta(addr: u64, delta: i64) -> u64 {
     (addr as i128 + delta as i128) as u64
+}
+
+/// Map a BAR4 internal IMEM address (`0x1_0080_0000` .. `0x1_1880_0000`) to flat core index `0..10`.
+pub fn imem_addr_to_core_seq(addr: u64) -> Option<usize> {
+    if !(ARIES_INTERNAL_START..ARIES_INTERNAL_END).contains(&addr) {
+        return None;
+    }
+    let off = addr - ARIES_INTERNAL_START;
+    let cluster = (off >> 28) as usize;
+    if cluster >= 2 {
+        return None;
+    }
+    let core_slot = ((off >> 24) & 0xF) as usize;
+    match core_slot {
+        8 => Some(cluster * 5),
+        0..=3 => Some(cluster * 5 + 1 + core_slot),
+        _ => None,
+    }
 }
 
 fn upload_bytes(device: &dyn AriesDevice, dst_addr: u64, data: &[u8]) -> Result<()> {
@@ -241,10 +344,13 @@ fn upload_bytes(device: &dyn AriesDevice, dst_addr: u64, data: &[u8]) -> Result<
     Ok(())
 }
 
-/// Apply 32-bit `lo` immediate relocations to 64-bit ARIES instruction words (`index * 8`).
+/// Apply 32-bit `lo` immediate relocations (`L0`) and upper-nibble bank relocations (`L1`/`L2`)
+/// to 64-bit ARIES instruction words (`index * 8`).
 fn apply_reloc_group(blob: &mut [u8], rg: &RelocGroup, delta: i64) -> usize {
     let mut applied = 0usize;
     let delta_lo = (delta & 0xFFFF_FFFF) as u32;
+    let bank_delta = ((delta >> 32) & 0xF) as u32;
+
     for patch in &rg.patches {
         for &word_idx in &patch.offset_lists[0] {
             let byte_off = (word_idx as usize).saturating_mul(8);
@@ -258,6 +364,26 @@ fn apply_reloc_group(blob: &mut [u8], rg: &RelocGroup, delta: i64) -> usize {
                 let updated = cur.wrapping_add(delta_lo);
                 blob[byte_off..byte_off + 4].copy_from_slice(&updated.to_le_bytes());
                 applied += 1;
+            }
+        }
+        if bank_delta != 0 {
+            // L1: DDR read high-nibble in lo[11:8]; L2: DDR write high-nibble in lo[3:0]
+            for (list_idx, shift) in [(1usize, 8u32), (2usize, 0u32)] {
+                for &word_idx in &patch.offset_lists[list_idx] {
+                    let byte_off = (word_idx as usize).saturating_mul(8);
+                    if byte_off + 8 <= blob.len() {
+                        let cur = u32::from_le_bytes([
+                            blob[byte_off],
+                            blob[byte_off + 1],
+                            blob[byte_off + 2],
+                            blob[byte_off + 3],
+                        ]);
+                        let nibble = ((cur >> shift) & 0xF).wrapping_add(bank_delta) & 0xF;
+                        let updated = (cur & !(0xFu32 << shift)) | (nibble << shift);
+                        blob[byte_off..byte_off + 4].copy_from_slice(&updated.to_le_bytes());
+                        applied += 1;
+                    }
+                }
             }
         }
     }
