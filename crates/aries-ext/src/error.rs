@@ -65,7 +65,10 @@ pub enum ExtRuntimeError {
     UnknownEntryKind(u16),
 
     #[error("decompression error ({codec}): {message}")]
-    Decompression { codec: &'static str, message: String },
+    Decompression {
+        codec: &'static str,
+        message: String,
+    },
 
     #[error("entry not found in .mxqpack: {0}")]
     EntryNotFound(String),

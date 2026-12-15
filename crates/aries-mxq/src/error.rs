@@ -18,7 +18,10 @@ pub enum MxqError {
     UnsupportedVersion(u16),
 
     #[error("unexpected EOF at offset 0x{offset:x} while reading {context}")]
-    UnexpectedEof { offset: usize, context: &'static str },
+    UnexpectedEof {
+        offset: usize,
+        context: &'static str,
+    },
 
     #[error("expected tag '{expected}' at offset 0x{offset:x}, got {actual:02x?}")]
     ExpectedTag {
@@ -36,7 +39,9 @@ pub enum MxqError {
     #[error("MsgPack decode error at offset 0x{offset:x}: {message}")]
     MsgPack { offset: usize, message: String },
 
-    #[error("checksum mismatch in {section} (expected 0x{expected:08x}, computed 0x{computed:08x})")]
+    #[error(
+        "checksum mismatch in {section} (expected 0x{expected:08x}, computed 0x{computed:08x})"
+    )]
     ChecksumMismatch {
         section: String,
         expected: u32,

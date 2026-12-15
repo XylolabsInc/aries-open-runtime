@@ -11,7 +11,48 @@ use aries_mxq::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+
+/// Lock-free per-core on-chip `0xFF14` IMEM ownership tracker shared across all `LoadedModel`s
+/// on an `AriesRuntime`. Each slot corresponds to flat core index `0..10`; `CoreLease` serializes
+/// hardware access to every core, preventing cross-model IMEM clobbering (e.g. VLM vision + text
+/// or ASR encoder + decoder resident concurrently) with zero mutex contention on multi-core hot paths.
+pub struct ImemTracker {
+    core_tags: [AtomicU64; 10],
+}
+
+impl Default for ImemTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ImemTracker {
+    pub fn new() -> Self {
+        Self {
+            core_tags: std::array::from_fn(|_| AtomicU64::new(0)),
+        }
+    }
+
+    #[inline]
+    pub fn make_tag(model_uid: u64, sub_id: u32) -> u64 {
+        ((model_uid & 0xFFFF_FFFF) << 32) | u64::from(sub_id)
+    }
+
+    #[inline]
+    pub fn is_resident(&self, imem_addr: u64, tag: u64) -> bool {
+        imem_addr_to_core_seq(imem_addr)
+            .is_some_and(|seq| self.core_tags[seq].load(Ordering::Acquire) == tag)
+    }
+
+    #[inline]
+    pub fn record_upload(&self, imem_addr: u64, tag: u64) {
+        if let Some(seq) = imem_addr_to_core_seq(imem_addr) {
+            self.core_tags[seq].store(tag, Ordering::Release);
+        }
+    }
+}
 
 const MAX_REPLICATED_DDR_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB cap for auto-replication
 const MAX_PINGPONG_DDR_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB cap for Global8 2-arena ping-pong
@@ -115,7 +156,10 @@ impl PinnedHostBuffer {
         let mut pinned_chunks = Vec::with_capacity(planned_chunks.len());
         let mut pin_ok = true;
         for &(off, clen) in &planned_chunks {
-            if device.dma_pin(base_ptr + off as u64, clen as u64, dir).is_ok() {
+            if device
+                .dma_pin(base_ptr + off as u64, clen as u64, dir)
+                .is_ok()
+            {
                 pinned_chunks.push((off, clen));
             } else {
                 pin_ok = false;
@@ -181,7 +225,8 @@ impl PinnedHostBuffer {
                 )?;
             }
         } else if n <= 65_536 {
-            self.device.dma_write_fast(npu_phy_addr, &slice[..n], 20_000)?;
+            self.device
+                .dma_write_fast(npu_phy_addr, &slice[..n], 20_000)?;
         } else {
             self.device.dma_write(npu_phy_addr, &slice[..n])?;
         }
@@ -199,8 +244,12 @@ impl PinnedHostBuffer {
                 }
                 let take = (n - off).min(clen);
                 let dst = &mut self.storage[self.align_off + off..self.align_off + off + take];
-                self.device
-                    .dma_read_pinned(npu_phy_addr + off as u64, base_ptr + off as u64, 0, dst)?;
+                self.device.dma_read_pinned(
+                    npu_phy_addr + off as u64,
+                    base_ptr + off as u64,
+                    0,
+                    dst,
+                )?;
             }
         } else {
             let slice = &mut self.storage[self.align_off..self.align_off + n];
@@ -266,6 +315,9 @@ pub struct RegionEntry {
 #[derive(Debug, Clone)]
 pub enum AddressMap {
     FlatDelta(i64),
+    PerBank {
+        bank_deltas: [Option<i64>; 4],
+    },
     Regions {
         entries: Vec<RegionEntry>,
         fallback_delta: i64,
@@ -276,6 +328,7 @@ impl AddressMap {
     fn needs_reloc(&self) -> bool {
         match self {
             Self::FlatDelta(d) => *d != 0,
+            Self::PerBank { bank_deltas } => bank_deltas.iter().flatten().any(|&d| d != 0),
             Self::Regions { .. } => true,
         }
     }
@@ -286,6 +339,11 @@ impl AddressMap {
         }
         match self {
             Self::FlatDelta(d) => apply_delta(compiled_addr, *d),
+            Self::PerBank { bank_deltas } => {
+                let bank = ((compiled_addr - ARIES_DRAM_BASE) >> 32) as usize;
+                let delta = bank_deltas.get(bank).and_then(|&d| d).unwrap_or(0);
+                apply_delta(compiled_addr, delta)
+            }
             Self::Regions {
                 entries,
                 fallback_delta,
@@ -305,6 +363,11 @@ impl AddressMap {
     fn delta_for(&self, base_addr: u64) -> (u32, u32) {
         match self {
             Self::FlatDelta(d) => ((*d & 0xFFFF_FFFF) as u32, ((*d >> 32) & 0xF) as u32),
+            Self::PerBank { bank_deltas } => {
+                let bank = ((base_addr.saturating_sub(ARIES_DRAM_BASE)) >> 32) as usize;
+                let d = bank_deltas.get(bank).and_then(|&x| x).unwrap_or(0);
+                ((d & 0xFFFF_FFFF) as u32, ((d >> 32) & 0xF) as u32)
+            }
             Self::Regions {
                 entries,
                 fallback_delta,
@@ -530,10 +593,11 @@ pub enum ScheduleTopology {
     GlobalAll,
 }
 
-/// Per-replica on-card DDR arena and address map.
+/// Per-replica on-card DDR arena and address map (including auxiliary banks for >4 GiB models).
 pub struct ReplicaArena {
     pub primary_core: usize,
     pub ddr_region: DdrAllocation,
+    pub extra_ddr_regions: Vec<DdrAllocation>,
     pub relocation_delta: i64,
     pub addr_map: AddressMap,
 }
@@ -556,7 +620,6 @@ pub struct PingPongPool {
     num_units: usize,
     free: Mutex<Vec<usize>>,
     cv: Condvar,
-    active_per_unit: Mutex<Vec<Option<usize>>>,
 }
 
 impl PingPongPool {
@@ -564,18 +627,11 @@ impl PingPongPool {
         // Push in reverse order so index 0 (unit 0, arena 0) is popped first (zero IMEM swaps
         // on 1-in-flight), followed by index 1 (unit 1, arena 0) on 2-in-flight, etc.
         let free_ids: Vec<usize> = (0..arenas.len()).rev().collect();
-        let mut active = vec![None; num_units.max(1)];
-        for (idx, a) in arenas.iter().enumerate() {
-            if a.unit_idx < active.len() && active[a.unit_idx].is_none() {
-                active[a.unit_idx] = Some(idx);
-            }
-        }
         Self {
             arenas,
             num_units: num_units.max(1),
             free: Mutex::new(free_ids),
             cv: Condvar::new(),
-            active_per_unit: Mutex::new(active),
         }
     }
 
@@ -605,19 +661,20 @@ impl PingPongPool {
 
     /// Ensure `arena_idx`'s `0xFF14` IMEM bootstraps are active on its target execution unit.
     /// Must only be called while holding `CoreLease` for `arena.topology()`.
-    pub fn activate(&self, device: &dyn AriesDevice, arena_idx: usize) -> Result<()> {
-        let unit = self.arenas[arena_idx].unit_idx;
-        let mut active = self
-            .active_per_unit
-            .lock()
-            .expect("ping-pong active lock");
-        if active[unit] == Some(arena_idx) {
-            return Ok(());
-        }
+    pub fn activate(
+        &self,
+        device: &dyn AriesDevice,
+        arena_idx: usize,
+        model_uid: u64,
+        tracker: &ImemTracker,
+    ) -> Result<()> {
+        let tag = ImemTracker::make_tag(model_uid, 0x8000_0000 | (arena_idx as u32));
         for blob in &self.arenas[arena_idx].imem_blobs {
-            blob.upload(device)?;
+            if !tracker.is_resident(blob.imem_addr, tag) {
+                blob.upload(device)?;
+                tracker.record_upload(blob.imem_addr, tag);
+            }
         }
-        active[unit] = Some(arena_idx);
         Ok(())
     }
 }
@@ -674,6 +731,7 @@ pub struct LoadedMemoryStats {
 /// Loaded on-card NPU DDR allocation(s) & address map for a compiled `.mxq` archive.
 pub struct MxqMemoryPlan {
     pub replicas: Vec<ReplicaArena>,
+    replicated: bool,
     ping_pong: Option<PingPongPool>,
     core_maps: [Option<AddressMap>; 10],
     primary_map: AddressMap,
@@ -684,9 +742,12 @@ pub struct MxqMemoryPlan {
     pub dispatch_cores: Vec<usize>,
     /// Exact scheduling topology matching the loaded replicas.
     pub topology: ScheduleTopology,
+    /// Pre-pinned static `0xFF14` IMEM bootstrap blobs (MXQv7 / non-variant models) for instant
+    /// cross-model switching when multiple models (e.g. VLM vision + text, ASR encoder + decoder)
+    /// share the same ARIES device.
+    static_imem: Vec<PinnedImemBlob>,
     /// Pre-pinned per-variant `0xFF14` IMEM bootstrap blobs for MXQv8 dynamic switching.
     variant_imem: BTreeMap<u32, Vec<PinnedImemBlob>>,
-    active_variant: Mutex<Option<u32>>,
 }
 
 impl MxqMemoryPlan {
@@ -698,14 +759,36 @@ impl MxqMemoryPlan {
         device: Arc<dyn AriesDevice>,
         archive: &MxqArchive<'_>,
         mode: CoreMode,
+        model_uid: u64,
+        imem_tracker: &ImemTracker,
     ) -> Result<Self> {
         let bundle = archive.bundles.first().ok_or(RuntimeError::EmptyModel)?;
-        let aligned_template = build_aligned_region_template(bundle, mode);
-        let span = aligned_template
-            .as_ref()
-            .map(|t| t.total_span)
-            .unwrap_or_else(|| archive.ddr_required_bytes(mode))
-            .max(64 * 1024);
+        let bank_spans = archive.ddr_bank_spans(mode);
+        let multi_bank = bank_spans[1..].iter().any(|&s| s > 0);
+        let aligned_template = if multi_bank {
+            None
+        } else {
+            build_aligned_region_template(bundle, mode)
+        };
+        let span = if multi_bank {
+            bank_spans
+                .iter()
+                .map(|&s| {
+                    if s == 0 {
+                        0
+                    } else {
+                        ((s + 0xFFFF) & !0xFFFF).min(aries_mxq::ARIES_DRAM_BANK_BYTES)
+                    }
+                })
+                .sum::<u64>()
+                .max(64 * 1024)
+        } else {
+            aligned_template
+                .as_ref()
+                .map(|t| t.total_span)
+                .unwrap_or_else(|| archive.ddr_required_bytes(mode))
+                .max(64 * 1024)
+        };
         // Align NPU DDR region to 64 KiB boundary (2^16)
         let aligned_span = (span + 0xFFFF) & !0xFFFF;
         let original_base = ARIES_DRAM_BASE;
@@ -718,8 +801,12 @@ impl MxqMemoryPlan {
             .filter(|&b| b > 0)
             .unwrap_or(1);
 
-        let pp_plan = compute_ping_pong_plan(device.as_ref(), bundle, mode, aligned_span);
-        let replica_targets = if pp_plan.is_some() {
+        let pp_plan = if multi_bank {
+            None
+        } else {
+            compute_ping_pong_plan(device.as_ref(), bundle, mode, aligned_span)
+        };
+        let replica_targets = if multi_bank || pp_plan.is_some() {
             vec![0]
         } else {
             compute_replica_targets(device.as_ref(), bundle, mode, aligned_span)
@@ -735,16 +822,18 @@ impl MxqMemoryPlan {
         let mut instruction_bytes_loaded = 0u64;
         let mut imem_blobs_loaded = 0usize;
         let mut reloc_patches_applied = 0usize;
+        let mut static_imem: Vec<PinnedImemBlob> = Vec::new();
         let mut variant_imem: BTreeMap<u32, Vec<PinnedImemBlob>> = BTreeMap::new();
         let mut dispatch_core_set: BTreeSet<usize> = BTreeSet::new();
+        let static_imem_tag = ImemTracker::make_tag(model_uid, u32::MAX);
 
         let archive_has_imem = bundle
             .static_blobs
             .iter()
             .chain(bundle.instruction_blobs.iter())
             .any(|b| b.kind == BlobKind::ImemBootstrap);
-        let replicated = replica_targets.len() > 1
-            || pp_plan.as_ref().is_some_and(|p| p.num_units > 1);
+        let replicated =
+            replica_targets.len() > 1 || pp_plan.as_ref().is_some_and(|p| p.num_units > 1);
 
         if let Some(plan) = pp_plan {
             ping_pong_units = plan.num_units;
@@ -794,24 +883,29 @@ impl MxqMemoryPlan {
                             } else {
                                 target_addr
                             };
-                            let bytes = if addr_map.needs_reloc()
-                                && blob.kind == BlobKind::ImemBootstrap
-                            {
-                                let mut patched = raw.to_vec();
-                                reloc_patches_applied += apply_matching_relocs(
-                                    &mut patched,
-                                    &bundle.reloc_groups,
-                                    target_addr,
-                                    mode,
-                                    &addr_map,
-                                );
-                                patched
-                            } else {
-                                raw.to_vec()
-                            };
-                            let pinned_imem = PinnedImemBlob::new(device.clone(), dst_imem, &bytes)?;
+                            let bytes =
+                                if addr_map.needs_reloc() && blob.kind == BlobKind::ImemBootstrap {
+                                    let mut patched = raw.to_vec();
+                                    reloc_patches_applied += apply_matching_relocs(
+                                        &mut patched,
+                                        &bundle.reloc_groups,
+                                        target_addr,
+                                        mode,
+                                        &addr_map,
+                                    );
+                                    patched
+                                } else {
+                                    raw.to_vec()
+                                };
+                            let pinned_imem =
+                                PinnedImemBlob::new(device.clone(), dst_imem, &bytes)?;
                             if spec.upload_imem_immediately {
                                 pinned_imem.upload(device.as_ref())?;
+                                let pp_tag = ImemTracker::make_tag(
+                                    model_uid,
+                                    0x8000_0000 | (ping_pong_arenas_vec.len() as u32),
+                                );
+                                imem_tracker.record_upload(dst_imem, pp_tag);
                                 if let Some(seq) = imem_addr_to_core_seq(dst_imem) {
                                     dispatch_core_set.insert(seq);
                                 }
@@ -842,21 +936,60 @@ impl MxqMemoryPlan {
             // and Cluster 1 local cores [6..9] hit banks [2,3,2,3] (2 cores/bank, 100% local).
             const SINGLE_BANK_ORDER: [usize; 8] = [0, 1, 0, 1, 2, 3, 2, 3];
             for (rep_idx, &replica_core) in replica_targets.iter().enumerate() {
-                let ddr_region = if replicated && num_banks > 1 {
-                    let bank_hint = match mode {
-                        CoreMode::Single => SINGLE_BANK_ORDER[rep_idx % SINGLE_BANK_ORDER.len()],
-                        CoreMode::Global4 | CoreMode::Multi => (rep_idx * 2) % num_banks,
-                        CoreMode::Global8 => 0,
-                    };
-                    alloc_ddr_in_bank(device.clone(), aligned_span, bank_hint, num_banks)?
+                let (ddr_region, extra_ddr_regions, relocation_delta, addr_map) = if multi_bank {
+                    let mut bank_deltas = [None; 4];
+                    let mut allocs = Vec::new();
+                    for (bank_idx, &b_raw) in bank_spans.iter().enumerate() {
+                        if b_raw == 0 {
+                            continue;
+                        }
+                        if b_raw > aries_mxq::ARIES_DRAM_BANK_BYTES {
+                            return Err(RuntimeError::InvalidConfig(format!(
+                                "compiled bank {bank_idx} span {b_raw} exceeds 4 GiB bank size"
+                            )));
+                        }
+                        let b_span = ((b_raw + 0xFFFF) & !0xFFFF)
+                            .clamp(64 * 1024, aries_mxq::ARIES_DRAM_BANK_BYTES);
+                        let alloc =
+                            alloc_ddr_in_bank(device.clone(), b_span, bank_idx, num_banks.max(4))?;
+                        let compiled_bank_base =
+                            ARIES_DRAM_BASE + (bank_idx as u64) * aries_mxq::ARIES_DRAM_BANK_BYTES;
+                        let delta = (alloc.phy_addr() as i128 - compiled_bank_base as i128) as i64;
+                        bank_deltas[bank_idx] = Some(delta);
+                        allocs.push(alloc);
+                    }
+                    let mut iter = allocs.into_iter();
+                    let primary = iter.next().ok_or_else(|| {
+                        RuntimeError::InvalidConfig("multi-bank model has zero DDR span".into())
+                    })?;
+                    let extra: Vec<DdrAllocation> = iter.collect();
+                    let primary_delta = bank_deltas.iter().flatten().copied().next().unwrap_or(0);
+                    (
+                        primary,
+                        extra,
+                        primary_delta,
+                        AddressMap::PerBank { bank_deltas },
+                    )
                 } else {
-                    DdrAllocation::alloc(device.clone(), aligned_span, 16, None)?
-                };
-                let relocation_delta =
-                    (ddr_region.phy_addr() as i128 - original_base as i128) as i64;
-                let addr_map = match &aligned_template {
-                    Some(tpl) => tpl.instantiate(ddr_region.phy_addr(), original_base),
-                    None => AddressMap::FlatDelta(relocation_delta),
+                    let ddr_region = if replicated && num_banks > 1 {
+                        let bank_hint = match mode {
+                            CoreMode::Single => {
+                                SINGLE_BANK_ORDER[rep_idx % SINGLE_BANK_ORDER.len()]
+                            }
+                            CoreMode::Global4 | CoreMode::Multi => (rep_idx * 2) % num_banks,
+                            CoreMode::Global8 => 0,
+                        };
+                        alloc_ddr_in_bank(device.clone(), aligned_span, bank_hint, num_banks)?
+                    } else {
+                        DdrAllocation::alloc(device.clone(), aligned_span, 16, None)?
+                    };
+                    let relocation_delta =
+                        (ddr_region.phy_addr() as i128 - original_base as i128) as i64;
+                    let addr_map = match &aligned_template {
+                        Some(tpl) => tpl.instantiate(ddr_region.phy_addr(), original_base),
+                        None => AddressMap::FlatDelta(relocation_delta),
+                    };
+                    (ddr_region, Vec::new(), relocation_delta, addr_map)
                 };
 
                 // Upload static blobs (@BIN) matching `mode` ONLY (never overwrite with other modes)
@@ -896,19 +1029,25 @@ impl MxqMemoryPlan {
                             } else {
                                 target_addr
                             };
-                            if addr_map.needs_reloc() && blob.kind == BlobKind::ImemBootstrap {
-                                let mut patched = raw.to_vec();
-                                reloc_patches_applied += apply_matching_relocs(
-                                    &mut patched,
-                                    &bundle.reloc_groups,
-                                    target_addr,
-                                    mode,
-                                    &addr_map,
-                                );
-                                upload_bytes(device.as_ref(), dst_imem, &patched)?;
-                            } else {
-                                upload_bytes(device.as_ref(), dst_imem, raw)?;
-                            }
+                            let imem_bytes =
+                                if addr_map.needs_reloc() && blob.kind == BlobKind::ImemBootstrap {
+                                    let mut patched = raw.to_vec();
+                                    reloc_patches_applied += apply_matching_relocs(
+                                        &mut patched,
+                                        &bundle.reloc_groups,
+                                        target_addr,
+                                        mode,
+                                        &addr_map,
+                                    );
+                                    patched
+                                } else {
+                                    raw.to_vec()
+                                };
+                            let pinned =
+                                PinnedImemBlob::new(device.clone(), dst_imem, &imem_bytes)?;
+                            pinned.upload(device.as_ref())?;
+                            imem_tracker.record_upload(dst_imem, static_imem_tag);
+                            static_imem.push(pinned);
                             if let Some(seq) = imem_addr_to_core_seq(dst_imem) {
                                 dispatch_core_set.insert(seq);
                             }
@@ -929,8 +1068,7 @@ impl MxqMemoryPlan {
                             && let Some(rg) = &blob.inline_reloc
                         {
                             let mut patched = raw.to_vec();
-                            reloc_patches_applied +=
-                                apply_reloc_group(&mut patched, rg, &addr_map);
+                            reloc_patches_applied += apply_reloc_group(&mut patched, rg, &addr_map);
                             Some(patched)
                         } else {
                             None
@@ -953,7 +1091,10 @@ impl MxqMemoryPlan {
                             if let Some(seq) = imem_addr_to_core_seq(target_addr) {
                                 dispatch_core_set.insert(seq);
                             }
-                            upload_bytes(device.as_ref(), target_addr, bytes)?;
+                            let pinned = PinnedImemBlob::new(device.clone(), target_addr, bytes)?;
+                            pinned.upload(device.as_ref())?;
+                            imem_tracker.record_upload(target_addr, static_imem_tag);
+                            static_imem.push(pinned);
                             imem_blobs_loaded += 1;
                         }
                     }
@@ -965,6 +1106,7 @@ impl MxqMemoryPlan {
                 replicas.push(ReplicaArena {
                     primary_core: replica_core,
                     ddr_region,
+                    extra_ddr_regions,
                     relocation_delta,
                     addr_map,
                 });
@@ -978,16 +1120,15 @@ impl MxqMemoryPlan {
         }
 
         // Pre-activate variant 0 (typically `decode`) if MXQv8 IMEM bootstraps were recorded
-        let initial_variant = if let Some(first_vid) = variant_imem.keys().next().copied() {
-            if let Some(entries) = variant_imem.get(&first_vid) {
-                for blob in entries {
-                    blob.upload(device.as_ref())?;
-                }
+        if let Some(first_vid) = variant_imem.keys().next().copied()
+            && let Some(entries) = variant_imem.get(&first_vid)
+        {
+            let tag = ImemTracker::make_tag(model_uid, first_vid);
+            for blob in entries {
+                blob.upload(device.as_ref())?;
+                imem_tracker.record_upload(blob.imem_addr, tag);
             }
-            Some(first_vid)
-        } else {
-            None
-        };
+        }
 
         let dispatch_cores: Vec<usize> = dispatch_core_set.into_iter().collect();
         let topology = build_topology(mode, &dispatch_cores, replicated);
@@ -1039,6 +1180,7 @@ impl MxqMemoryPlan {
         Ok(Self {
             relocation_delta: primary_delta,
             replicas,
+            replicated,
             ping_pong,
             core_maps,
             primary_map,
@@ -1046,8 +1188,8 @@ impl MxqMemoryPlan {
             stats,
             dispatch_cores,
             topology,
+            static_imem,
             variant_imem,
-            active_variant: Mutex::new(initial_variant),
         })
     }
 
@@ -1059,19 +1201,44 @@ impl MxqMemoryPlan {
         self.ping_pong.as_ref()
     }
 
-    /// Ensure the `0xFF14` IMEM bootstrap for MXQv8 `variant_id` is currently loaded.
-    pub fn activate_variant(&self, device: &dyn AriesDevice, variant_id: u32) -> Result<()> {
-        let Some(entries) = self.variant_imem.get(&variant_id) else {
-            return Ok(());
-        };
-        let mut active = self.active_variant.lock().expect("variant lock");
-        if *active == Some(variant_id) {
+    /// Ensure this model's `0xFF14` IMEM bootstrap (MXQv8 `variant_id` or MXQv7 static IMEM) is
+    /// resident on-chip for the active core(s). Must only be called while holding `CoreLease`.
+    ///
+    /// Fast-path costs a single lock-free `AtomicU64::load(Acquire)` per core (zero DMA calls on
+    /// repeated single-model runs), while guaranteeing zero IMEM clobbering when multiple models
+    /// (e.g. VLM vision + text, ASR encoder + decoder) are concurrently resident on the same card.
+    pub fn ensure_imem_active(
+        &self,
+        device: &dyn AriesDevice,
+        variant_id: Option<u32>,
+        core_seq: usize,
+        model_uid: u64,
+        tracker: &ImemTracker,
+    ) -> Result<()> {
+        if let Some(vid) = variant_id
+            && let Some(entries) = self.variant_imem.get(&vid)
+        {
+            let tag = ImemTracker::make_tag(model_uid, vid);
+            for blob in entries {
+                if !tracker.is_resident(blob.imem_addr, tag) {
+                    blob.upload(device)?;
+                    tracker.record_upload(blob.imem_addr, tag);
+                }
+            }
             return Ok(());
         }
-        for blob in entries {
-            blob.upload(device)?;
+        if !self.static_imem.is_empty() {
+            let tag = ImemTracker::make_tag(model_uid, u32::MAX);
+            for blob in &self.static_imem {
+                if self.replicated && imem_addr_to_core_seq(blob.imem_addr) != Some(core_seq) {
+                    continue;
+                }
+                if !tracker.is_resident(blob.imem_addr, tag) {
+                    blob.upload(device)?;
+                    tracker.record_upload(blob.imem_addr, tag);
+                }
+            }
         }
-        *active = Some(variant_id);
         Ok(())
     }
 
@@ -1548,11 +1715,7 @@ fn apply_matching_relocs(
     // Fallback for synthetic/legacy archives that leave blob_slot = 0 for all modes
     if !matched_mode {
         for rg in reloc_groups {
-            if rg
-                .target_blobs
-                .iter()
-                .any(|tb| tb.blob_addr == target_addr)
-            {
+            if rg.target_blobs.iter().any(|tb| tb.blob_addr == target_addr) {
                 applied += apply_reloc_group(patched, rg, addr_map);
                 break;
             }

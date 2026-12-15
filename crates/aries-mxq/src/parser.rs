@@ -220,14 +220,23 @@ impl<'a> MxqArchive<'a> {
         modes.into_iter().collect()
     }
 
-    /// Estimate the total NPU DDR span from `ARIES_DRAM_BASE` required by static blobs,
-    /// instructions, I/O buffers, KV caches, and relocation regions for `mode`.
-    pub fn ddr_required_bytes(&self, mode: CoreMode) -> u64 {
-        let mut max_end = ARIES_DRAM_BASE;
+    /// Estimate per-bank NPU DDR spans (`[bank0..bank3]`, each `0..=4 GiB`) required for `mode`.
+    ///
+    /// Large 4B–8B+ LLMs (e.g. Qwen3-8B, Llama-3.1-8B, A.X-3.1-Light) span multiple 4 GiB
+    /// LPDDR4X banks (`0x8_...`, `0x9_...`, `0xA_...`, `0xB_...`); `spans[b]` is the required
+    /// byte span from the start of bank `b` (`ARIES_DRAM_BASE + b * 4 GiB`).
+    pub fn ddr_bank_spans(&self, mode: CoreMode) -> [u64; ARIES_MAX_DDR_BANKS] {
+        let mut spans = [0u64; ARIES_MAX_DDR_BANKS];
 
         let mut track = |addr: u64, len: u64| {
-            if addr >= ARIES_DRAM_BASE {
-                max_end = max_end.max(addr.saturating_add(len));
+            if addr < ARIES_DRAM_BASE || len == 0 {
+                return;
+            }
+            let rel = addr - ARIES_DRAM_BASE;
+            let bank = (rel / ARIES_DRAM_BANK_BYTES) as usize;
+            if bank < ARIES_MAX_DDR_BANKS {
+                let in_bank_end = (rel % ARIES_DRAM_BANK_BYTES).saturating_add(len);
+                spans[bank] = spans[bank].max(in_bank_end);
             }
         };
 
@@ -247,16 +256,22 @@ impl<'a> MxqArchive<'a> {
                 }
             }
             for t in b.inputs.iter().chain(b.outputs.iter()) {
+                let elem_bytes = t.elem_bytes() as u64;
                 let sz = (t.padded_elements() as u64)
                     .max(t.logical_elements() as u64)
+                    .saturating_mul(elem_bytes)
                     .max(4096);
                 for addr in t.addrs_for_mode(mode) {
                     track(addr, sz);
                 }
             }
             for c in &b.kv_cache_buffers {
-                if let Some(addr) = c.addr_for_mode(mode) {
-                    track(addr, c.byte_size);
+                for loc in c
+                    .locations
+                    .iter()
+                    .filter(|loc| loc.core_mode() == Some(mode))
+                {
+                    track(loc.npu_addr, c.byte_size);
                 }
             }
             for r in &b.reloc_groups {
@@ -266,7 +281,18 @@ impl<'a> MxqArchive<'a> {
             }
         }
 
-        max_end.saturating_sub(ARIES_DRAM_BASE)
+        spans
+    }
+
+    /// Estimate the total NPU DDR span from `ARIES_DRAM_BASE` required by static blobs,
+    /// instructions, I/O buffers, KV caches, and relocation regions for `mode`.
+    pub fn ddr_required_bytes(&self, mode: CoreMode) -> u64 {
+        let spans = self.ddr_bank_spans(mode);
+        let mut total = 0u64;
+        for s in spans {
+            total = total.saturating_add(s);
+        }
+        total
     }
 
     /// Select the matching `@IVG` instruction variant for `(mode, seq_len, cache_len)`.
@@ -276,31 +302,17 @@ impl<'a> MxqArchive<'a> {
         seq_len: u64,
         cache_len: u64,
     ) -> Option<&InstructionVariant> {
-        let bundle = self.bundles.first()?;
-        let table = bundle
+        self.bundles
+            .first()?
             .variant_tables
             .iter()
-            .find(|t| t.mode == Some(mode))
-            .or_else(|| bundle.variant_tables.first())?;
-
-        for var in &table.variants {
-            if var
-                .conditions
-                .iter()
-                .all(|cond| cond.matches(seq_len, cache_len))
-            {
-                return Some(var);
-            }
-        }
-        table.variants.last()
+            .find(|t| t.mode == Some(mode))?
+            .select(seq_len, cache_len)
     }
 
     pub fn summary(&self) -> MxqSummary {
         let supported_modes = self.supported_modes();
-        let default_mode = supported_modes
-            .last()
-            .copied()
-            .unwrap_or(CoreMode::Single);
+        let default_mode = supported_modes.last().copied().unwrap_or(CoreMode::Single);
 
         let mut inputs = Vec::new();
         let mut outputs = Vec::new();
@@ -335,7 +347,11 @@ impl<'a> MxqArchive<'a> {
                 });
             }
             static_blob_count += b.static_blobs.len();
-            static_blob_bytes += b.static_blobs.iter().map(|x| x.data_len as u64).sum::<u64>();
+            static_blob_bytes += b
+                .static_blobs
+                .iter()
+                .map(|x| x.data_len as u64)
+                .sum::<u64>();
             instruction_blob_count += b.instruction_blobs.len();
             instruction_blob_bytes += b
                 .instruction_blobs
@@ -649,7 +665,8 @@ fn parse_tensor_section(
             });
         }
 
-        let sg_map = if (tensor_flags & 0x0002) != 0 {
+        // Bit 1 (0x0002) signals an attached scatter-gather map unless bit 3 (0x0008, direct/unpadded) is set.
+        let sg_map = if (tensor_flags & 0x0002) != 0 && (tensor_flags & 0x0008) == 0 {
             let map_count = c.read_u32("sg_map count")? as usize;
             let mut first_map = None;
             for _ in 0..map_count {
