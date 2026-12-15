@@ -4,16 +4,19 @@
 //! Core ARIES inference runtime engine (sync + async multi-cluster execution).
 
 use crate::error::{Result, RuntimeError};
-use crate::memory::{DmaBufferPool, LoadedMemoryStats, MxqMemoryPlan};
+use crate::memory::{DmaBufferPool, LoadedMemoryStats, MxqMemoryPlan, PinnedHostBuffer};
 use crate::scheduler::CoreScheduler;
 use aries_ioctl::{
-    ARIES_OPEN_OP_USE_CQ, ARIES_OPEN_OP_WAIT_DONE, AriesDevice, CqBatchOp, DriverInfo, FastInfo,
+    ARIES_OPEN_OP_WAIT_DONE, AriesDevice, CqBatchOp, DmaDirection, DriverInfo, FastInfo,
     HardwareTelemetry, LinuxDevice, MockDevice,
 };
-use aries_mxq::{CoreMode, MxqFile, MxqSummary, TensorDesc};
+use aries_mxq::{
+    CoreMode, ModeVariantTable, MxqFile, MxqSummary, ScatterGatherMap, TensorDesc,
+    select_variant_from_tables,
+};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Instant;
 
@@ -138,8 +141,33 @@ impl AriesRuntime {
         let bundle = archive.bundles.first().ok_or(RuntimeError::EmptyModel)?;
         let inputs = bundle.inputs.clone();
         let outputs = bundle.outputs.clone();
+        let variant_tables = bundle.variant_tables.clone();
+        let in_inv_scales: Vec<f32> = inputs
+            .first()
+            .map(|d| d.scales.iter().map(|&s| 1.0 / s).collect())
+            .unwrap_or_default();
         let summary = archive.summary();
         let memory_plan = MxqMemoryPlan::load(self.device.clone(), &archive, mode)?;
+        let pinned_in = inputs
+            .first()
+            .filter(|d| !d.has_dynamic_axis())
+            .and_then(|d| {
+                let len = input_dma_len(d);
+                PinnedHostBuffer::new(self.device.clone(), len, DmaDirection::ToDevice).ok()
+            })
+            .map(Mutex::new);
+        let pinned_outs: Vec<Option<Mutex<PinnedHostBuffer>>> = outputs
+            .iter()
+            .map(|d| {
+                if d.has_dynamic_axis() {
+                    return None;
+                }
+                let len = output_dma_len(d);
+                PinnedHostBuffer::new(self.device.clone(), len, DmaDirection::FromDevice)
+                    .ok()
+                    .map(Mutex::new)
+            })
+            .collect();
 
         Ok(Arc::new(LoadedModel {
             file,
@@ -147,7 +175,11 @@ impl AriesRuntime {
             summary,
             inputs,
             outputs,
+            in_inv_scales,
+            variant_tables,
             memory_plan,
+            pinned_in,
+            pinned_outs,
             device: self.device.clone(),
             scheduler: self.scheduler.clone(),
             dma_pool: self.dma_pool.clone(),
@@ -170,7 +202,11 @@ pub struct LoadedModel {
     summary: MxqSummary,
     inputs: Vec<TensorDesc>,
     outputs: Vec<TensorDesc>,
+    in_inv_scales: Vec<f32>,
+    variant_tables: Vec<ModeVariantTable>,
     memory_plan: MxqMemoryPlan,
+    pinned_in: Option<Mutex<PinnedHostBuffer>>,
+    pinned_outs: Vec<Option<Mutex<PinnedHostBuffer>>>,
     device: Arc<dyn AriesDevice>,
     scheduler: Arc<CoreScheduler>,
     dma_pool: Arc<DmaBufferPool>,
@@ -205,12 +241,27 @@ impl LoadedModel {
         self.memory_plan.translate_addr(compiled_addr)
     }
 
+    pub fn select_variant(&self, seq_len: u64, cache_len: u64) -> Option<(u32, String)> {
+        select_variant_from_tables(&self.variant_tables, self.mode, seq_len, cache_len)
+    }
+
     /// Execute one synchronous inference pass with FP32 input tensor(s), handling quantization & DMA.
     pub fn infer_f32(
         &self,
         input: &[f32],
-        cq_value: Option<u32>,
+        variant_id: Option<u32>,
         variant_name: Option<String>,
+    ) -> Result<InferenceResult> {
+        self.infer_f32_with_regs(input, variant_id, variant_name, &[])
+    }
+
+    /// Execute one synchronous inference pass with optional dynamic register writes prior to launch.
+    pub fn infer_f32_with_regs(
+        &self,
+        input: &[f32],
+        variant_id: Option<u32>,
+        variant_name: Option<String>,
+        reg_writes: &[(u64, u32)],
     ) -> Result<InferenceResult> {
         let start = Instant::now();
         let in_desc = self
@@ -225,22 +276,6 @@ impl LoadedModel {
             });
         }
 
-        // Quantize input FP32 -> INT8 and apply scatter-gather layout packing when present
-        let mut q_buf = self.dma_pool.acquire(input.len());
-        quantize_f32_to_i8(input, &in_desc.scales, in_desc.zero_point, &mut q_buf);
-        let in_buf = if !in_desc.has_dynamic_axis()
-            && let Some(sg) = &in_desc.sg_map
-        {
-            let dma_len = in_desc.padded_elements().max(sg.max_dst_end());
-            let mut packed = self.dma_pool.acquire(dma_len);
-            packed.fill(0);
-            sg.apply(&q_buf, &mut packed);
-            self.dma_pool.release(q_buf);
-            packed
-        } else {
-            q_buf
-        };
-
         let lease = self
             .scheduler
             .acquire_for_cores(self.mode, &self.memory_plan.dispatch_cores)?;
@@ -250,70 +285,141 @@ impl LoadedModel {
                 .addr_for_mode_and_core(self.mode, core_seq)
                 .unwrap_or(aries_mxq::ARIES_DRAM_BASE),
         );
-        if let Some(vid) = cq_value {
+        if let Some(vid) = variant_id {
             self.memory_plan.activate_variant(self.device.as_ref(), vid)?;
         }
-        if in_buf.len() <= 65_536 {
-            self.device.dma_write_fast(in_addr, &in_buf, 20_000)?;
+
+        // Quantize input FP32 -> INT8 and upload via pre-pinned DMA buffer when available
+        if let Some(ref pinned_lock) = self.pinned_in {
+            let mut pbuf = pinned_lock.lock().expect("pinned_in lock");
+            let dma_len = input_dma_len(in_desc);
+            if !in_desc.has_dynamic_axis()
+                && let Some(sg) = &in_desc.sg_map
+            {
+                // Pre-pinned buffer is zero-initialized once; scatter-quantize active slices in place.
+                quantize_f32_to_i8_sg_inv(
+                    input,
+                    &self.in_inv_scales,
+                    in_desc.zero_point,
+                    sg,
+                    &mut pbuf.as_mut_slice()[..dma_len],
+                );
+                pbuf.write_to_npu(in_addr, dma_len)?;
+            } else {
+                let len = input.len();
+                quantize_f32_to_i8_inv(
+                    input,
+                    &self.in_inv_scales,
+                    in_desc.zero_point,
+                    &mut pbuf.as_mut_slice()[..len],
+                );
+                pbuf.write_to_npu(in_addr, len)?;
+            }
+        } else if !in_desc.has_dynamic_axis()
+            && let Some(sg) = &in_desc.sg_map
+        {
+            let dma_len = input_dma_len(in_desc);
+            let mut packed = self.dma_pool.acquire(dma_len);
+            packed.fill(0);
+            quantize_f32_to_i8_sg_inv(
+                input,
+                &self.in_inv_scales,
+                in_desc.zero_point,
+                sg,
+                &mut packed,
+            );
+            if packed.len() <= 65_536 {
+                self.device.dma_write_fast(in_addr, &packed, 20_000)?;
+            } else {
+                self.device.dma_write(in_addr, &packed)?;
+            }
+            self.dma_pool.release(packed);
         } else {
-            self.device.dma_write(in_addr, &in_buf)?;
+            let mut q_buf = self.dma_pool.acquire(input.len());
+            quantize_f32_to_i8_inv(input, &self.in_inv_scales, in_desc.zero_point, &mut q_buf);
+            if q_buf.len() <= 65_536 {
+                self.device.dma_write_fast(in_addr, &q_buf, 20_000)?;
+            } else {
+                self.device.dma_write(in_addr, &q_buf)?;
+            }
+            self.dma_pool.release(q_buf);
         }
-        self.dma_pool.release(in_buf);
+
+        for &(reg_addr, reg_val) in reg_writes {
+            self.device.reg_write32(reg_addr, reg_val)?;
+        }
 
         let dispatch = lease.dispatch_selection();
-        if let Some(cq) = cq_value {
-            let op = CqBatchOp {
-                core_mask: dispatch.to_bitmask(),
-                cq_value: cq,
-                flags: ARIES_OPEN_OP_USE_CQ | ARIES_OPEN_OP_WAIT_DONE,
-                timeout_ms: 10_000,
-            };
-            self.device.submit_batch(&[op])?;
-        } else {
-            self.device.post_infer(dispatch)?;
-            self.device.wait_done(dispatch, 10_000)?;
-        }
+        let op = CqBatchOp {
+            core_mask: dispatch.to_bitmask(),
+            cq_value: 0,
+            flags: ARIES_OPEN_OP_WAIT_DONE,
+            timeout_ms: 10_000,
+        };
+        self.device.submit_batch(&[op])?;
 
         let mut decoded_outputs = Vec::with_capacity(self.outputs.len());
-        for out_desc in &self.outputs {
+        for (out_idx, out_desc) in self.outputs.iter().enumerate() {
             let out_addr = self.translate_addr(
                 out_desc
                     .addr_for_mode_and_core(self.mode, core_seq)
                     .unwrap_or(aries_mxq::ARIES_DRAM_BASE),
             );
+            let pinned_slot = self.pinned_outs.get(out_idx).and_then(Option::as_ref);
             let f32_out = if !out_desc.has_dynamic_axis()
                 && let Some(sg) = &out_desc.sg_map
             {
-                let dma_len = out_desc.padded_elements().max(sg.max_src_end());
-                let mut raw_buf = self.dma_pool.acquire(dma_len);
-                if raw_buf.len() <= 65_536 {
-                    self.device.dma_read_fast(out_addr, &mut raw_buf, 20_000)?;
+                let dma_len = output_dma_len(out_desc);
+                let logical_len = out_desc.logical_elements();
+                if let Some(plock) = pinned_slot {
+                    let mut pbuf = plock.lock().expect("pinned_out lock");
+                    pbuf.read_from_npu(out_addr, dma_len)?;
+                    dequantize_i8_to_f32_sg(
+                        &pbuf.as_slice()[..dma_len],
+                        sg,
+                        logical_len,
+                        &out_desc.scales,
+                        out_desc.zero_point,
+                    )
                 } else {
-                    self.device.dma_read(out_addr, &mut raw_buf)?;
+                    let mut raw_buf = self.dma_pool.acquire(dma_len);
+                    if raw_buf.len() <= 65_536 {
+                        self.device.dma_read_fast(out_addr, &mut raw_buf, 20_000)?;
+                    } else {
+                        self.device.dma_read(out_addr, &mut raw_buf)?;
+                    }
+                    let out_f32 = dequantize_i8_to_f32_sg(
+                        &raw_buf,
+                        sg,
+                        logical_len,
+                        &out_desc.scales,
+                        out_desc.zero_point,
+                    );
+                    self.dma_pool.release(raw_buf);
+                    out_f32
                 }
-                let logical_len = out_desc.logical_elements().max(sg.max_dst_end());
-                let mut gathered = self.dma_pool.acquire(logical_len);
-                gathered.fill(0);
-                sg.apply(&raw_buf, &mut gathered);
-                let out_f32 = dequantize_i8_to_f32(
-                    &gathered[..out_desc.logical_elements()],
-                    &out_desc.scales,
-                    out_desc.zero_point,
-                );
-                self.dma_pool.release(gathered);
-                self.dma_pool.release(raw_buf);
-                out_f32
             } else {
                 let out_elems = out_desc.logical_elements();
-                let mut out_buf = self.dma_pool.acquire(out_elems);
-                if out_buf.len() <= 65_536 {
-                    self.device.dma_read_fast(out_addr, &mut out_buf, 20_000)?;
+                if let Some(plock) = pinned_slot {
+                    let mut pbuf = plock.lock().expect("pinned_out lock");
+                    pbuf.read_from_npu(out_addr, out_elems)?;
+                    dequantize_i8_to_f32(
+                        &pbuf.as_slice()[..out_elems],
+                        &out_desc.scales,
+                        out_desc.zero_point,
+                    )
                 } else {
-                    self.device.dma_read(out_addr, &mut out_buf)?;
+                    let mut out_buf = self.dma_pool.acquire(out_elems);
+                    if out_buf.len() <= 65_536 {
+                        self.device.dma_read_fast(out_addr, &mut out_buf, 20_000)?;
+                    } else {
+                        self.device.dma_read(out_addr, &mut out_buf)?;
+                    }
+                    let out_f32 =
+                        dequantize_i8_to_f32(&out_buf, &out_desc.scales, out_desc.zero_point);
+                    self.dma_pool.release(out_buf);
+                    out_f32
                 }
-                let out_f32 = dequantize_i8_to_f32(&out_buf, &out_desc.scales, out_desc.zero_point);
-                self.dma_pool.release(out_buf);
-                out_f32
             };
             decoded_outputs.push(f32_out);
         }
@@ -461,34 +567,201 @@ impl Drop for AsyncInferencePool {
     }
 }
 
-pub fn quantize_f32_to_i8(input: &[f32], scales: &[f32], zero_point: i32, dst: &mut [u8]) {
-    let n_scales = scales.len();
-    for (idx, &v) in input.iter().enumerate() {
-        let scale = if n_scales == 0 {
-            1.0
-        } else if n_scales == 1 {
-            scales[0]
-        } else {
-            scales[idx % n_scales]
-        };
-        let q = (v / scale).round() as i32 + zero_point;
-        dst[idx] = q.clamp(-128, 127) as i8 as u8;
+fn input_dma_len(d: &TensorDesc) -> usize {
+    if !d.has_dynamic_axis()
+        && let Some(sg) = &d.sg_map
+    {
+        d.padded_elements().max(sg.max_dst_end())
+    } else {
+        d.logical_elements()
     }
+}
+
+fn output_dma_len(d: &TensorDesc) -> usize {
+    if !d.has_dynamic_axis()
+        && let Some(sg) = &d.sg_map
+    {
+        d.padded_elements().max(sg.max_src_end())
+    } else {
+        d.logical_elements()
+    }
+}
+
+fn quantize_f32_to_i8_inv(input: &[f32], inv_scales: &[f32], zero_point: i32, dst: &mut [u8]) {
+    let n_scales = inv_scales.len();
+    let zp = zero_point as f32;
+    if n_scales <= 1 {
+        let inv = if n_scales == 1 { inv_scales[0] } else { 1.0 };
+        for (o, &v) in dst.iter_mut().zip(input.iter()) {
+            let q = (v * inv).round_ties_even() + zp;
+            *o = q.clamp(-128.0, 127.0) as i8 as u8;
+        }
+    } else {
+        for (in_chunk, out_chunk) in input
+            .chunks(n_scales)
+            .zip(dst.chunks_mut(n_scales))
+        {
+            for ((o, &v), &inv) in out_chunk
+                .iter_mut()
+                .zip(in_chunk.iter())
+                .zip(inv_scales.iter())
+            {
+                let q = (v * inv).round_ties_even() + zp;
+                *o = q.clamp(-128.0, 127.0) as i8 as u8;
+            }
+        }
+    }
+}
+
+fn quantize_f32_to_i8_sg_inv(
+    input: &[f32],
+    inv_scales: &[f32],
+    zero_point: i32,
+    sg: &ScatterGatherMap,
+    dst: &mut [u8],
+) {
+    let n_scales = inv_scales.len();
+    let zp = zero_point as f32;
+    if n_scales <= 1 {
+        let inv = if n_scales == 1 { inv_scales[0] } else { 1.0 };
+        for ((&so, &len), &doff) in sg
+            .src_offsets
+            .iter()
+            .zip(sg.lengths.iter())
+            .zip(sg.dst_offsets.iter())
+        {
+            let (s, d, l) = (so as usize, doff as usize, len as usize);
+            if s.saturating_add(l) <= input.len() && d.saturating_add(l) <= dst.len() {
+                for (o, &v) in dst[d..d + l].iter_mut().zip(input[s..s + l].iter()) {
+                    let q = (v * inv).round_ties_even() + zp;
+                    *o = q.clamp(-128.0, 127.0) as i8 as u8;
+                }
+            }
+        }
+    } else {
+        for ((&so, &len), &doff) in sg
+            .src_offsets
+            .iter()
+            .zip(sg.lengths.iter())
+            .zip(sg.dst_offsets.iter())
+        {
+            let (s, d, l) = (so as usize, doff as usize, len as usize);
+            if s.saturating_add(l) <= input.len() && d.saturating_add(l) <= dst.len() {
+                if s.is_multiple_of(n_scales) {
+                    for (in_ch, out_ch) in input[s..s + l]
+                        .chunks(n_scales)
+                        .zip(dst[d..d + l].chunks_mut(n_scales))
+                    {
+                        for ((o, &v), &inv) in out_ch
+                            .iter_mut()
+                            .zip(in_ch.iter())
+                            .zip(inv_scales.iter())
+                        {
+                            let q = (v * inv).round_ties_even() + zp;
+                            *o = q.clamp(-128.0, 127.0) as i8 as u8;
+                        }
+                    }
+                } else {
+                    let mut sc_i = s % n_scales;
+                    for (o, &v) in dst[d..d + l].iter_mut().zip(input[s..s + l].iter()) {
+                        let q = (v * inv_scales[sc_i]).round_ties_even() + zp;
+                        *o = q.clamp(-128.0, 127.0) as i8 as u8;
+                        sc_i += 1;
+                        if sc_i == n_scales {
+                            sc_i = 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn quantize_f32_to_i8(input: &[f32], scales: &[f32], zero_point: i32, dst: &mut [u8]) {
+    let inv_scales: Vec<f32> = scales.iter().map(|&s| 1.0 / s).collect();
+    quantize_f32_to_i8_inv(input, &inv_scales, zero_point, dst);
+}
+
+fn dequantize_i8_to_f32_sg(
+    raw: &[u8],
+    sg: &ScatterGatherMap,
+    logical_len: usize,
+    scales: &[f32],
+    zero_point: i32,
+) -> Vec<f32> {
+    let n_scales = scales.len();
+    let mut out = vec![0.0f32; logical_len];
+    if n_scales <= 1 {
+        let scale = if n_scales == 1 { scales[0] } else { 1.0 };
+        for ((&so, &len), &doff) in sg
+            .src_offsets
+            .iter()
+            .zip(sg.lengths.iter())
+            .zip(sg.dst_offsets.iter())
+        {
+            let (s, d, l) = (so as usize, doff as usize, len as usize);
+            if s.saturating_add(l) <= raw.len() && d.saturating_add(l) <= logical_len {
+                for (o, &b) in out[d..d + l].iter_mut().zip(raw[s..s + l].iter()) {
+                    *o = (i32::from(b as i8) - zero_point) as f32 * scale;
+                }
+            }
+        }
+    } else {
+        for ((&so, &len), &doff) in sg
+            .src_offsets
+            .iter()
+            .zip(sg.lengths.iter())
+            .zip(sg.dst_offsets.iter())
+        {
+            let (s, d, l) = (so as usize, doff as usize, len as usize);
+            if s.saturating_add(l) <= raw.len() && d.saturating_add(l) <= logical_len {
+                if d.is_multiple_of(n_scales) {
+                    for (in_ch, out_ch) in raw[s..s + l]
+                        .chunks(n_scales)
+                        .zip(out[d..d + l].chunks_mut(n_scales))
+                    {
+                        for ((o, &b), &scale) in out_ch
+                            .iter_mut()
+                            .zip(in_ch.iter())
+                            .zip(scales.iter())
+                        {
+                            *o = (i32::from(b as i8) - zero_point) as f32 * scale;
+                        }
+                    }
+                } else {
+                    let mut sc_i = d % n_scales;
+                    for (o, &b) in out[d..d + l].iter_mut().zip(raw[s..s + l].iter()) {
+                        *o = (i32::from(b as i8) - zero_point) as f32 * scales[sc_i];
+                        sc_i += 1;
+                        if sc_i == n_scales {
+                            sc_i = 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 pub fn dequantize_i8_to_f32(raw: &[u8], scales: &[f32], zero_point: i32) -> Vec<f32> {
     let n_scales = scales.len();
-    let mut out = Vec::with_capacity(raw.len());
-    for (idx, &b) in raw.iter().enumerate() {
-        let scale = if n_scales == 0 {
-            1.0
-        } else if n_scales == 1 {
-            scales[0]
-        } else {
-            scales[idx % n_scales]
-        };
-        let q = i32::from(b as i8) - zero_point;
-        out.push(q as f32 * scale);
+    let mut out = vec![0.0f32; raw.len()];
+    if n_scales <= 1 {
+        let scale = if n_scales == 1 { scales[0] } else { 1.0 };
+        for (o, &b) in out.iter_mut().zip(raw.iter()) {
+            *o = (i32::from(b as i8) - zero_point) as f32 * scale;
+        }
+    } else {
+        for (in_chunk, out_chunk) in raw.chunks(n_scales).zip(out.chunks_mut(n_scales)) {
+            for ((o, &b), &scale) in out_chunk
+                .iter_mut()
+                .zip(in_chunk.iter())
+                .zip(scales.iter())
+            {
+                *o = (i32::from(b as i8) - zero_point) as f32 * scale;
+            }
+        }
     }
     out
 }

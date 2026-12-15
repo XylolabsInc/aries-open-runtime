@@ -296,7 +296,8 @@ pub struct FastInfo {
     pub active_fds: u32,
     pub monitor_fds: u32,
     pub hwmon_registered: u32,
-    pub reserved: [u32; 5],
+    pub max_dma_bytes: u32,
+    pub reserved: [u32; 4],
 }
 
 #[repr(C)]

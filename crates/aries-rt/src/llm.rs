@@ -212,25 +212,24 @@ impl LlmRunner {
         tokens: &[u32],
     ) -> Result<(Vec<f32>, LlmStepTrace)> {
         let embeds = self.embed_tokens(tokens)?;
-        let archive = self.model.mxq_file().parse()?;
-        let variant = archive.select_variant(
-            self.model.mode(),
-            tokens.len() as u64,
-            self.kv_cache.seen_tokens as u64,
-        );
-        let cq_value = variant.map(|v| v.variant_idx);
-        let variant_name = variant.map(|v| v.name.clone());
+        let selected = self
+            .model
+            .select_variant(tokens.len() as u64, self.kv_cache.seen_tokens as u64);
+        let variant_id = selected.as_ref().map(|(id, _)| *id);
+        let variant_name = selected.map(|(_, name)| name);
+
+        let cache_pos = self.kv_cache.seen_tokens;
+        let reg_writes = parse_dyn_reg_writes(tokens.len() as u32, cache_pos as u32);
 
         let res = self
             .model
-            .infer_f32(&embeds, cq_value, variant_name.clone())?;
+            .infer_f32_with_regs(&embeds, variant_id, variant_name.clone(), &reg_writes)?;
         let logits = res
             .outputs
             .into_iter()
             .next()
             .unwrap_or_else(|| vec![0.0; self.vocab_size]);
 
-        let cache_pos = self.kv_cache.seen_tokens;
         self.kv_cache.seen_tokens += tokens.len();
 
         let trace = LlmStepTrace {
@@ -389,4 +388,20 @@ pub fn sample_next_token(
         }
     }
     probs.last().map(|(i, _)| *i as u32).unwrap_or(0)
+}
+
+fn parse_dyn_reg_writes(seq_len: u32, cache_pos: u32) -> Vec<(u64, u32)> {
+    let Ok(raw) = std::env::var("ARIES_DYN_REG_BASE") else {
+        return Vec::new();
+    };
+    let s = raw.trim().trim_start_matches("0x").trim_start_matches("0X");
+    let Ok(base) = u64::from_str_radix(s, 16) else {
+        return Vec::new();
+    };
+    vec![
+        (base, 0),
+        (base + 4, 0),
+        (base + 8, seq_len),
+        (base + 12, cache_pos),
+    ]
 }

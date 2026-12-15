@@ -4,7 +4,7 @@
 //! Host DMA buffer pool, RAII NPU DDR allocations, and `.mxq` weight/instruction loader.
 
 use crate::error::{Result, RuntimeError};
-use aries_ioctl::AriesDevice;
+use aries_ioctl::{AriesDevice, DmaDirection};
 use aries_mxq::{
     ARIES_DRAM_BASE, ARIES_INTERNAL_END, ARIES_INTERNAL_START, BlobKind, CoreMode, MxqArchive,
     RelocGroup,
@@ -50,6 +50,88 @@ impl DmaBufferPool {
         if list.len() < self.max_per_bucket {
             buf.clear();
             list.push(buf);
+        }
+    }
+}
+
+/// Reusable pre-pinned host DMA buffer (`ARIES_IOC_DMA_ALLOC` once, unpinned on drop).
+pub struct PinnedHostBuffer {
+    device: Arc<dyn AriesDevice>,
+    buf: Box<[u8]>,
+    dir: DmaDirection,
+    pinned: bool,
+}
+
+impl PinnedHostBuffer {
+    pub fn new(device: Arc<dyn AriesDevice>, byte_len: usize, dir: DmaDirection) -> Result<Self> {
+        if byte_len == 0 {
+            return Err(RuntimeError::InvalidConfig(
+                "cannot pin zero-length DMA buffer".into(),
+            ));
+        }
+        let buf = vec![0u8; byte_len].into_boxed_slice();
+        let ptr = buf.as_ptr() as u64;
+        let pinned = device.dma_pin(ptr, byte_len as u64, dir).is_ok();
+        Ok(Self {
+            device,
+            buf,
+            dir,
+            pinned,
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.buf.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        &self.buf
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        &mut self.buf
+    }
+
+    pub fn write_to_npu(&self, npu_phy_addr: u64, len: usize) -> Result<()> {
+        let n = len.min(self.buf.len());
+        let slice = &self.buf[..n];
+        if self.pinned {
+            self.device
+                .dma_write_pinned(npu_phy_addr, self.buf.as_ptr() as u64, 0, slice)?;
+        } else if n <= 65_536 {
+            self.device.dma_write_fast(npu_phy_addr, slice, 20_000)?;
+        } else {
+            self.device.dma_write(npu_phy_addr, slice)?;
+        }
+        Ok(())
+    }
+
+    pub fn read_from_npu(&mut self, npu_phy_addr: u64, len: usize) -> Result<()> {
+        let n = len.min(self.buf.len());
+        let base_ptr = self.buf.as_ptr() as u64;
+        let slice = &mut self.buf[..n];
+        if self.pinned {
+            self.device
+                .dma_read_pinned(npu_phy_addr, base_ptr, 0, slice)?;
+        } else if n <= 65_536 {
+            self.device.dma_read_fast(npu_phy_addr, slice, 20_000)?;
+        } else {
+            self.device.dma_read(npu_phy_addr, slice)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for PinnedHostBuffer {
+    fn drop(&mut self) {
+        if self.pinned {
+            let _ = self
+                .device
+                .dma_unpin(self.buf.as_ptr() as u64, self.buf.len() as u64, self.dir);
         }
     }
 }

@@ -4,7 +4,7 @@
 //! Linux `/dev/aries<N>` character device backend using safe wrappers over `aries_open.ko`.
 
 use crate::abi::*;
-use crate::device::{AriesDevice, CoreLockGrant, HardwareTelemetry};
+use crate::device::{AriesDevice, CoreLockGrant, DmaDirection, HardwareTelemetry};
 use crate::error::{IoctlError, Result};
 use std::path::{Path, PathBuf};
 
@@ -21,6 +21,7 @@ mod imp {
         file: File,
         has_fast_abi: AtomicBool,
         poll_threshold: u32,
+        max_dma_chunk: usize,
     }
 
     impl LinuxDevice {
@@ -37,10 +38,14 @@ mod imp {
                 file,
                 has_fast_abi: AtomicBool::new(false),
                 poll_threshold: 0,
+                max_dma_chunk: 64 * 1024 * 1024,
             };
             if let Ok(Some(fi)) = dev.query_fast_info() {
                 dev.has_fast_abi.store(true, Ordering::Relaxed);
                 dev.poll_threshold = fi.poll_dma_threshold;
+                if fi.max_dma_bytes >= 4096 {
+                    dev.max_dma_chunk = (fi.max_dma_bytes as usize).min(64 * 1024 * 1024);
+                }
             }
             Ok(dev)
         }
@@ -325,10 +330,10 @@ mod imp {
         }
 
         fn dma_write(&self, npu_phy_addr: u64, src: &[u8]) -> Result<()> {
-            const MAX_CHUNK: usize = 64 * 1024 * 1024;
+            let max_chunk = self.max_dma_chunk.max(4096);
             let mut offset = 0usize;
             while offset < src.len() {
-                let len = (src.len() - offset).min(MAX_CHUNK);
+                let len = (src.len() - offset).min(max_chunk);
                 let chunk = &src[offset..offset + len];
                 let use_poll =
                     self.poll_threshold > 0 && chunk.len() <= self.poll_threshold as usize;
@@ -345,10 +350,10 @@ mod imp {
         }
 
         fn dma_read(&self, npu_phy_addr: u64, dst: &mut [u8]) -> Result<()> {
-            const MAX_CHUNK: usize = 64 * 1024 * 1024;
+            let max_chunk = self.max_dma_chunk.max(4096);
             let mut offset = 0usize;
             while offset < dst.len() {
-                let len = (dst.len() - offset).min(MAX_CHUNK);
+                let len = (dst.len() - offset).min(max_chunk);
                 let chunk = &mut dst[offset..offset + len];
                 let use_poll =
                     self.poll_threshold > 0 && chunk.len() <= self.poll_threshold as usize;
@@ -387,6 +392,134 @@ mod imp {
                 DMA_FROM_DEVICE,
                 Some(poll_timeout_us),
             )
+        }
+
+        fn dma_pin(&self, user_ptr: u64, byte_size: u64, direction: DmaDirection) -> Result<()> {
+            if byte_size == 0 {
+                return Ok(());
+            }
+            let dma_mem = AriesDmaMemory {
+                handle: std::ptr::null_mut(),
+                user_ptr,
+                byte_size,
+                direction: direction.as_u32(),
+            };
+            self.ioctl_raw(
+                ARIES_IOC_DMA_ALLOC,
+                (&dma_mem as *const AriesDmaMemory) as usize,
+                "ARIES_IOC_DMA_ALLOC",
+            )?;
+            Ok(())
+        }
+
+        fn dma_unpin(&self, user_ptr: u64, byte_size: u64, direction: DmaDirection) -> Result<()> {
+            if byte_size == 0 {
+                return Ok(());
+            }
+            let dma_mem = AriesDmaMemory {
+                handle: std::ptr::null_mut(),
+                user_ptr,
+                byte_size,
+                direction: direction.as_u32(),
+            };
+            let _ = self.ioctl_raw(
+                ARIES_IOC_DMA_FREE,
+                (&dma_mem as *const AriesDmaMemory) as usize,
+                "ARIES_IOC_DMA_FREE",
+            );
+            Ok(())
+        }
+
+        fn dma_write_pinned(
+            &self,
+            npu_phy_addr: u64,
+            pinned_base_ptr: u64,
+            byte_offset: u32,
+            src: &[u8],
+        ) -> Result<()> {
+            if src.is_empty() {
+                return Ok(());
+            }
+            let byte_size = src.len() as u64;
+            let use_poll =
+                self.poll_threshold > 0 && byte_size <= u64::from(self.poll_threshold);
+            if use_poll && self.has_fast_abi.load(Ordering::Relaxed) {
+                let pjob = DmaPollJob {
+                    phy_addr: npu_phy_addr,
+                    user_ptr: pinned_base_ptr,
+                    byte_size,
+                    byte_offset,
+                    direction: DMA_TO_DEVICE,
+                    poll_timeout_us: 20_000,
+                    flags: ARIES_OPEN_DMA_FORCE_POLL,
+                };
+                self.ioctl_raw(
+                    ARIES_OPEN_IOC_DMA_POLL,
+                    (&pjob as *const DmaPollJob) as usize,
+                    "ARIES_OPEN_IOC_DMA_POLL",
+                )?;
+            } else {
+                let job = AriesDmaJob {
+                    handle: std::ptr::null_mut(),
+                    phy_addr: npu_phy_addr,
+                    user_ptr: pinned_base_ptr,
+                    byte_size,
+                    byte_offset,
+                    direction: DMA_TO_DEVICE,
+                };
+                self.ioctl_raw(
+                    ARIES_IOC_DMA_TRANSACTION,
+                    (&job as *const AriesDmaJob) as usize,
+                    "ARIES_IOC_DMA_TRANSACTION",
+                )?;
+            }
+            Ok(())
+        }
+
+        fn dma_read_pinned(
+            &self,
+            npu_phy_addr: u64,
+            pinned_base_ptr: u64,
+            byte_offset: u32,
+            dst: &mut [u8],
+        ) -> Result<()> {
+            if dst.is_empty() {
+                return Ok(());
+            }
+            let byte_size = dst.len() as u64;
+            let use_poll =
+                self.poll_threshold > 0 && byte_size <= u64::from(self.poll_threshold);
+            if use_poll && self.has_fast_abi.load(Ordering::Relaxed) {
+                let pjob = DmaPollJob {
+                    phy_addr: npu_phy_addr,
+                    user_ptr: pinned_base_ptr,
+                    byte_size,
+                    byte_offset,
+                    direction: DMA_FROM_DEVICE,
+                    poll_timeout_us: 20_000,
+                    flags: ARIES_OPEN_DMA_FORCE_POLL,
+                };
+                self.ioctl_raw(
+                    ARIES_OPEN_IOC_DMA_POLL,
+                    (&pjob as *const DmaPollJob) as usize,
+                    "ARIES_OPEN_IOC_DMA_POLL",
+                )?;
+            } else {
+                let job = AriesDmaJob {
+                    handle: std::ptr::null_mut(),
+                    phy_addr: npu_phy_addr,
+                    user_ptr: pinned_base_ptr,
+                    byte_size,
+                    byte_offset,
+                    direction: DMA_FROM_DEVICE,
+                };
+                self.ioctl_raw(
+                    ARIES_IOC_DMA_TRANSACTION,
+                    (&job as *const AriesDmaJob) as usize,
+                    "ARIES_IOC_DMA_TRANSACTION",
+                )?;
+            }
+            Ok(())
         }
 
         fn lock_cores(&self, requested: CoreSelection, mode: LockCoreMode) -> Result<CoreLockGrant> {
@@ -512,6 +645,40 @@ mod imp {
             }
             let _ = self.ioctl_raw(ARIES_IOC_RELEASE_SNAPSHOT, 0, "RELEASE_SNAPSHOT");
             Ok(out)
+        }
+
+        fn reg_read32(&self, phys_off: u64) -> Result<u32> {
+            let mut buf = [0u8; 4];
+            // SAFETY: File descriptor is owned by self; 4-byte aligned pread on driver BAR window.
+            let n = unsafe {
+                libc::pread(
+                    self.file.as_raw_fd(),
+                    buf.as_mut_ptr() as *mut libc::c_void,
+                    4,
+                    phys_off as libc::off_t,
+                )
+            };
+            if n != 4 {
+                return Err(IoctlError::Io(std::io::Error::last_os_error()));
+            }
+            Ok(u32::from_le_bytes(buf))
+        }
+
+        fn reg_write32(&self, phys_off: u64, val: u32) -> Result<()> {
+            let buf = val.to_le_bytes();
+            // SAFETY: File descriptor is owned by self; 4-byte aligned pwrite on driver BAR window.
+            let n = unsafe {
+                libc::pwrite(
+                    self.file.as_raw_fd(),
+                    buf.as_ptr() as *const libc::c_void,
+                    4,
+                    phys_off as libc::off_t,
+                )
+            };
+            if n != 4 {
+                return Err(IoctlError::Io(std::io::Error::last_os_error()));
+            }
+            Ok(())
         }
     }
 }

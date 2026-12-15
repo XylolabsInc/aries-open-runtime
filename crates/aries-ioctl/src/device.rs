@@ -81,6 +81,42 @@ pub trait AriesDevice: Send + Sync {
         self.dma_read(npu_phy_addr, dst)
     }
 
+    /// Pin a reusable host DMA buffer once via `ARIES_IOC_DMA_ALLOC`.
+    fn dma_pin(&self, user_ptr: u64, byte_size: u64, direction: DmaDirection) -> Result<()> {
+        let _ = (user_ptr, byte_size, direction);
+        Ok(())
+    }
+
+    /// Unpin a previously pinned host DMA buffer via `ARIES_IOC_DMA_FREE`.
+    fn dma_unpin(&self, user_ptr: u64, byte_size: u64, direction: DmaDirection) -> Result<()> {
+        let _ = (user_ptr, byte_size, direction);
+        Ok(())
+    }
+
+    /// Transfer from a pre-pinned host buffer to NPU DDR without per-transfer pinning.
+    fn dma_write_pinned(
+        &self,
+        npu_phy_addr: u64,
+        pinned_base_ptr: u64,
+        byte_offset: u32,
+        src: &[u8],
+    ) -> Result<()> {
+        let _ = (pinned_base_ptr, byte_offset);
+        self.dma_write(npu_phy_addr, src)
+    }
+
+    /// Transfer from NPU DDR into a pre-pinned host buffer without per-transfer pinning.
+    fn dma_read_pinned(
+        &self,
+        npu_phy_addr: u64,
+        pinned_base_ptr: u64,
+        byte_offset: u32,
+        dst: &mut [u8],
+    ) -> Result<()> {
+        let _ = (pinned_base_ptr, byte_offset);
+        self.dma_read(npu_phy_addr, dst)
+    }
+
     fn lock_cores(&self, requested: CoreSelection, mode: LockCoreMode) -> Result<CoreLockGrant>;
 
     fn unlock_cores(&self, selection: CoreSelection) -> Result<()>;
@@ -114,4 +150,16 @@ pub trait AriesDevice: Send + Sync {
     }
 
     fn process_snapshots(&self) -> Result<Vec<ProcessInfo>>;
+
+    /// Read a 32-bit device register at NPU physical address `phys_off` (BAR2/BAR4).
+    fn reg_read32(&self, phys_off: u64) -> Result<u32> {
+        let _ = phys_off;
+        Ok(0)
+    }
+
+    /// Write a 32-bit device register at NPU physical address `phys_off` (BAR2/BAR4).
+    fn reg_write32(&self, phys_off: u64, val: u32) -> Result<()> {
+        let _ = (phys_off, val);
+        Ok(())
+    }
 }
