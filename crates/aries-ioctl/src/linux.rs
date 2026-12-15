@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: Apache-2.0
 
 //! Linux `/dev/aries<N>` character device backend using safe wrappers over `aries_open.ko`.
 
@@ -232,8 +232,8 @@ mod imp {
             // SAFETY: Bounds and 4-byte alignment verified above; destination is a valid mmap page.
             unsafe {
                 let dst = (self.ptr as *mut u8).add(offset) as *mut u32;
-                for (i, chunk) in data.chunks_exact(4).enumerate() {
-                    let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                for (i, chunk) in data.as_chunks::<4>().0.iter().enumerate() {
+                    let word = u32::from_le_bytes(*chunk);
                     std::ptr::write_volatile(dst.add(i), word);
                 }
                 #[cfg(target_arch = "x86_64")]

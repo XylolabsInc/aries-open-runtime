@@ -2,7 +2,7 @@
 
 Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 
-Every crate and file in `aries-open-runtime` is an original Rust implementation written by Xylolabs under `MIT OR Apache-2.0`. For Linux device communication, `crates/aries-ioctl` implements the `/dev/aries*` ioctl ABI defined by the public `mobilint-aries-driver` 1.15 kernel header (plus `aries-open-driver` `FAST_ABI v1` extensions), so the runtime is not purely black-box clean-room on the kernel ABI constants.
+Every crate and file in `aries-open-runtime` is an original Rust implementation written by Xylolabs under `Apache-2.0`. For Linux device communication, `crates/aries-ioctl` implements the `/dev/aries*` ioctl ABI defined by the public `mobilint-aries-driver` 1.15 kernel header (plus `aries-open-driver` `FAST_ABI v1` extensions), so the runtime is not purely black-box clean-room on the kernel ABI constants.
 
 ## Reference Sources
 

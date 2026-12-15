@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: Apache-2.0
 
 //! LRU hot-expert DDR slot allocator and streaming prefetcher for MoE models on 16 GiB MLA100 cards.
 
