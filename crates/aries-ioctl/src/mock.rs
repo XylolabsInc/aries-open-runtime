@@ -4,8 +4,9 @@
 //! Full in-process `MockDevice` backend simulating Mobilint ARIES / MLA100 silicon.
 
 use crate::abi::*;
-use crate::device::{AriesDevice, CoreLockGrant, HardwareTelemetry};
+use crate::device::{AriesDevice, CoreLockGrant, DmaDirection, HardwareTelemetry};
 use crate::error::{IoctlError, Result};
+use crate::transfer::{self, Limits, TransferBackend};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
@@ -17,18 +18,24 @@ pub struct MockMemorySpace {
 
 impl MockMemorySpace {
     pub fn write(&mut self, addr: u64, src: &[u8]) {
-        if src.is_empty() {
-            return;
-        }
-        // Check if write falls inside an existing region
-        if let Some((&base, buf)) = self.regions.range_mut(..=addr).next_back() {
-            let rel = (addr - base) as usize;
-            if rel + src.len() <= buf.len() {
-                buf[rel..rel + src.len()].copy_from_slice(src);
-                return;
+        const PAGE: usize = 4096;
+        const ZERO: [u8; PAGE] = [0; PAGE];
+        let mut offset = 0;
+        while offset < src.len() {
+            let address = addr + offset as u64;
+            let base = address & !((PAGE as u64) - 1);
+            let within = (address - base) as usize;
+            let len = (PAGE - within).min(src.len() - offset);
+            let bytes = &src[offset..offset + len];
+            if bytes != &ZERO[..len] || self.regions.contains_key(&base) {
+                let page = self.regions.entry(base).or_insert_with(|| vec![0; PAGE]);
+                page[within..within + len].copy_from_slice(bytes);
+                if page.as_slice() == ZERO {
+                    self.regions.remove(&base);
+                }
             }
+            offset += len;
         }
-        self.regions.insert(addr, src.to_vec());
     }
 
     pub fn read(&self, addr: u64, dst: &mut [u8]) {
@@ -36,12 +43,13 @@ impl MockMemorySpace {
             return;
         }
         dst.fill(0);
-        if let Some((&base, buf)) = self.regions.range(..=addr).next_back() {
-            let rel = (addr - base) as usize;
-            if rel < buf.len() {
-                let avail = (buf.len() - rel).min(dst.len());
-                dst[..avail].copy_from_slice(&buf[rel..rel + avail]);
-            }
+        let first = addr & !4095;
+        let last = addr.saturating_add((dst.len() - 1) as u64);
+        for (&base, page) in self.regions.range(first..=last) {
+            let source = addr.saturating_sub(base) as usize;
+            let target = base.saturating_sub(addr) as usize;
+            let len = (page.len() - source).min(dst.len() - target);
+            dst[target..target + len].copy_from_slice(&page[source..source + len]);
         }
     }
 
@@ -64,6 +72,11 @@ pub struct MockStats {
     pub dma_irq_ops: u64,
     pub dma_bytes_written: u64,
     pub dma_bytes_read: u64,
+    pub dma_pin_attempts: u64,
+    pub dma_pin_count: u64,
+    pub dma_unpin_count: u64,
+    pub dma_peak_pinned_bytes: u64,
+    pub dma_max_transfer_bytes: usize,
     pub infer_count: u64,
     pub cq_infer_count: u64,
     pub batch_submits: u64,
@@ -81,6 +94,11 @@ impl Default for MockStats {
             dma_irq_ops: 0,
             dma_bytes_written: 0,
             dma_bytes_read: 0,
+            dma_pin_attempts: 0,
+            dma_pin_count: 0,
+            dma_unpin_count: 0,
+            dma_peak_pinned_bytes: 0,
+            dma_max_transfer_bytes: 0,
             infer_count: 0,
             cq_infer_count: 0,
             batch_submits: 0,
@@ -98,6 +116,15 @@ struct MockState {
     core_lock_counts: [u64; ARIES_NUM_ALL_CORES],
     global_lock_count: u64,
     poll_threshold: u32,
+    chunk_bytes: usize,
+    max_dma_bytes: usize,
+    memlock_bytes: Option<u64>,
+    memlock_used: u64,
+    registered: Option<(u64, usize, DmaDirection)>,
+    #[cfg(test)]
+    register_failures: std::collections::VecDeque<i32>,
+    #[cfg(test)]
+    submit_failures: std::collections::VecDeque<i32>,
     telemetry: HardwareTelemetry,
     stats: MockStats,
     hook: Option<MockComputeHook>,
@@ -106,6 +133,7 @@ struct MockState {
 /// Complete simulated Mobilint ARIES / MLA100 card (2 clusters x 5 cores, 16 GiB DDR default).
 pub struct MockDevice {
     state: Mutex<MockState>,
+    transfer_lock: Mutex<()>,
 }
 
 impl MockDevice {
@@ -130,6 +158,15 @@ impl MockDevice {
                 core_lock_counts: [0; ARIES_NUM_ALL_CORES],
                 global_lock_count: 0,
                 poll_threshold: 65_536,
+                chunk_bytes: transfer::DEFAULT_CHUNK_BYTES,
+                max_dma_bytes: transfer::DEFAULT_MAX_DMA_BYTES,
+                memlock_bytes: None,
+                memlock_used: 0,
+                registered: None,
+                #[cfg(test)]
+                register_failures: std::collections::VecDeque::new(),
+                #[cfg(test)]
+                submit_failures: std::collections::VecDeque::new(),
                 telemetry: HardwareTelemetry {
                     temperature_c: 44,
                     temperature_misc_c: 39,
@@ -149,7 +186,32 @@ impl MockDevice {
                 stats: MockStats::default(),
                 hook: None,
             }),
+            transfer_lock: Mutex::new(()),
         }
+    }
+
+    /// Configure the simulated maximum chunk, driver DMA limit, and process memlock budget.
+    /// `memlock_used` models pages already locked by this process outside this device.
+    pub fn set_dma_limits(
+        &self,
+        chunk_bytes: usize,
+        max_dma_bytes: usize,
+        memlock_bytes: Option<u64>,
+        memlock_used: u64,
+    ) -> Result<()> {
+        transfer::validate_chunk_bytes(chunk_bytes)?;
+        if max_dma_bytes < transfer::page_size()? || max_dma_bytes > 1024 * 1024 * 1024 {
+            return Err(IoctlError::InvalidArgument(format!(
+                "invalid mock driver DMA limit {max_dma_bytes}"
+            )));
+        }
+        let _guard = self.transfer_lock.lock().expect("DMA transfer lock");
+        let mut st = self.state.lock().expect("mock lock");
+        st.chunk_bytes = chunk_bytes;
+        st.max_dma_bytes = max_dma_bytes;
+        st.memlock_bytes = memlock_bytes;
+        st.memlock_used = memlock_used;
+        Ok(())
     }
 
     pub fn set_compute_hook(&self, hook: MockComputeHook) {
@@ -194,6 +256,101 @@ fn validate_lock_req(sel: &CoreSelection, mode: LockCoreMode) -> bool {
     }
 }
 
+fn mock_errno(op: &'static str, errno: i32) -> IoctlError {
+    IoctlError::Sys {
+        op,
+        errno,
+        message: std::io::Error::from_raw_os_error(errno).to_string(),
+    }
+}
+
+impl TransferBackend for MockDevice {
+    fn limits(&self) -> Result<Limits> {
+        let st = self.state.lock().expect("mock lock");
+        Ok(Limits {
+            max_dma_bytes: st.max_dma_bytes,
+            max_dma_source: "mock FAST_INFO",
+            memlock_bytes: st.memlock_bytes,
+            fd_pinned_bytes: transfer::MAX_FD_PINNED_BYTES,
+            global_pinned_bytes: None,
+        })
+    }
+
+    fn register(&self, buf: &mut [u8], direction: DmaDirection) -> Result<()> {
+        let page = transfer::page_size()?;
+        let mut st = self.state.lock().expect("mock lock");
+        st.stats.dma_pin_attempts += 1;
+        #[cfg(test)]
+        if let Some(errno) = st.register_failures.pop_front() {
+            return Err(mock_errno("DMA_ALLOC", errno));
+        }
+        if buf.as_ptr().align_offset(page) != 0 || buf.len() > st.max_dma_bytes || buf.is_empty() {
+            return Err(mock_errno("DMA_ALLOC", libc::EINVAL));
+        }
+        if st.registered.is_some() {
+            return Err(mock_errno("DMA_ALLOC", libc::EBUSY));
+        }
+        let pinned = buf.len().div_ceil(page) as u64 * page as u64;
+        if st
+            .memlock_bytes
+            .is_some_and(|limit| st.memlock_used.saturating_add(pinned) > limit)
+        {
+            return Err(mock_errno("DMA_ALLOC", libc::ENOMEM));
+        }
+        st.registered = Some((buf.as_ptr() as u64, buf.len(), direction));
+        st.stats.dma_pin_count += 1;
+        st.stats.dma_peak_pinned_bytes = st.stats.dma_peak_pinned_bytes.max(pinned);
+        Ok(())
+    }
+
+    fn unregister(&self, ptr: u64, size: usize, direction: DmaDirection) -> Result<()> {
+        let mut st = self.state.lock().expect("mock lock");
+        if st.registered != Some((ptr, size, direction)) {
+            return Err(mock_errno("DMA_FREE", libc::EINVAL));
+        }
+        st.registered = None;
+        st.stats.dma_unpin_count += 1;
+        Ok(())
+    }
+
+    fn submit(
+        &self,
+        addr: u64,
+        buf: &mut [u8],
+        direction: DmaDirection,
+        _poll_timeout_us: Option<u32>,
+    ) -> Result<()> {
+        let mut st = self.state.lock().expect("mock lock");
+        #[cfg(test)]
+        if let Some(errno) = st.submit_failures.pop_front() {
+            return Err(mock_errno("DMA_TRANSACTION", errno));
+        }
+        if st.registered != Some((buf.as_ptr() as u64, buf.len(), direction)) {
+            return Err(mock_errno("DMA_TRANSACTION", libc::EINVAL));
+        }
+        match direction {
+            DmaDirection::ToDevice => {
+                st.mem.write(addr, buf);
+                st.stats.dma_writes += 1;
+                st.stats.dma_bytes_written += buf.len() as u64;
+            }
+            DmaDirection::FromDevice => {
+                st.mem.read(addr, buf);
+                st.stats.dma_reads += 1;
+                st.stats.dma_bytes_read += buf.len() as u64;
+            }
+            DmaDirection::Bidirectional => return Err(mock_errno("DMA_TRANSACTION", libc::EINVAL)),
+        }
+        st.stats.dma_max_transfer_bytes = st.stats.dma_max_transfer_bytes.max(buf.len());
+        if st.poll_threshold > 0 && buf.len() <= st.poll_threshold as usize {
+            st.stats.dma_polled_ops += 1;
+        } else {
+            st.stats.dma_irq_ops += 1;
+        }
+        Ok(())
+    }
+}
+
 impl AriesDevice for MockDevice {
     fn backend_name(&self) -> &'static str {
         "mock-aries-mla100"
@@ -235,7 +392,7 @@ impl AriesDevice for MockDevice {
             active_fds: 1,
             monitor_fds: 0,
             hwmon_registered: 1,
-            max_dma_bytes: 256 * 1024 * 1024,
+            max_dma_bytes: st.max_dma_bytes as u32,
             reserved: [0; 4],
         }))
     }
@@ -336,52 +493,27 @@ impl AriesDevice for MockDevice {
     }
 
     fn dma_write(&self, npu_phy_addr: u64, src: &[u8]) -> Result<()> {
-        let mut st = self.state.lock().expect("mock lock");
-        st.mem.write(npu_phy_addr, src);
-        st.stats.dma_writes += 1;
-        st.stats.dma_bytes_written += src.len() as u64;
-        if src.len() <= st.poll_threshold as usize {
-            st.stats.dma_polled_ops += 1;
-        } else {
-            st.stats.dma_irq_ops += 1;
-        }
-        Ok(())
+        let _guard = self.transfer_lock.lock().expect("DMA transfer lock");
+        let chunk = self.state.lock().expect("mock lock").chunk_bytes;
+        transfer::write(self, chunk, npu_phy_addr, src, None)
     }
 
     fn dma_read(&self, npu_phy_addr: u64, dst: &mut [u8]) -> Result<()> {
-        let mut st = self.state.lock().expect("mock lock");
-        st.mem.read(npu_phy_addr, dst);
-        st.stats.dma_reads += 1;
-        st.stats.dma_bytes_read += dst.len() as u64;
-        if dst.len() <= st.poll_threshold as usize {
-            st.stats.dma_polled_ops += 1;
-        } else {
-            st.stats.dma_irq_ops += 1;
-        }
-        Ok(())
+        let _guard = self.transfer_lock.lock().expect("DMA transfer lock");
+        let chunk = self.state.lock().expect("mock lock").chunk_bytes;
+        transfer::read(self, chunk, npu_phy_addr, dst, None)
     }
 
-    fn dma_write_fast(&self, npu_phy_addr: u64, src: &[u8], _poll_timeout_us: u32) -> Result<()> {
-        let mut st = self.state.lock().expect("mock lock");
-        st.mem.write(npu_phy_addr, src);
-        st.stats.dma_writes += 1;
-        st.stats.dma_bytes_written += src.len() as u64;
-        st.stats.dma_polled_ops += 1;
-        Ok(())
+    fn dma_write_fast(&self, npu_phy_addr: u64, src: &[u8], poll_timeout_us: u32) -> Result<()> {
+        let _guard = self.transfer_lock.lock().expect("DMA transfer lock");
+        let chunk = self.state.lock().expect("mock lock").chunk_bytes;
+        transfer::write(self, chunk, npu_phy_addr, src, Some(poll_timeout_us))
     }
 
-    fn dma_read_fast(
-        &self,
-        npu_phy_addr: u64,
-        dst: &mut [u8],
-        _poll_timeout_us: u32,
-    ) -> Result<()> {
-        let mut st = self.state.lock().expect("mock lock");
-        st.mem.read(npu_phy_addr, dst);
-        st.stats.dma_reads += 1;
-        st.stats.dma_bytes_read += dst.len() as u64;
-        st.stats.dma_polled_ops += 1;
-        Ok(())
+    fn dma_read_fast(&self, npu_phy_addr: u64, dst: &mut [u8], poll_timeout_us: u32) -> Result<()> {
+        let _guard = self.transfer_lock.lock().expect("DMA transfer lock");
+        let chunk = self.state.lock().expect("mock lock").chunk_bytes;
+        transfer::read(self, chunk, npu_phy_addr, dst, Some(poll_timeout_us))
     }
 
     fn lock_cores(&self, requested: CoreSelection, mode: LockCoreMode) -> Result<CoreLockGrant> {
@@ -531,5 +663,144 @@ impl AriesDevice for MockDevice {
             count: (st.stats.infer_count + st.stats.cq_infer_count) as libc::c_int,
             mem_used: used,
         }])
+    }
+}
+
+#[cfg(test)]
+mod dma_tests {
+    use super::*;
+
+    #[test]
+    fn one_gib_upload_reuses_a_single_pin_and_preserves_card_bytes() {
+        const MIB: usize = 1024 * 1024;
+        const SIZE: usize = 1024 * MIB;
+        let dev = MockDevice::new();
+        dev.set_dma_limits(64 * MIB, 256 * MIB, Some((256 * MIB) as u64), 0)
+            .unwrap();
+        let mut source = vec![0u8; SIZE];
+        for i in 0..1024 {
+            source[i * MIB] = (i % 251 + 1) as u8;
+            source[(i + 1) * MIB - 1] = (i % 239 + 1) as u8;
+        }
+        let addr = ARIES_DRAM_BASE_ADDR + 17;
+        dev.dma_write_fast(addr, &source, 20_000).unwrap();
+        let stats = dev.stats();
+        assert_eq!(stats.dma_writes, 16);
+        assert_eq!(stats.dma_bytes_written, SIZE as u64);
+        assert_eq!(stats.dma_pin_count, 1);
+        assert_eq!(stats.dma_unpin_count, 1);
+        assert_eq!(stats.dma_peak_pinned_bytes, (64 * MIB) as u64);
+        assert_eq!(stats.dma_max_transfer_bytes, 64 * MIB);
+
+        // Read the simulated card memory directly in small windows, independently
+        // of the DMA read path, and compare every byte of the 1 GiB payload.
+        let st = dev.state.lock().unwrap();
+        let mut readback = vec![0; MIB];
+        for (i, expected) in source.chunks(MIB).enumerate() {
+            st.mem.read(addr + (i * MIB) as u64, &mut readback);
+            assert_eq!(readback, expected, "card bytes at MiB {i}");
+        }
+    }
+
+    #[test]
+    fn odd_tail_and_unaligned_addresses_round_trip_without_touching_neighbors() {
+        let page = transfer::page_size().unwrap();
+        let dev = MockDevice::new();
+        dev.set_dma_limits(page * 3 + 7, page * 2 + 13, Some((page * 2) as u64), 0)
+            .unwrap();
+        let addr = ARIES_DRAM_BASE_ADDR + 7;
+        let payload: Vec<u8> = (0..page * 5 + 37)
+            .map(|i| (i.wrapping_mul(17) % 251) as u8)
+            .collect();
+        {
+            let mut st = dev.state.lock().unwrap();
+            st.mem.write(addr - 1, &[0x53]);
+            st.mem.write(addr + payload.len() as u64, &[0xa7]);
+        }
+        dev.dma_write(addr, &payload).unwrap();
+        let after_write = dev.stats();
+        assert_eq!(after_write.dma_writes, 3);
+        assert_eq!(after_write.dma_pin_count, 2);
+        assert_eq!(after_write.dma_unpin_count, 2);
+        assert_eq!(after_write.dma_peak_pinned_bytes, (page * 2) as u64);
+        assert_eq!(after_write.dma_max_transfer_bytes, page * 2);
+        let mut out = vec![0; payload.len()];
+        dev.dma_read_fast(addr, &mut out, 20_000).unwrap();
+        assert_eq!(out, payload);
+        let st = dev.state.lock().unwrap();
+        let mut before = [0];
+        let mut after = [0];
+        st.mem.read(addr - 1, &mut before);
+        st.mem.read(addr + payload.len() as u64, &mut after);
+        assert_eq!(before, [0x53]);
+        assert_eq!(after, [0xa7]);
+        assert_eq!(st.stats.dma_pin_count, st.stats.dma_unpin_count);
+    }
+
+    #[test]
+    fn exhausted_memlock_reports_limit_and_requested_size() {
+        let page = transfer::page_size().unwrap();
+        let dev = MockDevice::new();
+        let limit = (page * 4) as u64;
+        dev.set_dma_limits(page * 8, page * 16, Some(limit), limit)
+            .unwrap();
+        let input = vec![7; page * 10 + 1];
+        let err = dev.dma_write(ARIES_DRAM_BASE_ADDR, &input).unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains(&format!("requested transfer {} bytes", input.len())),
+            "{message}"
+        );
+        assert!(
+            message.contains(&format!("RLIMIT_MEMLOCK {limit} bytes")),
+            "{message}"
+        );
+        assert!(
+            message.contains(&format!("staging attempt {page} bytes")),
+            "{message}"
+        );
+        assert_eq!(dev.stats().dma_pin_count, 0);
+        assert_eq!(dev.stats().dma_writes, 0);
+    }
+
+    #[test]
+    fn transient_errors_retry_and_pressure_reduces_the_chunk() {
+        let page = transfer::page_size().unwrap();
+        let dev = MockDevice::new();
+        dev.set_dma_limits(page * 8, page * 16, Some((page * 2) as u64), 0)
+            .unwrap();
+        {
+            let mut st = dev.state.lock().unwrap();
+            st.register_failures.extend([libc::EAGAIN, libc::ENOMEM]);
+            st.submit_failures.push_back(libc::EAGAIN);
+        }
+        let source = vec![42; page * 5 + 1];
+        dev.dma_write(ARIES_DRAM_BASE_ADDR, &source).unwrap();
+        let stats = dev.stats();
+        assert!(stats.dma_pin_attempts > stats.dma_pin_count);
+        assert!(stats.dma_peak_pinned_bytes <= (page * 2) as u64);
+        assert_eq!(stats.dma_pin_count, stats.dma_unpin_count);
+        assert_eq!(stats.dma_bytes_written, source.len() as u64);
+        let mut readback = vec![0; source.len()];
+        dev.dma_read(ARIES_DRAM_BASE_ADDR, &mut readback).unwrap();
+        assert_eq!(readback, source);
+    }
+
+    #[test]
+    fn failed_transaction_releases_registration_and_checks_address_overflow() {
+        let page = transfer::page_size().unwrap();
+        let dev = MockDevice::new();
+        dev.set_dma_limits(page * 2, page * 4, None, 0).unwrap();
+        dev.state
+            .lock()
+            .unwrap()
+            .submit_failures
+            .push_back(libc::EIO);
+        assert!(dev.dma_write(ARIES_DRAM_BASE_ADDR, &[1; 16]).is_err());
+        assert_eq!(dev.stats().dma_pin_count, 1);
+        assert_eq!(dev.stats().dma_unpin_count, 1);
+        assert!(dev.dma_write(u64::MAX, &[1, 2]).is_err());
+        dev.dma_write(ARIES_DRAM_BASE_ADDR, &[]).unwrap();
+        assert_eq!(dev.stats().dma_pin_count, 1);
     }
 }

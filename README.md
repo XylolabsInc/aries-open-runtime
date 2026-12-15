@@ -67,6 +67,17 @@ aries-rt bundle-inspect qwen3.mxqpack --verify
 aries-rt bundle-run qwen3.mxqpack --mock --mode global8 --iters 5
 ```
 
+## DMA staging
+
+General Linux DMA reads and writes (including model weight uploads and cache readbacks) use a single page-aligned staging buffer per open device, capped at 64 MiB by default (`ARIES_DMA_CHUNK_BYTES` overrides the decimal byte cap before opening the device; values below one system page are rejected). The effective chunk rounds down to a page and honors the driver's limit from `FAST_INFO`, `/sys/module/aries_open/parameters/max_dma_bytes`, or a 256 MiB fallback. Equal-sized chunks reuse one pin, final short fragments register at their exact byte length without padding card memory, and `EAGAIN`/`ENOMEM` retry with bounded backoff while halving the staging chunk down to one page on repeated pin pressure. Pre-pinned inference I/O buffers remain zero-copy via `dma_pin`/`dma_write_pinned`/`dma_read_pinned`.
+
+For a 1 GiB card round-trip check:
+
+```sh
+ARIES_DMA_CHUNK_BYTES=67108864 cargo run --release -p aries-ioctl \
+  --example dma_roundtrip -- /dev/aries0 1073741824
+```
+
 ## Documentation
 
 - [docs/README.md](https://github.com/XylolabsInc/aries-open-runtime/blob/main/docs/README.md): runtime engineering documentation index and cross-links across the ARIES open stack.
