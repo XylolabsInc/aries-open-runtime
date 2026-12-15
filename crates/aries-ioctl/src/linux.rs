@@ -13,24 +13,28 @@ use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
 mod imp {
     use super::*;
+    use crate::transfer::{self, Limits, TransferBackend};
     use std::collections::BTreeMap;
     use std::fs::{File, OpenOptions};
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
-    use std::sync::RwLock;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, RwLock};
 
     pub struct LinuxDevice {
         path: PathBuf,
         file: File,
         has_fast_abi: AtomicBool,
+        has_polled_dma: bool,
         poll_threshold: u32,
-        max_dma_chunk: usize,
+        chunk_bytes: usize,
+        transfer_lock: Mutex<()>,
         bar4_pages: RwLock<BTreeMap<u64, MappedBarWindow>>,
     }
 
     impl LinuxDevice {
         pub fn open<P: AsRef<Path>>(path: P, monitor_only: bool) -> Result<Self> {
+            let chunk_bytes = transfer::chunk_bytes_from_env()?;
             let path_buf = path.as_ref().to_path_buf();
             let mut opts = OpenOptions::new();
             opts.read(true).write(!monitor_only);
@@ -42,22 +46,16 @@ mod imp {
                 path: path_buf,
                 file,
                 has_fast_abi: AtomicBool::new(false),
+                has_polled_dma: false,
                 poll_threshold: 0,
-                max_dma_chunk: 64 * 1024 * 1024,
+                chunk_bytes,
+                transfer_lock: Mutex::new(()),
                 bar4_pages: RwLock::new(BTreeMap::new()),
             };
             if let Ok(Some(fi)) = dev.query_fast_info() {
                 dev.has_fast_abi.store(true, Ordering::Relaxed);
                 dev.poll_threshold = fi.poll_dma_threshold;
-                if fi.max_dma_bytes >= 4096 {
-                    dev.max_dma_chunk = (fi.max_dma_bytes as usize).min(64 * 1024 * 1024);
-                }
-            }
-            if let Ok(raw) = std::env::var("ARIES_DMA_CHUNK_BYTES")
-                && let Ok(n) = raw.trim().parse::<usize>()
-                && n >= 4096
-            {
-                dev.max_dma_chunk = dev.max_dma_chunk.min(n);
+                dev.has_polled_dma = fi.feature_flags & ARIES_OPEN_FEAT_POLLED_DMA != 0;
             }
             Ok(dev)
         }
@@ -96,72 +94,6 @@ mod imp {
                 Err(IoctlError::Sys { errno, .. }) if errno == libc::ENOTTY => Ok(None),
                 Err(e) => Err(e),
             }
-        }
-
-        fn dma_transfer_buf(
-            &self,
-            npu_phy_addr: u64,
-            ptr: u64,
-            byte_size: u64,
-            direction: u32,
-            poll_timeout_us: Option<u32>,
-        ) -> Result<()> {
-            if byte_size == 0 {
-                return Ok(());
-            }
-
-            let dma_mem = AriesDmaMemory {
-                handle: std::ptr::null_mut(),
-                user_ptr: ptr,
-                byte_size,
-                direction,
-            };
-            self.ioctl_raw(
-                ARIES_IOC_DMA_ALLOC,
-                (&dma_mem as *const AriesDmaMemory) as usize,
-                "ARIES_IOC_DMA_ALLOC",
-            )?;
-
-            let xfer_res = if let Some(timeout_us) = poll_timeout_us
-                && self.has_fast_abi.load(Ordering::Relaxed)
-            {
-                let pjob = DmaPollJob {
-                    phy_addr: npu_phy_addr,
-                    user_ptr: ptr,
-                    byte_size,
-                    byte_offset: 0,
-                    direction,
-                    poll_timeout_us: timeout_us,
-                    flags: ARIES_OPEN_DMA_FORCE_POLL,
-                };
-                self.ioctl_raw(
-                    ARIES_OPEN_IOC_DMA_POLL,
-                    (&pjob as *const DmaPollJob) as usize,
-                    "ARIES_OPEN_IOC_DMA_POLL",
-                )
-            } else {
-                let job = AriesDmaJob {
-                    handle: std::ptr::null_mut(),
-                    phy_addr: npu_phy_addr,
-                    user_ptr: ptr,
-                    byte_size,
-                    byte_offset: 0,
-                    direction,
-                };
-                self.ioctl_raw(
-                    ARIES_IOC_DMA_TRANSACTION,
-                    (&job as *const AriesDmaJob) as usize,
-                    "ARIES_IOC_DMA_TRANSACTION",
-                )
-            };
-
-            let _ = self.ioctl_raw(
-                ARIES_IOC_DMA_FREE,
-                (&dma_mem as *const AriesDmaMemory) as usize,
-                "ARIES_IOC_DMA_FREE",
-            );
-
-            xfer_res.map(|_| ())
         }
 
         /// Map a device register or internal BAR window safely via `mmap(2)`.
@@ -264,6 +196,139 @@ mod imp {
                     libc::munmap(self.ptr, self.len);
                 }
             }
+        }
+    }
+
+    impl TransferBackend for LinuxDevice {
+        fn limits(&self) -> Result<Limits> {
+            // FAST_INFO uses a formerly reserved word; older drivers return zero.
+            let reported = self
+                .query_fast_info()?
+                .map(|fi| fi.max_dma_bytes as usize)
+                .unwrap_or(0);
+            let page = transfer::page_size()?;
+            let (max_dma_bytes, max_dma_source) = if reported != 0 {
+                (reported, "FAST_INFO")
+            } else {
+                let sysfs =
+                    std::fs::read_to_string("/sys/module/aries_open/parameters/max_dma_bytes")
+                        .ok()
+                        .and_then(|s| s.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                if sysfs != 0 {
+                    (
+                        sysfs.clamp(page, 1024 * 1024 * 1024),
+                        "sysfs module parameter",
+                    )
+                } else {
+                    (
+                        transfer::DEFAULT_MAX_DMA_BYTES,
+                        "driver default, not reported",
+                    )
+                }
+            };
+            let mut rlimit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: rlimit points to writable storage of the correct type.
+            let rc = unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut rlimit) };
+            let memlock_bytes = if rc == 0 && rlimit.rlim_cur != libc::RLIM_INFINITY {
+                #[allow(
+                    clippy::unnecessary_cast,
+                    reason = "rlim_t can be narrower on 32-bit Linux"
+                )]
+                let limit = rlimit.rlim_cur as u64;
+                Some(limit)
+            } else {
+                None
+            };
+            Ok(Limits {
+                max_dma_bytes,
+                max_dma_source,
+                memlock_bytes,
+                fd_pinned_bytes: transfer::MAX_FD_PINNED_BYTES,
+                global_pinned_bytes: None,
+            })
+        }
+
+        fn register(&self, buf: &mut [u8], direction: DmaDirection) -> Result<()> {
+            let req = AriesDmaMemory {
+                handle: std::ptr::null_mut(),
+                user_ptr: buf.as_mut_ptr() as u64,
+                byte_size: buf.len() as u64,
+                direction: direction.as_u32(),
+            };
+            self.ioctl_raw(
+                ARIES_IOC_DMA_ALLOC,
+                (&req as *const AriesDmaMemory) as usize,
+                "ARIES_IOC_DMA_ALLOC",
+            )?;
+            Ok(())
+        }
+
+        fn unregister(&self, ptr: u64, size: usize, direction: DmaDirection) -> Result<()> {
+            let req = AriesDmaMemory {
+                handle: std::ptr::null_mut(),
+                user_ptr: ptr,
+                byte_size: size as u64,
+                direction: direction.as_u32(),
+            };
+            self.ioctl_raw(
+                ARIES_IOC_DMA_FREE,
+                (&req as *const AriesDmaMemory) as usize,
+                "ARIES_IOC_DMA_FREE",
+            )?;
+            Ok(())
+        }
+
+        fn submit(
+            &self,
+            addr: u64,
+            buf: &mut [u8],
+            direction: DmaDirection,
+            poll_timeout_us: Option<u32>,
+        ) -> Result<()> {
+            let ptr = buf.as_mut_ptr() as u64;
+            let size = buf.len() as u64;
+            let timeout = poll_timeout_us.unwrap_or(20_000);
+            if self.has_polled_dma
+                && self.poll_threshold > 0
+                && buf.len() <= self.poll_threshold as usize
+            {
+                let job = DmaPollJob {
+                    phy_addr: addr,
+                    user_ptr: ptr,
+                    byte_size: size,
+                    byte_offset: 0,
+                    direction: direction.as_u32(),
+                    poll_timeout_us: timeout,
+                    flags: ARIES_OPEN_DMA_FORCE_POLL,
+                };
+                match self.ioctl_raw(
+                    ARIES_OPEN_IOC_DMA_POLL,
+                    (&job as *const DmaPollJob) as usize,
+                    "ARIES_OPEN_IOC_DMA_POLL",
+                ) {
+                    Ok(_) => return Ok(()),
+                    Err(IoctlError::Sys { errno, .. }) if errno == libc::ENOTTY => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            let job = AriesDmaJob {
+                handle: std::ptr::null_mut(),
+                phy_addr: addr,
+                user_ptr: ptr,
+                byte_size: size,
+                byte_offset: 0,
+                direction: direction.as_u32(),
+            };
+            self.ioctl_raw(
+                ARIES_IOC_DMA_TRANSACTION,
+                (&job as *const AriesDmaJob) as usize,
+                "ARIES_IOC_DMA_TRANSACTION",
+            )?;
+            Ok(())
         }
     }
 
@@ -379,43 +444,13 @@ mod imp {
         }
 
         fn dma_write(&self, npu_phy_addr: u64, src: &[u8]) -> Result<()> {
-            let max_chunk = self.max_dma_chunk.max(4096);
-            let mut offset = 0usize;
-            while offset < src.len() {
-                let len = (src.len() - offset).min(max_chunk);
-                let chunk = &src[offset..offset + len];
-                let use_poll =
-                    self.poll_threshold > 0 && chunk.len() <= self.poll_threshold as usize;
-                self.dma_transfer_buf(
-                    npu_phy_addr + offset as u64,
-                    chunk.as_ptr() as u64,
-                    chunk.len() as u64,
-                    DMA_TO_DEVICE,
-                    use_poll.then_some(20_000),
-                )?;
-                offset += len;
-            }
-            Ok(())
+            let _guard = self.transfer_lock.lock().expect("DMA transfer lock");
+            transfer::write(self, self.chunk_bytes, npu_phy_addr, src, None)
         }
 
         fn dma_read(&self, npu_phy_addr: u64, dst: &mut [u8]) -> Result<()> {
-            let max_chunk = self.max_dma_chunk.max(4096);
-            let mut offset = 0usize;
-            while offset < dst.len() {
-                let len = (dst.len() - offset).min(max_chunk);
-                let chunk = &mut dst[offset..offset + len];
-                let use_poll =
-                    self.poll_threshold > 0 && chunk.len() <= self.poll_threshold as usize;
-                self.dma_transfer_buf(
-                    npu_phy_addr + offset as u64,
-                    chunk.as_mut_ptr() as u64,
-                    chunk.len() as u64,
-                    DMA_FROM_DEVICE,
-                    use_poll.then_some(20_000),
-                )?;
-                offset += len;
-            }
-            Ok(())
+            let _guard = self.transfer_lock.lock().expect("DMA transfer lock");
+            transfer::read(self, self.chunk_bytes, npu_phy_addr, dst, None)
         }
 
         fn dma_write_fast(
@@ -424,11 +459,12 @@ mod imp {
             src: &[u8],
             poll_timeout_us: u32,
         ) -> Result<()> {
-            self.dma_transfer_buf(
+            let _guard = self.transfer_lock.lock().expect("DMA transfer lock");
+            transfer::write(
+                self,
+                self.chunk_bytes,
                 npu_phy_addr,
-                src.as_ptr() as u64,
-                src.len() as u64,
-                DMA_TO_DEVICE,
+                src,
                 Some(poll_timeout_us),
             )
         }
@@ -439,11 +475,12 @@ mod imp {
             dst: &mut [u8],
             poll_timeout_us: u32,
         ) -> Result<()> {
-            self.dma_transfer_buf(
+            let _guard = self.transfer_lock.lock().expect("DMA transfer lock");
+            transfer::read(
+                self,
+                self.chunk_bytes,
                 npu_phy_addr,
-                dst.as_mut_ptr() as u64,
-                dst.len() as u64,
-                DMA_FROM_DEVICE,
+                dst,
                 Some(poll_timeout_us),
             )
         }

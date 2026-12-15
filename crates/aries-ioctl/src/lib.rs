@@ -8,6 +8,7 @@ pub mod device;
 pub mod error;
 pub mod linux;
 pub mod mock;
+mod transfer;
 
 pub use abi::*;
 pub use device::{AriesDevice, CoreLockGrant, DmaDirection, HardwareTelemetry};
