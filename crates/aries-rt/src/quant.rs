@@ -643,139 +643,132 @@ pub fn dequantize_i8_to_f32_sg(
     out
 }
 
+/// Convert an IEEE-754 `f32` to IEEE-754 binary16 (`f16`) bits using round-to-nearest-even.
 #[inline(always)]
-fn quant_i16_scalar_one(v: f32, scale: f32, zp: f32) -> i16 {
-    let q = (v / scale).round_ties_even() + zp;
-    q.clamp(-32768.0, 32767.0) as i16
+pub fn f32_to_f16_bits(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let mant = bits & 0x007F_FFFF;
+
+    if exp == 0xFF {
+        if mant == 0 {
+            return sign | 0x7C00;
+        }
+        return sign | 0x7E00 | ((mant >> 13) as u16).max(1);
+    }
+
+    let unbiased = exp - 127;
+    if unbiased > 15 {
+        return sign | 0x7C00;
+    }
+    if unbiased < -25 {
+        return sign;
+    }
+    if unbiased < -14 {
+        let full_mant = mant | 0x0080_0000;
+        let shift = (-14 - unbiased) + 13;
+        let half = 1u32 << (shift - 1);
+        let rem_mask = (1u32 << shift) - 1;
+        let rem = full_mant & rem_mask;
+        let mut frac = full_mant >> shift;
+        if rem > half || (rem == half && (frac & 1) != 0) {
+            frac += 1;
+        }
+        return sign | (frac as u16);
+    }
+
+    let biased_exp = (unbiased + 15) as u32;
+    let rem = mant & 0x1FFF;
+    let mut frac = mant >> 13;
+    if rem > 0x1000 || (rem == 0x1000 && (frac & 1) != 0) {
+        frac += 1;
+        if frac == 0x0400 {
+            let next_exp = biased_exp + 1;
+            if next_exp >= 31 {
+                return sign | 0x7C00;
+            }
+            return sign | ((next_exp as u16) << 10);
+        }
+    }
+    sign | ((biased_exp as u16) << 10) | (frac as u16)
 }
 
-/// Quantize FP32 elements into signed 16-bit little-endian integers (`dtype_code == 0x8003`).
-pub fn quantize_f32_to_i16(input: &[f32], scales: &[f32], zero_point: i32, dst_bytes: &mut [u8]) {
+/// Convert IEEE-754 binary16 (`f16`) bits into `f32`.
+#[inline(always)]
+pub fn f16_bits_to_f32(bits: u16) -> f32 {
+    crate::safetensors::f16_to_f32(bits)
+}
+
+/// Pack contiguous FP32 elements into IEEE-754 binary16 little-endian bytes (`dtype_code == 0x8003`).
+pub fn pack_f32_to_f16(input: &[f32], dst_bytes: &mut [u8]) {
     let n = input.len().min(dst_bytes.len() / 2);
-    let zp = zero_point as f32;
-    let n_scales = scales.len().max(1);
-    if n_scales == 1 {
-        let scale = scales.first().copied().unwrap_or(1.0);
-        for (idx, &v) in input[..n].iter().enumerate() {
-            let le = quant_i16_scalar_one(v, scale, zp).to_le_bytes();
-            dst_bytes[idx * 2] = le[0];
-            dst_bytes[idx * 2 + 1] = le[1];
-        }
-    } else {
-        for (idx, &v) in input[..n].iter().enumerate() {
-            let scale = scales[idx % n_scales];
-            let le = quant_i16_scalar_one(v, scale, zp).to_le_bytes();
-            dst_bytes[idx * 2] = le[0];
-            dst_bytes[idx * 2 + 1] = le[1];
-        }
+    for (idx, &v) in input[..n].iter().enumerate() {
+        let le = f32_to_f16_bits(v).to_le_bytes();
+        dst_bytes[idx * 2] = le[0];
+        dst_bytes[idx * 2 + 1] = le[1];
     }
 }
 
-/// Quantize dynamic `[seq_len, channels]` FP32 embeddings into INT16 LE, optionally tiled into
-/// `[channels / tile_elems, seq_len, tile_elems]` (pass `tile_elems = 0` for linear row-major).
-pub fn quantize_f32_to_i16_tiled(
+/// Pack dynamic `[seq_len, channels]` FP32 embeddings into the 64-channel tiled IEEE-754 binary16
+/// layout `[channels / 64, seq_len, 64]` expected by dynamic `dtype_code == 0x8003` inputs.
+pub fn pack_f32_to_f16_tiled64(
     input: &[f32],
-    scales: &[f32],
-    zero_point: i32,
     seq_len: usize,
     channels: usize,
-    tile_elems: usize,
     dst_bytes: &mut [u8],
 ) {
-    if tile_elems == 0 || seq_len <= 1 || !channels.is_multiple_of(tile_elems) {
-        quantize_f32_to_i16(input, scales, zero_point, dst_bytes);
+    if seq_len <= 1 || channels < 64 || !channels.is_multiple_of(64) {
+        pack_f32_to_f16(input, dst_bytes);
         return;
     }
-    let blocks = channels / tile_elems;
-    let zp = zero_point as f32;
-    let n_scales = scales.len().max(1);
+    let blocks = channels / 64;
     for t in 0..seq_len {
         let row = &input[t * channels..(t + 1) * channels];
         for blk in 0..blocks {
-            let c0 = blk * tile_elems;
-            let dst_elem_base = (blk * seq_len + t) * tile_elems;
-            for k in 0..tile_elems {
-                let c = c0 + k;
-                let scale = if n_scales == 1 {
-                    scales.first().copied().unwrap_or(1.0)
-                } else {
-                    scales[c % n_scales]
-                };
-                let le = quant_i16_scalar_one(row[c], scale, zp).to_le_bytes();
-                let byte_off = (dst_elem_base + k) * 2;
-                if byte_off + 2 <= dst_bytes.len() {
-                    dst_bytes[byte_off] = le[0];
-                    dst_bytes[byte_off + 1] = le[1];
-                }
+            let c0 = blk * 64;
+            let byte_off = (blk * seq_len + t) * 128;
+            if byte_off + 128 <= dst_bytes.len() {
+                pack_f32_to_f16(&row[c0..c0 + 64], &mut dst_bytes[byte_off..byte_off + 128]);
             }
         }
     }
 }
 
-/// Dequantize signed 16-bit little-endian integers (`dtype_code == 0x8003`) into FP32.
-pub fn dequantize_i16_to_f32_into(
-    raw_bytes: &[u8],
-    scales: &[f32],
-    zero_point: i32,
-    out: &mut [f32],
-) {
+/// Unpack contiguous IEEE-754 binary16 little-endian bytes (`dtype_code == 0x8003`) into FP32.
+pub fn unpack_f16_to_f32_into(raw_bytes: &[u8], out: &mut [f32]) {
     let n = (raw_bytes.len() / 2).min(out.len());
-    let n_scales = scales.len().max(1);
-    if n_scales == 1 {
-        let scale = scales.first().copied().unwrap_or(1.0);
-        for (idx, dst) in out[..n].iter_mut().enumerate() {
-            let q = i16::from_le_bytes([raw_bytes[idx * 2], raw_bytes[idx * 2 + 1]]);
-            *dst = (i32::from(q) - zero_point) as f32 * scale;
-        }
-    } else {
-        for (idx, dst) in out[..n].iter_mut().enumerate() {
-            let q = i16::from_le_bytes([raw_bytes[idx * 2], raw_bytes[idx * 2 + 1]]);
-            *dst = (i32::from(q) - zero_point) as f32 * scales[idx % n_scales];
-        }
+    for (idx, dst) in out[..n].iter_mut().enumerate() {
+        *dst = f16_bits_to_f32(u16::from_le_bytes([
+            raw_bytes[idx * 2],
+            raw_bytes[idx * 2 + 1],
+        ]));
     }
 }
 
-/// Dequantize tiled `[channels / tile_elems, tokens, tile_elems]` signed 16-bit LE outputs
-/// (`dtype_code == 0x8003`, `tensor_flags & 0x08 != 0`) into row-major `[tokens, channels]` FP32.
-pub fn dequantize_i16_to_f32_tiled_into(
+/// Unpack tiled `[channels / 64, tokens, 64]` IEEE-754 binary16 outputs into row-major
+/// `[tokens, channels]` FP32.
+pub fn unpack_f16_to_f32_tiled64_into(
     raw_bytes: &[u8],
-    scales: &[f32],
-    zero_point: i32,
     tokens: usize,
     channels: usize,
-    tile_elems: usize,
     out: &mut [f32],
 ) {
-    if tile_elems == 0 || tokens <= 1 || !channels.is_multiple_of(tile_elems) {
-        dequantize_i16_to_f32_into(raw_bytes, scales, zero_point, out);
+    if tokens <= 1 || channels < 64 || !channels.is_multiple_of(64) {
+        unpack_f16_to_f32_into(raw_bytes, out);
         return;
     }
-    let blocks = channels / tile_elems;
-    let n_scales = scales.len().max(1);
+    let blocks = channels / 64;
     for blk in 0..blocks {
-        let c0 = blk * tile_elems;
+        let c0 = blk * 64;
         for t in 0..tokens {
-            let src_elem_base = (blk * tokens + t) * tile_elems;
+            let byte_off = (blk * tokens + t) * 128;
             let dst_base = t * channels + c0;
-            if (src_elem_base + tile_elems) * 2 > raw_bytes.len()
-                || dst_base + tile_elems > out.len()
-            {
-                continue;
-            }
-            if n_scales == 1 {
-                let scale = scales.first().copied().unwrap_or(1.0);
-                for k in 0..tile_elems {
-                    let b = (src_elem_base + k) * 2;
-                    let q = i16::from_le_bytes([raw_bytes[b], raw_bytes[b + 1]]);
-                    out[dst_base + k] = (i32::from(q) - zero_point) as f32 * scale;
-                }
-            } else {
-                for k in 0..tile_elems {
-                    let b = (src_elem_base + k) * 2;
-                    let q = i16::from_le_bytes([raw_bytes[b], raw_bytes[b + 1]]);
-                    out[dst_base + k] =
-                        (i32::from(q) - zero_point) as f32 * scales[(c0 + k) % n_scales];
-                }
+            if byte_off + 128 <= raw_bytes.len() && dst_base + 64 <= out.len() {
+                unpack_f16_to_f32_into(
+                    &raw_bytes[byte_off..byte_off + 128],
+                    &mut out[dst_base..dst_base + 64],
+                );
             }
         }
     }
@@ -1011,42 +1004,6 @@ mod tests {
             }
         }
 
-        // 6) Signed INT16 (dtype 0x8003) quantization, dequantization, and tiled32 packing
-        let i16_scale = 0.0004754384f32;
-        let i16_in = vec![-16.0, -1.5 * i16_scale, 0.0, 2.5 * i16_scale, 0.05, 16.0];
-        let mut i16_raw = vec![0u8; i16_in.len() * 2];
-        quantize_f32_to_i16(&i16_in, &[i16_scale], 0, &mut i16_raw);
-        let mut i16_back = vec![0.0f32; i16_in.len()];
-        dequantize_i16_to_f32_into(&i16_raw, &[i16_scale], 0, &mut i16_back);
-        assert_eq!(i16::from_le_bytes([i16_raw[0], i16_raw[1]]), -32768);
-        assert_eq!(i16::from_le_bytes([i16_raw[2], i16_raw[3]]), -2); // ties to even
-        assert_eq!(i16::from_le_bytes([i16_raw[6], i16_raw[7]]), 2); // ties to even
-        assert_eq!(i16::from_le_bytes([i16_raw[10], i16_raw[11]]), 32767);
-        assert!((i16_back[4] - 0.05).abs() < i16_scale);
-
-        // 7) Tiled64 INT16 dynamic prefill packing & tiled64 INT16 output untiling round-trip
-        let mut i16_seq = vec![0.0f32; 3 * 128];
-        for t in 0..3 {
-            for c in 0..128 {
-                i16_seq[t * 128 + c] = ((t * 200 + c) as f32 - 100.0) * i16_scale;
-            }
-        }
-        let mut i16_tiled = vec![0u8; 3 * 128 * 2];
-        quantize_f32_to_i16_tiled(&i16_seq, &[i16_scale], 0, 3, 128, 64, &mut i16_tiled);
-        let off = (3 + 2) * 64 * 2 + 5 * 2; // blk=1, t=2, k=5 => c=69
-        assert_eq!(
-            i16::from_le_bytes([i16_tiled[off], i16_tiled[off + 1]]),
-            369
-        );
-        let mut i16_untiled = vec![0.0f32; 3 * 128];
-        dequantize_i16_to_f32_tiled_into(&i16_tiled, &[i16_scale], 0, 3, 128, 64, &mut i16_untiled);
-        for (a, b) in i16_untiled.iter().zip(i16_seq.iter()) {
-            assert!(
-                (a - b).abs() < 1e-5,
-                "tiled64 i16 roundtrip mismatch: {a} vs {b}"
-            );
-        }
-
         let mut dyn_out = vec![0u8; 3 * 128];
         for blk in 0..2 {
             for k in 0..64 {
@@ -1057,5 +1014,60 @@ mod tests {
         dequantize_i8_to_f32_last_token_into(&dyn_out, &[0.25], 0, 3, 128, true, &mut last);
         assert_eq!(last[0], 0.0);
         assert_eq!(last[70], 70.0 * 0.25);
+    }
+
+    #[test]
+    fn fp16_0x8003_exhaustive_roundtrip_and_tiled64() {
+        // Exhaustive round-trip across all 65,536 IEEE-754 binary16 bit patterns (non-NaN).
+        for bits in 0u16..=u16::MAX {
+            let f = f16_bits_to_f32(bits);
+            if f.is_nan() {
+                assert!(f16_bits_to_f32(f32_to_f16_bits(f)).is_nan());
+            } else {
+                assert_eq!(
+                    f32_to_f16_bits(f),
+                    bits,
+                    "f16 roundtrip mismatch for {bits:#06x} ({f})"
+                );
+            }
+        }
+
+        // Spot-check round-to-nearest-even ties, subnormal boundary, and live silicon bit patterns.
+        assert_eq!(f32_to_f16_bits(0.0), 0x0000);
+        assert_eq!(f32_to_f16_bits(-0.0), 0x8000);
+        assert_eq!(f32_to_f16_bits(1.0), 0x3C00);
+        assert_eq!(f32_to_f16_bits(-1.0), 0xBC00);
+        assert_eq!(f32_to_f16_bits(3.5625), 0x4320);
+        assert_eq!(f32_to_f16_bits(f32::INFINITY), 0x7C00);
+        assert_eq!(f32_to_f16_bits(f32::NEG_INFINITY), 0xFC00);
+        assert_eq!(f32_to_f16_bits(2.0f32.powi(-25)), 0x0000); // exact tie to even (0)
+        assert_eq!(f32_to_f16_bits(2.0f32.powi(-25) * 1.001), 0x0001); // > half -> smallest subnormal
+        assert_eq!(f32_to_f16_bits(1.0 + 2.0f32.powi(-11)), 0x3C00); // tie to even
+        assert_eq!(f32_to_f16_bits(1.0 + 3.0 * 2.0f32.powi(-11)), 0x3C02); // tie to even
+
+        // Tiled64 FP16 dynamic prefill packing & untiling round-trip.
+        let channels = 128usize;
+        for seq_len in [1usize, 3usize] {
+            let mut inp = vec![0.0f32; seq_len * channels];
+            for t in 0..seq_len {
+                for c in 0..channels {
+                    let v = ((t * 100 + c) as f32 - 120.0) * 0.015625; // exact in f16
+                    inp[t * channels + c] = v;
+                }
+            }
+            let mut packed = vec![0u8; seq_len * channels * 2];
+            pack_f32_to_f16_tiled64(&inp, seq_len, channels, &mut packed);
+            if seq_len == 3 {
+                let off = (3 + 2) * 128 + 5 * 2; // blk=1, t=2, k=5 => c=69
+                let expected_bits = f32_to_f16_bits(inp[2 * channels + 69]);
+                assert_eq!(
+                    u16::from_le_bytes([packed[off], packed[off + 1]]),
+                    expected_bits
+                );
+            }
+            let mut back = vec![0.0f32; seq_len * channels];
+            unpack_f16_to_f32_tiled64_into(&packed, seq_len, channels, &mut back);
+            assert_eq!(back, inp);
+        }
     }
 }
