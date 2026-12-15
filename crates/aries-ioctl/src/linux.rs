@@ -13,9 +13,11 @@ use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
 mod imp {
     use super::*;
+    use std::collections::BTreeMap;
     use std::fs::{File, OpenOptions};
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::RwLock;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     pub struct LinuxDevice {
@@ -24,6 +26,7 @@ mod imp {
         has_fast_abi: AtomicBool,
         poll_threshold: u32,
         max_dma_chunk: usize,
+        bar4_pages: RwLock<BTreeMap<u64, MappedBarWindow>>,
     }
 
     impl LinuxDevice {
@@ -41,6 +44,7 @@ mod imp {
                 has_fast_abi: AtomicBool::new(false),
                 poll_threshold: 0,
                 max_dma_chunk: 64 * 1024 * 1024,
+                bar4_pages: RwLock::new(BTreeMap::new()),
             };
             if let Ok(Some(fi)) = dev.query_fast_info() {
                 dev.has_fast_abi.store(true, Ordering::Relaxed);
@@ -208,6 +212,36 @@ mod imp {
                 );
             }
             std::sync::atomic::fence(Ordering::Release);
+            Ok(())
+        }
+
+        /// Write 32-bit aligned words via volatile MMIO stores, flush WC buffers, and read back
+        /// one 32-bit word to guarantee PCIe posted-write ordering before core launch.
+        pub fn write_words32_sync(&self, offset: usize, data: &[u8]) -> Result<()> {
+            if data.is_empty() || (offset & 3) != 0 || (data.len() & 3) != 0 {
+                return Err(IoctlError::InvalidArgument(
+                    "BAR4 word write requires non-empty 4-byte alignment".into(),
+                ));
+            }
+            let end = offset
+                .checked_add(data.len())
+                .ok_or_else(|| IoctlError::InvalidArgument("mmap write overflow".into()))?;
+            if end > self.len {
+                return Err(IoctlError::InvalidArgument("mmap write out of bounds".into()));
+            }
+            // SAFETY: Bounds and 4-byte alignment verified above; destination is a valid mmap page.
+            unsafe {
+                let dst = (self.ptr as *mut u8).add(offset) as *mut u32;
+                for (i, chunk) in data.chunks_exact(4).enumerate() {
+                    let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    std::ptr::write_volatile(dst.add(i), word);
+                }
+                #[cfg(target_arch = "x86_64")]
+                std::arch::x86_64::_mm_sfence();
+                #[cfg(not(target_arch = "x86_64"))]
+                std::sync::atomic::fence(Ordering::SeqCst);
+                let _ = std::ptr::read_volatile(dst as *const u32);
+            }
             Ok(())
         }
     }
@@ -681,6 +715,42 @@ mod imp {
                 return Err(IoctlError::Io(std::io::Error::last_os_error()));
             }
             Ok(())
+        }
+
+        fn bar4_write_cached(&self, phys_addr: u64, data: &[u8]) -> Result<bool> {
+            const PAGE_SIZE: u64 = 4096;
+            const BAR4_START: u64 = 0x1_0000_0000;
+            const BAR4_END: u64 = 0x1_2000_0000;
+            if data.is_empty()
+                || (phys_addr & 3) != 0
+                || (data.len() & 3) != 0
+                || phys_addr < BAR4_START
+            {
+                return Ok(false);
+            }
+            let page_base = phys_addr & !(PAGE_SIZE - 1);
+            let page_off = (phys_addr - page_base) as usize;
+            if page_off + data.len() > PAGE_SIZE as usize || page_base + PAGE_SIZE > BAR4_END {
+                return Ok(false);
+            }
+            {
+                let pages = self.bar4_pages.read().expect("bar4_pages read lock");
+                if let Some(win) = pages.get(&page_base) {
+                    win.write_words32_sync(page_off, data)?;
+                    return Ok(true);
+                }
+            }
+            let mut pages = self.bar4_pages.write().expect("bar4_pages write lock");
+            if let Some(win) = pages.get(&page_base) {
+                win.write_words32_sync(page_off, data)?;
+                return Ok(true);
+            }
+            let Ok(win) = self.mmap_window(page_base, PAGE_SIZE as usize) else {
+                return Ok(false);
+            };
+            win.write_words32_sync(page_off, data)?;
+            pages.insert(page_base, win);
+            Ok(true)
         }
     }
 }

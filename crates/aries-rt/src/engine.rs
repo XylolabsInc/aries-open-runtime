@@ -446,9 +446,10 @@ impl LoadedModel {
 
         // 1. CPU SIMD quantize BEFORE locking any NPU core/cluster
         let (in_buf, in_dma_len) = self.prepare_input_buf(in_desc, input);
-        let (mut out_buf, out_dma_len) = self.acquire_output_buf(0, out_desc);
 
         // 2. Minimal NPU critical section
+        let mut out_buf;
+        let out_dma_len;
         if let Some(pp) = self.memory_plan.ping_pong_pool() {
             let arena = pp.acquire();
             let in_addr = arena.translate_addr(
@@ -479,12 +480,14 @@ impl LoadedModel {
                 timeout_ms: 10_000,
             };
             self.device.submit_batch(&[op])?;
-            // Release NPU cores BEFORE reading output from this exclusive arena
+            // Release NPU cores BEFORE acquiring output buffer and reading from this arena
             drop(lease);
 
+            (out_buf, out_dma_len) = self.acquire_output_buf(0, out_desc);
             out_buf.read_from_npu(self.device.as_ref(), out_addr, out_dma_len)?;
             drop(arena);
         } else {
+            (out_buf, out_dma_len) = self.acquire_output_buf(0, out_desc);
             let lease = self
                 .scheduler
                 .acquire_topology(self.mode, &self.memory_plan.topology)?;

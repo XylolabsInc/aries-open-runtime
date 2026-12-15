@@ -60,11 +60,18 @@ impl DmaBufferPool {
 }
 
 /// Reusable pre-pinned host DMA buffer (`ARIES_IOC_DMA_ALLOC` once, unpinned on drop).
+///
+/// Backing storage is 4 KiB page-aligned in safe Rust. For mid-sized buffers exceeding the
+/// driver's polled DMA threshold (e.g. `172 KiB` ImageNet inputs > `64 KiB` poll cap, up to
+/// `4 * poll_threshold`), the contiguous slice is pinned as page-aligned `<= poll_threshold`
+/// sub-chunks so every chunk hits the zero-repin polled DMA fast path with zero DMA IRQs.
 pub struct PinnedHostBuffer {
     device: Arc<dyn AriesDevice>,
-    buf: Box<[u8]>,
+    storage: Box<[u8]>,
+    align_off: usize,
+    byte_len: usize,
     dir: DmaDirection,
-    pinned: bool,
+    pinned_chunks: Vec<(usize, usize)>,
 }
 
 impl PinnedHostBuffer {
@@ -74,62 +81,134 @@ impl PinnedHostBuffer {
                 "cannot pin zero-length DMA buffer".into(),
             ));
         }
-        let buf = vec![0u8; byte_len].into_boxed_slice();
-        let ptr = buf.as_ptr() as u64;
-        let pinned = device.dma_pin(ptr, byte_len as u64, dir).is_ok();
+        const PAGE_SIZE: usize = 4096;
+        let storage = vec![0u8; byte_len + PAGE_SIZE].into_boxed_slice();
+        let raw_ptr = storage.as_ptr() as usize;
+        let align_off = (PAGE_SIZE - (raw_ptr & (PAGE_SIZE - 1))) & (PAGE_SIZE - 1);
+        let base_ptr = (raw_ptr + align_off) as u64;
+
+        let poll_threshold = device
+            .fast_info()
+            .ok()
+            .flatten()
+            .map(|fi| fi.poll_dma_threshold as usize)
+            .unwrap_or(0);
+        let use_chunked_poll = poll_threshold >= PAGE_SIZE
+            && byte_len > poll_threshold
+            && byte_len <= poll_threshold.saturating_mul(4)
+            && std::env::var_os("ARIES_NO_CHUNKED_POLL").is_none();
+
+        let planned_chunks: Vec<(usize, usize)> = if use_chunked_poll {
+            let chunk_cap = (poll_threshold / PAGE_SIZE) * PAGE_SIZE;
+            let mut v = Vec::with_capacity(byte_len.div_ceil(chunk_cap));
+            let mut off = 0usize;
+            while off < byte_len {
+                let clen = (byte_len - off).min(chunk_cap);
+                v.push((off, clen));
+                off += clen;
+            }
+            v
+        } else {
+            vec![(0, byte_len)]
+        };
+
+        let mut pinned_chunks = Vec::with_capacity(planned_chunks.len());
+        let mut pin_ok = true;
+        for &(off, clen) in &planned_chunks {
+            if device.dma_pin(base_ptr + off as u64, clen as u64, dir).is_ok() {
+                pinned_chunks.push((off, clen));
+            } else {
+                pin_ok = false;
+                break;
+            }
+        }
+        if !pin_ok {
+            for &(off, clen) in &pinned_chunks {
+                let _ = device.dma_unpin(base_ptr + off as u64, clen as u64, dir);
+            }
+            pinned_chunks.clear();
+        }
+
         Ok(Self {
             device,
-            buf,
+            storage,
+            align_off,
+            byte_len,
             dir,
-            pinned,
+            pinned_chunks,
         })
     }
 
     pub fn is_pinned(&self) -> bool {
-        self.pinned
+        !self.pinned_chunks.is_empty()
+    }
+
+    pub fn pinned_chunk_count(&self) -> usize {
+        self.pinned_chunks.len()
     }
 
     pub fn len(&self) -> usize {
-        self.buf.len()
+        self.byte_len
     }
 
     pub fn is_empty(&self) -> bool {
-        self.buf.is_empty()
+        self.byte_len == 0
     }
 
     pub fn as_slice(&self) -> &[u8] {
-        &self.buf
+        &self.storage[self.align_off..self.align_off + self.byte_len]
     }
 
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        &mut self.buf
+        &mut self.storage[self.align_off..self.align_off + self.byte_len]
     }
 
     pub fn write_to_npu(&self, npu_phy_addr: u64, len: usize) -> Result<()> {
-        let n = len.min(self.buf.len());
-        let slice = &self.buf[..n];
-        if self.pinned {
-            self.device
-                .dma_write_pinned(npu_phy_addr, self.buf.as_ptr() as u64, 0, slice)?;
+        let n = len.min(self.byte_len);
+        let slice = self.as_slice();
+        if !self.pinned_chunks.is_empty() {
+            let base_ptr = slice.as_ptr() as u64;
+            for &(off, clen) in &self.pinned_chunks {
+                if off >= n {
+                    break;
+                }
+                let take = (n - off).min(clen);
+                self.device.dma_write_pinned(
+                    npu_phy_addr + off as u64,
+                    base_ptr + off as u64,
+                    0,
+                    &slice[off..off + take],
+                )?;
+            }
         } else if n <= 65_536 {
-            self.device.dma_write_fast(npu_phy_addr, slice, 20_000)?;
+            self.device.dma_write_fast(npu_phy_addr, &slice[..n], 20_000)?;
         } else {
-            self.device.dma_write(npu_phy_addr, slice)?;
+            self.device.dma_write(npu_phy_addr, &slice[..n])?;
         }
         Ok(())
     }
 
     pub fn read_from_npu(&mut self, npu_phy_addr: u64, len: usize) -> Result<()> {
-        let n = len.min(self.buf.len());
-        let base_ptr = self.buf.as_ptr() as u64;
-        let slice = &mut self.buf[..n];
-        if self.pinned {
-            self.device
-                .dma_read_pinned(npu_phy_addr, base_ptr, 0, slice)?;
-        } else if n <= 65_536 {
-            self.device.dma_read_fast(npu_phy_addr, slice, 20_000)?;
+        let n = len.min(self.byte_len);
+        let base_ptr = self.as_slice().as_ptr() as u64;
+        if !self.pinned_chunks.is_empty() {
+            for idx in 0..self.pinned_chunks.len() {
+                let (off, clen) = self.pinned_chunks[idx];
+                if off >= n {
+                    break;
+                }
+                let take = (n - off).min(clen);
+                let dst = &mut self.storage[self.align_off + off..self.align_off + off + take];
+                self.device
+                    .dma_read_pinned(npu_phy_addr + off as u64, base_ptr + off as u64, 0, dst)?;
+            }
         } else {
-            self.device.dma_read(npu_phy_addr, slice)?;
+            let slice = &mut self.storage[self.align_off..self.align_off + n];
+            if n <= 65_536 {
+                self.device.dma_read_fast(npu_phy_addr, slice, 20_000)?;
+            } else {
+                self.device.dma_read(npu_phy_addr, slice)?;
+            }
         }
         Ok(())
     }
@@ -137,10 +216,139 @@ impl PinnedHostBuffer {
 
 impl Drop for PinnedHostBuffer {
     fn drop(&mut self) {
-        if self.pinned {
-            let _ = self
-                .device
-                .dma_unpin(self.buf.as_ptr() as u64, self.buf.len() as u64, self.dir);
+        if !self.pinned_chunks.is_empty() {
+            let base_ptr = self.as_slice().as_ptr() as u64;
+            for &(off, clen) in &self.pinned_chunks {
+                let _ = self
+                    .device
+                    .dma_unpin(base_ptr + off as u64, clen as u64, self.dir);
+            }
+        }
+    }
+}
+
+/// Pre-pinned `0xFF14` IMEM bootstrap buffer enabling microsecond ping-pong / variant switches
+/// with zero per-swap `DMA_ALLOC`/`DMA_FREE` IOMMU churn (plus optional BAR4 WC `mmap` path).
+pub struct PinnedImemBlob {
+    pub imem_addr: u64,
+    buf: PinnedHostBuffer,
+    use_mmap: bool,
+}
+
+impl PinnedImemBlob {
+    pub fn new(device: Arc<dyn AriesDevice>, imem_addr: u64, bytes: &[u8]) -> Result<Self> {
+        let mut buf = PinnedHostBuffer::new(device, bytes.len(), DmaDirection::ToDevice)?;
+        buf.as_mut_slice().copy_from_slice(bytes);
+        let use_mmap = std::env::var_os("ARIES_MMAP_IMEM").is_some();
+        Ok(Self {
+            imem_addr,
+            buf,
+            use_mmap,
+        })
+    }
+
+    pub fn upload(&self, device: &dyn AriesDevice) -> Result<()> {
+        if self.use_mmap && device.bar4_write_cached(self.imem_addr, self.buf.as_slice())? {
+            return Ok(());
+        }
+        self.buf.write_to_npu(self.imem_addr, self.buf.len())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RegionEntry {
+    pub orig_start: u64,
+    pub orig_end: u64,
+    pub new_start: u64,
+}
+
+/// Address mapping from compiled `.mxq` NPU DDR addresses to live on-card physical addresses.
+#[derive(Debug, Clone)]
+pub enum AddressMap {
+    FlatDelta(i64),
+    Regions {
+        entries: Vec<RegionEntry>,
+        fallback_delta: i64,
+    },
+}
+
+impl AddressMap {
+    fn needs_reloc(&self) -> bool {
+        match self {
+            Self::FlatDelta(d) => *d != 0,
+            Self::Regions { .. } => true,
+        }
+    }
+
+    fn translate(&self, compiled_addr: u64) -> u64 {
+        if compiled_addr < ARIES_DRAM_BASE {
+            return compiled_addr;
+        }
+        match self {
+            Self::FlatDelta(d) => apply_delta(compiled_addr, *d),
+            Self::Regions {
+                entries,
+                fallback_delta,
+            } => {
+                let idx = entries.partition_point(|e| e.orig_start <= compiled_addr);
+                if idx > 0 {
+                    let e = &entries[idx - 1];
+                    if compiled_addr < e.orig_end {
+                        return e.new_start + (compiled_addr - e.orig_start);
+                    }
+                }
+                apply_delta(compiled_addr, *fallback_delta)
+            }
+        }
+    }
+
+    fn delta_for(&self, base_addr: u64) -> (u32, u32) {
+        match self {
+            Self::FlatDelta(d) => ((*d & 0xFFFF_FFFF) as u32, ((*d >> 32) & 0xF) as u32),
+            Self::Regions {
+                entries,
+                fallback_delta,
+            } => {
+                let idx = entries.partition_point(|e| e.orig_start <= base_addr);
+                if idx > 0 {
+                    let e = &entries[idx - 1];
+                    if base_addr < e.orig_end {
+                        let delta_lo = (e.new_start as u32).wrapping_sub(e.orig_start as u32);
+                        let bank_delta = (((e.new_start >> 32) as u32)
+                            .wrapping_sub((e.orig_start >> 32) as u32))
+                            & 0xF;
+                        return (delta_lo, bank_delta);
+                    }
+                }
+                (
+                    (*fallback_delta & 0xFFFF_FFFF) as u32,
+                    ((*fallback_delta >> 32) & 0xF) as u32,
+                )
+            }
+        }
+    }
+}
+
+struct AlignedRegionTemplate {
+    entries: Vec<(u64, u64, u64)>, // (orig_start, orig_end, rel_off)
+    total_span: u64,
+}
+
+impl AlignedRegionTemplate {
+    fn instantiate(&self, arena_base: u64, original_base: u64) -> AddressMap {
+        let fallback_delta = (arena_base as i128 - original_base as i128) as i64;
+        let entries = self
+            .entries
+            .iter()
+            .map(|&(orig_start, orig_end, rel_off)| RegionEntry {
+                orig_start,
+                orig_end,
+                new_start: arena_base + rel_off,
+            })
+            .collect();
+        AddressMap::Regions {
+            entries,
+            fallback_delta,
         }
     }
 }
@@ -322,20 +530,22 @@ pub enum ScheduleTopology {
     GlobalAll,
 }
 
-/// Per-replica on-card DDR arena and relocation offset.
+/// Per-replica on-card DDR arena and address map.
 pub struct ReplicaArena {
     pub primary_core: usize,
     pub ddr_region: DdrAllocation,
     pub relocation_delta: i64,
+    pub addr_map: AddressMap,
 }
 
-/// One DDR arena + pre-relocated `0xFF14` IMEM bootstraps for DMA/compute ping-pong.
+/// One DDR arena + pre-pinned relocated `0xFF14` IMEM bootstraps for DMA/compute ping-pong.
 pub struct PingPongArena {
     pub unit_idx: usize,
     pub topology: ScheduleTopology,
     pub ddr_region: DdrAllocation,
     pub relocation_delta: i64,
-    pub imem_blobs: Vec<(u64, Vec<u8>)>,
+    pub addr_map: AddressMap,
+    pub imem_blobs: Vec<PinnedImemBlob>,
 }
 
 /// Multi-unit ping-pong coordinator (`Global8`: 1 unit x 2 arenas; `Global4`/`Multi`: 2 cluster
@@ -404,8 +614,8 @@ impl PingPongPool {
         if active[unit] == Some(arena_idx) {
             return Ok(());
         }
-        for (imem_addr, bytes) in &self.arenas[arena_idx].imem_blobs {
-            upload_bytes(device, *imem_addr, bytes)?;
+        for blob in &self.arenas[arena_idx].imem_blobs {
+            blob.upload(device)?;
         }
         active[unit] = Some(arena_idx);
         Ok(())
@@ -432,11 +642,7 @@ impl PingPongLease<'_> {
     }
 
     pub fn translate_addr(&self, compiled_addr: u64) -> u64 {
-        if compiled_addr >= ARIES_DRAM_BASE {
-            apply_delta(compiled_addr, self.relocation_delta())
-        } else {
-            compiled_addr
-        }
+        self.pool.arenas[self.idx].addr_map.translate(compiled_addr)
     }
 }
 
@@ -469,7 +675,8 @@ pub struct LoadedMemoryStats {
 pub struct MxqMemoryPlan {
     pub replicas: Vec<ReplicaArena>,
     ping_pong: Option<PingPongPool>,
-    core_deltas: [Option<i64>; 10],
+    core_maps: [Option<AddressMap>; 10],
+    primary_map: AddressMap,
     pub original_base: u64,
     pub relocation_delta: i64,
     pub stats: LoadedMemoryStats,
@@ -477,22 +684,28 @@ pub struct MxqMemoryPlan {
     pub dispatch_cores: Vec<usize>,
     /// Exact scheduling topology matching the loaded replicas.
     pub topology: ScheduleTopology,
-    /// Per-variant `0xFF14` IMEM bootstrap blobs for MXQv8 dynamic switching (`variant_id -> [(imem_addr, bytes)]`).
-    variant_imem: BTreeMap<u32, Vec<(u64, Vec<u8>)>>,
+    /// Pre-pinned per-variant `0xFF14` IMEM bootstrap blobs for MXQv8 dynamic switching.
+    variant_imem: BTreeMap<u32, Vec<PinnedImemBlob>>,
     active_variant: Mutex<Option<u32>>,
 }
 
 impl MxqMemoryPlan {
     /// Allocate on-card NPU DDR (replicating static `Single`/`Multi`/`Global4` models across
-    /// all available cores/clusters when `@RLC` relocation metadata is complete), relocate
-    /// instruction addresses, and DMA-upload all blobs.
+    /// all available cores/clusters when `@RLC` relocation metadata is complete), align
+    /// individual `@RLC` regions to AXI4 4 KiB / 64 KiB boundaries, relocate instruction
+    /// addresses, and DMA-upload all blobs.
     pub fn load(
         device: Arc<dyn AriesDevice>,
         archive: &MxqArchive<'_>,
         mode: CoreMode,
     ) -> Result<Self> {
         let bundle = archive.bundles.first().ok_or(RuntimeError::EmptyModel)?;
-        let span = archive.ddr_required_bytes(mode).max(64 * 1024);
+        let aligned_template = build_aligned_region_template(bundle, mode);
+        let span = aligned_template
+            .as_ref()
+            .map(|t| t.total_span)
+            .unwrap_or_else(|| archive.ddr_required_bytes(mode))
+            .max(64 * 1024);
         // Align NPU DDR region to 64 KiB boundary (2^16)
         let aligned_span = (span + 0xFFFF) & !0xFFFF;
         let original_base = ARIES_DRAM_BASE;
@@ -515,14 +728,14 @@ impl MxqMemoryPlan {
         let mut replicas = Vec::with_capacity(replica_targets.len());
         let mut ping_pong_arenas_vec = Vec::new();
         let mut ping_pong_units = 0usize;
-        let mut core_deltas = [None; 10];
+        let mut core_maps: [Option<AddressMap>; 10] = std::array::from_fn(|_| None);
         let mut static_blobs_loaded = 0usize;
         let mut static_bytes_loaded = 0u64;
         let mut instruction_blobs_loaded = 0usize;
         let mut instruction_bytes_loaded = 0u64;
         let mut imem_blobs_loaded = 0usize;
         let mut reloc_patches_applied = 0usize;
-        let mut variant_imem: BTreeMap<u32, Vec<(u64, Vec<u8>)>> = BTreeMap::new();
+        let mut variant_imem: BTreeMap<u32, Vec<PinnedImemBlob>> = BTreeMap::new();
         let mut dispatch_core_set: BTreeSet<usize> = BTreeSet::new();
 
         let archive_has_imem = bundle
@@ -540,6 +753,10 @@ impl MxqMemoryPlan {
                     alloc_ddr_in_bank(device.clone(), aligned_span, spec.bank_hint, num_banks)?;
                 let relocation_delta =
                     (ddr_region.phy_addr() as i128 - original_base as i128) as i64;
+                let addr_map = match &aligned_template {
+                    Some(tpl) => tpl.instantiate(ddr_region.phy_addr(), original_base),
+                    None => AddressMap::FlatDelta(relocation_delta),
+                };
                 let mut imem_blobs = Vec::new();
 
                 for blob in &bundle.static_blobs {
@@ -550,15 +767,15 @@ impl MxqMemoryPlan {
                     let raw = archive.blob_bytes(blob);
                     for target_addr in addrs {
                         if target_addr >= ARIES_DRAM_BASE {
-                            let dst = apply_delta(target_addr, relocation_delta);
-                            if relocation_delta != 0 && blob.kind == BlobKind::Instruction {
+                            let dst = addr_map.translate(target_addr);
+                            if addr_map.needs_reloc() && blob.kind == BlobKind::Instruction {
                                 let mut patched = raw.to_vec();
                                 reloc_patches_applied += apply_matching_relocs(
                                     &mut patched,
                                     &bundle.reloc_groups,
                                     target_addr,
                                     mode,
-                                    relocation_delta,
+                                    &addr_map,
                                 );
                                 upload_bytes(device.as_ref(), dst, &patched)?;
                             } else {
@@ -577,7 +794,7 @@ impl MxqMemoryPlan {
                             } else {
                                 target_addr
                             };
-                            let bytes = if relocation_delta != 0
+                            let bytes = if addr_map.needs_reloc()
                                 && blob.kind == BlobKind::ImemBootstrap
                             {
                                 let mut patched = raw.to_vec();
@@ -586,28 +803,29 @@ impl MxqMemoryPlan {
                                     &bundle.reloc_groups,
                                     target_addr,
                                     mode,
-                                    relocation_delta,
+                                    &addr_map,
                                 );
                                 patched
                             } else {
                                 raw.to_vec()
                             };
+                            let pinned_imem = PinnedImemBlob::new(device.clone(), dst_imem, &bytes)?;
                             if spec.upload_imem_immediately {
-                                upload_bytes(device.as_ref(), dst_imem, &bytes)?;
+                                pinned_imem.upload(device.as_ref())?;
                                 if let Some(seq) = imem_addr_to_core_seq(dst_imem) {
                                     dispatch_core_set.insert(seq);
                                 }
                                 imem_blobs_loaded += 1;
                             }
-                            imem_blobs.push((dst_imem, bytes));
+                            imem_blobs.push(pinned_imem);
                         }
                     }
                 }
 
                 if spec.upload_imem_immediately {
                     let core_key = spec.imem_core_override.unwrap_or(0);
-                    if core_key < core_deltas.len() {
-                        core_deltas[core_key] = Some(relocation_delta);
+                    if core_key < core_maps.len() {
+                        core_maps[core_key] = Some(addr_map.clone());
                     }
                 }
                 ping_pong_arenas_vec.push(PingPongArena {
@@ -615,13 +833,14 @@ impl MxqMemoryPlan {
                     topology: spec.topology.clone(),
                     ddr_region,
                     relocation_delta,
+                    addr_map,
                     imem_blobs,
                 });
             }
         } else {
-            // Stripe replicas across all available LPDDR4X banks so Cluster 0's 4 cores hit
-            // banks [0, 1, 2, 3] and Cluster 1's 4 cores hit banks [2, 3, 0, 1].
-            const SINGLE_BANK_ORDER: [usize; 8] = [0, 1, 2, 3, 2, 3, 0, 1];
+            // Cluster-local 4-bank striping: Cluster 0 local cores [1..4] hit banks [0,1,0,1]
+            // and Cluster 1 local cores [6..9] hit banks [2,3,2,3] (2 cores/bank, 100% local).
+            const SINGLE_BANK_ORDER: [usize; 8] = [0, 1, 0, 1, 2, 3, 2, 3];
             for (rep_idx, &replica_core) in replica_targets.iter().enumerate() {
                 let ddr_region = if replicated && num_banks > 1 {
                     let bank_hint = match mode {
@@ -635,6 +854,10 @@ impl MxqMemoryPlan {
                 };
                 let relocation_delta =
                     (ddr_region.phy_addr() as i128 - original_base as i128) as i64;
+                let addr_map = match &aligned_template {
+                    Some(tpl) => tpl.instantiate(ddr_region.phy_addr(), original_base),
+                    None => AddressMap::FlatDelta(relocation_delta),
+                };
 
                 // Upload static blobs (@BIN) matching `mode` ONLY (never overwrite with other modes)
                 for blob in &bundle.static_blobs {
@@ -645,15 +868,15 @@ impl MxqMemoryPlan {
                     let raw = archive.blob_bytes(blob);
                     for target_addr in addrs {
                         if target_addr >= ARIES_DRAM_BASE {
-                            let dst = apply_delta(target_addr, relocation_delta);
-                            if relocation_delta != 0 && blob.kind == BlobKind::Instruction {
+                            let dst = addr_map.translate(target_addr);
+                            if addr_map.needs_reloc() && blob.kind == BlobKind::Instruction {
                                 let mut patched = raw.to_vec();
                                 reloc_patches_applied += apply_matching_relocs(
                                     &mut patched,
                                     &bundle.reloc_groups,
                                     target_addr,
                                     mode,
-                                    relocation_delta,
+                                    &addr_map,
                                 );
                                 upload_bytes(device.as_ref(), dst, &patched)?;
                             } else {
@@ -673,14 +896,14 @@ impl MxqMemoryPlan {
                             } else {
                                 target_addr
                             };
-                            if relocation_delta != 0 && blob.kind == BlobKind::ImemBootstrap {
+                            if addr_map.needs_reloc() && blob.kind == BlobKind::ImemBootstrap {
                                 let mut patched = raw.to_vec();
                                 reloc_patches_applied += apply_matching_relocs(
                                     &mut patched,
                                     &bundle.reloc_groups,
                                     target_addr,
                                     mode,
-                                    relocation_delta,
+                                    &addr_map,
                                 );
                                 upload_bytes(device.as_ref(), dst_imem, &patched)?;
                             } else {
@@ -702,12 +925,12 @@ impl MxqMemoryPlan {
                     }
                     let raw = archive.blob_bytes(blob);
                     for target_addr in addrs {
-                        let maybe_patched = if relocation_delta != 0
+                        let maybe_patched = if addr_map.needs_reloc()
                             && let Some(rg) = &blob.inline_reloc
                         {
                             let mut patched = raw.to_vec();
                             reloc_patches_applied +=
-                                apply_reloc_group(&mut patched, rg, relocation_delta);
+                                apply_reloc_group(&mut patched, rg, &addr_map);
                             Some(patched)
                         } else {
                             None
@@ -715,7 +938,7 @@ impl MxqMemoryPlan {
                         let bytes: &[u8] = maybe_patched.as_deref().unwrap_or(raw);
 
                         if target_addr >= ARIES_DRAM_BASE {
-                            let dst = apply_delta(target_addr, relocation_delta);
+                            let dst = addr_map.translate(target_addr);
                             upload_bytes(device.as_ref(), dst, bytes)?;
                             instruction_blobs_loaded += 1;
                             instruction_bytes_loaded += bytes.len() as u64;
@@ -723,10 +946,8 @@ impl MxqMemoryPlan {
                             if let Some(seq) = imem_addr_to_core_seq(target_addr) {
                                 dispatch_core_set.insert(seq);
                             }
-                            variant_imem
-                                .entry(vid)
-                                .or_default()
-                                .push((target_addr, bytes.to_vec()));
+                            let pinned = PinnedImemBlob::new(device.clone(), target_addr, bytes)?;
+                            variant_imem.entry(vid).or_default().push(pinned);
                             imem_blobs_loaded += 1;
                         } else {
                             if let Some(seq) = imem_addr_to_core_seq(target_addr) {
@@ -738,13 +959,14 @@ impl MxqMemoryPlan {
                     }
                 }
 
-                if replica_core < core_deltas.len() {
-                    core_deltas[replica_core] = Some(relocation_delta);
+                if replica_core < core_maps.len() {
+                    core_maps[replica_core] = Some(addr_map.clone());
                 }
                 replicas.push(ReplicaArena {
                     primary_core: replica_core,
                     ddr_region,
                     relocation_delta,
+                    addr_map,
                 });
             }
         }
@@ -758,8 +980,8 @@ impl MxqMemoryPlan {
         // Pre-activate variant 0 (typically `decode`) if MXQv8 IMEM bootstraps were recorded
         let initial_variant = if let Some(first_vid) = variant_imem.keys().next().copied() {
             if let Some(entries) = variant_imem.get(&first_vid) {
-                for (imem_addr, bytes) in entries {
-                    upload_bytes(device.as_ref(), *imem_addr, bytes)?;
+                for blob in entries {
+                    blob.upload(device.as_ref())?;
                 }
             }
             Some(first_vid)
@@ -770,21 +992,30 @@ impl MxqMemoryPlan {
         let dispatch_cores: Vec<usize> = dispatch_core_set.into_iter().collect();
         let topology = build_topology(mode, &dispatch_cores, replicated);
 
-        let (primary_base, primary_delta, replica_count, ping_pong_count, ping_pong) =
+        let (primary_base, primary_delta, primary_map, replica_count, ping_pong_count, ping_pong) =
             if !ping_pong_arenas_vec.is_empty() {
                 let base = ping_pong_arenas_vec[0].ddr_region.phy_addr();
                 let delta = ping_pong_arenas_vec[0].relocation_delta;
+                let map = ping_pong_arenas_vec[0].addr_map.clone();
                 let cnt = ping_pong_arenas_vec.len();
                 (
                     base,
                     delta,
+                    map,
                     ping_pong_units.max(1),
                     cnt,
                     Some(PingPongPool::new(ping_pong_arenas_vec, ping_pong_units)),
                 )
             } else {
                 let p = &replicas[0];
-                (p.ddr_region.phy_addr(), p.relocation_delta, replicas.len(), 0usize, None)
+                (
+                    p.ddr_region.phy_addr(),
+                    p.relocation_delta,
+                    p.addr_map.clone(),
+                    replicas.len(),
+                    0usize,
+                    None,
+                )
             };
         let kv_cache_buffers = bundle.kv_cache_buffers.len();
         let kv_cache_bytes = bundle.kv_cache_buffers.iter().map(|c| c.byte_size).sum();
@@ -809,7 +1040,8 @@ impl MxqMemoryPlan {
             relocation_delta: primary_delta,
             replicas,
             ping_pong,
-            core_deltas,
+            core_maps,
+            primary_map,
             original_base,
             stats,
             dispatch_cores,
@@ -836,19 +1068,15 @@ impl MxqMemoryPlan {
         if *active == Some(variant_id) {
             return Ok(());
         }
-        for (imem_addr, bytes) in entries {
-            upload_bytes(device, *imem_addr, bytes)?;
+        for blob in entries {
+            blob.upload(device)?;
         }
         *active = Some(variant_id);
         Ok(())
     }
 
     pub fn translate_addr(&self, compiled_addr: u64) -> u64 {
-        if compiled_addr >= ARIES_DRAM_BASE {
-            apply_delta(compiled_addr, self.relocation_delta)
-        } else {
-            compiled_addr
-        }
+        self.primary_map.translate(compiled_addr)
     }
 
     /// Translate a compiled DDR address into the NPU physical DDR arena bound to `core_seq`.
@@ -857,13 +1085,11 @@ impl MxqMemoryPlan {
         if compiled_addr < ARIES_DRAM_BASE {
             return compiled_addr;
         }
-        let delta = self
-            .core_deltas
-            .get(core_seq)
-            .copied()
-            .flatten()
-            .unwrap_or(self.relocation_delta);
-        apply_delta(compiled_addr, delta)
+        if let Some(Some(map)) = self.core_maps.get(core_seq) {
+            map.translate(compiled_addr)
+        } else {
+            self.primary_map.translate(compiled_addr)
+        }
     }
 }
 
@@ -1134,12 +1360,175 @@ fn compute_replica_targets(
     candidate_cores[..count].to_vec()
 }
 
+/// Build a per-region 4 KiB / 64 KiB AXI4-aligned arena layout template when every static
+/// `@BIN` blob, `@RLC` patch, and `@IPT`/`@OPT` tensor for `mode` is 100% covered by a single
+/// non-overlapping `@RLC` region table and at least one region is misaligned.
+fn build_aligned_region_template(
+    bundle: &SubgraphBundle,
+    mode: CoreMode,
+) -> Option<AlignedRegionTemplate> {
+    if bundle.has_dynamic_seq
+        || !bundle.instruction_blobs.is_empty()
+        || bundle.reloc_groups.is_empty()
+        || std::env::var_os("ARIES_NO_REGION_ALIGN").is_some()
+    {
+        return None;
+    }
+
+    let mode_nibble = mode.mode_nibble();
+    let mut mode_groups = Vec::new();
+    for rg in &bundle.reloc_groups {
+        if rg
+            .target_blobs
+            .iter()
+            .any(|tb| (tb.blob_slot & 0x0F) == mode_nibble)
+        {
+            mode_groups.push(rg);
+        }
+    }
+    if mode_groups.is_empty() {
+        return None;
+    }
+
+    // All mode-matched relocation groups must agree on one consistent region table.
+    let first_regs = &mode_groups[0].regions;
+    if first_regs.is_empty() {
+        return None;
+    }
+    let mut sorted: Vec<(u64, u64, u32)> = first_regs
+        .iter()
+        .map(|r| (r.addr, r.size, r.kind))
+        .collect();
+    sorted.sort_unstable_by_key(|r| r.0);
+
+    for rg in &mode_groups[1..] {
+        if rg.regions.len() != sorted.len() {
+            return None;
+        }
+        let mut other: Vec<(u64, u64, u32)> = rg
+            .regions
+            .iter()
+            .map(|r| (r.addr, r.size, r.kind))
+            .collect();
+        other.sort_unstable_by_key(|r| r.0);
+        if other != sorted {
+            return None;
+        }
+    }
+
+    // Verify zero overlaps, valid DDR range, and check whether any region needs alignment.
+    let mut needs_align = false;
+    for (idx, &(addr, size, kind)) in sorted.iter().enumerate() {
+        if addr < ARIES_DRAM_BASE || size == 0 {
+            return None;
+        }
+        let end = addr.checked_add(size)?;
+        if idx > 0 {
+            let (prev_addr, prev_size, _) = sorted[idx - 1];
+            if prev_addr + prev_size > addr {
+                return None;
+            }
+        }
+        let want_align = if kind == 5 && size >= 65_536 {
+            65_536u64
+        } else {
+            4096u64
+        };
+        if (addr & (want_align - 1)) != 0 {
+            needs_align = true;
+        }
+        let _ = end;
+    }
+    if !needs_align {
+        return None;
+    }
+
+    // Verify 100% of mode-matched @BIN DDR blobs, @RLC patches, and @IPT/@OPT addresses fall inside sorted regions.
+    let contains_range = |addr: u64, len: u64| -> bool {
+        let idx = sorted.partition_point(|r| r.0 <= addr);
+        if idx == 0 {
+            return false;
+        }
+        let (r_addr, r_size, _) = sorted[idx - 1];
+        addr.checked_add(len).is_some_and(|e| e <= r_addr + r_size)
+    };
+    let contains_addr = |addr: u64| -> bool {
+        let idx = sorted.partition_point(|r| r.0 <= addr);
+        if idx == 0 {
+            return false;
+        }
+        let (r_addr, r_size, _) = sorted[idx - 1];
+        addr < r_addr + r_size
+    };
+
+    for blob in &bundle.static_blobs {
+        for target_addr in blob.addrs_for_mode(mode) {
+            if target_addr >= ARIES_DRAM_BASE {
+                if !contains_range(target_addr, blob.data_len as u64) {
+                    return None;
+                }
+                if blob.kind == BlobKind::Instruction
+                    && !mode_groups
+                        .iter()
+                        .any(|rg| rg.target_blobs.iter().any(|tb| tb.blob_addr == target_addr))
+                {
+                    return None;
+                }
+            } else if blob.kind == BlobKind::ImemBootstrap
+                && !mode_groups
+                    .iter()
+                    .any(|rg| rg.target_blobs.iter().any(|tb| tb.blob_addr == target_addr))
+            {
+                return None;
+            }
+        }
+    }
+    for rg in &mode_groups {
+        for patch in &rg.patches {
+            if !contains_addr(patch.base_addr) {
+                return None;
+            }
+        }
+    }
+    for tensor in bundle.inputs.iter().chain(bundle.outputs.iter()) {
+        if let Some(addr) = tensor.addr_for_mode(mode)
+            && addr >= ARIES_DRAM_BASE
+            && !contains_addr(addr)
+        {
+            return None;
+        }
+    }
+
+    // Assign clean 4 KiB / 64 KiB aligned relative offsets inside one contiguous arena.
+    let mut entries = Vec::with_capacity(sorted.len());
+    let mut cursor = 0u64;
+    for (addr, size, kind) in sorted {
+        let align = if kind == 5 && size >= 65_536 {
+            65_536u64
+        } else {
+            4096u64
+        };
+        let rel_off = (cursor + align - 1) & !(align - 1);
+        cursor = rel_off.checked_add(size)?;
+        entries.push((addr, addr + size, rel_off));
+    }
+    let total_span = ((cursor + 0xFFFF) & !0xFFFF).max(64 * 1024);
+    if total_span >= 0x1_0000_0000 {
+        return None;
+    }
+
+    Some(AlignedRegionTemplate {
+        entries,
+        total_span,
+    })
+}
+
 fn apply_matching_relocs(
     patched: &mut [u8],
     reloc_groups: &[RelocGroup],
     target_addr: u64,
     mode: CoreMode,
-    delta: i64,
+    addr_map: &AddressMap,
 ) -> usize {
     let mode_nibble = mode.mode_nibble();
     let mut applied = 0usize;
@@ -1151,7 +1540,7 @@ fn apply_matching_relocs(
             .iter()
             .any(|tb| tb.blob_addr == target_addr && (tb.blob_slot & 0x0F) == mode_nibble)
         {
-            applied += apply_reloc_group(patched, rg, delta);
+            applied += apply_reloc_group(patched, rg, addr_map);
             matched_mode = true;
         }
     }
@@ -1164,7 +1553,7 @@ fn apply_matching_relocs(
                 .iter()
                 .any(|tb| tb.blob_addr == target_addr)
             {
-                applied += apply_reloc_group(patched, rg, delta);
+                applied += apply_reloc_group(patched, rg, addr_map);
                 break;
             }
         }
@@ -1216,25 +1605,26 @@ fn upload_bytes(device: &dyn AriesDevice, dst_addr: u64, data: &[u8]) -> Result<
 }
 
 /// Apply 32-bit `lo` immediate relocations (`L0`) and upper-nibble bank relocations (`L1`/`L2`)
-/// to 64-bit ARIES instruction words (`index * 8`).
-fn apply_reloc_group(blob: &mut [u8], rg: &RelocGroup, delta: i64) -> usize {
+/// to 64-bit ARIES instruction words (`index * 8`) using per-region or flat `AddressMap`.
+fn apply_reloc_group(blob: &mut [u8], rg: &RelocGroup, addr_map: &AddressMap) -> usize {
     let mut applied = 0usize;
-    let delta_lo = (delta & 0xFFFF_FFFF) as u32;
-    let bank_delta = ((delta >> 32) & 0xF) as u32;
 
     for patch in &rg.patches {
-        for &word_idx in &patch.offset_lists[0] {
-            let byte_off = (word_idx as usize).saturating_mul(8);
-            if byte_off + 8 <= blob.len() {
-                let cur = u32::from_le_bytes([
-                    blob[byte_off],
-                    blob[byte_off + 1],
-                    blob[byte_off + 2],
-                    blob[byte_off + 3],
-                ]);
-                let updated = cur.wrapping_add(delta_lo);
-                blob[byte_off..byte_off + 4].copy_from_slice(&updated.to_le_bytes());
-                applied += 1;
+        let (delta_lo, bank_delta) = addr_map.delta_for(patch.base_addr);
+        if delta_lo != 0 {
+            for &word_idx in &patch.offset_lists[0] {
+                let byte_off = (word_idx as usize).saturating_mul(8);
+                if byte_off + 8 <= blob.len() {
+                    let cur = u32::from_le_bytes([
+                        blob[byte_off],
+                        blob[byte_off + 1],
+                        blob[byte_off + 2],
+                        blob[byte_off + 3],
+                    ]);
+                    let updated = cur.wrapping_add(delta_lo);
+                    blob[byte_off..byte_off + 4].copy_from_slice(&updated.to_le_bytes());
+                    applied += 1;
+                }
             }
         }
         if bank_delta != 0 {
