@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Pure-Rust Audio-Language / ASR runner (`Qwen3-ASR-1.7B` and Whisper-mel multimodal models).
