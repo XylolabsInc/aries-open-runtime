@@ -147,10 +147,7 @@ pub fn softmax_top_k(logits: &[f32], k: usize) -> Vec<TopKPrediction> {
     if logits.is_empty() || k == 0 {
         return Vec::new();
     }
-    let max_val = logits
-        .iter()
-        .copied()
-        .fold(f32::NEG_INFINITY, f32::max);
+    let max_val = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let mut sum = 0.0f64;
     let exps: Vec<f64> = logits
         .iter()

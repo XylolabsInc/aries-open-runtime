@@ -396,8 +396,8 @@ impl AriesDevice for MockDevice {
 
         match mode {
             LockCoreMode::Single => {
-                let Some(idx) = (0..ARIES_NUM_ALL_CORES)
-                    .find(|&i| requested.cores[i] && !st.locked_cores[i])
+                let Some(idx) =
+                    (0..ARIES_NUM_ALL_CORES).find(|&i| requested.cores[i] && !st.locked_cores[i])
                 else {
                     return Err(IoctlError::CoreBusy);
                 };

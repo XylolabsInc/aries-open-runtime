@@ -12,6 +12,8 @@ pub const MXQ_SENTINEL: [u8; 4] = [0x12, 0x34, 0x56, 0x78];
 pub const ARIES_INTERNAL_START: u64 = 0x1_0000_0000;
 pub const ARIES_INTERNAL_END: u64 = 0x1_2000_0000;
 pub const ARIES_DRAM_BASE: u64 = 0x8_0000_0000;
+pub const ARIES_DRAM_BANK_BYTES: u64 = 1u64 << 32;
+pub const ARIES_MAX_DDR_BANKS: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -237,6 +239,19 @@ pub struct TensorDesc {
 }
 
 impl TensorDesc {
+    /// Signed 8-bit integer tensor element encoding (`0x0007`).
+    pub const DTYPE_INT8: u16 = 0x0007;
+    /// Signed 16-bit integer tensor element encoding (`0x8003`, e.g. multimodal vision-to-text embeddings).
+    pub const DTYPE_INT16: u16 = 0x8003;
+
+    pub fn is_int16(&self) -> bool {
+        self.dtype_code == Self::DTYPE_INT16
+    }
+
+    pub fn elem_bytes(&self) -> usize {
+        if self.is_int16() { 2 } else { 1 }
+    }
+
     pub fn num_elements(&self) -> usize {
         self.orig_shape[0] as usize * self.orig_shape[1] as usize * self.orig_shape[2] as usize
     }
@@ -273,7 +288,11 @@ impl TensorDesc {
             .map(|l| l.npu_addr)
             .collect();
         if matched.is_empty() {
-            self.locations.first().map(|l| l.npu_addr).into_iter().collect()
+            self.locations
+                .first()
+                .map(|l| l.npu_addr)
+                .into_iter()
+                .collect()
         } else {
             matched
         }
@@ -289,9 +308,7 @@ impl TensorDesc {
         self.locations
             .iter()
             .find(|l| {
-                l.core_mode() == Some(mode)
-                    && l.cluster_id == cluster_id
-                    && l.core_id == core_id
+                l.core_mode() == Some(mode) && l.cluster_id == cluster_id && l.core_id == core_id
             })
             .map(|l| l.npu_addr)
             .or_else(|| self.addr_for_mode(mode))
@@ -398,7 +415,6 @@ impl CacheBufferDesc {
         self.locations
             .iter()
             .find(|l| l.core_mode() == Some(mode))
-            .or_else(|| self.locations.first())
             .map(|l| l.npu_addr)
     }
 }
@@ -413,40 +429,45 @@ pub struct VariantCondition {
 
 impl VariantCondition {
     /// Evaluate an `@IVG` variant condition against `(seq_len, cache_len)`.
-    /// Observed MXQv8 encoding (`Qwen2.5-0.5B-Instruct-aries-rb` etc.):
-    /// - `cond_type == 3` (`axis == 0x2001`): exact `seq_len == value` (`decode` = 1, `prefill_128_*` = 128)
-    /// - `cond_type == 8` (`axis == 2`): bounded `cache_len <= value`
+    /// Observed MXQv8 encoding across `Qwen2.5`, `Qwen3`, and `Llama-3.x`:
+    /// - `cond_type == 3` (`axis == 0x2001`): fixed token-count specialization (`op=5` matches
+    ///   exact `seq_len == value`: `decode` = 1, `prefill_128_*` = 128; other sequence lengths
+    ///   fall through to the dynamic `prefill_cache_le_*` variants).
+    /// - `cond_type == 8` (`axis == 2`): bounded `cache_len <op> value` (`op=5` is `<=`).
     pub fn matches(&self, seq_len: u64, cache_len: u64) -> bool {
         match self.cond_type {
-            3 => seq_len == self.value,
-            8 => cache_len <= self.value,
-            _ => true,
+            3 => match self.op {
+                1 | 5 => seq_len == self.value,
+                2 => seq_len != self.value,
+                3 => seq_len < self.value,
+                4 => seq_len > self.value,
+                6 => seq_len >= self.value,
+                _ => false,
+            },
+            8 => match self.op {
+                1 => cache_len == self.value,
+                2 => cache_len != self.value,
+                3 => cache_len < self.value,
+                4 => cache_len > self.value,
+                5 => cache_len <= self.value,
+                6 => cache_len >= self.value,
+                _ => false,
+            },
+            _ => false,
         }
     }
 }
 
-/// Select the matching `(variant_idx, name)` from `@IVG` tables for `(mode, seq_len, cache_len)`,
-/// falling back to the unconditioned tail variant `table.variants.len()` when none match.
+/// Select the matching `(variant_idx, name)` from `@IVG` tables for `(mode, seq_len, cache_len)`.
 pub fn select_variant_from_tables(
     tables: &[ModeVariantTable],
     mode: CoreMode,
     seq_len: u64,
     cache_len: u64,
 ) -> Option<(u32, String)> {
-    let table = tables
-        .iter()
-        .find(|t| t.mode == Some(mode))
-        .or_else(|| tables.first())?;
-    for var in &table.variants {
-        if var
-            .conditions
-            .iter()
-            .all(|cond| cond.matches(seq_len, cache_len))
-        {
-            return Some((var.variant_idx, var.name.clone()));
-        }
-    }
-    Some((table.variants.len() as u32, "prefill_fallback".to_owned()))
+    let table = tables.iter().find(|t| t.mode == Some(mode))?;
+    let var = table.select(seq_len, cache_len)?;
+    Some((var.variant_idx, var.name.clone()))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -463,6 +484,18 @@ pub struct ModeVariantTable {
     pub variants: Vec<InstructionVariant>,
 }
 
+impl ModeVariantTable {
+    /// Conditions are ordered by compiler priority. A missing match is not a default.
+    pub fn select(&self, seq_len: u64, cache_len: u64) -> Option<&InstructionVariant> {
+        self.variants.iter().find(|variant| {
+            variant
+                .conditions
+                .iter()
+                .all(|c| c.matches(seq_len, cache_len))
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubgraphBundle {
     pub core_configs: Vec<CoreConfigEntry>,
@@ -475,6 +508,16 @@ pub struct SubgraphBundle {
     pub reloc_groups: Vec<RelocGroup>,
     pub instruction_blobs: Vec<BlobDesc>,
     pub variant_tables: Vec<ModeVariantTable>,
+}
+
+impl SubgraphBundle {
+    /// Look up the BAR4 dynamic parameter slot index for an `@RMI` parameter id.
+    pub fn rmi_slot(&self, param_id: u32) -> Option<u32> {
+        self.rmi_entries
+            .iter()
+            .find(|e| e.id == param_id)
+            .map(|e| e.index)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

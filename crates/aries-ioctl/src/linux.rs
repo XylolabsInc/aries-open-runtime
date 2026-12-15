@@ -53,6 +53,12 @@ mod imp {
                     dev.max_dma_chunk = (fi.max_dma_bytes as usize).min(64 * 1024 * 1024);
                 }
             }
+            if let Ok(raw) = std::env::var("ARIES_DMA_CHUNK_BYTES")
+                && let Ok(n) = raw.trim().parse::<usize>()
+                && n >= 4096
+            {
+                dev.max_dma_chunk = dev.max_dma_chunk.min(n);
+            }
             Ok(dev)
         }
 
@@ -201,7 +207,9 @@ mod imp {
                 .checked_add(data.len())
                 .ok_or_else(|| IoctlError::InvalidArgument("mmap write overflow".into()))?;
             if end > self.len {
-                return Err(IoctlError::InvalidArgument("mmap write out of bounds".into()));
+                return Err(IoctlError::InvalidArgument(
+                    "mmap write out of bounds".into(),
+                ));
             }
             // SAFETY: Bounds checked above; destination is valid write-combining BAR mapping.
             unsafe {
@@ -227,7 +235,9 @@ mod imp {
                 .checked_add(data.len())
                 .ok_or_else(|| IoctlError::InvalidArgument("mmap write overflow".into()))?;
             if end > self.len {
-                return Err(IoctlError::InvalidArgument("mmap write out of bounds".into()));
+                return Err(IoctlError::InvalidArgument(
+                    "mmap write out of bounds".into(),
+                ));
             }
             // SAFETY: Bounds and 4-byte alignment verified above; destination is a valid mmap page.
             unsafe {
@@ -324,16 +334,19 @@ mod imp {
                 chip_id: self
                     .ioctl_raw(ARIES_IOC_GET_CHIP_ID, 0, "GET_CHIP_ID")
                     .unwrap_or(0),
-                fw_crc: self
-                    .ioctl_raw(ARIES_IOC_GET_CRC, 0, "GET_CRC")
-                    .unwrap_or(0) as u32,
+                fw_crc: self.ioctl_raw(ARIES_IOC_GET_CRC, 0, "GET_CRC").unwrap_or(0) as u32,
                 active_fds: self
                     .ioctl_raw(ARIES_IOC_GET_FD_COUNT, 0, "GET_FD_COUNT")
                     .unwrap_or(0),
             })
         }
 
-        fn alloc_ddr(&self, byte_size: u64, align_log2: u8, fixed_addr: Option<u64>) -> Result<u64> {
+        fn alloc_ddr(
+            &self,
+            byte_size: u64,
+            align_log2: u8,
+            fixed_addr: Option<u64>,
+        ) -> Result<u64> {
             let mut req = AriesMemory {
                 handle: std::ptr::null_mut(),
                 phy_addr: fixed_addr.unwrap_or(0),
@@ -405,7 +418,12 @@ mod imp {
             Ok(())
         }
 
-        fn dma_write_fast(&self, npu_phy_addr: u64, src: &[u8], poll_timeout_us: u32) -> Result<()> {
+        fn dma_write_fast(
+            &self,
+            npu_phy_addr: u64,
+            src: &[u8],
+            poll_timeout_us: u32,
+        ) -> Result<()> {
             self.dma_transfer_buf(
                 npu_phy_addr,
                 src.as_ptr() as u64,
@@ -477,8 +495,7 @@ mod imp {
                 return Ok(());
             }
             let byte_size = src.len() as u64;
-            let use_poll =
-                self.poll_threshold > 0 && byte_size <= u64::from(self.poll_threshold);
+            let use_poll = self.poll_threshold > 0 && byte_size <= u64::from(self.poll_threshold);
             if use_poll && self.has_fast_abi.load(Ordering::Relaxed) {
                 let pjob = DmaPollJob {
                     phy_addr: npu_phy_addr,
@@ -523,8 +540,7 @@ mod imp {
                 return Ok(());
             }
             let byte_size = dst.len() as u64;
-            let use_poll =
-                self.poll_threshold > 0 && byte_size <= u64::from(self.poll_threshold);
+            let use_poll = self.poll_threshold > 0 && byte_size <= u64::from(self.poll_threshold);
             if use_poll && self.has_fast_abi.load(Ordering::Relaxed) {
                 let pjob = DmaPollJob {
                     phy_addr: npu_phy_addr,
@@ -558,7 +574,11 @@ mod imp {
             Ok(())
         }
 
-        fn lock_cores(&self, requested: CoreSelection, mode: LockCoreMode) -> Result<CoreLockGrant> {
+        fn lock_cores(
+            &self,
+            requested: CoreSelection,
+            mode: LockCoreMode,
+        ) -> Result<CoreLockGrant> {
             let mut req = CoreSelectionWithMode {
                 selection: requested,
                 mode: mode as u32,
@@ -641,7 +661,11 @@ mod imp {
                     }
                     total += 1;
                     if (op.flags & ARIES_OPEN_OP_WAIT_DONE) != 0 {
-                        let t = if op.timeout_ms == 0 { 5000 } else { u64::from(op.timeout_ms) };
+                        let t = if op.timeout_ms == 0 {
+                            5000
+                        } else {
+                            u64::from(op.timeout_ms)
+                        };
                         self.wait_done(sel, t)?;
                     }
                 }

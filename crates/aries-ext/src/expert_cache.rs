@@ -179,11 +179,7 @@ impl ExpertCacheManager {
     }
 
     /// Drain up to `max_count` queued prefetch requests into free or LRU DDR slots.
-    pub fn drain_prefetch(
-        &mut self,
-        archive: &MxqPackArchive,
-        max_count: usize,
-    ) -> Result<usize> {
+    pub fn drain_prefetch(&mut self, archive: &MxqPackArchive, max_count: usize) -> Result<usize> {
         let mut done = 0usize;
         while done < max_count {
             let Some(key) = self.prefetch_queue.pop_front() else {
@@ -200,11 +196,7 @@ impl ExpertCacheManager {
         Ok(done)
     }
 
-    fn load_into_slot(
-        &mut self,
-        key: (u32, u32),
-        archive: &MxqPackArchive,
-    ) -> Result<usize> {
+    fn load_into_slot(&mut self, key: (u32, u32), archive: &MxqPackArchive) -> Result<usize> {
         let raw = archive.read_expert(key.0, key.1)?;
         if raw.len() as u64 > self.slot_stride_bytes {
             return Err(ExtRuntimeError::Validation(format!(

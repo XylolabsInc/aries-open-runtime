@@ -11,7 +11,10 @@ pub mod parser;
 
 pub use error::{MxqError, Result};
 pub use model::*;
-pub use package::{HfAriesConfig, HfRuntimeManifest, MxqPackage};
+pub use package::{
+    HfAriesConfig, HfAudioConfig, HfPreprocessorConfig, HfRopeScaling, HfRuntimeManifest,
+    HfThinkerConfig, HfVisionConfig, MxqPackage,
+};
 pub use parser::{MxqArchive, MxqFile, mxq_byte_sum};
 
 #[cfg(test)]
@@ -322,8 +325,12 @@ mod tests {
             Some((1, "prefill_128_cache_le_4096".into()))
         );
         assert_eq!(
+            select_variant_from_tables(&tables, CoreMode::Global8, 256, 0),
+            Some((5, "prefill_cache_le_4096".into()))
+        );
+        assert_eq!(
             select_variant_from_tables(&tables, CoreMode::Global8, 5, 12000),
-            Some((3, "prefill_fallback".into()))
+            None
         );
     }
 }
