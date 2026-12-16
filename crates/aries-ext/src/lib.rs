@@ -18,6 +18,7 @@ pub mod error;
 pub mod expert_cache;
 pub mod mesh;
 pub mod mma;
+pub mod multimodal_pack;
 pub mod ops;
 pub mod schema;
 pub mod streaming;
@@ -36,6 +37,11 @@ pub use expert_cache::{ExpertCacheManager, ExpertCacheStats, ExpertResidency};
 pub use mesh::{CardPartition, MAX_MESH_CARDS, MeshCoordinator, MeshPlan};
 pub use mma::{
     extract_xylo_ext_from_archive, extract_xylo_ext_from_bytes, extract_xylo_ext_from_file,
+};
+pub use multimodal_pack::{
+    AudioPackEncoder, EncodedAudioOutput, EncodedVisionOutput, MultimodalPackFamily,
+    MultimodalPromptSplice, MultimodalSpecialTokens, VisionPackEncoder,
+    detect_multimodal_pack_family, splice_multimodal_prompt,
 };
 pub use ops::{
     AriesSubgraphRunner, HybridGraphExecutor, PrePostProcessor, RoutedExpert, SubgraphRunner,

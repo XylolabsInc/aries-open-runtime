@@ -10,11 +10,12 @@
 use crate::engine::{AriesRuntime, LoadedModel};
 use crate::error::{Result, RuntimeError};
 use crate::llm::{GenerationParams, LlmGenerationResult, LlmRunner};
+use crate::simd_ops::dot_f32;
 use aries_mxq::{CoreMode, MxqPackage};
 use serde::{Deserialize, Serialize};
 use std::f32::consts::PI;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 fn invalid(msg: impl Into<String>) -> RuntimeError {
@@ -217,10 +218,154 @@ pub fn qwen3_asr_tail_tokens(tail_frames: usize) -> usize {
     n
 }
 
+struct WhisperMelTables {
+    window: Vec<f32>,
+    cos_tab: Vec<f32>,
+    sin_tab: Vec<f32>,
+    mel_bank: Vec<f32>,
+    /// Compact non-zero `(start_k, end_k)` bin span per mel filter to skip zero-weight bins.
+    mel_spans: Vec<(usize, usize)>,
+}
+
+impl WhisperMelTables {
+    fn build(n_mels: usize, n_fft: usize, sample_rate: f32) -> Self {
+        let n_freqs = n_fft / 2 + 1;
+        let window: Vec<f32> = (0..n_fft)
+            .map(|n| 0.5 * (1.0 - (2.0 * PI * n as f32 / n_fft as f32).cos()))
+            .collect();
+        let mut cos_tab = vec![0.0f32; n_freqs * n_fft];
+        let mut sin_tab = vec![0.0f32; n_freqs * n_fft];
+        for k in 0..n_freqs {
+            let base = 2.0 * PI * k as f32 / n_fft as f32;
+            for n in 0..n_fft {
+                let a = base * n as f32;
+                cos_tab[k * n_fft + n] = a.cos();
+                sin_tab[k * n_fft + n] = -a.sin();
+            }
+        }
+        let mel_bank = build_whisper_mel_filters(n_mels, n_fft, sample_rate);
+        let mut mel_spans = Vec::with_capacity(n_mels);
+        for m in 0..n_mels {
+            let row = &mel_bank[m * n_freqs..(m + 1) * n_freqs];
+            let first = row.iter().position(|&v| v != 0.0).unwrap_or(0);
+            let last = row.iter().rposition(|&v| v != 0.0).map_or(first, |i| i + 1);
+            mel_spans.push((first, last));
+        }
+        Self {
+            window,
+            cos_tab,
+            sin_tab,
+            mel_bank,
+            mel_spans,
+        }
+    }
+}
+
+static WHISPER_128_400_TABLES: OnceLock<WhisperMelTables> = OnceLock::new();
+static WHISPER_80_400_TABLES: OnceLock<WhisperMelTables> = OnceLock::new();
+
 /// Extract Whisper-style 128-bin log-mel spectrogram chunks of shape `[n_mels, chunk_frames]`
 /// (for `Qwen3-ASR-1.7B_encoder.mxq`: `[128, 100]` per 1-second chunk, `n_fft=400`, `hop=160`),
 /// returning both the zero-padded chunks and the unpadded valid frame count.
+///
+/// Uses cached filterbank/DFT tables for standard Whisper geometries (`n_fft=400`, `n_mels=80|128`),
+/// sparse triangular mel-bin ranges, and SIMD inner products (`aries_rt::simd_ops::dot_f32`).
 pub fn extract_whisper_log_mel_chunks_with_frames(
+    samples_16k: &[f32],
+    n_mels: usize,
+    n_fft: usize,
+    hop_length: usize,
+    chunk_frames: usize,
+) -> (Vec<Vec<f32>>, usize) {
+    let owned_tables;
+    let tables: &WhisperMelTables = if n_fft == 400 && n_mels == 128 {
+        WHISPER_128_400_TABLES.get_or_init(|| WhisperMelTables::build(128, 400, 16_000.0))
+    } else if n_fft == 400 && n_mels == 80 {
+        WHISPER_80_400_TABLES.get_or_init(|| WhisperMelTables::build(80, 400, 16_000.0))
+    } else {
+        owned_tables = WhisperMelTables::build(n_mels, n_fft, 16_000.0);
+        &owned_tables
+    };
+
+    let n_freqs = n_fft / 2 + 1;
+    let pad = n_fft / 2;
+    let total_frames = (samples_16k.len() / hop_length).max(1);
+
+    let mut mel_spec = vec![0.0f32; n_mels * total_frames];
+    let mut frame_buf = vec![0.0f32; n_fft];
+    let mut power = vec![0.0f32; n_freqs];
+
+    for t in 0..total_frames {
+        let center = (t * hop_length) as isize;
+        let start_idx = center - pad as isize;
+        if start_idx >= 0 && (start_idx as usize) + n_fft <= samples_16k.len() {
+            let s = start_idx as usize;
+            let src = &samples_16k[s..s + n_fft];
+            for n in 0..n_fft {
+                frame_buf[n] = src[n] * tables.window[n];
+            }
+        } else {
+            for (n, dst) in frame_buf.iter_mut().enumerate() {
+                let idx = start_idx + n as isize;
+                // Reflect-pad boundaries like torch.stft(center=True)
+                let sample = if samples_16k.is_empty() {
+                    0.0
+                } else if idx < 0 {
+                    let r = (-idx) as usize;
+                    samples_16k[r.min(samples_16k.len() - 1)]
+                } else if (idx as usize) >= samples_16k.len() {
+                    let over = (idx as usize) - (samples_16k.len() - 1);
+                    samples_16k[samples_16k.len().saturating_sub(1 + over)]
+                } else {
+                    samples_16k[idx as usize]
+                };
+                *dst = sample * tables.window[n];
+            }
+        }
+        for (k, p_slot) in power.iter_mut().enumerate().take(n_freqs) {
+            let row_off = k * n_fft;
+            let re = dot_f32(&frame_buf, &tables.cos_tab[row_off..row_off + n_fft]);
+            let im = dot_f32(&frame_buf, &tables.sin_tab[row_off..row_off + n_fft]);
+            *p_slot = re * re + im * im;
+        }
+        for m in 0..n_mels {
+            let (lo, hi) = tables.mel_spans[m];
+            let acc = if hi > lo {
+                let f_base = m * n_freqs;
+                dot_f32(&tables.mel_bank[f_base + lo..f_base + hi], &power[lo..hi])
+            } else {
+                0.0
+            };
+            mel_spec[m * total_frames + t] = acc.max(1e-10).log10();
+        }
+    }
+
+    // Whisper dynamic range clamp + normalization: (max(x, max_x - 8) + 4) / 4
+    let max_val = mel_spec.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let floor_val = max_val - 8.0;
+    for v in &mut mel_spec {
+        *v = ((*v).max(floor_val) + 4.0) / 4.0;
+    }
+
+    let n_chunks = total_frames.div_ceil(chunk_frames);
+    let mut chunks = Vec::with_capacity(n_chunks);
+    for c in 0..n_chunks {
+        let t0 = c * chunk_frames;
+        let copy_len = (total_frames - t0).min(chunk_frames);
+        let mut buf = vec![0.0f32; n_mels * chunk_frames];
+        for m in 0..n_mels {
+            let src_off = m * total_frames + t0;
+            let dst_off = m * chunk_frames;
+            buf[dst_off..dst_off + copy_len]
+                .copy_from_slice(&mel_spec[src_off..src_off + copy_len]);
+        }
+        chunks.push(buf);
+    }
+    (chunks, total_frames)
+}
+
+/// Uncached scalar reference Whisper log-mel extractor (used by parity tests and microbenchmarks).
+pub fn extract_whisper_log_mel_chunks_scalar(
     samples_16k: &[f32],
     n_mels: usize,
     n_fft: usize,
@@ -230,8 +375,6 @@ pub fn extract_whisper_log_mel_chunks_with_frames(
     let n_freqs = n_fft / 2 + 1;
     let pad = n_fft / 2;
     let total_frames = (samples_16k.len() / hop_length).max(1);
-
-    // Precompute Hann window and cosine/sine DFT tables (n_fft=400 is compact and exact).
     let window: Vec<f32> = (0..n_fft)
         .map(|n| 0.5 * (1.0 - (2.0 * PI * n as f32 / n_fft as f32).cos()))
         .collect();
@@ -246,7 +389,6 @@ pub fn extract_whisper_log_mel_chunks_with_frames(
         }
     }
     let mel_bank = build_whisper_mel_filters(n_mels, n_fft, 16_000.0);
-
     let mut mel_spec = vec![0.0f32; n_mels * total_frames];
     let mut frame_buf = vec![0.0f32; n_fft];
     let mut power = vec![0.0f32; n_freqs];
@@ -255,7 +397,6 @@ pub fn extract_whisper_log_mel_chunks_with_frames(
         let center = (t * hop_length) as isize;
         for (n, dst) in frame_buf.iter_mut().enumerate() {
             let idx = center - pad as isize + n as isize;
-            // Reflect-pad boundaries like torch.stft(center=True)
             let sample = if samples_16k.is_empty() {
                 0.0
             } else if idx < 0 {
@@ -289,14 +430,11 @@ pub fn extract_whisper_log_mel_chunks_with_frames(
             mel_spec[m * total_frames + t] = acc.max(1e-10).log10();
         }
     }
-
-    // Whisper dynamic range clamp + normalization: (max(x, max_x - 8) + 4) / 4
     let max_val = mel_spec.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let floor_val = max_val - 8.0;
     for v in &mut mel_spec {
         *v = ((*v).max(floor_val) + 4.0) / 4.0;
     }
-
     let n_chunks = total_frames.div_ceil(chunk_frames);
     let mut chunks = Vec::with_capacity(n_chunks);
     for c in 0..n_chunks {
@@ -536,5 +674,20 @@ mod tests {
         assert_eq!(chunks.len(), 1);
         assert_eq!(chunks[0].len(), 128 * 100);
         assert!(chunks[0].iter().all(|v| v.is_finite()));
+
+        // Verify cached sparse-mel + SIMD DFT matches scalar reference within 1e-4.
+        let (scalar_chunks, scalar_frames) =
+            extract_whisper_log_mel_chunks_scalar(&wf.samples, 128, 400, 160, 100);
+        assert_eq!(valid_frames, scalar_frames);
+        assert_eq!(chunks.len(), scalar_chunks.len());
+        let max_err = chunks[0]
+            .iter()
+            .zip(scalar_chunks[0].iter())
+            .map(|(&a, &b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err < 1e-4,
+            "SIMD cached Whisper log-mel diverged from scalar baseline: max_err={max_err}"
+        );
     }
 }
