@@ -4,6 +4,7 @@
 //! C FFI bindings (`libaries_open_rt`) for Mobilint ARIES open runtime.
 
 use aries_mxq::{CoreMode, MxqFile};
+use aries_prof::{Profiler, ProfilerConfig};
 use aries_rt::{AriesRuntime, LoadedModel};
 use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char};
@@ -412,6 +413,126 @@ pub unsafe extern "C" fn aries_open_rt_infer_f32_multi(
     ARIES_OPEN_OK
 }
 
+/// Enable ARIES Open Profiler on `rt` for subsequent model loads and inference calls.
+/// `interval_ms` sets the background telemetry polling period (0 disables telemetry polling).
+///
+/// # Safety
+/// `rt` must be a valid mutable runtime pointer with no concurrent calls mutating `rt`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aries_open_rt_profile_start(
+    rt: *mut AriesOpenRuntime,
+    interval_ms: u64,
+) -> i32 {
+    if rt.is_null() {
+        set_last_error("null runtime pointer");
+        return ARIES_OPEN_ERR_NULL_PTR;
+    }
+    let rt_mut = unsafe { &mut *rt };
+    let prof = Profiler::new(ProfilerConfig {
+        telemetry_interval_ms: interval_ms,
+        ..ProfilerConfig::default()
+    });
+    rt_mut.inner.set_profiler(Some(Arc::clone(&prof)));
+    prof.start_telemetry(Arc::clone(rt_mut.inner.device()));
+    ARIES_OPEN_OK
+}
+
+/// Stop active profiling and background telemetry polling on `rt` while keeping captured
+/// trace data available for `aries_open_rt_profile_export_trace` / `summary_json`.
+///
+/// # Safety
+/// `rt` must be a valid runtime pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aries_open_rt_profile_stop(rt: *mut AriesOpenRuntime) -> i32 {
+    if rt.is_null() {
+        set_last_error("null runtime pointer");
+        return ARIES_OPEN_ERR_NULL_PTR;
+    }
+    let rt_ref = unsafe { &*rt };
+    if let Some(prof) = rt_ref.inner.profiler() {
+        prof.set_enabled(false);
+        prof.stop_telemetry();
+    }
+    ARIES_OPEN_OK
+}
+
+/// Export the captured Perfetto / Chrome Trace Event Format JSON to `out_path`.
+///
+/// # Safety
+/// `rt` must be a valid runtime pointer and `out_path` must be a valid NUL-terminated C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aries_open_rt_profile_export_trace(
+    rt: *const AriesOpenRuntime,
+    out_path: *const c_char,
+) -> i32 {
+    if rt.is_null() || out_path.is_null() {
+        set_last_error("null pointer argument");
+        return ARIES_OPEN_ERR_NULL_PTR;
+    }
+    let Ok(path_str) = unsafe { CStr::from_ptr(out_path) }.to_str() else {
+        set_last_error("invalid UTF-8 out_path");
+        return ARIES_OPEN_ERR_INVALID_ARG;
+    };
+    let rt_ref = unsafe { &*rt };
+    let Some(prof) = rt_ref.inner.profiler() else {
+        set_last_error("profiler is not enabled on this runtime");
+        return ARIES_OPEN_ERR_RUNTIME;
+    };
+    match prof.write_chrome_trace(path_str) {
+        Ok(_) => ARIES_OPEN_OK,
+        Err(e) => {
+            set_last_error(e.to_string());
+            ARIES_OPEN_ERR_IO
+        }
+    }
+}
+
+/// Build a machine-readable JSON `ProfileSummary` string (caller frees via `aries_open_rt_free_string`).
+///
+/// # Safety
+/// `rt` must be a valid runtime pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aries_open_rt_profile_summary_json(
+    rt: *const AriesOpenRuntime,
+    top_n: usize,
+) -> *mut c_char {
+    if rt.is_null() {
+        set_last_error("null runtime pointer");
+        return std::ptr::null_mut();
+    }
+    let rt_ref = unsafe { &*rt };
+    let Some(prof) = rt_ref.inner.profiler() else {
+        set_last_error("profiler is not enabled on this runtime");
+        return std::ptr::null_mut();
+    };
+    let summary = prof.summarize(top_n.max(1));
+    let json_str = match serde_json::to_string_pretty(&summary) {
+        Ok(s) => s,
+        Err(e) => {
+            set_last_error(e.to_string());
+            return std::ptr::null_mut();
+        }
+    };
+    match CString::new(json_str) {
+        Ok(c) => c.into_raw(),
+        Err(e) => {
+            set_last_error(e.to_string());
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Free a heap string allocated by `aries_open_rt_profile_summary_json`.
+///
+/// # Safety
+/// `ptr` must be null or a pointer previously returned by `aries_open_rt_profile_summary_json`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aries_open_rt_free_string(ptr: *mut c_char) {
+    if !ptr.is_null() {
+        drop(unsafe { CString::from_raw(ptr) });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -432,6 +553,43 @@ mod tests {
         assert_eq!(tel.dram_gb, 16);
         assert_eq!(tel.fast_abi_version, 1);
         assert!(tel.npu_clock_mhz > 0);
+
+        unsafe { aries_open_rt_close(rt) };
+    }
+
+    #[test]
+    fn ffi_profiler_start_stop_export_and_summary() {
+        let rt = aries_open_rt_open_mock();
+        assert!(!rt.is_null());
+
+        assert_eq!(unsafe { aries_open_rt_profile_start(rt, 5) }, ARIES_OPEN_OK);
+        // Record a synthetic NPU span through the attached profiler to verify export + summary FFI.
+        {
+            let rt_ref = unsafe { &*rt };
+            let prof = rt_ref.inner.profiler().expect("profiler attached");
+            prof.record_npu_span("ffi_layer0", CoreMode::Global8, 0, None, 10.0, 250.0);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(12));
+        assert_eq!(unsafe { aries_open_rt_profile_stop(rt) }, ARIES_OPEN_OK);
+
+        let trace_path =
+            std::env::temp_dir().join(format!("aries_ffi_prof_test_{}.json", std::process::id()));
+        let c_path = CString::new(trace_path.to_str().unwrap()).unwrap();
+        assert_eq!(
+            unsafe { aries_open_rt_profile_export_trace(rt, c_path.as_ptr()) },
+            ARIES_OPEN_OK
+        );
+        let raw = std::fs::read_to_string(&trace_path).unwrap();
+        assert!(raw.contains("traceEvents"));
+        assert!(raw.contains("ffi_layer0"));
+        let _ = std::fs::remove_file(&trace_path);
+
+        let summary_ptr = unsafe { aries_open_rt_profile_summary_json(rt, 5) };
+        assert!(!summary_ptr.is_null());
+        let summary_str = unsafe { CStr::from_ptr(summary_ptr) }.to_str().unwrap();
+        assert!(summary_str.contains("ffi_layer0"));
+        assert!(summary_str.contains("overall_bottleneck"));
+        unsafe { aries_open_rt_free_string(summary_ptr) };
 
         unsafe { aries_open_rt_close(rt) };
     }

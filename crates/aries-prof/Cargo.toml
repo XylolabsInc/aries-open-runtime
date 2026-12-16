@@ -1,0 +1,18 @@
+[package]
+name = "aries-prof"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Zero-overhead Perfetto/Chrome Trace profiler, telemetry poller, and roofline analyzer for Mobilint ARIES NPUs"
+
+[dependencies]
+aries-ioctl.workspace = true
+aries-mxq.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

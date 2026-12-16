@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/aries-mxq",
     "crates/aries-ioctl",
+    "crates/aries-prof",
     "crates/aries-rt",
     "crates/aries-ext",
     "crates/aries-cli",
@@ -19,6 +20,7 @@ repository = "https://github.com/XylolabsInc/aries-open-runtime"
 [workspace.dependencies]
 aries-mxq = { path = "crates/aries-mxq" }
 aries-ioctl = { path = "crates/aries-ioctl" }
+aries-prof = { path = "crates/aries-prof" }
 aries-rt = { path = "crates/aries-rt" }
 aries-ext = { path = "crates/aries-ext" }
 clap = { version = "4.5", features = ["derive"] }

@@ -887,6 +887,8 @@ pub(crate) struct PingPongInner {
     free_state: Mutex<PoolFreeState>,
     free_cv: Condvar,
     profile: Arc<StageProfile>,
+    profiler: Option<Arc<aries_prof::Profiler>>,
+    model_name: String,
 }
 
 fn write_bar4_regs_device(device: &dyn AriesDevice, writes: &[(u64, u32)]) -> Result<()> {
@@ -1030,6 +1032,12 @@ impl PingPongInner {
         if pending_len == 0 {
             return Ok(model_changed);
         }
+
+        let _prof_imem = aries_prof::TraceGuard::scheduler(
+            self.profiler.as_deref(),
+            &self.model_name,
+            "imem_switch",
+        );
 
         let mut batched_ok = false;
         if all_use_mmap && pending_len <= 10 {
@@ -1234,7 +1242,7 @@ fn unit_worker_loop(
             break;
         };
 
-        let prep_res: Result<(CoreSelection, CoreSelection)> = (|| {
+        let prep_res: Result<(CoreSelection, CoreSelection, usize)> = (|| {
             if held_lease.is_none() {
                 held_lease = Some(scheduler.acquire_topology(mode, &unit.topology)?);
                 rmi_primed = false;
@@ -1248,6 +1256,11 @@ fn unit_worker_loop(
                 && (!rmi_primed || rmi_dirty || unit.always_write_rmi || model_changed)
             {
                 let tr = if prof { Some(Instant::now()) } else { None };
+                let _prof_rmi = aries_prof::TraceGuard::scheduler(
+                    inner.profiler.as_deref(),
+                    &inner.model_name,
+                    "bar4_rmi",
+                );
                 write_bar4_regs_device(device.as_ref(), &unit.static_rmi_writes)?;
                 if let Some(ts) = tr {
                     inner
@@ -1258,7 +1271,11 @@ fn unit_worker_loop(
                 imem_tracker.record_rmi_clean_for_selection(leased_cores, model_uid);
                 rmi_primed = true;
             }
-            Ok((leased_cores, lease.dispatch_selection()))
+            Ok((
+                leased_cores,
+                lease.dispatch_selection(),
+                lease.primary_core(),
+            ))
         })();
 
         let res = match prep_res {
@@ -1269,8 +1286,15 @@ fn unit_worker_loop(
                 }
                 Err(e)
             }
-            Ok((leased_cores, dispatch)) => {
+            Ok((leased_cores, dispatch, core_seq)) => {
                 let tn = if prof { Some(Instant::now()) } else { None };
+                let _prof_npu = aries_prof::TraceGuard::npu_exec(
+                    inner.profiler.as_deref(),
+                    &inner.model_name,
+                    mode,
+                    core_seq,
+                    None,
+                );
                 let exec_res: Result<()> = if let Some((pt, pres)) = prev_done.take() {
                     let post_res = device.post_infer(dispatch);
                     unit.pending_npu.fetch_sub(1, Ordering::AcqRel);
@@ -1328,6 +1352,7 @@ pub struct PingPongPool {
 }
 
 impl PingPongPool {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         arenas: Vec<PingPongArena>,
         num_units: usize,
@@ -1335,6 +1360,8 @@ impl PingPongPool {
         has_dynamic_seq: bool,
         legacy_local_rmi: bool,
         profile: Arc<StageProfile>,
+        profiler: Option<Arc<aries_prof::Profiler>>,
+        model_name: String,
     ) -> Self {
         let num_units = num_units.max(1);
         let mut unit_topologies: Vec<Option<ScheduleTopology>> = vec![None; num_units];
@@ -1388,6 +1415,8 @@ impl PingPongPool {
                 }),
                 free_cv: Condvar::new(),
                 profile,
+                profiler,
+                model_name,
             }),
         }
     }
@@ -1508,6 +1537,11 @@ impl PingPongPool {
                         && (rmi_dirty || unit.always_write_rmi || model_changed)
                     {
                         let tr = if prof { Some(Instant::now()) } else { None };
+                        let _prof_rmi = aries_prof::TraceGuard::scheduler(
+                            self.inner.profiler.as_deref(),
+                            &self.inner.model_name,
+                            "bar4_rmi",
+                        );
                         write_bar4_regs_device(device.as_ref(), &unit.static_rmi_writes)?;
                         if let Some(ts) = tr {
                             self.inner
@@ -1518,6 +1552,7 @@ impl PingPongPool {
                         imem_tracker.record_rmi_clean_for_selection(leased_cores, model_uid);
                     }
                     let dispatch = core_lease.dispatch_selection();
+                    let core_seq = core_lease.primary_core();
                     let op = CqBatchOp {
                         core_mask: dispatch.to_bitmask(),
                         cq_value: 0,
@@ -1525,7 +1560,16 @@ impl PingPongPool {
                         timeout_ms: 10_000,
                     };
                     let tn = if prof { Some(Instant::now()) } else { None };
-                    let submit_res = device.submit_batch(&[op]);
+                    let submit_res = {
+                        let _prof_npu = aries_prof::TraceGuard::npu_exec(
+                            self.inner.profiler.as_deref(),
+                            &self.inner.model_name,
+                            mode,
+                            core_seq,
+                            None,
+                        );
+                        device.submit_batch(&[op])
+                    };
                     imem_tracker.invalidate_cluster_locals_imem(dispatch);
                     if submit_res.is_err() {
                         imem_tracker.invalidate_rmi_for_selection(leased_cores);
@@ -1723,6 +1767,29 @@ impl MxqMemoryPlan {
         model_uid: u64,
         imem_tracker: &ImemTracker,
         profile: Arc<StageProfile>,
+    ) -> Result<Self> {
+        Self::load_with_profiler(
+            device,
+            archive,
+            mode,
+            model_uid,
+            imem_tracker,
+            profile,
+            None,
+            String::new(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_with_profiler(
+        device: Arc<dyn AriesDevice>,
+        archive: &MxqArchive<'_>,
+        mode: CoreMode,
+        model_uid: u64,
+        imem_tracker: &ImemTracker,
+        profile: Arc<StageProfile>,
+        profiler: Option<Arc<aries_prof::Profiler>>,
+        model_name: String,
     ) -> Result<Self> {
         let bundle = archive.bundles.first().ok_or(RuntimeError::EmptyModel)?;
         let legacy_local_rmi =
@@ -2116,6 +2183,8 @@ impl MxqMemoryPlan {
                         bundle.has_dynamic_seq,
                         legacy_local_rmi,
                         profile,
+                        profiler,
+                        model_name,
                     )),
                 )
             } else {
