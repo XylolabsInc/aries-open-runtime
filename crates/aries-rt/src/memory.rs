@@ -866,6 +866,10 @@ struct PingPongUnit {
     pending_npu: AtomicUsize,
     queued_count: AtomicUsize,
     worker_spawned: AtomicBool,
+    /// Serializes inline `execute_sync` core leases and drains any in-flight inline call before
+    /// spawning the persistent `unit_worker_loop`, guaranteeing strictly exclusive `CoreLease`
+    /// handoff across the 1-in-flight -> multi-worker transition.
+    inline_gate: Mutex<()>,
     exec: Mutex<UnitExecState>,
     exec_cv: Condvar,
     worker_handle: Mutex<Option<thread::JoinHandle<()>>>,
@@ -1094,6 +1098,12 @@ impl PingPongInner {
         if handle_slot.is_some() {
             return;
         }
+        // Publish `worker_spawned = true` and drain any active inline `execute_sync` call BEFORE
+        // starting the persistent unit worker, guaranteeing strictly exclusive `CoreLease` handoff.
+        unit.worker_spawned.store(true, Ordering::Release);
+        {
+            let _drain_inline = unit.inline_gate.lock().expect("unit inline drain");
+        }
         let inner = Arc::clone(self);
         let unit_arc = Arc::clone(unit);
         let unit_idx = unit.unit_idx;
@@ -1112,7 +1122,6 @@ impl PingPongInner {
             })
             .expect("spawn aries unit dispatcher");
         *handle_slot = Some(handle);
-        unit.worker_spawned.store(true, Ordering::Release);
     }
 }
 
@@ -1357,6 +1366,7 @@ impl PingPongPool {
                     pending_npu: AtomicUsize::new(0),
                     queued_count: AtomicUsize::new(0),
                     worker_spawned: AtomicBool::new(false),
+                    inline_gate: Mutex::new(()),
                     exec: Mutex::new(UnitExecState {
                         queue: VecDeque::with_capacity(4),
                         shutdown: false,
@@ -1483,53 +1493,59 @@ impl PingPongPool {
         if !unit.worker_spawned.load(Ordering::Acquire)
             && unit.pending_npu.load(Ordering::Acquire) <= 1
         {
-            let prof = stage_profiling_enabled();
-            let core_lease = scheduler.acquire_topology(mode, &unit.topology)?;
-            let leased_cores = core_lease.selection();
-            let res = (|| -> Result<()> {
-                let model_changed =
-                    self.inner
-                        .activate(device.as_ref(), lease.idx, model_uid, imem_tracker)?;
-                let rmi_dirty = !imem_tracker.is_rmi_clean_for_selection(leased_cores, model_uid);
-                if !unit.static_rmi_writes.is_empty()
-                    && (rmi_dirty || unit.always_write_rmi || model_changed)
-                {
-                    let tr = if prof { Some(Instant::now()) } else { None };
-                    write_bar4_regs_device(device.as_ref(), &unit.static_rmi_writes)?;
-                    if let Some(ts) = tr {
+            let inline_guard = unit.inline_gate.lock().expect("unit inline gate");
+            if !unit.worker_spawned.load(Ordering::Acquire) {
+                let prof = stage_profiling_enabled();
+                let core_lease = scheduler.acquire_topology(mode, &unit.topology)?;
+                let leased_cores = core_lease.selection();
+                let res = (|| -> Result<()> {
+                    let model_changed =
                         self.inner
-                            .profile
-                            .rmi_ns
-                            .fetch_add(ts.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                            .activate(device.as_ref(), lease.idx, model_uid, imem_tracker)?;
+                    let rmi_dirty =
+                        !imem_tracker.is_rmi_clean_for_selection(leased_cores, model_uid);
+                    if !unit.static_rmi_writes.is_empty()
+                        && (rmi_dirty || unit.always_write_rmi || model_changed)
+                    {
+                        let tr = if prof { Some(Instant::now()) } else { None };
+                        write_bar4_regs_device(device.as_ref(), &unit.static_rmi_writes)?;
+                        if let Some(ts) = tr {
+                            self.inner
+                                .profile
+                                .rmi_ns
+                                .fetch_add(ts.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        }
+                        imem_tracker.record_rmi_clean_for_selection(leased_cores, model_uid);
                     }
-                    imem_tracker.record_rmi_clean_for_selection(leased_cores, model_uid);
-                }
-                let dispatch = core_lease.dispatch_selection();
-                let op = CqBatchOp {
-                    core_mask: dispatch.to_bitmask(),
-                    cq_value: 0,
-                    flags: ARIES_OPEN_OP_WAIT_DONE,
-                    timeout_ms: 10_000,
-                };
-                let tn = if prof { Some(Instant::now()) } else { None };
-                let submit_res = device.submit_batch(&[op]);
-                imem_tracker.invalidate_cluster_locals_imem(dispatch);
-                if submit_res.is_err() {
-                    imem_tracker.invalidate_rmi_for_selection(leased_cores);
-                }
-                submit_res?;
-                if let Some(ts) = tn {
-                    record_npu_timing(
-                        &self.inner.profile,
-                        lease.idx,
-                        ts.elapsed().as_nanos() as u64,
-                    );
-                }
-                Ok(())
-            })();
-            drop(core_lease);
-            lease.disarm_npu_pending();
-            return res;
+                    let dispatch = core_lease.dispatch_selection();
+                    let op = CqBatchOp {
+                        core_mask: dispatch.to_bitmask(),
+                        cq_value: 0,
+                        flags: ARIES_OPEN_OP_WAIT_DONE,
+                        timeout_ms: 10_000,
+                    };
+                    let tn = if prof { Some(Instant::now()) } else { None };
+                    let submit_res = device.submit_batch(&[op]);
+                    imem_tracker.invalidate_cluster_locals_imem(dispatch);
+                    if submit_res.is_err() {
+                        imem_tracker.invalidate_rmi_for_selection(leased_cores);
+                    }
+                    submit_res?;
+                    if let Some(ts) = tn {
+                        record_npu_timing(
+                            &self.inner.profile,
+                            lease.idx,
+                            ts.elapsed().as_nanos() as u64,
+                        );
+                    }
+                    Ok(())
+                })();
+                drop(core_lease);
+                drop(inline_guard);
+                lease.disarm_npu_pending();
+                return res;
+            }
+            drop(inline_guard);
         }
         let ticket = self.submit_async(
             lease,
