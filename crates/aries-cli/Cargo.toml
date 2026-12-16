@@ -15,6 +15,7 @@ path = "src/main.rs"
 aries-ext.workspace = true
 aries-ioctl.workspace = true
 aries-mxq.workspace = true
+aries-prof.workspace = true
 aries-rt.workspace = true
 clap.workspace = true
 serde.workspace = true

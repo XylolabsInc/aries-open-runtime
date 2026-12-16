@@ -114,6 +114,21 @@ int32_t aries_open_rt_infer_f32_multi(const AriesOpenModel *model,
                                       size_t num_outputs,
                                       size_t *out_written);
 
+/* Enable ARIES Open Profiler on rt (interval_ms = 0 disables background telemetry polling). */
+int32_t aries_open_rt_profile_start(AriesOpenRuntime *rt, uint64_t interval_ms);
+
+/* Stop profiling and telemetry polling while retaining captured trace data for export. */
+int32_t aries_open_rt_profile_stop(AriesOpenRuntime *rt);
+
+/* Export captured Perfetto / Chrome Trace Event Format JSON to out_path. */
+int32_t aries_open_rt_profile_export_trace(const AriesOpenRuntime *rt, const char *out_path);
+
+/* Allocate a JSON ProfileSummary string (caller must free with aries_open_rt_free_string). */
+char *aries_open_rt_profile_summary_json(const AriesOpenRuntime *rt, size_t top_n);
+
+/* Free a string returned by aries_open_rt_profile_summary_json. */
+void aries_open_rt_free_string(char *ptr);
+
 #ifdef __cplusplus
 }
 #endif

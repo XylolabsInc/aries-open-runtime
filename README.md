@@ -31,6 +31,7 @@ Pure-Rust runtime (Edition 2024) for Mobilint ARIES / MLA100 accelerators withou
 | `crates/aries-ext` | `@MMA` `xylo_ext` extractor, zero-copy `.mxqpack` (`MXQP` v1) archive reader, 64 MiB streaming chunk uploader, MoE LRU expert cache, BAR4 dynamic parameter writer, host ops and hybrid DAG executor, and multi-card mesh coordinator. |
 | `crates/aries-cli` | `aries-rt` CLI (`info`, `inspect`, `run`, `llm`, `bench`, `selftest`, `ext-inspect`, `bundle-inspect`, `bundle-run`). |
 | `crates/aries-ffi` | C ABI shared/static library (`libaries_open_rt`) and header (`include/aries_open_rt.h`). |
+| `crates/aries-prof` | Zero-cost-when-disabled Perfetto / Chrome Trace profiler, background power/clock/thermal telemetry poller, and per-subgraph roofline analyzer (`profile-report`, [docs/profiler.md](docs/profiler.md)). |
 
 ## Build and test
 
@@ -65,6 +66,10 @@ aries-rt bench alexnet_IMAGENET1K_V1.mxq --mock --mode multi --iters 50 --worker
 aries-rt ext-inspect model_ext.mxq
 aries-rt bundle-inspect qwen3.mxqpack --verify
 aries-rt bundle-run qwen3.mxqpack --mock --mode global8 --iters 5
+
+# Export Perfetto trace JSON + roofline summary, or analyze a saved trace offline
+aries-rt run alexnet_IMAGENET1K_V1.mxq --mock --mode global4 --iters 10 --profile trace.json --profile-summary
+aries-rt profile-report trace.json --top 10
 ```
 
 ## DMA staging

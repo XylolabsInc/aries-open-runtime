@@ -531,6 +531,15 @@ impl HybridGraphExecutor {
         runner: &dyn SubgraphRunner,
         initial_inputs: BTreeMap<String, Vec<f32>>,
     ) -> Result<BTreeMap<String, Vec<f32>>> {
+        self.execute_profiled(runner, initial_inputs, None)
+    }
+
+    pub fn execute_profiled(
+        &self,
+        runner: &dyn SubgraphRunner,
+        initial_inputs: BTreeMap<String, Vec<f32>>,
+        profiler: Option<&aries_prof::Profiler>,
+    ) -> Result<BTreeMap<String, Vec<f32>>> {
         let mut env = initial_inputs;
         for (k, v) in &self.host_weights {
             env.entry(k.clone()).or_insert_with(|| v.clone());
@@ -567,6 +576,13 @@ impl HybridGraphExecutor {
                     &node_inputs,
                 )?,
                 HybridNodeKind::HostOp { op, attrs } => {
+                    let elem_count: usize = node_inputs.iter().map(|s| s.len()).sum();
+                    let _pg = aries_prof::TraceGuard::host_op(
+                        profiler,
+                        &node.id,
+                        host_op_label(*op),
+                        elem_count,
+                    );
                     execute_host_op(&node.id, *op, attrs, &node_inputs)?
                 }
             };
@@ -592,6 +608,22 @@ impl HybridGraphExecutor {
             outputs.insert(out_name.clone(), val);
         }
         Ok(outputs)
+    }
+}
+
+fn host_op_label(op: HostOpKind) -> &'static str {
+    match op {
+        HostOpKind::RmsNorm => "rmsnorm",
+        HostOpKind::LayerNorm => "layernorm",
+        HostOpKind::RoPE => "rope",
+        HostOpKind::SwiGLU => "swiglu",
+        HostOpKind::GeGLU => "geglu",
+        HostOpKind::Softmax => "softmax",
+        HostOpKind::TopK => "topk",
+        HostOpKind::YoloNms => "yolo_nms",
+        HostOpKind::RgbNormalize => "rgb_normalize",
+        HostOpKind::MelSpectrogram => "mel_spectrogram",
+        HostOpKind::RouterTopK => "router_topk",
     }
 }
 
