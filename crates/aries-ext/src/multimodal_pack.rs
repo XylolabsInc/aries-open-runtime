@@ -366,6 +366,11 @@ impl VisionPackEncoder {
         mode: Option<CoreMode>,
     ) -> Result<Self> {
         let archive = MxqPackArchive::open(pack_path.as_ref())?;
+        if archive.has_required_feature(crate::archive::FEATURE_HADAMARD_BLOCK_V1) {
+            return Err(ExtRuntimeError::Validation(
+                "VisionPackEncoder does not support hadamard_block_v1 rotated bundles".into(),
+            ));
+        }
         let family = detect_multimodal_pack_family(&archive).ok_or_else(|| {
             ExtRuntimeError::Validation(format!(
                 "cannot identify vision family from {}",
@@ -703,6 +708,11 @@ impl AudioPackEncoder {
         mode: Option<CoreMode>,
     ) -> Result<Self> {
         let archive = MxqPackArchive::open(pack_path.as_ref())?;
+        if archive.has_required_feature(crate::archive::FEATURE_HADAMARD_BLOCK_V1) {
+            return Err(ExtRuntimeError::Validation(
+                "AudioPackEncoder does not support hadamard_block_v1 rotated bundles".into(),
+            ));
+        }
         let (model, tmp_guard) = load_subgraph_from_archive(rt, &archive, "audio", mode)?;
         let mel_hint = archive
             .xylo_ext()

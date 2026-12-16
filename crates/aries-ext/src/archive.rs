@@ -15,6 +15,9 @@ use crate::schema::XyloExt;
 
 pub const MXQP_MAGIC: [u8; 4] = *b"MXQP";
 pub const MXQP_VERSION: u16 = 1;
+/// Extended MXQP container version required when `required_features` is non-empty
+/// (e.g., `hadamard_block_v1` Walsh-Hadamard rotated weights).
+pub const MXQP_VERSION_EXTENDED: u16 = 2;
 pub const MXQP_HEADER_SIZE: usize = 64;
 pub const TOC_ENTRY_SIZE: usize = 72;
 pub const PAYLOAD_ALIGN: u64 = 4096;
@@ -24,6 +27,11 @@ pub const FLAG_HAS_STREAM_CHUNKS: u16 = 1 << 0;
 pub const FLAG_HAS_EXPERT_TABLE: u16 = 1 << 1;
 pub const FLAG_HAS_XYLO_EXT: u16 = 1 << 2;
 pub const FLAG_COMPRESSED_CHUNKS: u16 = 1 << 3;
+/// Header flag set on MXQP v2 bundles requiring block Walsh-Hadamard input rotation.
+pub const FLAG_HAS_HADAMARD_ROTATION: u16 = 1 << 4;
+
+/// Manifest `required_features` token for orthogonal block Walsh-Hadamard activation rotation.
+pub const FEATURE_HADAMARD_BLOCK_V1: &str = "hadamard_block_v1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -100,7 +108,17 @@ pub struct MxqPackHeader {
 }
 
 impl MxqPackHeader {
+    /// Parse an MXQP v1 or v2 header, verifying magic and CRC-32.
     pub fn parse(buf: &[u8]) -> Result<Self> {
+        Self::parse_with_max_version(buf, MXQP_VERSION_EXTENDED)
+    }
+
+    /// Strict MXQP v1 parser that rejects v2+ extended bundles.
+    pub fn parse_v1_strict(buf: &[u8]) -> Result<Self> {
+        Self::parse_with_max_version(buf, MXQP_VERSION)
+    }
+
+    fn parse_with_max_version(buf: &[u8], max_version: u16) -> Result<Self> {
         if buf.len() < MXQP_HEADER_SIZE {
             return Err(ExtRuntimeError::Truncated {
                 offset: 0,
@@ -113,7 +131,7 @@ impl MxqPackHeader {
             return Err(ExtRuntimeError::InvalidMagic(magic));
         }
         let version = u16::from_le_bytes([buf[4], buf[5]]);
-        if version != MXQP_VERSION {
+        if version < MXQP_VERSION || version > max_version {
             return Err(ExtRuntimeError::UnsupportedVersion(version));
         }
         let header_crc32 = u32::from_le_bytes([buf[0x3C], buf[0x3D], buf[0x3E], buf[0x3F]]);
@@ -261,9 +279,15 @@ pub struct MxqPackManifest {
     pub stream_chunks: StreamChunkTable,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expert_table: Option<ExpertTable>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_features: Vec<String>,
 }
 
 impl MxqPackManifest {
+    pub fn has_required_feature(&self, feature: &str) -> bool {
+        self.required_features.iter().any(|f| f == feature)
+    }
+
     pub fn find_entry(&self, name: &str) -> Option<&BundleEntryMeta> {
         self.entries.iter().find(|e| e.name == name)
     }
@@ -310,7 +334,7 @@ impl ArchiveBacking {
     }
 }
 
-/// Zero-copy `mmap`-backed `.mxqpack` (`MXQP` v1) bundle reader.
+/// Zero-copy `mmap`-backed `.mxqpack` (`MXQP` v1/v2) bundle reader.
 pub struct MxqPackArchive {
     path: Option<PathBuf>,
     backing: ArchiveBacking,
@@ -377,6 +401,50 @@ impl MxqPackArchive {
             });
         }
         let manifest: MxqPackManifest = serde_json::from_slice(manifest_slice)?;
+        if manifest.format_version != header.version {
+            return Err(ExtRuntimeError::Validation(format!(
+                "MXQP manifest format_version {} does not match header version {}",
+                manifest.format_version, header.version
+            )));
+        }
+        if header.version == MXQP_VERSION {
+            if (header.flags & FLAG_HAS_HADAMARD_ROTATION) != 0
+                || !manifest.required_features.is_empty()
+            {
+                return Err(ExtRuntimeError::Validation(
+                    "MXQP v1 bundle must not declare extended required_features or Hadamard flags"
+                        .into(),
+                ));
+            }
+        } else {
+            if manifest.required_features.is_empty() {
+                return Err(ExtRuntimeError::Validation(format!(
+                    "MXQP v{} bundle must declare non-empty required_features",
+                    header.version
+                )));
+            }
+            for feat in &manifest.required_features {
+                if feat != FEATURE_HADAMARD_BLOCK_V1 {
+                    return Err(ExtRuntimeError::Validation(format!(
+                        "unsupported MXQP required_feature '{feat}'"
+                    )));
+                }
+            }
+            let has_feat = manifest.has_required_feature(FEATURE_HADAMARD_BLOCK_V1);
+            let has_flag = (header.flags & FLAG_HAS_HADAMARD_ROTATION) != 0;
+            if has_feat && !has_flag {
+                return Err(ExtRuntimeError::Validation(
+                    "MXQP bundle declares hadamard_block_v1 without FLAG_HAS_HADAMARD_ROTATION"
+                        .into(),
+                ));
+            }
+            if has_flag && !has_feat {
+                return Err(ExtRuntimeError::Validation(
+                    "MXQP bundle sets FLAG_HAS_HADAMARD_ROTATION without hadamard_block_v1 in required_features"
+                        .into(),
+                ));
+            }
+        }
 
         let toc_total = (header.toc_count as u64) * (TOC_ENTRY_SIZE as u64);
         let t_start = header.toc_offset as usize;
@@ -417,6 +485,10 @@ impl MxqPackArchive {
 
     pub fn header(&self) -> &MxqPackHeader {
         &self.header
+    }
+
+    pub fn has_required_feature(&self, feature: &str) -> bool {
+        self.manifest.has_required_feature(feature)
     }
 
     pub fn toc(&self) -> &[TocEntry] {
@@ -750,5 +822,133 @@ pub fn decompress_bytes(stored: &[u8], raw_len: usize, kind: CompressionKind) ->
             }
             Ok(out)
         }
+    }
+}
+
+#[cfg(test)]
+mod mxqp_v2_tests {
+    use super::*;
+    use crate::schema::XyloExt;
+
+    fn build_minimal_pack(
+        version: u16,
+        flags: u16,
+        manifest_version: u16,
+        feats: Vec<&str>,
+    ) -> Vec<u8> {
+        let manifest = MxqPackManifest {
+            format_version: manifest_version,
+            bundle_name: "v2-unit".into(),
+            default_chunk_bytes: 64 * 1024 * 1024,
+            xylo_ext: XyloExt::default(),
+            entries: Vec::new(),
+            stream_chunks: StreamChunkTable {
+                max_chunk_bytes: 64 * 1024 * 1024,
+                chunks: Vec::new(),
+            },
+            expert_table: None,
+            required_features: feats.into_iter().map(str::to_owned).collect(),
+        };
+        let mb = serde_json::to_vec(&manifest).expect("manifest json");
+        let manifest_off = MXQP_HEADER_SIZE as u64;
+        let toc_off = (manifest_off + mb.len() as u64).div_ceil(8) * 8;
+        let payload_off = toc_off.div_ceil(PAYLOAD_ALIGN) * PAYLOAD_ALIGN;
+        let total_size = payload_off;
+
+        let mut hdr = [0u8; MXQP_HEADER_SIZE];
+        hdr[0..4].copy_from_slice(&MXQP_MAGIC);
+        hdr[4..6].copy_from_slice(&version.to_le_bytes());
+        hdr[6..8].copy_from_slice(&flags.to_le_bytes());
+        hdr[8..16].copy_from_slice(&manifest_off.to_le_bytes());
+        hdr[16..24].copy_from_slice(&(mb.len() as u64).to_le_bytes());
+        hdr[24..28].copy_from_slice(&crc32_hash(&mb).to_le_bytes());
+        hdr[28..32].copy_from_slice(&0u32.to_le_bytes());
+        hdr[32..40].copy_from_slice(&toc_off.to_le_bytes());
+        hdr[40..48].copy_from_slice(&payload_off.to_le_bytes());
+        hdr[48..56].copy_from_slice(&total_size.to_le_bytes());
+        let hcrc = crc32_hash(&hdr[0..0x3C]);
+        hdr[0x3C..0x40].copy_from_slice(&hcrc.to_le_bytes());
+
+        let mut buf = vec![0u8; total_size as usize];
+        buf[0..MXQP_HEADER_SIZE].copy_from_slice(&hdr);
+        buf[manifest_off as usize..manifest_off as usize + mb.len()].copy_from_slice(&mb);
+        buf
+    }
+
+    #[test]
+    fn mxqp_v1_and_v2_hadamard_roundtrip_and_fail_closed() {
+        let v1 = build_minimal_pack(MXQP_VERSION, 0, MXQP_VERSION, vec![]);
+        let r1 = MxqPackArchive::from_bytes(v1.clone()).expect("v1 open");
+        assert_eq!(r1.header().version, MXQP_VERSION);
+        assert!(!r1.has_required_feature(FEATURE_HADAMARD_BLOCK_V1));
+        assert!(MxqPackHeader::parse_v1_strict(&v1).is_ok());
+
+        let v2 = build_minimal_pack(
+            MXQP_VERSION_EXTENDED,
+            FLAG_HAS_HADAMARD_ROTATION,
+            MXQP_VERSION_EXTENDED,
+            vec![FEATURE_HADAMARD_BLOCK_V1],
+        );
+        assert!(matches!(
+            MxqPackHeader::parse_v1_strict(&v2),
+            Err(ExtRuntimeError::UnsupportedVersion(MXQP_VERSION_EXTENDED))
+        ));
+        let r2 = MxqPackArchive::from_bytes(v2).expect("v2 hadamard open");
+        assert_eq!(r2.header().version, MXQP_VERSION_EXTENDED);
+        assert!(r2.has_required_feature(FEATURE_HADAMARD_BLOCK_V1));
+
+        // v1 with Hadamard flag or feature must fail closed
+        let bad_v1_flag = build_minimal_pack(
+            MXQP_VERSION,
+            FLAG_HAS_HADAMARD_ROTATION,
+            MXQP_VERSION,
+            vec![],
+        );
+        assert!(MxqPackArchive::from_bytes(bad_v1_flag).is_err());
+        let bad_v1_feat = build_minimal_pack(
+            MXQP_VERSION,
+            0,
+            MXQP_VERSION,
+            vec![FEATURE_HADAMARD_BLOCK_V1],
+        );
+        assert!(MxqPackArchive::from_bytes(bad_v1_feat).is_err());
+
+        // v2 with empty features, unknown feature, missing flag, or version mismatch must fail closed
+        let bad_v2_empty =
+            build_minimal_pack(MXQP_VERSION_EXTENDED, 0, MXQP_VERSION_EXTENDED, vec![]);
+        assert!(MxqPackArchive::from_bytes(bad_v2_empty).is_err());
+        let bad_v2_unknown = build_minimal_pack(
+            MXQP_VERSION_EXTENDED,
+            FLAG_HAS_HADAMARD_ROTATION,
+            MXQP_VERSION_EXTENDED,
+            vec![FEATURE_HADAMARD_BLOCK_V1, "future_feature_v9"],
+        );
+        assert!(MxqPackArchive::from_bytes(bad_v2_unknown).is_err());
+        let bad_v2_noflag = build_minimal_pack(
+            MXQP_VERSION_EXTENDED,
+            0,
+            MXQP_VERSION_EXTENDED,
+            vec![FEATURE_HADAMARD_BLOCK_V1],
+        );
+        assert!(MxqPackArchive::from_bytes(bad_v2_noflag).is_err());
+        let bad_mismatch = build_minimal_pack(
+            MXQP_VERSION_EXTENDED,
+            FLAG_HAS_HADAMARD_ROTATION,
+            MXQP_VERSION,
+            vec![FEATURE_HADAMARD_BLOCK_V1],
+        );
+        assert!(MxqPackArchive::from_bytes(bad_mismatch).is_err());
+
+        // v3 must fail closed with UnsupportedVersion(3)
+        let bad_v3 = build_minimal_pack(
+            3,
+            FLAG_HAS_HADAMARD_ROTATION,
+            3,
+            vec![FEATURE_HADAMARD_BLOCK_V1],
+        );
+        assert!(matches!(
+            MxqPackArchive::from_bytes(bad_v3),
+            Err(ExtRuntimeError::UnsupportedVersion(3))
+        ));
     }
 }

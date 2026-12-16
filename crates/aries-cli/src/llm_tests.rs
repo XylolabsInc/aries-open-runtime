@@ -291,6 +291,7 @@ fn cli_llm_mock_accepts_vision_pack_and_audio_pack() {
                 chunks: Vec::new(),
             },
             expert_table: None,
+            required_features: Vec::new(),
         })
         .unwrap();
         let m_off = MXQP_HEADER_SIZE as u64;

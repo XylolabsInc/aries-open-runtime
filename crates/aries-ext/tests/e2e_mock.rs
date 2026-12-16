@@ -293,6 +293,7 @@ fn pack_single_mxq_bundle(mxq_bytes: &[u8], ext: XyloExt) -> Vec<u8> {
             }],
         },
         expert_table: None,
+        required_features: Vec::new(),
     };
 
     let toc_bytes = TOC_ENTRY_SIZE as u64;

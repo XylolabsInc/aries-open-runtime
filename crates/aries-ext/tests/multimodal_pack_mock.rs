@@ -171,6 +171,7 @@ fn build_mxqpack(bundle_name: &str, xylo_ext: XyloExt, payloads: &[PackPayload<'
             chunks: Vec::new(),
         },
         expert_table: None,
+        required_features: Vec::new(),
     };
     let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
 

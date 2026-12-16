@@ -200,6 +200,7 @@ fn build_min_mxqpack(mxq: &[u8]) -> Vec<u8> {
             }],
         },
         expert_table: None,
+        required_features: Vec::new(),
     };
 
     let toc_bytes = TOC_ENTRY_SIZE as u64;

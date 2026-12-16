@@ -27,8 +27,9 @@ pub mod streaming;
 
 pub use archive::{
     BundleEntryMeta, BundleVerifyReport, CompressionKind, EntryKind, ExpertEntry, ExpertTable,
-    FLAG_COMPRESSED_CHUNKS, FLAG_HAS_EXPERT_TABLE, FLAG_HAS_STREAM_CHUNKS, FLAG_HAS_XYLO_EXT,
-    HostTensorDtype, MAX_STREAM_CHUNK_BYTES, MXQP_HEADER_SIZE, MXQP_MAGIC, MXQP_VERSION,
+    FEATURE_HADAMARD_BLOCK_V1, FLAG_COMPRESSED_CHUNKS, FLAG_HAS_EXPERT_TABLE,
+    FLAG_HAS_HADAMARD_ROTATION, FLAG_HAS_STREAM_CHUNKS, FLAG_HAS_XYLO_EXT, HostTensorDtype,
+    MAX_STREAM_CHUNK_BYTES, MXQP_HEADER_SIZE, MXQP_MAGIC, MXQP_VERSION, MXQP_VERSION_EXTENDED,
     MxqPackArchive, MxqPackHeader, MxqPackManifest, PAYLOAD_ALIGN, StreamChunkDesc,
     StreamChunkTable, TOC_ENTRY_SIZE, TocEntry, crc32_hash, decompress_bytes, hex_encode,
     sha256_bytes,
@@ -321,6 +322,7 @@ mod tests {
                 chunks: chunks_meta,
             },
             expert_table,
+            required_features: Vec::new(),
         };
 
         let toc_bytes = (spans.len() * TOC_ENTRY_SIZE) as u64;
