@@ -1553,4 +1553,240 @@ mod tests {
         assert_eq!(mock.active_ddr_allocations(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn post_global4_first_use_single_and_multi_bit_exact() {
+        let dir = std::env::temp_dir().join(format!("aries_post_g4_reg_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let base_path = dir.join("base.mxq");
+        write_relocatable_test_mxq(&base_path);
+        let mut raw = inject_static_rmi_16_17(&std::fs::read(&base_path).unwrap());
+
+        // Tag each mode's 0xFF14 IMEM bootstrap byte 0 with a unique marker so the mock silicon
+        // hook verifies that Global4's local-core IMEM clobbering always triggers a Single reload.
+        const SINGLE_IMEM_TAG: u8 = 0x51;
+        const MULTI_IMEM_TAG: u8 = 0x52;
+        const GLOBAL4_IMEM_TAG: u8 = 0x54;
+        const GLOBAL8_IMEM_TAG: u8 = 0x58;
+        const GLOBAL4_LOCAL_CLOBBER: u8 = 0xE4;
+
+        {
+            let archive = aries_mxq::MxqArchive::parse(&raw).unwrap();
+            for b in archive.bundles[0]
+                .static_blobs
+                .iter()
+                .filter(|b| b.kind == aries_mxq::BlobKind::ImemBootstrap)
+            {
+                let marker = if !b.addrs_for_mode(CoreMode::Single).is_empty() {
+                    SINGLE_IMEM_TAG
+                } else if !b.addrs_for_mode(CoreMode::Multi).is_empty() {
+                    MULTI_IMEM_TAG
+                } else if !b.addrs_for_mode(CoreMode::Global4).is_empty() {
+                    GLOBAL4_IMEM_TAG
+                } else {
+                    GLOBAL8_IMEM_TAG
+                };
+                let off = b.data_offset;
+                let len = b.data_len;
+                raw[off] = marker;
+                let ck = mxq_byte_sum(&raw[off..off + len]);
+                raw[off + len..off + len + 4].copy_from_slice(&ck.to_le_bytes());
+            }
+            let file_ck = mxq_byte_sum(&raw[..20]).wrapping_add(mxq_byte_sum(&raw[24..]));
+            raw[20..24].copy_from_slice(&file_ck.to_le_bytes());
+        }
+        let model_path = dir.join("resnet_like_1_4.mxq");
+        std::fs::write(&model_path, &raw).unwrap();
+
+        let mock = Arc::new(MockDevice::new());
+        let single_imem_tags = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let tags_hook = single_imem_tags.clone();
+
+        // Simulate MLA100 BAR4 RMI + Global4 local-IMEM clobbering behavior:
+        // - Global cores (seq 0 / seq 5) DMA-broadcast their 16-byte RMI table to all 4 local
+        //   cores and overwrite all 4 local cores' IMEMs with `GLOBAL4_LOCAL_CLOBBER`.
+        // - Every core reads `RMI[0]` (in_delta) and `RMI[1]` (out_delta) from its BAR4 RMI SRAM
+        //   and shifts its input/output DDR accesses accordingly; non-zero stale RMI causes the
+        //   real output slot to stay untouched (`rc=0`, deterministic wrong output).
+        mock.set_compute_hook(Arc::new(move |sel, _cq, mem| {
+            for (seq, &active) in sel.cores.iter().enumerate() {
+                if !active {
+                    continue;
+                }
+                let imem_addr = memory::core_seq_to_imem_addr(seq).unwrap();
+                let rmi_base = memory::core_seq_to_rmi_base(seq).unwrap();
+
+                let mut imem = [0u8; 64];
+                mem.read(imem_addr, &mut imem);
+
+                // Extract exact relocated DDR arena base (bank nibble + 64 KiB-aligned low offset)
+                // from the core's uploaded 0xFF14 IMEM relocation words.
+                let w1_lo = u32::from_le_bytes(imem[8..12].try_into().unwrap());
+                let w2_lo = u32::from_le_bytes(imem[16..20].try_into().unwrap());
+                let bank = u64::from(((w2_lo >> 8) & 0xF).saturating_sub(8));
+                let arena_off = u64::from(w1_lo & !0xFFFF);
+                let arena_base =
+                    ARIES_DRAM_BASE_ADDR + bank * aries_mxq::ARIES_DRAM_BANK_BYTES + arena_off;
+
+                if seq == 0 || seq == 5 {
+                    let mut rmi_page = [0u8; 16];
+                    mem.read(rmi_base, &mut rmi_page);
+                    let loc_range = if seq == 0 { 1..5 } else { 6..10 };
+                    for loc in loc_range {
+                        let loc_rmi = memory::core_seq_to_rmi_base(loc).unwrap();
+                        let loc_imem = memory::core_seq_to_imem_addr(loc).unwrap();
+                        mem.write(loc_rmi, &rmi_page);
+                        mem.write(loc_imem, &[GLOBAL4_LOCAL_CLOBBER]);
+                    }
+                } else {
+                    tags_hook.lock().unwrap().push(imem[0]);
+                }
+
+                let mut rmi_words = [0u8; 16];
+                mem.read(rmi_base, &mut rmi_words);
+                let in_delta = u64::from(u32::from_le_bytes(rmi_words[0..4].try_into().unwrap()));
+                let out_delta = u64::from(u32::from_le_bytes(rmi_words[4..8].try_into().unwrap()));
+
+                let mut inp = [0u8; 8];
+                mem.read(arena_base + in_delta, &mut inp);
+                let mut out = [0u8; 8];
+                for i in 0..8 {
+                    out[i] = inp[i].wrapping_add((i as u8 + 1) * 3);
+                }
+                mem.write(arena_base + 0x1000 + out_delta, &out);
+            }
+        }));
+
+        let poison_bar4_after_vendor_global4 = |dev: &MockDevice| {
+            // Simulate a vendor Global4 job followed by a PCIe bus reset (BAR4 SRAM + IMEM persist)
+            for seq in 0..10 {
+                let rmi = memory::core_seq_to_rmi_base(seq).unwrap();
+                dev.reg_write32(rmi, 0x4000).unwrap();
+                dev.reg_write32(rmi + 4, 0x8000).unwrap();
+                for word in 2u64..16 {
+                    dev.reg_write32(rmi + word * 4, (0x100 + word) as u32)
+                        .unwrap();
+                }
+                if seq != 0 && seq != 5 {
+                    let imem = memory::core_seq_to_imem_addr(seq).unwrap();
+                    dev.dma_write(imem, &[GLOBAL4_LOCAL_CLOBBER; 4]).unwrap();
+                }
+            }
+        };
+
+        let input: Vec<f32> = (0..(4 * 4 * 3))
+            .map(|i| ((i % 9) as f32 - 4.0) * 0.1)
+            .collect();
+        // Compute exact expected FP32 output matching input scale=0.05 and output scale=0.25
+        let mut expected_in_q = vec![0u8; input.len()];
+        quant::quantize_f32_to_i8(&input, &[0.05], 0, &mut expected_in_q);
+        let expected_out_f32: Vec<f32> = (0..8)
+            .map(|i| {
+                let q = expected_in_q[i].wrapping_add((i as u8 + 1) * 3) as i8;
+                f32::from(q) * 0.25
+            })
+            .collect();
+
+        // Scenario 1: Vendor Global4 -> bus reset (poisoned BAR4 SRAM) -> fresh AriesRuntime
+        // runs Single FIRST (1-in-flight Slot-0 PingPongPool::execute_sync) and Multi SECOND!
+        poison_bar4_after_vendor_global4(mock.as_ref());
+        {
+            let rt = AriesRuntime::from_device(mock.clone());
+            let single = rt.load_mxq(&model_path, Some(CoreMode::Single)).unwrap();
+            assert_eq!(single.memory_stats().ping_pong_arenas, 16);
+            let mut out0 = vec![0.0f32; 8];
+            let mut out1 = vec![0.0f32; 8];
+            assert_eq!(single.infer_f32_into(&input, &mut out0).unwrap(), 8);
+            assert_eq!(single.infer_f32_into(&input, &mut out1).unwrap(), 8);
+            assert_eq!(
+                out0, expected_out_f32,
+                "first Single run after poisoned BAR4 RMI must be bit-exact"
+            );
+            assert_eq!(out1, expected_out_f32);
+            for word in 0u64..16 {
+                assert_eq!(mock.reg_read32(0x1_00c0_0000 + word * 4).unwrap(), 0);
+            }
+        }
+
+        poison_bar4_after_vendor_global4(mock.as_ref());
+        {
+            let rt = AriesRuntime::from_device(mock.clone());
+            let multi = rt.load_mxq(&model_path, Some(CoreMode::Multi)).unwrap();
+            assert_eq!(multi.memory_stats().ping_pong_arenas, 4);
+            let mut out0 = vec![0.0f32; 8];
+            let mut out1 = vec![0.0f32; 8];
+            assert_eq!(multi.infer_f32_into(&input, &mut out0).unwrap(), 8);
+            assert_eq!(multi.infer_f32_into(&input, &mut out1).unwrap(), 8);
+            assert_eq!(
+                out0, expected_out_f32,
+                "first Multi run after poisoned BAR4 RMI must be bit-exact"
+            );
+            assert_eq!(out1, expected_out_f32);
+            for seq in 0..5 {
+                let rmi = memory::core_seq_to_rmi_base(seq).unwrap();
+                for word in 0u64..16 {
+                    assert_eq!(mock.reg_read32(rmi + word * 4).unwrap(), 0);
+                }
+            }
+        }
+
+        // Scenario 2: Same-process Global4 FIRST -> Single & Multi bit-exact (including dynamic
+        // non-zero Global4 RMI and Global4 overwriting local-core IMEM with GLOBAL4_LOCAL_CLOBBER).
+        single_imem_tags.lock().unwrap().clear();
+        {
+            let rt = AriesRuntime::from_device(mock.clone());
+            let g4 = rt.load_mxq(&model_path, Some(CoreMode::Global4)).unwrap();
+            let single = rt.load_mxq(&model_path, Some(CoreMode::Single)).unwrap();
+            let multi = rt.load_mxq(&model_path, Some(CoreMode::Multi)).unwrap();
+
+            // 1) Run Global4 with non-zero dynamic RMI, clobbering Cluster 0 local IMEMs + RMIs.
+            let _ = g4
+                .infer_f32_with_regs(
+                    &input,
+                    None,
+                    None,
+                    &[(0x1_08c0_0000, 0x2000), (0x1_08c0_0004, 0x6000)],
+                )
+                .unwrap();
+
+            // 2) Single must immediately reload its 0x51 IMEM, zero its local RMI, and match bit-exact.
+            let mut out_s1 = vec![0.0f32; 8];
+            assert_eq!(single.infer_f32_into(&input, &mut out_s1).unwrap(), 8);
+            assert_eq!(
+                out_s1, expected_out_f32,
+                "Single after Global4 must be bit-exact"
+            );
+
+            // 3) Multi must zero Cluster 0 RMI and match bit-exact.
+            let mut out_m1 = vec![0.0f32; 8];
+            assert_eq!(multi.infer_f32_into(&input, &mut out_m1).unwrap(), 8);
+            assert_eq!(
+                out_m1, expected_out_f32,
+                "Multi after Global4 -> Single must be bit-exact"
+            );
+
+            // 4) Run static Global4 again (clobbers local IMEMs with 0xE4), then Single again!
+            let mut out_g4 = vec![0.0f32; 8];
+            assert_eq!(g4.infer_f32_into(&input, &mut out_g4).unwrap(), 8);
+            assert_eq!(out_g4, expected_out_f32);
+
+            let mut out_s2 = vec![0.0f32; 8];
+            assert_eq!(single.infer_f32_into(&input, &mut out_s2).unwrap(), 8);
+            assert_eq!(
+                out_s2, expected_out_f32,
+                "repeated Global4 -> Single transition must reload Single IMEM and match bit-exact"
+            );
+        }
+
+        let observed_tags = single_imem_tags.lock().unwrap();
+        assert_eq!(
+            observed_tags.as_slice(),
+            &[SINGLE_IMEM_TAG, SINGLE_IMEM_TAG],
+            "Single must never execute stale Global4 local IMEM (0xE4)"
+        );
+
+        assert_eq!(mock.active_ddr_allocations(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

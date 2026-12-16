@@ -869,14 +869,18 @@ mod imp {
             // for `&self`; `page_off + data.len() <= 4096` and 4-byte alignment verified above.
             unsafe {
                 let dst = base_ptr.add(page_off) as *mut u32;
-                for (i, chunk) in data.as_chunks::<4>().0.iter().enumerate() {
+                let words = data.as_chunks::<4>().0;
+                for (i, chunk) in words.iter().enumerate() {
                     std::ptr::write_volatile(dst.add(i), u32::from_le_bytes(*chunk));
                 }
                 #[cfg(target_arch = "x86_64")]
                 std::arch::x86_64::_mm_sfence();
                 #[cfg(not(target_arch = "x86_64"))]
                 std::sync::atomic::fence(Ordering::SeqCst);
-                let _ = std::ptr::read_volatile(dst as *const u32);
+                // Non-posted PCIe readback of the LAST written dword drains all WC bursts for
+                // this BAR4 block to device SRAM before any subsequent BAR2 core launch.
+                let last_word = dst.add(words.len() - 1) as *const u32;
+                let _ = std::ptr::read_volatile(last_word);
             }
             Ok(true)
         }
@@ -885,7 +889,10 @@ mod imp {
             if writes.is_empty() {
                 return Ok(true);
             }
-            let mut last_readback: [*const u32; 2] = [std::ptr::null(); 2];
+            // Track the last written register per distinct touched 4 KiB BAR4 page (each core's
+            // IMEM / RMI SRAM is a separate AXI endpoint) so every touched core flushes cleanly.
+            let mut readbacks: [(u64, *const u32); 16] = [(0, std::ptr::null()); 16];
+            let mut rb_len = 0usize;
             for &(phys_addr, val) in writes {
                 if (phys_addr & 3) != 0 || !(BAR4_START..BAR4_END).contains(&phys_addr) {
                     return Ok(false);
@@ -899,22 +906,28 @@ mod imp {
                 unsafe {
                     let dst = base_ptr.add(page_off) as *mut u32;
                     std::ptr::write_volatile(dst, val);
-                    let cl = usize::from(((phys_addr - BAR4_START) >> 28) != 0);
-                    last_readback[cl] = dst as *const u32;
-                }
-            }
-            // Flush write-combining buffers once, then issue one PCIe readback per touched cluster.
-            // SAFETY: Pointers in `last_readback` are non-null valid mapped BAR4 register addresses.
-            unsafe {
-                #[cfg(target_arch = "x86_64")]
-                std::arch::x86_64::_mm_sfence();
-                #[cfg(not(target_arch = "x86_64"))]
-                std::sync::atomic::fence(Ordering::SeqCst);
-                for ptr in last_readback {
-                    if !ptr.is_null() {
-                        let _ = std::ptr::read_volatile(ptr);
+                    if !super::upsert_page_readback(
+                        &mut readbacks,
+                        &mut rb_len,
+                        page_base,
+                        dst as *const u32,
+                    ) {
+                        super::flush_bar4_readbacks(&readbacks[..rb_len]);
+                        rb_len = 0;
+                        let _ = super::upsert_page_readback(
+                            &mut readbacks,
+                            &mut rb_len,
+                            page_base,
+                            dst as *const u32,
+                        );
                     }
                 }
+            }
+            // Flush write-combining buffers once, then issue one non-posted PCIe readback per
+            // touched BAR4 page on its last written dword.
+            // SAFETY: All pointers in `readbacks[..rb_len]` are valid mapped BAR4 register addresses.
+            unsafe {
+                super::flush_bar4_readbacks(&readbacks[..rb_len]);
             }
             Ok(true)
         }
@@ -924,7 +937,7 @@ mod imp {
                 return Ok(true);
             }
             // Validate all blocks up front before issuing any MMIO writes.
-            let mut resolved: [(usize, *mut u32, &[u8]); 10] = [(0, std::ptr::null_mut(), &[]); 10];
+            let mut resolved: [(u64, *mut u32, &[u8]); 10] = [(0, std::ptr::null_mut(), &[]); 10];
             if writes.len() > resolved.len() {
                 return Ok(false);
             }
@@ -946,29 +959,28 @@ mod imp {
                 let Some(base_ptr) = self.bar4_page_ptr(page_base) else {
                     return Ok(false);
                 };
-                let cl = usize::from(((phys_addr - BAR4_START) >> 28) != 0);
                 // SAFETY: `page_off + data.len() <= 4096` and 4-byte aligned on valid BAR4 page.
                 let dst = unsafe { base_ptr.add(page_off) as *mut u32 };
-                resolved[idx] = (cl, dst, data);
+                resolved[idx] = (page_base, dst, data);
             }
-            let mut last_readback: [*const u32; 2] = [std::ptr::null(); 2];
+            let mut readbacks: [(u64, *const u32); 10] = [(0, std::ptr::null()); 10];
+            let mut rb_len = 0usize;
             // SAFETY: Every pointer and byte slice was validated above against its 4 KiB BAR4 page.
             unsafe {
-                for &(cl, dst, data) in &resolved[..writes.len()] {
-                    for (i, chunk) in data.as_chunks::<4>().0.iter().enumerate() {
+                for &(page_base, dst, data) in &resolved[..writes.len()] {
+                    let words = data.as_chunks::<4>().0;
+                    for (i, chunk) in words.iter().enumerate() {
                         std::ptr::write_volatile(dst.add(i), u32::from_le_bytes(*chunk));
                     }
-                    last_readback[cl] = dst as *const u32;
+                    let last_word = dst.add(words.len() - 1) as *const u32;
+                    let _ = super::upsert_page_readback(
+                        &mut readbacks,
+                        &mut rb_len,
+                        page_base,
+                        last_word,
+                    );
                 }
-                #[cfg(target_arch = "x86_64")]
-                std::arch::x86_64::_mm_sfence();
-                #[cfg(not(target_arch = "x86_64"))]
-                std::sync::atomic::fence(Ordering::SeqCst);
-                for ptr in last_readback {
-                    if !ptr.is_null() {
-                        let _ = std::ptr::read_volatile(ptr);
-                    }
-                }
+                super::flush_bar4_readbacks(&readbacks[..rb_len]);
             }
             Ok(true)
         }
@@ -1042,3 +1054,80 @@ mod imp {
 pub use imp::LinuxDevice;
 #[cfg(target_os = "linux")]
 pub use imp::MappedBarWindow;
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[inline]
+fn upsert_page_readback<T: Copy, const N: usize>(
+    entries: &mut [(u64, T); N],
+    len: &mut usize,
+    page_base: u64,
+    target: T,
+) -> bool {
+    for entry in &mut entries[..*len] {
+        if entry.0 == page_base {
+            entry.1 = target;
+            return true;
+        }
+    }
+    if *len < N {
+        entries[*len] = (page_base, target);
+        *len += 1;
+        return true;
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+#[inline]
+unsafe fn flush_bar4_readbacks(readbacks: &[(u64, *const u32)]) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `_mm_sfence` is guaranteed available on all x86_64 CPUs (SSE2 baseline).
+    unsafe {
+        std::arch::x86_64::_mm_sfence();
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+    for &(_, ptr) in readbacks {
+        if !ptr.is_null() {
+            // SAFETY: Caller guarantees every recorded pointer points to a valid BAR4 dword.
+            let _ = unsafe { std::ptr::read_volatile(ptr) };
+        }
+    }
+}
+
+#[cfg(test)]
+mod bar4_flush_tests {
+    use super::upsert_page_readback;
+
+    #[test]
+    fn bar4_page_readback_tracks_last_dword_per_core_page() {
+        let mut readbacks = [(0u64, 0u64); 10];
+        let mut len = 0usize;
+        // Multiple dwords to Cluster 0 Global RMI + all 4 Local Core RMIs
+        for (page, addr) in [
+            (0x1_08c0_0000u64, 0x1_08c0_0000u64),
+            (0x1_08c0_0000u64, 0x1_08c0_000cu64),
+            (0x1_00c0_0000u64, 0x1_00c0_0000u64),
+            (0x1_00c0_0000u64, 0x1_00c0_000cu64),
+            (0x1_01c0_0000u64, 0x1_01c0_000cu64),
+            (0x1_02c0_0000u64, 0x1_02c0_000cu64),
+            (0x1_03c0_0000u64, 0x1_03c0_000cu64),
+        ] {
+            assert!(upsert_page_readback(&mut readbacks, &mut len, page, addr));
+        }
+        assert_eq!(
+            len, 5,
+            "every distinct core BAR4 page must flush separately"
+        );
+        assert_eq!(
+            &readbacks[..len],
+            &[
+                (0x1_08c0_0000, 0x1_08c0_000c),
+                (0x1_00c0_0000, 0x1_00c0_000c),
+                (0x1_01c0_0000, 0x1_01c0_000c),
+                (0x1_02c0_0000, 0x1_02c0_000c),
+                (0x1_03c0_0000, 0x1_03c0_000c),
+            ]
+        );
+    }
+}

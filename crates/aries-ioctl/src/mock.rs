@@ -664,6 +664,29 @@ impl AriesDevice for MockDevice {
             mem_used: used,
         }])
     }
+
+    fn reg_read32(&self, phys_off: u64) -> Result<u32> {
+        if (phys_off & 3) != 0 {
+            return Err(IoctlError::InvalidArgument(format!(
+                "unaligned reg_read32 offset 0x{phys_off:x}"
+            )));
+        }
+        let st = self.state.lock().expect("mock lock");
+        let mut buf = [0u8; 4];
+        st.mem.read(phys_off, &mut buf);
+        Ok(u32::from_le_bytes(buf))
+    }
+
+    fn reg_write32(&self, phys_off: u64, val: u32) -> Result<()> {
+        if (phys_off & 3) != 0 {
+            return Err(IoctlError::InvalidArgument(format!(
+                "unaligned reg_write32 offset 0x{phys_off:x}"
+            )));
+        }
+        let mut st = self.state.lock().expect("mock lock");
+        st.mem.write(phys_off, &val.to_le_bytes());
+        Ok(())
+    }
 }
 
 #[cfg(test)]

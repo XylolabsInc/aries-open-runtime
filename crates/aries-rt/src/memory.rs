@@ -110,12 +110,17 @@ impl StageProfile {
     }
 }
 
-/// Lock-free per-core on-chip `0xFF14` IMEM ownership tracker shared across all `LoadedModel`s
-/// on an `AriesRuntime`. Each slot corresponds to flat core index `0..10`; `CoreLease` serializes
-/// hardware access to every core, preventing cross-model IMEM clobbering (e.g. VLM vision + text
-/// or ASR encoder + decoder resident concurrently) with zero mutex contention on multi-core hot paths.
+/// Lock-free per-core on-chip `0xFF14` IMEM and static BAR4 RMI ownership tracker shared across
+/// all `LoadedModel`s on an `AriesRuntime`. Each slot corresponds to flat core index `0..10`;
+/// `CoreLease` serializes hardware access to every core, preventing cross-model IMEM clobbering
+/// and stale BAR4 RMI state across post-reset first use or `Global4`/`Multi` <-> `Single` switches
+/// with zero mutex contention on multi-core hot paths.
 pub struct ImemTracker {
     core_tags: [AtomicU64; 10],
+    /// Non-zero `model_uid` once static RMI registers (`0x1_xxc0_0000..`) on that core have been
+    /// explicitly zeroed under `CoreLease` for `model_uid` and not clobbered since (`0` = unknown /
+    /// potentially dirty from a prior process or dynamic model).
+    rmi_clean_uid: [AtomicU64; 10],
 }
 
 impl Default for ImemTracker {
@@ -128,6 +133,7 @@ impl ImemTracker {
     pub fn new() -> Self {
         Self {
             core_tags: std::array::from_fn(|_| AtomicU64::new(0)),
+            rmi_clean_uid: std::array::from_fn(|_| AtomicU64::new(0)),
         }
     }
 
@@ -154,7 +160,90 @@ impl ImemTracker {
     #[inline]
     pub fn record_upload(&self, imem_addr: u64, tag: u64) {
         if let Some(seq) = imem_addr_to_core_seq(imem_addr) {
-            self.core_tags[seq].store(tag, Ordering::Release);
+            let prev = self.core_tags[seq].swap(tag, Ordering::AcqRel);
+            let model_switched = prev == 0 || tag == 0 || (prev >> 32) != (tag >> 32);
+            if model_switched {
+                self.rmi_clean_uid[seq].store(0, Ordering::Release);
+            }
+            // A cluster's Global Core 0xFF40 program overwrites all 4 local cores' IMEMs and
+            // broadcasts its Global RMI table to the cluster's local cores.
+            if seq == 0 {
+                for loc in 1..5 {
+                    self.core_tags[loc].store(0, Ordering::Release);
+                    if model_switched {
+                        self.rmi_clean_uid[loc].store(0, Ordering::Release);
+                    }
+                }
+            } else if seq == 5 {
+                for loc in 6..10 {
+                    self.core_tags[loc].store(0, Ordering::Release);
+                    if model_switched {
+                        self.rmi_clean_uid[loc].store(0, Ordering::Release);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Invalidate local-core IMEM tags on any cluster whose Global Core (`seq 0` or `seq 5`)
+    /// just executed (`Global4`, `Global8`, or `Multi`), because the Global Core's `0xFF40`
+    /// stream DMA-loads all 4 local cores' IMEMs with cluster-mode code.
+    #[inline]
+    pub fn invalidate_cluster_locals_imem(&self, dispatch: CoreSelection) {
+        if dispatch.cores[0] {
+            for slot in &self.core_tags[1..5] {
+                slot.store(0, Ordering::Release);
+            }
+        }
+        if dispatch.cores[5] {
+            for slot in &self.core_tags[6..10] {
+                slot.store(0, Ordering::Release);
+            }
+        }
+    }
+
+    /// Returns `true` iff every core in `sel` already has clean static RMI primed for `model_uid`.
+    #[inline]
+    pub fn is_rmi_clean_for_selection(&self, sel: CoreSelection, model_uid: u64) -> bool {
+        if model_uid == 0 {
+            return false;
+        }
+        for (seq, &selected) in sel.cores.iter().enumerate() {
+            if selected && self.rmi_clean_uid[seq].load(Ordering::Acquire) != model_uid {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Mark all cores in `sel` as having clean static BAR4 RMI primed for `model_uid`.
+    #[inline]
+    pub fn record_rmi_clean_for_selection(&self, sel: CoreSelection, model_uid: u64) {
+        for (seq, &selected) in sel.cores.iter().enumerate() {
+            if selected {
+                self.rmi_clean_uid[seq].store(model_uid, Ordering::Release);
+            }
+        }
+    }
+
+    /// Mark static BAR4 RMI dirty for all cores in `sel` (plus cluster local cores if a Global
+    /// Core is included), forcing the next static inference to re-zero BAR4 RMI registers.
+    #[inline]
+    pub fn invalidate_rmi_for_selection(&self, sel: CoreSelection) {
+        for (seq, &selected) in sel.cores.iter().enumerate() {
+            if selected {
+                self.rmi_clean_uid[seq].store(0, Ordering::Release);
+            }
+        }
+        if sel.cores[0] {
+            for slot in &self.rmi_clean_uid[1..5] {
+                slot.store(0, Ordering::Release);
+            }
+        }
+        if sel.cores[5] {
+            for slot in &self.rmi_clean_uid[6..10] {
+                slot.store(0, Ordering::Release);
+            }
         }
     }
 }
@@ -812,43 +901,77 @@ fn write_bar4_regs_device(device: &dyn AriesDevice, writes: &[(u64, u32)]) -> Re
     Ok(())
 }
 
-fn static_rmi_writes_for_topology(
-    topology: &ScheduleTopology,
+/// Collect static BAR4 RMI word indices that must be zeroed before executing a static model.
+///
+/// Always includes declared `@RMI` `id=16` (`in_delta`) and `id=17` (`out_delta`) indices, plus
+/// the first 16 runtime-parameter words (`0..16`, one 64-byte BAR4 WC cache line covering
+/// `+0x00 in_delta`, `+0x04 out_delta`, `+0x08 seq_len`, `+0x0c cache_end`, and extended slots)
+/// for static models so stale values left in BAR4 SRAM by a prior vendor `Global4` or dynamic
+/// model (which survive PCIe Secondary Bus Reset) are always cleared on first use.
+pub(crate) fn collect_static_rmi_indices(
     rmi_entries: &[RmiEntry],
-    legacy_local_rmi: bool,
-) -> Vec<(u64, u32)> {
-    if rmi_entries.is_empty() {
-        return Vec::new();
-    }
-    let indices: Vec<u32> = rmi_entries
+    has_dynamic_seq: bool,
+) -> Vec<u32> {
+    let mut indices: Vec<u32> = rmi_entries
         .iter()
         .filter(|e| matches!(e.id, 16 | 17))
         .map(|e| e.index)
         .collect();
+    if !has_dynamic_seq {
+        indices.extend(0..16);
+    }
+    indices.sort_unstable();
+    indices.dedup();
+    indices
+}
+
+/// Build `(bar4_addr, 0)` writes covering every core owned by `sel` for `indices`.
+pub(crate) fn static_rmi_writes_for_selection(
+    sel: CoreSelection,
+    indices: &[u32],
+) -> Vec<(u64, u32)> {
     if indices.is_empty() {
         return Vec::new();
     }
-    let core_seqs: Vec<usize> = if legacy_local_rmi {
-        match topology {
-            ScheduleTopology::GlobalAll => (0..10).collect(),
-            ScheduleTopology::ClusterPool(cs) => {
-                let mut v = Vec::new();
-                for &c in cs {
-                    if c < 5 {
-                        v.extend(0..5);
-                    } else {
-                        v.extend(5..10);
-                    }
-                }
-                v
+    let mut writes = Vec::with_capacity(sel.count() * indices.len());
+    for (seq, &selected) in sel.cores.iter().enumerate() {
+        if selected && let Some(base) = core_seq_to_rmi_base(seq) {
+            for &index in indices {
+                writes.push((base + u64::from(index) * 4, 0));
             }
-            ScheduleTopology::SingleCorePool(cs) => cs.clone(),
         }
-    } else {
-        match topology {
-            ScheduleTopology::GlobalAll => vec![0, 5],
-            ScheduleTopology::ClusterPool(cs) | ScheduleTopology::SingleCorePool(cs) => cs.clone(),
+    }
+    writes
+}
+
+fn static_rmi_writes_for_topology(
+    topology: &ScheduleTopology,
+    rmi_entries: &[RmiEntry],
+    has_dynamic_seq: bool,
+) -> Vec<(u64, u32)> {
+    let indices = collect_static_rmi_indices(rmi_entries, has_dynamic_seq);
+    if indices.is_empty() {
+        return Vec::new();
+    }
+    // Always cover every core owned by the topology's CoreLease (global + all 4 local cores per
+    // cluster for Global4/Multi/Global8, or the leased local core(s) for Single). On compiler
+    // >= 1.4 this runs ONCE per model load / mode switch (~1-2 us) and costs 0 ns in steady state.
+    let core_seqs: Vec<usize> = match topology {
+        ScheduleTopology::GlobalAll => (0..10).collect(),
+        ScheduleTopology::ClusterPool(cs) => {
+            let mut v = Vec::new();
+            for &c in cs {
+                if c < 5 {
+                    v.extend(0..5);
+                } else {
+                    v.extend(5..10);
+                }
+            }
+            v.sort_unstable();
+            v.dedup();
+            v
         }
+        ScheduleTopology::SingleCorePool(cs) => cs.clone(),
     };
     let mut writes = Vec::with_capacity(core_seqs.len() * indices.len());
     for seq in core_seqs {
@@ -1102,16 +1225,18 @@ fn unit_worker_loop(
             break;
         };
 
-        let prep_res: Result<CoreSelection> = (|| {
+        let prep_res: Result<(CoreSelection, CoreSelection)> = (|| {
             if held_lease.is_none() {
                 held_lease = Some(scheduler.acquire_topology(mode, &unit.topology)?);
                 rmi_primed = false;
             }
             let lease = held_lease.as_ref().expect("core lease active");
+            let leased_cores = lease.selection();
             let model_changed =
                 inner.activate(device.as_ref(), ticket.arena_idx, model_uid, &imem_tracker)?;
+            let rmi_dirty = !imem_tracker.is_rmi_clean_for_selection(leased_cores, model_uid);
             if !unit.static_rmi_writes.is_empty()
-                && (!rmi_primed || unit.always_write_rmi || model_changed)
+                && (!rmi_primed || rmi_dirty || unit.always_write_rmi || model_changed)
             {
                 let tr = if prof { Some(Instant::now()) } else { None };
                 write_bar4_regs_device(device.as_ref(), &unit.static_rmi_writes)?;
@@ -1121,9 +1246,10 @@ fn unit_worker_loop(
                         .rmi_ns
                         .fetch_add(ts.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 }
+                imem_tracker.record_rmi_clean_for_selection(leased_cores, model_uid);
                 rmi_primed = true;
             }
-            Ok(lease.dispatch_selection())
+            Ok((leased_cores, lease.dispatch_selection()))
         })();
 
         let res = match prep_res {
@@ -1134,7 +1260,7 @@ fn unit_worker_loop(
                 }
                 Err(e)
             }
-            Ok(dispatch) => {
+            Ok((leased_cores, dispatch)) => {
                 let tn = if prof { Some(Instant::now()) } else { None };
                 let exec_res: Result<()> = if let Some((pt, pres)) = prev_done.take() {
                     let post_res = device.post_infer(dispatch);
@@ -1159,6 +1285,10 @@ fn unit_worker_loop(
                     };
                     device.submit_batch(&[op]).map(|_| ()).map_err(Into::into)
                 };
+                imem_tracker.invalidate_cluster_locals_imem(dispatch);
+                if exec_res.is_err() {
+                    imem_tracker.invalidate_rmi_for_selection(leased_cores);
+                }
                 if let Some(ts) = tn {
                     record_npu_timing(
                         &inner.profile,
@@ -1193,6 +1323,7 @@ impl PingPongPool {
         arenas: Vec<PingPongArena>,
         num_units: usize,
         rmi_entries: &[RmiEntry],
+        has_dynamic_seq: bool,
         legacy_local_rmi: bool,
         profile: Arc<StageProfile>,
     ) -> Self {
@@ -1217,7 +1348,7 @@ impl PingPongPool {
                     .clone()
                     .unwrap_or(ScheduleTopology::GlobalAll);
                 let static_rmi_writes =
-                    static_rmi_writes_for_topology(&topology, rmi_entries, legacy_local_rmi);
+                    static_rmi_writes_for_topology(&topology, rmi_entries, has_dynamic_seq);
                 Arc::new(PingPongUnit {
                     unit_idx: u,
                     topology,
@@ -1354,11 +1485,15 @@ impl PingPongPool {
         {
             let prof = stage_profiling_enabled();
             let core_lease = scheduler.acquire_topology(mode, &unit.topology)?;
+            let leased_cores = core_lease.selection();
             let res = (|| -> Result<()> {
                 let model_changed =
                     self.inner
                         .activate(device.as_ref(), lease.idx, model_uid, imem_tracker)?;
-                if !unit.static_rmi_writes.is_empty() && (unit.always_write_rmi || model_changed) {
+                let rmi_dirty = !imem_tracker.is_rmi_clean_for_selection(leased_cores, model_uid);
+                if !unit.static_rmi_writes.is_empty()
+                    && (rmi_dirty || unit.always_write_rmi || model_changed)
+                {
                     let tr = if prof { Some(Instant::now()) } else { None };
                     write_bar4_regs_device(device.as_ref(), &unit.static_rmi_writes)?;
                     if let Some(ts) = tr {
@@ -1367,6 +1502,7 @@ impl PingPongPool {
                             .rmi_ns
                             .fetch_add(ts.elapsed().as_nanos() as u64, Ordering::Relaxed);
                     }
+                    imem_tracker.record_rmi_clean_for_selection(leased_cores, model_uid);
                 }
                 let dispatch = core_lease.dispatch_selection();
                 let op = CqBatchOp {
@@ -1376,7 +1512,12 @@ impl PingPongPool {
                     timeout_ms: 10_000,
                 };
                 let tn = if prof { Some(Instant::now()) } else { None };
-                device.submit_batch(&[op])?;
+                let submit_res = device.submit_batch(&[op]);
+                imem_tracker.invalidate_cluster_locals_imem(dispatch);
+                if submit_res.is_err() {
+                    imem_tracker.invalidate_rmi_for_selection(leased_cores);
+                }
+                submit_res?;
                 if let Some(ts) = tn {
                     record_npu_timing(
                         &self.inner.profile,
@@ -1956,6 +2097,7 @@ impl MxqMemoryPlan {
                         ping_pong_arenas_vec,
                         ping_pong_units,
                         &bundle.rmi_entries,
+                        bundle.has_dynamic_seq,
                         legacy_local_rmi,
                         profile,
                     )),

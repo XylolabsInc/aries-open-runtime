@@ -6,7 +6,8 @@
 use crate::error::{Result, RuntimeError};
 use crate::memory::{
     DmaBufferPool, ImemTracker, LoadedMemoryStats, MxqMemoryPlan, PingPongLease, PinnedBufferGuard,
-    PinnedBufferPool, StageProfile, StageProfileSnapshot, UnitTicket, stage_profiling_enabled,
+    PinnedBufferPool, StageProfile, StageProfileSnapshot, UnitTicket, collect_static_rmi_indices,
+    stage_profiling_enabled, static_rmi_writes_for_selection,
 };
 use crate::quant::{
     argmax_i8_min_max, dequantize_i8_to_f32_into, dequantize_i8_to_f32_last_token_into,
@@ -228,7 +229,7 @@ impl AriesRuntime {
                 )
             })
             .collect();
-        let static_rmi_writes = compute_static_rmi_writes(mode, &rmi_entries, legacy_local_rmi);
+        let static_rmi_indices = collect_static_rmi_indices(&rmi_entries, bundle.has_dynamic_seq);
 
         Ok((
             Arc::new(LoadedModel {
@@ -239,7 +240,8 @@ impl AriesRuntime {
                 inputs,
                 outputs,
                 rmi_entries,
-                static_rmi_writes,
+                static_rmi_indices,
+                always_write_rmi: legacy_local_rmi,
                 variant_tables,
                 memory_plan,
                 in_pools,
@@ -403,7 +405,8 @@ pub struct LoadedModel {
     inputs: Vec<TensorDesc>,
     outputs: Vec<TensorDesc>,
     rmi_entries: Vec<RmiEntry>,
-    static_rmi_writes: Vec<(u64, u32)>,
+    static_rmi_indices: Vec<u32>,
+    always_write_rmi: bool,
     variant_tables: Vec<ModeVariantTable>,
     memory_plan: MxqMemoryPlan,
     in_pools: Vec<Option<Arc<PinnedBufferPool>>>,
@@ -631,6 +634,62 @@ impl LoadedModel {
         Ok(())
     }
 
+    /// Write either explicit dynamic `reg_writes` or first-use static RMI zeros for all cores
+    /// owned by `lease`, keeping `ImemTracker` synchronized across modes and models.
+    fn prepare_bar4_regs_for_lease(
+        &self,
+        lease: &CoreLease,
+        reg_writes: &[(u64, u32)],
+    ) -> Result<()> {
+        let leased_cores = lease.selection();
+        if !reg_writes.is_empty() {
+            self.write_bar4_regs(reg_writes)?;
+            self.imem_tracker.invalidate_rmi_for_selection(leased_cores);
+            return Ok(());
+        }
+        if !self.static_rmi_indices.is_empty()
+            && (self.always_write_rmi
+                || !self
+                    .imem_tracker
+                    .is_rmi_clean_for_selection(leased_cores, self.model_uid))
+        {
+            let writes = static_rmi_writes_for_selection(leased_cores, &self.static_rmi_indices);
+            self.write_bar4_regs(&writes)?;
+            self.imem_tracker
+                .record_rmi_clean_for_selection(leased_cores, self.model_uid);
+        }
+        Ok(())
+    }
+
+    /// Dispatch `lease`, wait for completion, invalidate cluster local-core IMEM tags whenever a
+    /// Global Core runs (`Global4`/`Global8`/`Multi`), and clear RMI cleanliness on failure.
+    fn submit_lease_and_wait(&self, lease: &CoreLease) -> Result<()> {
+        let dispatch = lease.dispatch_selection();
+        let op = CqBatchOp {
+            core_mask: dispatch.to_bitmask(),
+            cq_value: 0,
+            flags: ARIES_OPEN_OP_WAIT_DONE,
+            timeout_ms: 10_000,
+        };
+        let res = self.device.submit_batch(&[op]);
+        self.imem_tracker.invalidate_cluster_locals_imem(dispatch);
+        match res {
+            Ok(1) => Ok(()),
+            Ok(_) => {
+                self.imem_tracker
+                    .invalidate_rmi_for_selection(lease.selection());
+                Err(RuntimeError::InvalidConfig(
+                    "device did not submit the requested operation".into(),
+                ))
+            }
+            Err(e) => {
+                self.imem_tracker
+                    .invalidate_rmi_for_selection(lease.selection());
+                Err(e.into())
+            }
+        }
+    }
+
     /// Submit one input frame asynchronously into a ping-pong DDR arena (`quantize` + input DMA
     /// complete before returning, NPU compute overlaps with the caller's next frame).
     pub fn submit_f32_pipelined(self: &Arc<Self>, input: &[f32]) -> Result<PendingInfer> {
@@ -832,17 +891,10 @@ impl LoadedModel {
             in_buf.release(&self.dma_pool);
             write_res?;
 
-            self.write_bar4_regs(&self.static_rmi_writes)?;
+            self.prepare_bar4_regs_for_lease(&lease, &[])?;
 
-            let dispatch = lease.dispatch_selection();
-            let op = CqBatchOp {
-                core_mask: dispatch.to_bitmask(),
-                cq_value: 0,
-                flags: ARIES_OPEN_OP_WAIT_DONE,
-                timeout_ms: 10_000,
-            };
             let tn = if prof { Some(Instant::now()) } else { None };
-            self.device.submit_batch(&[op])?;
+            self.submit_lease_and_wait(&lease)?;
             if let Some(ts) = tn {
                 self.stage_profile
                     .npu_ns
@@ -943,20 +995,8 @@ impl LoadedModel {
         in_buf.release(&self.dma_pool);
         write_res?;
 
-        self.write_bar4_regs(reg_writes)?;
-
-        let dispatch = lease.dispatch_selection();
-        let op = CqBatchOp {
-            core_mask: dispatch.to_bitmask(),
-            cq_value: 0,
-            flags: ARIES_OPEN_OP_WAIT_DONE,
-            timeout_ms: 10_000,
-        };
-        if self.device.submit_batch(&[op])? != 1 {
-            return Err(RuntimeError::InvalidConfig(
-                "device did not submit the requested operation".into(),
-            ));
-        }
+        self.prepare_bar4_regs_for_lease(lease, reg_writes)?;
+        self.submit_lease_and_wait(lease)?;
 
         out_buf.read_from_npu(self.device.as_ref(), out_addr, out_dma_len)?;
 
@@ -1010,20 +1050,8 @@ impl LoadedModel {
         in_buf.release(&self.dma_pool);
         write_res?;
 
-        self.write_bar4_regs(reg_writes)?;
-
-        let dispatch = lease.dispatch_selection();
-        let op = CqBatchOp {
-            core_mask: dispatch.to_bitmask(),
-            cq_value: 0,
-            flags: ARIES_OPEN_OP_WAIT_DONE,
-            timeout_ms: 10_000,
-        };
-        if self.device.submit_batch(&[op])? != 1 {
-            return Err(RuntimeError::InvalidConfig(
-                "device did not submit the requested operation".into(),
-            ));
-        }
+        self.prepare_bar4_regs_for_lease(lease, reg_writes)?;
+        self.submit_lease_and_wait(lease)?;
 
         out_buf.read_from_npu(self.device.as_ref(), out_addr, out_dma_len)?;
 
@@ -1085,20 +1113,8 @@ impl LoadedModel {
             in_buf.release(&self.dma_pool);
             write_res?;
         }
-        self.write_bar4_regs(reg_writes)?;
-
-        let dispatch = lease.dispatch_selection();
-        let op = CqBatchOp {
-            core_mask: dispatch.to_bitmask(),
-            cq_value: 0,
-            flags: ARIES_OPEN_OP_WAIT_DONE,
-            timeout_ms: 10_000,
-        };
-        if self.device.submit_batch(&[op])? != 1 {
-            return Err(RuntimeError::InvalidConfig(
-                "device did not submit the requested operation".into(),
-            ));
-        }
+        self.prepare_bar4_regs_for_lease(lease, reg_writes)?;
+        self.submit_lease_and_wait(lease)?;
 
         let out_addr = self.resolve_tensor_addr(out_desc, core_seq);
         out_buf.read_from_npu(self.device.as_ref(), out_addr, out_dma_len)?;
@@ -1167,20 +1183,8 @@ impl LoadedModel {
             in_buf.release(&self.dma_pool);
             write_res?;
         }
-        self.write_bar4_regs(reg_writes)?;
-
-        let dispatch = lease.dispatch_selection();
-        let op = CqBatchOp {
-            core_mask: dispatch.to_bitmask(),
-            cq_value: 0,
-            flags: ARIES_OPEN_OP_WAIT_DONE,
-            timeout_ms: 10_000,
-        };
-        if self.device.submit_batch(&[op])? != 1 {
-            return Err(RuntimeError::InvalidConfig(
-                "device did not submit the requested operation".into(),
-            ));
-        }
+        self.prepare_bar4_regs_for_lease(lease, reg_writes)?;
+        self.submit_lease_and_wait(lease)?;
 
         let out_addr = self.resolve_tensor_addr(out_desc, core_seq);
         out_buf.read_from_npu(self.device.as_ref(), out_addr, out_dma_len)?;
@@ -1223,12 +1227,6 @@ impl LoadedModel {
         for (out_idx, out_desc) in self.outputs.iter().enumerate() {
             out_bufs.push(self.acquire_output_buf(out_idx, out_desc, seq_len));
         }
-        let effective_regs: &[(u64, u32)] = if reg_writes.is_empty() {
-            &self.static_rmi_writes
-        } else {
-            reg_writes
-        };
-
         // 2. Minimal NPU critical section
         if variant_id.is_none()
             && reg_writes.is_empty()
@@ -1284,20 +1282,8 @@ impl LoadedModel {
             in_buf.release(&self.dma_pool);
             write_res?;
 
-            self.write_bar4_regs(effective_regs)?;
-
-            let dispatch = lease.dispatch_selection();
-            let op = CqBatchOp {
-                core_mask: dispatch.to_bitmask(),
-                cq_value: 0,
-                flags: ARIES_OPEN_OP_WAIT_DONE,
-                timeout_ms: 10_000,
-            };
-            if self.device.submit_batch(&[op])? != 1 {
-                return Err(RuntimeError::InvalidConfig(
-                    "device did not submit the requested operation".into(),
-                ));
-            }
+            self.prepare_bar4_regs_for_lease(&lease, reg_writes)?;
+            self.submit_lease_and_wait(&lease)?;
 
             for (out_idx, out_desc) in self.outputs.iter().enumerate() {
                 let out_addr = self.resolve_tensor_addr(out_desc, core_seq);
@@ -1371,12 +1357,6 @@ impl LoadedModel {
             out_bufs.push(self.acquire_output_buf(out_idx, out_desc, out_seq));
         }
 
-        let effective_regs: &[(u64, u32)] = if reg_writes.is_empty() {
-            &self.static_rmi_writes
-        } else {
-            reg_writes
-        };
-
         let lease = self
             .scheduler
             .acquire_topology(self.mode, &self.memory_plan.topology)?;
@@ -1397,20 +1377,8 @@ impl LoadedModel {
             write_res?;
         }
 
-        self.write_bar4_regs(effective_regs)?;
-
-        let dispatch = lease.dispatch_selection();
-        let op = CqBatchOp {
-            core_mask: dispatch.to_bitmask(),
-            cq_value: 0,
-            flags: ARIES_OPEN_OP_WAIT_DONE,
-            timeout_ms: 10_000,
-        };
-        if self.device.submit_batch(&[op])? != 1 {
-            return Err(RuntimeError::InvalidConfig(
-                "device did not submit the requested operation".into(),
-            ));
-        }
+        self.prepare_bar4_regs_for_lease(&lease, reg_writes)?;
+        self.submit_lease_and_wait(&lease)?;
 
         for (out_idx, out_desc) in self.outputs.iter().enumerate() {
             let out_addr = self.resolve_tensor_addr(out_desc, core_seq);
@@ -1479,6 +1447,13 @@ impl LoadedModel {
             .scheduler
             .acquire_topology(self.mode, &self.memory_plan.topology)?;
         let core_seq = lease.primary_core();
+        self.memory_plan.ensure_imem_active(
+            self.device.as_ref(),
+            None,
+            core_seq,
+            self.model_uid,
+            &self.imem_tracker,
+        )?;
         let in_addr = self.resolve_tensor_addr(in_desc, core_seq);
         let out_addr = self.resolve_tensor_addr(out_desc, core_seq);
         if input_bytes.len() <= 65_536 {
@@ -1486,9 +1461,19 @@ impl LoadedModel {
         } else {
             self.device.dma_write(in_addr, input_bytes)?;
         }
+        self.prepare_bar4_regs_for_lease(&lease, &[])?;
         let dispatch = lease.dispatch_selection();
-        self.device.post_infer(dispatch)?;
-        self.device.wait_done(dispatch, 10_000)?;
+        let exec_res = (|| -> Result<()> {
+            self.device.post_infer(dispatch)?;
+            self.device.wait_done(dispatch, 10_000)?;
+            Ok(())
+        })();
+        self.imem_tracker.invalidate_cluster_locals_imem(dispatch);
+        if exec_res.is_err() {
+            self.imem_tracker
+                .invalidate_rmi_for_selection(lease.selection());
+        }
+        exec_res?;
 
         let mut out = vec![
             0u8;
@@ -1503,57 +1488,6 @@ impl LoadedModel {
         }
         Ok(out)
     }
-}
-
-fn compute_static_rmi_writes(
-    mode: CoreMode,
-    rmi_entries: &[RmiEntry],
-    legacy_local_rmi: bool,
-) -> Vec<(u64, u32)> {
-    if rmi_entries.is_empty() {
-        return Vec::new();
-    }
-    // Compiler < 1.4 graphs do not DMA-broadcast the Global Core BAR4 RMI table to the
-    // cluster's local cores, so populate local + global RMI SRAMs directly.
-    let bases: &[u64] = if legacy_local_rmi {
-        match mode {
-            CoreMode::Single => &[0x1_00c0_0000],
-            CoreMode::Global4 | CoreMode::Multi => &[
-                0x1_00c0_0000,
-                0x1_01c0_0000,
-                0x1_02c0_0000,
-                0x1_03c0_0000,
-                0x1_08c0_0000,
-            ],
-            CoreMode::Global8 => &[
-                0x1_00c0_0000,
-                0x1_01c0_0000,
-                0x1_02c0_0000,
-                0x1_03c0_0000,
-                0x1_08c0_0000,
-                0x1_10c0_0000,
-                0x1_11c0_0000,
-                0x1_12c0_0000,
-                0x1_13c0_0000,
-                0x1_18c0_0000,
-            ],
-        }
-    } else {
-        match mode {
-            CoreMode::Single => &[0x1_00c0_0000],
-            CoreMode::Global4 | CoreMode::Multi => &[0x1_08c0_0000],
-            CoreMode::Global8 => &[0x1_08c0_0000, 0x1_18c0_0000],
-        }
-    };
-    let mut writes = Vec::new();
-    for &base in bases {
-        for e in rmi_entries {
-            if matches!(e.id, 16 | 17) {
-                writes.push((base + u64::from(e.index) * 4, 0));
-            }
-        }
-    }
-    writes
 }
 
 fn greedy_i8_from_raw(
