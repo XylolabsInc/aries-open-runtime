@@ -1639,6 +1639,12 @@ fn cmd_vlm(
                 .as_deref()
                 .is_some_and(|t| t.contains("qwen3_vl"))
     });
+    let is_qwen25_vl = !is_qwen3_vl
+        && pkg.config.as_ref().is_some_and(|c| {
+            c.model_type
+                .as_deref()
+                .is_some_and(|t| t.contains("qwen2_5_vl") || t.contains("qwen25_vl"))
+        });
 
     let mock_dev = mock.then(|| Arc::new(MockDevice::new()));
     let rt = if let Some(ref dev) = mock_dev {
@@ -1658,6 +1664,35 @@ fn cmd_vlm(
             aries_rt::Qwen3VlRunner::load(&rt, model_dir, mode_opt).map_err(|e| e.to_string())?;
         if let Some(dev) = mock_dev {
             let text_model = runner.text_model().clone();
+            let out_desc = text_model
+                .output_descs()
+                .first()
+                .ok_or("text model has no output")?;
+            let out_addr = text_model.translate_addr(
+                out_desc
+                    .addr_for_mode(text_model.mode())
+                    .unwrap_or(ARIES_DRAM_BASE_ADDR),
+            );
+            let n_imgs = images.len();
+            let call_idx = std::sync::atomic::AtomicUsize::new(0);
+            dev.set_compute_hook(Arc::new(move |_sel, _cq, mem| {
+                let n = call_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if n < n_imgs {
+                    return;
+                }
+                let mut buf = [0u8; 64];
+                buf[32] = 90;
+                mem.write(out_addr, &buf);
+            }));
+        }
+        runner
+            .generate_multi_image(&images, prompt, system, &gen_params)
+            .map_err(|e| e.to_string())?
+    } else if is_qwen25_vl {
+        let mut runner =
+            aries_rt::Qwen25VlRunner::load(&rt, model_dir, mode_opt).map_err(|e| e.to_string())?;
+        if let Some(dev) = mock_dev {
+            let text_model = runner.llm().model().clone();
             let out_desc = text_model
                 .output_descs()
                 .first()

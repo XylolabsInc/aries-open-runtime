@@ -8,12 +8,15 @@
 pub mod asr;
 pub mod engine;
 pub mod error;
+pub mod fast_pipe;
 pub mod llm;
 pub mod memory;
 pub mod quant;
+pub mod qwen25_vl;
 pub mod qwen3_vl;
 pub mod safetensors;
 pub mod scheduler;
+pub mod simd_ops;
 pub mod tokenizer;
 pub mod vision;
 pub mod vlm;
@@ -24,6 +27,7 @@ pub use engine::{
     InferenceResult, LoadedModel, PendingInfer, dequantize_i8_to_f32, quantize_f32_to_i8,
 };
 pub use error::{Result, RuntimeError};
+pub use fast_pipe::{DoubleBufferedPipeline, PipelineTicket, SharedIoArena};
 pub use llm::{
     GenerationParams, KvCacheState, KvRegion, LlmGenerationResult, LlmRunner, LlmStepTrace,
 };
@@ -34,11 +38,21 @@ pub use memory::{
     core_seq_to_imem_addr, core_seq_to_rmi_base, imem_addr_to_core_seq, stage_profiling_enabled,
 };
 pub use qwen3_vl::{
-    Qwen3VlImageFeatures, Qwen3VlRunner, build_text_mrope_rotate_tensor,
-    build_vision_rotate_tensor, fold_qwen3_vl_patches, interpolate_vision_pos_embed, smart_resize,
+    MRoPECache, Qwen3VlImageFeatures, Qwen3VlMropePlan, Qwen3VlRunner,
+    build_text_mrope_rotate_tensor, build_vision_rotate_tensor, fold_qwen3_vl_patches,
+    interpolate_vision_pos_embed, smart_resize,
 };
-pub use safetensors::{SafeDtype, SafeTensorsReader};
+pub use qwen25_vl::{
+    Qwen25VlImageFeatures, Qwen25VlRunner, Qwen25VlWindowPlan, build_qwen25_vl_mrope_rotate_tensor,
+    build_qwen25_vl_vision_rope, fold_qwen25_vl_patches,
+};
+pub use safetensors::{SafeDtype, SafeTensorsReader, unpack_bf16_to_f32_into};
 pub use scheduler::{CoreLease, CoreScheduler, LOCAL_CORE_INDICES};
+pub use simd_ops::{
+    RopeCosSinTable, axpy_f32, dot_f32, fwht_blocks_inplace, gdn_recurrent_step_into, geglu_into,
+    gqa_attention_decode_into, layer_norm_into, mrope_inplace, rms_norm_add_into, rms_norm_into,
+    rope_2d_inplace, rope_inplace, softmax_inplace, swiglu_into,
+};
 pub use tokenizer::SimpleTokenizer;
 pub use vision::{TopKPrediction, VisionResult, VisionRunner, softmax_top_k};
 pub use vlm::{

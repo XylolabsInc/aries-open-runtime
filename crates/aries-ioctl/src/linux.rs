@@ -185,6 +185,42 @@ mod imp {
         }
     }
 
+    /// Issue aligned 64-bit QWORD PCIe Write-Combining (WC) burst stores where possible, falling
+    /// back to 32-bit DWORD stores for unaligned 4-byte head/tail words. Halves MMIO store count
+    /// for 128 B / 320 B IMEM bootstrap writes while preserving 4-byte BAR4 access semantics.
+    ///
+    /// # Safety
+    /// `dst` must be 4-byte aligned and valid for `data.len()` bytes (a multiple of 4) inside an
+    /// active BAR4 mapping.
+    #[inline]
+    unsafe fn write_wc_burst(dst: *mut u8, data: &[u8]) {
+        let mut off = 0usize;
+        let len = data.len();
+        // SAFETY: Caller guarantees 4-byte alignment and in-bounds BAR4 mapping.
+        unsafe {
+            if ((dst as usize) & 7) != 0 && len >= 4 {
+                let w = u32::from_le_bytes(data[0..4].try_into().unwrap());
+                std::ptr::write_volatile(dst as *mut u32, w);
+                off = 4;
+            }
+            if ((dst.add(off) as usize) & 7) == 0 {
+                let dst64 = dst.add(off) as *mut u64;
+                let n64 = (len - off) / 8;
+                for i in 0..n64 {
+                    let s = off + i * 8;
+                    let q = u64::from_le_bytes(data[s..s + 8].try_into().unwrap());
+                    std::ptr::write_volatile(dst64.add(i), q);
+                }
+                off += n64 * 8;
+            }
+            while off + 4 <= len {
+                let w = u32::from_le_bytes(data[off..off + 4].try_into().unwrap());
+                std::ptr::write_volatile(dst.add(off) as *mut u32, w);
+                off += 4;
+            }
+        }
+    }
+
     pub struct MappedBarWindow {
         ptr: *mut libc::c_void,
         len: usize,
@@ -242,11 +278,8 @@ mod imp {
             }
             // SAFETY: Bounds and 4-byte alignment verified above; destination is a valid mmap page.
             unsafe {
-                let dst = (self.ptr as *mut u8).add(offset) as *mut u32;
-                for (i, chunk) in data.as_chunks::<4>().0.iter().enumerate() {
-                    let word = u32::from_le_bytes(*chunk);
-                    std::ptr::write_volatile(dst.add(i), word);
-                }
+                let dst = (self.ptr as *mut u8).add(offset);
+                write_wc_burst(dst, data);
                 #[cfg(target_arch = "x86_64")]
                 std::arch::x86_64::_mm_sfence();
                 #[cfg(not(target_arch = "x86_64"))]
@@ -868,10 +901,8 @@ mod imp {
             // SAFETY: `base_ptr` belongs to an active 4 KiB BAR4 `MappedBarWindow` kept alive
             // for `&self`; `page_off + data.len() <= 4096` and 4-byte alignment verified above.
             unsafe {
-                let dst = base_ptr.add(page_off) as *mut u32;
-                for (i, chunk) in data.as_chunks::<4>().0.iter().enumerate() {
-                    std::ptr::write_volatile(dst.add(i), u32::from_le_bytes(*chunk));
-                }
+                let dst = base_ptr.add(page_off);
+                write_wc_burst(dst, data);
                 #[cfg(target_arch = "x86_64")]
                 std::arch::x86_64::_mm_sfence();
                 #[cfg(not(target_arch = "x86_64"))]
@@ -923,11 +954,16 @@ mod imp {
             if writes.is_empty() {
                 return Ok(true);
             }
-            // Validate all blocks up front before issuing any MMIO writes.
-            let mut resolved: [(usize, *mut u32, &[u8]); 10] = [(0, std::ptr::null_mut(), &[]); 10];
-            if writes.len() > resolved.len() {
-                return Ok(false);
-            }
+            // Validate all blocks up front before issuing any MMIO writes (stack fast path up to
+            // 16 blocks, Vec fallback for larger multi-core batches).
+            let mut stack_buf: [(usize, *mut u8, &[u8]); 16] = [(0, std::ptr::null_mut(), &[]); 16];
+            let mut heap_buf: Vec<(usize, *mut u8, &[u8])> = Vec::new();
+            let resolved: &mut [(usize, *mut u8, &[u8])] = if writes.len() <= stack_buf.len() {
+                &mut stack_buf[..writes.len()]
+            } else {
+                heap_buf.resize(writes.len(), (0, std::ptr::null_mut(), &[]));
+                &mut heap_buf
+            };
             for (idx, &(phys_addr, data)) in writes.iter().enumerate() {
                 if data.is_empty()
                     || (phys_addr & 3) != 0
@@ -948,16 +984,14 @@ mod imp {
                 };
                 let cl = usize::from(((phys_addr - BAR4_START) >> 28) != 0);
                 // SAFETY: `page_off + data.len() <= 4096` and 4-byte aligned on valid BAR4 page.
-                let dst = unsafe { base_ptr.add(page_off) as *mut u32 };
+                let dst = unsafe { base_ptr.add(page_off) };
                 resolved[idx] = (cl, dst, data);
             }
             let mut last_readback: [*const u32; 2] = [std::ptr::null(); 2];
             // SAFETY: Every pointer and byte slice was validated above against its 4 KiB BAR4 page.
             unsafe {
-                for &(cl, dst, data) in &resolved[..writes.len()] {
-                    for (i, chunk) in data.as_chunks::<4>().0.iter().enumerate() {
-                        std::ptr::write_volatile(dst.add(i), u32::from_le_bytes(*chunk));
-                    }
+                for &(cl, dst, data) in resolved.iter() {
+                    write_wc_burst(dst, data);
                     last_readback[cl] = dst as *const u32;
                 }
                 #[cfg(target_arch = "x86_64")]

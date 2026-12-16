@@ -114,21 +114,11 @@ impl PrePostProcessor {
         Ok(out)
     }
 
-    /// Numerically stable Softmax over a 1D slice.
+    /// Numerically stable Softmax over a 1D slice (SIMD-accelerated via `aries_rt::simd_ops`).
     pub fn softmax(logits: &[f32]) -> Vec<f32> {
-        if logits.is_empty() {
-            return Vec::new();
-        }
-        let max_v = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        let mut exps = Vec::with_capacity(logits.len());
-        let mut sum = 0.0f64;
-        for &v in logits {
-            let e = f64::from(v - max_v).exp();
-            sum += e;
-            exps.push(e);
-        }
-        let inv = if sum > 0.0 { 1.0 / sum } else { 0.0 };
-        exps.into_iter().map(|e| (e * inv) as f32).collect()
+        let mut out = logits.to_vec();
+        aries_rt::simd_ops::softmax_inplace(&mut out);
+        out
     }
 
     /// Return Top-K `(index, value)` pairs sorted in descending order.
@@ -214,15 +204,7 @@ impl PrePostProcessor {
         }
         let mut out = vec![0.0f32; x.len()];
         for (row_in, row_out) in x.chunks_exact(d).zip(out.chunks_exact_mut(d)) {
-            let mean_sq: f64 = row_in
-                .iter()
-                .map(|&v| f64::from(v) * f64::from(v))
-                .sum::<f64>()
-                / (d as f64);
-            let inv_rms = (mean_sq + f64::from(eps)).sqrt().recip() as f32;
-            for i in 0..d {
-                row_out[i] = row_in[i] * inv_rms * weight[i];
-            }
+            aries_rt::simd_ops::rms_norm_into(row_in, weight, eps, row_out);
         }
         Ok(out)
     }
@@ -253,21 +235,7 @@ impl PrePostProcessor {
         }
         let mut out = vec![0.0f32; x.len()];
         for (row_in, row_out) in x.chunks_exact(d).zip(out.chunks_exact_mut(d)) {
-            let mean: f64 = row_in.iter().map(|&v| f64::from(v)).sum::<f64>() / (d as f64);
-            let var: f64 = row_in
-                .iter()
-                .map(|&v| {
-                    let diff = f64::from(v) - mean;
-                    diff * diff
-                })
-                .sum::<f64>()
-                / (d as f64);
-            let inv_std = (var + f64::from(eps)).sqrt().recip();
-            for i in 0..d {
-                let norm = ((f64::from(row_in[i]) - mean) * inv_std) as f32;
-                let b = bias.map(|bs| bs[i]).unwrap_or(0.0);
-                row_out[i] = norm * weight[i] + b;
-            }
+            aries_rt::simd_ops::layer_norm_into(row_in, weight, bias, eps, row_out);
         }
         Ok(out)
     }
@@ -290,17 +258,12 @@ impl PrePostProcessor {
             sin.push(angle.sin() as f32);
         }
         for head in x.chunks_exact_mut(head_dim) {
-            for i in 0..half {
-                let x1 = head[i];
-                let x2 = head[i + half];
-                head[i] = x1 * cos[i] - x2 * sin[i];
-                head[i + half] = x2 * cos[i] + x1 * sin[i];
-            }
+            aries_rt::simd_ops::rope_apply_head_inplace(head, &cos, &sin);
         }
         Ok(())
     }
 
-    /// Element-wise SwiGLU: `silu(gate) * up`.
+    /// Element-wise SwiGLU: `silu(gate) * up` (SIMD-accelerated via `aries_rt::simd_ops`).
     pub fn swiglu(gate: &[f32], up: &[f32]) -> Result<Vec<f32>> {
         if gate.len() != up.len() {
             return Err(ExtRuntimeError::InvalidGraph(format!(
@@ -309,17 +272,12 @@ impl PrePostProcessor {
                 up.len()
             )));
         }
-        Ok(gate
-            .iter()
-            .zip(up.iter())
-            .map(|(&g, &u)| {
-                let sig = 1.0 / (1.0 + (-g).exp());
-                (g * sig) * u
-            })
-            .collect())
+        let mut out = vec![0.0f32; gate.len()];
+        aries_rt::simd_ops::swiglu_into(gate, up, &mut out);
+        Ok(out)
     }
 
-    /// Element-wise GeGLU: `gelu_tanh(gate) * up`.
+    /// Element-wise GeGLU: `gelu_tanh(gate) * up` (SIMD-accelerated via `aries_rt::simd_ops`).
     pub fn geglu(gate: &[f32], up: &[f32]) -> Result<Vec<f32>> {
         if gate.len() != up.len() {
             return Err(ExtRuntimeError::InvalidGraph(format!(
@@ -328,16 +286,9 @@ impl PrePostProcessor {
                 up.len()
             )));
         }
-        let c = (2.0f32 / PI).sqrt();
-        Ok(gate
-            .iter()
-            .zip(up.iter())
-            .map(|(&g, &u)| {
-                let inner = c * (g + 0.044_715 * g * g * g);
-                let gelu = 0.5 * g * (1.0 + inner.tanh());
-                gelu * u
-            })
-            .collect())
+        let mut out = vec![0.0f32; gate.len()];
+        aries_rt::simd_ops::geglu_into(gate, up, &mut out);
+        Ok(out)
     }
 
     /// Compute a Hann-windowed Mel spectrogram `[num_frames, n_mels]` from mono PCM samples.

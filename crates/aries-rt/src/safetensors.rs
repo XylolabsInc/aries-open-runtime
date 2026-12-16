@@ -289,6 +289,115 @@ unsafe fn unpack_bf16_avx2(raw: &[u8], dst: &mut [f32]) {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "avx512f")]
+unsafe fn unpack_bf16_avx512(raw: &[u8], dst: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let n = (raw.len() / 2).min(dst.len());
+    let src_ptr = raw.as_ptr();
+    let dst_ptr = dst.as_mut_ptr();
+    let mut i = 0usize;
+    while i + 16 <= n {
+        unsafe {
+            let v16 = _mm256_loadu_si256(src_ptr.add(i * 2) as *const __m256i);
+            let v32 = _mm512_slli_epi32(_mm512_cvtepu16_epi32(v16), 16);
+            _mm512_storeu_ps(dst_ptr.add(i), _mm512_castsi512_ps(v32));
+        }
+        i += 16;
+    }
+    while i < n {
+        let bits = u32::from(u16::from_le_bytes([raw[i * 2], raw[i * 2 + 1]])) << 16;
+        dst[i] = f32::from_bits(bits);
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code)]
+unsafe fn unpack_bf16_neon(raw: &[u8], dst: &mut [f32]) {
+    use std::arch::aarch64::*;
+    let n = (raw.len() / 2).min(dst.len());
+    let src_ptr = raw.as_ptr();
+    let dst_ptr = dst.as_mut_ptr();
+    let mut i = 0usize;
+    // SAFETY: NEON is mandatory on aarch64; bounds checked by loop guards.
+    unsafe {
+        let zero = vdupq_n_u16(0);
+        while i + 16 <= n {
+            let a = vld1q_u16(src_ptr.add(i * 2) as *const u16);
+            let b = vld1q_u16(src_ptr.add((i + 8) * 2) as *const u16);
+            vst1q_f32(dst_ptr.add(i), vreinterpretq_f32_u16(vzip1q_u16(zero, a)));
+            vst1q_f32(
+                dst_ptr.add(i + 4),
+                vreinterpretq_f32_u16(vzip2q_u16(zero, a)),
+            );
+            vst1q_f32(
+                dst_ptr.add(i + 8),
+                vreinterpretq_f32_u16(vzip1q_u16(zero, b)),
+            );
+            vst1q_f32(
+                dst_ptr.add(i + 12),
+                vreinterpretq_f32_u16(vzip2q_u16(zero, b)),
+            );
+            i += 16;
+        }
+        while i + 8 <= n {
+            let v16 = vld1q_u16(src_ptr.add(i * 2) as *const u16);
+            vst1q_f32(dst_ptr.add(i), vreinterpretq_f32_u16(vzip1q_u16(zero, v16)));
+            vst1q_f32(
+                dst_ptr.add(i + 4),
+                vreinterpretq_f32_u16(vzip2q_u16(zero, v16)),
+            );
+            i += 8;
+        }
+    }
+    while i < n {
+        let bits = u32::from(u16::from_le_bytes([raw[i * 2], raw[i * 2 + 1]])) << 16;
+        dst[i] = f32::from_bits(bits);
+        i += 1;
+    }
+}
+
+/// Unpack little-endian BF16 bytes into FP32 using AVX-512 / AVX2 / NEON / scalar.
+pub fn unpack_bf16_to_f32_into(raw: &[u8], dst: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx512f") {
+        // SAFETY: Runtime feature check confirmed AVX-512F support.
+        #[allow(unsafe_code)]
+        unsafe {
+            unpack_bf16_avx512(raw, dst);
+        }
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: Runtime feature check confirmed AVX2 support.
+        #[allow(unsafe_code)]
+        unsafe {
+            unpack_bf16_avx2(raw, dst);
+        }
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is mandatory on aarch64.
+        #[allow(unsafe_code)]
+        unsafe {
+            unpack_bf16_neon(raw, dst);
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    unpack_bf16_to_f32_scalar_into(raw, dst);
+}
+
+/// Scalar reference BF16 -> FP32 unpack (used by parity tests and benchmarks).
+pub fn unpack_bf16_to_f32_scalar_into(raw: &[u8], dst: &mut [f32]) {
+    for (o, &chunk) in dst.iter_mut().zip(raw.as_chunks::<2>().0.iter()) {
+        *o = f32::from_bits(u32::from(u16::from_le_bytes(chunk)) << 16);
+    }
+}
+
 fn decode_raw_to_f32(dtype: SafeDtype, raw: &[u8], dst: &mut [f32]) {
     match dtype {
         SafeDtype::F32 => {
@@ -297,18 +406,7 @@ fn decode_raw_to_f32(dtype: SafeDtype, raw: &[u8], dst: &mut [f32]) {
             }
         }
         SafeDtype::Bf16 => {
-            #[cfg(target_arch = "x86_64")]
-            if std::arch::is_x86_feature_detected!("avx2") {
-                // SAFETY: Runtime feature check confirmed AVX2 support.
-                #[allow(unsafe_code)]
-                unsafe {
-                    unpack_bf16_avx2(raw, dst);
-                }
-                return;
-            }
-            for (o, &chunk) in dst.iter_mut().zip(raw.as_chunks::<2>().0.iter()) {
-                *o = f32::from_bits(u32::from(u16::from_le_bytes(chunk)) << 16);
-            }
+            unpack_bf16_to_f32_into(raw, dst);
         }
         SafeDtype::F16 => {
             unpack_f16_to_f32_into(raw, dst);

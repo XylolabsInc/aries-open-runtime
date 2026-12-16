@@ -253,3 +253,241 @@ fn cli_flags_mock_report_and_legacy_aliases() {
 fn selftest_mock_passes_end_to_end() {
     super::cmd_selftest(std::path::Path::new("/dev/aries0"), true).expect("selftest --mock");
 }
+
+#[test]
+fn cli_llm_mock_accepts_vision_pack_and_audio_pack() {
+    use aries_ext::{
+        ArchFamily, AudioMelHint, BundleEntryMeta, CompressionKind, EntryKind, FLAG_HAS_XYLO_EXT,
+        MXQP_HEADER_SIZE, MXQP_MAGIC, MXQP_VERSION, MxqPackManifest, PAYLOAD_ALIGN,
+        StreamChunkTable, TOC_ENTRY_SIZE, XyloArch, XyloExt, XyloIoHints, crc32_hash, hex_encode,
+        sha256_bytes,
+    };
+
+    let build_one_entry_pack = |bundle: &str, name: &str, ext: XyloExt, mxq: &[u8]| -> Vec<u8> {
+        let align_up = |v: u64| v.div_ceil(PAYLOAD_ALIGN) * PAYLOAD_ALIGN;
+        let sha = sha256_bytes(mxq);
+        let ent = BundleEntryMeta {
+            toc_index: 0,
+            name: name.into(),
+            kind: EntryKind::MxqSubgraph,
+            compression: CompressionKind::None,
+            raw_len: mxq.len() as u64,
+            stored_len: mxq.len() as u64,
+            crc32: crc32_hash(mxq),
+            sha256: hex_encode(&sha),
+            dtype: None,
+            shape: Vec::new(),
+            chunk_range: None,
+            npu_ddr_addr: None,
+        };
+        let mb = serde_json::to_vec(&MxqPackManifest {
+            format_version: MXQP_VERSION,
+            bundle_name: bundle.into(),
+            default_chunk_bytes: 64 * 1024 * 1024,
+            xylo_ext: ext,
+            entries: vec![ent.clone()],
+            stream_chunks: StreamChunkTable {
+                max_chunk_bytes: 64 * 1024 * 1024,
+                chunks: Vec::new(),
+            },
+            expert_table: None,
+        })
+        .unwrap();
+        let m_off = MXQP_HEADER_SIZE as u64;
+        let m_len = mb.len() as u64;
+        let toc_off = align_up(m_off + m_len);
+        let p_off = align_up(toc_off + TOC_ENTRY_SIZE as u64);
+        let total = align_up(p_off + ent.stored_len);
+        let mut out = vec![0u8; total as usize];
+        out[m_off as usize..(m_off + m_len) as usize].copy_from_slice(&mb);
+        let mut toc = Vec::with_capacity(TOC_ENTRY_SIZE);
+        toc.extend_from_slice(&0u32.to_le_bytes());
+        toc.extend_from_slice(&0u16.to_le_bytes()); // EntryKind::MxqSubgraph
+        toc.extend_from_slice(&0u16.to_le_bytes()); // CompressionKind::None
+        toc.extend_from_slice(&p_off.to_le_bytes());
+        toc.extend_from_slice(&ent.stored_len.to_le_bytes());
+        toc.extend_from_slice(&ent.raw_len.to_le_bytes());
+        toc.extend_from_slice(&ent.crc32.to_le_bytes());
+        toc.extend_from_slice(&ent.crc32.to_le_bytes());
+        toc.extend_from_slice(&sha);
+        out[toc_off as usize..toc_off as usize + TOC_ENTRY_SIZE].copy_from_slice(&toc);
+        out[p_off as usize..p_off as usize + mxq.len()].copy_from_slice(mxq);
+        let mut hdr = Vec::with_capacity(MXQP_HEADER_SIZE);
+        hdr.extend_from_slice(&MXQP_MAGIC);
+        hdr.extend_from_slice(&MXQP_VERSION.to_le_bytes());
+        hdr.extend_from_slice(&FLAG_HAS_XYLO_EXT.to_le_bytes());
+        hdr.extend_from_slice(&m_off.to_le_bytes());
+        hdr.extend_from_slice(&m_len.to_le_bytes());
+        hdr.extend_from_slice(&crc32_hash(&mb).to_le_bytes());
+        hdr.extend_from_slice(&1u32.to_le_bytes());
+        hdr.extend_from_slice(&toc_off.to_le_bytes());
+        hdr.extend_from_slice(&p_off.to_le_bytes());
+        hdr.extend_from_slice(&total.to_le_bytes());
+        hdr.extend_from_slice(&0u32.to_le_bytes());
+        let hcrc = crc32_hash(&hdr);
+        hdr.extend_from_slice(&hcrc.to_le_bytes());
+        out[..MXQP_HEADER_SIZE].copy_from_slice(&hdr);
+        out
+    };
+
+    let build_io_mxq = |in_shape: [u32; 3], out_shape: [u32; 3]| -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&MXQ_MAGIC);
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&7u16.to_le_bytes());
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.push(4);
+        out.push(1);
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        let mp = vec![0x81, 0xa4, b'i', b'n', b'f', b'o', 0x80];
+        out.extend_from_slice(b"@MMA");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&0x1fe0u32.to_le_bytes());
+        out.extend_from_slice(&(mp.len() as u32).to_le_bytes());
+        out.extend_from_slice(&mp);
+        out.extend_from_slice(&mxq_byte_sum(&mp).to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(b"@BDY");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(b"@MTA");
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(b"@CRE");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&(-2i16).to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&0x04u32.to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(&MXQ_SENTINEL);
+        for (tag, nm, addr, sh) in [
+            (b"@IPT", "in", ARIES_DRAM_BASE_ADDR, in_shape),
+            (b"@OPT", "out", ARIES_DRAM_BASE_ADDR + 0x20_000, out_shape),
+        ] {
+            out.extend_from_slice(tag);
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&(nm.len() as u32).to_le_bytes());
+            out.extend_from_slice(nm.as_bytes());
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&(-2i16).to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&0x04u32.to_le_bytes());
+            out.extend_from_slice(&0x3fu32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&addr.to_le_bytes());
+            out.extend_from_slice(&0u64.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&7u16.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            for d in [
+                sh[0], sh[1], sh[2], sh[0], sh[1], sh[2], sh[0], sh[1], sh[2],
+            ] {
+                out.extend_from_slice(&d.to_le_bytes());
+            }
+            for d in [-1i32, -1, -1] {
+                out.extend_from_slice(&d.to_le_bytes());
+            }
+            out.extend_from_slice(&0u32.to_le_bytes());
+            let sc = 0.05f32.to_le_bytes();
+            out.extend_from_slice(&sc);
+            out.extend_from_slice(&mxq_byte_sum(&sc).to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&MXQ_SENTINEL);
+            out.extend_from_slice(&MXQ_SENTINEL);
+        }
+        for tag in [b"@SQL", b"@BIN", b"@RMI", b"@CAD", b"@RLC"] {
+            out.extend_from_slice(tag);
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&MXQ_SENTINEL);
+        }
+        out.extend_from_slice(&MXQ_SENTINEL);
+        let csum = mxq_byte_sum(&out[..0x14]).wrapping_add(mxq_byte_sum(&out[0x18..]));
+        out[0x14..0x18].copy_from_slice(&csum.to_le_bytes());
+        out
+    };
+
+    let dir = Fixture::new();
+    // Fixture LLM has hidden=64, vocab=128.
+    let vis_mxq = build_io_mxq([1, 16, 1536], [1, 4, 64]);
+    let mut vis_arch = XyloArch::new(ArchFamily::Vlm);
+    vis_arch.model_name = Some("Qwen3-VL-2B-Instruct".into());
+    vis_arch.num_hidden_layers = Some(24);
+    vis_arch.hidden_size = Some(64);
+    vis_arch.head_dim = Some(64);
+    vis_arch.extra = std::collections::BTreeMap::from([
+        ("patch_size".into(), serde_json::json!(16)),
+        ("spatial_merge_size".into(), serde_json::json!(2)),
+        ("max_pixels".into(), serde_json::json!(4096)),
+    ]);
+    let vis_pack = build_one_entry_pack(
+        "Qwen3-VL-2B-Instruct-vision",
+        "vision_encoder.mxq",
+        XyloExt {
+            schema_version: 1,
+            xylo_arch: Some(vis_arch),
+            ..XyloExt::default()
+        },
+        &vis_mxq,
+    );
+    let vis_path = dir.0.join("qwen3_vl_vision.mxqpack");
+    fs::write(&vis_path, &vis_pack).unwrap();
+
+    let aud_mxq = build_io_mxq([128, 100, 1], [1, 13, 64]);
+    let mut aud_arch = XyloArch::new(ArchFamily::Whisper);
+    aud_arch.model_name = Some("Qwen3-ASR-1.7B".into());
+    aud_arch.hidden_size = Some(64);
+    let aud_pack = build_one_entry_pack(
+        "Qwen3-ASR-1.7B-audio",
+        "audio_encoder.mxq",
+        XyloExt {
+            schema_version: 1,
+            xylo_arch: Some(aud_arch),
+            xylo_io_hints: Some(XyloIoHints {
+                audio_mel: Some(AudioMelHint {
+                    sample_rate: 16_000,
+                    n_fft: 400,
+                    hop_length: 160,
+                    n_mels: 128,
+                    f_min: 0.0,
+                    f_max: 8000.0,
+                    log_mel: true,
+                }),
+                ..XyloIoHints::default()
+            }),
+            ..XyloExt::default()
+        },
+        &aud_mxq,
+    );
+    let aud_path = dir.0.join("qwen3_asr_audio.mxqpack");
+    fs::write(&aud_path, &aud_pack).unwrap();
+
+    let cli = Cli::try_parse_from([
+        "aries-rt",
+        "llm",
+        "--mock",
+        "--model",
+        dir.0.to_str().unwrap(),
+        "--vision-pack",
+        vis_path.to_str().unwrap(),
+        "--audio-pack",
+        aud_path.to_str().unwrap(),
+        "--max-pixels",
+        "4096",
+        "--prompt",
+        "AB",
+        "--max-new",
+        "2",
+        "--json",
+    ])
+    .unwrap();
+    let Command::Llm(args) = cli.cmd else {
+        unreachable!()
+    };
+    let report = serde_json::to_value(args.execute().unwrap()).unwrap();
+    assert_eq!(report["vision_tokens"], 4);
+    assert_eq!(report["audio_tokens"], 13);
+    assert_eq!(report["generated_tokens"], serde_json::json!([66, 66]));
+}

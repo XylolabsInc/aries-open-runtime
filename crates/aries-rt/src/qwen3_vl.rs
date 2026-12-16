@@ -17,6 +17,7 @@ use crate::llm::{
 };
 use crate::memory::PinnedHostBuffer;
 use crate::safetensors::SafeTensorsReader;
+use crate::simd_ops::weighted_blend4_into;
 use crate::tokenizer::SimpleTokenizer;
 use crate::vlm::{RgbImage, VlmGenerationResult};
 use aries_ioctl::{AriesDevice, DmaDirection};
@@ -173,12 +174,17 @@ pub fn interpolate_vision_pos_embed(
             let p10 = (y1 * side + x0) * dim;
             let p11 = (y1 * side + x1) * dim;
             let dst = (y * grid_w + x) * dim;
-            for d in 0..dim {
-                grid[dst + d] = table[p00 + d] * w00
-                    + table[p01 + d] * w01
-                    + table[p10 + d] * w10
-                    + table[p11 + d] * w11;
-            }
+            weighted_blend4_into(
+                &mut grid[dst..dst + dim],
+                &table[p00..p00 + dim],
+                &table[p01..p01 + dim],
+                &table[p10..p10 + dim],
+                &table[p11..p11 + dim],
+                w00,
+                w01,
+                w10,
+                w11,
+            );
         }
     }
 
@@ -253,6 +259,209 @@ pub fn build_vision_rotate_tensor(
     out
 }
 
+/// Precomputed 3D M-RoPE inverse-frequency and axis table avoiding per-token `powf` and heap
+/// allocation during autoregressive VLM decode.
+#[derive(Debug, Clone)]
+pub struct MRoPECache {
+    half_dim: usize,
+    pe_size: usize,
+    freq_dim: Vec<usize>,
+    inv_freq: Vec<f64>,
+}
+
+impl MRoPECache {
+    pub fn new(
+        head_dim: usize,
+        pe_size: usize,
+        rope_theta: f64,
+        mrope_section: &[usize],
+        interleaved: bool,
+    ) -> Self {
+        let half_dim = head_dim / 2;
+        let mut freq_dim = vec![0usize; half_dim];
+        if mrope_section.len() >= 3 {
+            if interleaved {
+                for (dim_idx, offset) in [(1usize, 1usize), (2usize, 2usize)] {
+                    let limit = (mrope_section[dim_idx] * 3).min(half_dim);
+                    let mut idx = offset;
+                    while idx < limit {
+                        freq_dim[idx] = dim_idx;
+                        idx += 3;
+                    }
+                }
+            } else {
+                let t_end = mrope_section[0].min(half_dim);
+                let h_end = (t_end + mrope_section[1]).min(half_dim);
+                for slot in &mut freq_dim[t_end..h_end] {
+                    *slot = 1;
+                }
+                for slot in &mut freq_dim[h_end..half_dim] {
+                    *slot = 2;
+                }
+            }
+        }
+        let inv_freq: Vec<f64> = (0..half_dim)
+            .map(|i| 1.0 / rope_theta.powf((2 * i) as f64 / head_dim.max(1) as f64))
+            .collect();
+        Self {
+            half_dim,
+            pe_size,
+            freq_dim,
+            inv_freq,
+        }
+    }
+
+    pub fn pe_size(&self) -> usize {
+        self.pe_size
+    }
+
+    /// Fill one `[pe_size]` `rotateTensor` row for `(t, h, w)` into `row` with zero heap allocation.
+    #[inline]
+    pub fn fill_step_into(&self, pos_t: u32, pos_h: u32, pos_w: u32, row: &mut [f32]) {
+        let tgt_half = self.pe_size / 2;
+        row[..self.pe_size].fill(0.0);
+        let coords = [pos_t as f64, pos_h as f64, pos_w as f64];
+        for fi in 0..self.half_dim {
+            let angle = coords[self.freq_dim[fi]] * self.inv_freq[fi];
+            let (s, c) = angle.sin_cos();
+            let cf = c as f32;
+            let sf = s as f32;
+            row[2 * fi] = cf;
+            row[2 * fi + 1] = -sf;
+            row[tgt_half + 2 * fi] = sf;
+            row[tgt_half + 2 * fi + 1] = cf;
+        }
+    }
+
+    /// Build `[seq_len, pe_size]` `rotateTensor` across an entire multimodal prefill sequence.
+    pub fn build_sequence(&self, pos_t: &[u32], pos_h: &[u32], pos_w: &[u32]) -> Vec<f32> {
+        let seq_len = pos_t.len();
+        let mut out = vec![0.0f32; seq_len * self.pe_size];
+        for t in 0..seq_len {
+            self.fill_step_into(
+                pos_t[t],
+                pos_h[t],
+                pos_w[t],
+                &mut out[t * self.pe_size..(t + 1) * self.pe_size],
+            );
+        }
+        out
+    }
+}
+
+/// Reusable 3D M-RoPE token & coordinate placement plan for Qwen3-VL / Qwen2.5-VL prompts
+/// containing one or more `(grid_t, grid_h, grid_w)` visual grids.
+#[derive(Debug, Clone)]
+pub struct Qwen3VlMropePlan {
+    pub prompt_tokens: Vec<u32>,
+    pub pos_t: Vec<u32>,
+    pub pos_h: Vec<u32>,
+    pub pos_w: Vec<u32>,
+    pub image_spans: Vec<(usize, usize)>,
+    pub next_pos: u32,
+}
+
+impl Qwen3VlMropePlan {
+    /// Place `prefix_ids`, each image's `<|vision_start|><|image_pad|>...<|vision_end|>` block
+    /// with 3D `(t, h, w)` coordinates, and `suffix_ids`.
+    pub fn build(
+        prefix_ids: &[u32],
+        image_grids: &[(usize, usize, usize)],
+        merge_size: usize,
+        suffix_ids: &[u32],
+        vision_start_token_id: u32,
+        vision_end_token_id: u32,
+        image_token_id: u32,
+    ) -> Self {
+        let mut prompt_tokens = Vec::new();
+        let mut pos_t = Vec::new();
+        let mut pos_h = Vec::new();
+        let mut pos_w = Vec::new();
+        let mut next_pos = 0u32;
+
+        let push_text = |ids: &[u32],
+                         pt: &mut Vec<u32>,
+                         ph: &mut Vec<u32>,
+                         pw: &mut Vec<u32>,
+                         toks: &mut Vec<u32>,
+                         cur: &mut u32| {
+            for &id in ids {
+                toks.push(id);
+                pt.push(*cur);
+                ph.push(*cur);
+                pw.push(*cur);
+                *cur += 1;
+            }
+        };
+
+        push_text(
+            prefix_ids,
+            &mut pos_t,
+            &mut pos_h,
+            &mut pos_w,
+            &mut prompt_tokens,
+            &mut next_pos,
+        );
+
+        let mut image_spans = Vec::with_capacity(image_grids.len());
+        let ms = merge_size.max(1);
+        for &(gt, gh, gw) in image_grids {
+            push_text(
+                &[vision_start_token_id],
+                &mut pos_t,
+                &mut pos_h,
+                &mut pos_w,
+                &mut prompt_tokens,
+                &mut next_pos,
+            );
+            let span_start = prompt_tokens.len();
+            let gt_m = gt.max(1);
+            let gh_m = gh / ms;
+            let gw_m = gw / ms;
+            let base_p = next_pos;
+            for bt in 0..gt_m {
+                for bh in 0..gh_m {
+                    for bw in 0..gw_m {
+                        prompt_tokens.push(image_token_id);
+                        pos_t.push(base_p + bt as u32);
+                        pos_h.push(base_p + bh as u32);
+                        pos_w.push(base_p + bw as u32);
+                    }
+                }
+            }
+            let span_len = gt_m * gh_m * gw_m;
+            image_spans.push((span_start, span_len));
+            next_pos = base_p + (gt_m.max(gh_m).max(gw_m) as u32);
+            push_text(
+                &[vision_end_token_id],
+                &mut pos_t,
+                &mut pos_h,
+                &mut pos_w,
+                &mut prompt_tokens,
+                &mut next_pos,
+            );
+        }
+
+        push_text(
+            suffix_ids,
+            &mut pos_t,
+            &mut pos_h,
+            &mut pos_w,
+            &mut prompt_tokens,
+            &mut next_pos,
+        );
+
+        Self {
+            prompt_tokens,
+            pos_t,
+            pos_h,
+            pos_w,
+            image_spans,
+            next_pos,
+        }
+    }
+}
+
 /// Build ARIES `rotateTensor` interleaved 3-D M-RoPE `[seq_len, pe_size]` for Qwen3-VL text decoder.
 pub fn build_text_mrope_rotate_tensor(
     pos_t: &[u32],
@@ -263,41 +472,8 @@ pub fn build_text_mrope_rotate_tensor(
     rope_theta: f64,
     mrope_section: &[usize],
 ) -> Vec<f32> {
-    let seq_len = pos_t.len();
-    let half_dim = head_dim / 2;
-    let tgt_half = pe_size / 2;
-
-    // Interleaved T / H / W axis assignment across frequency indices `0..half_dim`
-    let mut freq_dim = vec![0usize; half_dim];
-    if mrope_section.len() >= 3 {
-        for (dim_idx, offset) in [(1usize, 1usize), (2usize, 2usize)] {
-            let limit = (mrope_section[dim_idx] * 3).min(half_dim);
-            let mut idx = offset;
-            while idx < limit {
-                freq_dim[idx] = dim_idx;
-                idx += 3;
-            }
-        }
-    }
-    let inv_freq: Vec<f64> = (0..half_dim)
-        .map(|i| 1.0 / rope_theta.powf((2 * i) as f64 / head_dim as f64))
-        .collect();
-
-    let mut out = vec![0.0f32; seq_len * pe_size];
-    for t in 0..seq_len {
-        let row = &mut out[t * pe_size..(t + 1) * pe_size];
-        let coords = [pos_t[t] as f64, pos_h[t] as f64, pos_w[t] as f64];
-        for fi in 0..half_dim {
-            let angle = coords[freq_dim[fi]] * inv_freq[fi];
-            let c = angle.cos() as f32;
-            let s = angle.sin() as f32;
-            row[2 * fi] = c;
-            row[2 * fi + 1] = -s;
-            row[tgt_half + 2 * fi] = s;
-            row[tgt_half + 2 * fi + 1] = c;
-        }
-    }
-    out
+    let cache = MRoPECache::new(head_dim, pe_size, rope_theta, mrope_section, true);
+    cache.build_sequence(pos_t, pos_h, pos_w)
 }
 
 /// Dynamic-resolution, multi-image Qwen3-VL runner (`2B / 4B / 8B`) on ARIES NPU silicon.
@@ -784,15 +960,8 @@ impl Qwen3VlRunner {
             }
         }
 
-        let mrope = build_text_mrope_rotate_tensor(
-            &pos_t,
-            &pos_h,
-            &pos_w,
-            head_dim,
-            text_pe_size,
-            rope_theta,
-            &mrope_section,
-        );
+        let mrope_cache = MRoPECache::new(head_dim, text_pe_size, rope_theta, &mrope_section, true);
+        let mrope = mrope_cache.build_sequence(&pos_t, &pos_h, &pos_w);
 
         let mut llm_res = LlmGenerationResult {
             prompt: prompt.into(),
@@ -899,25 +1068,17 @@ impl Qwen3VlRunner {
         llm_res.ttft_ms = first_t.duration_since(start).as_secs_f64() * 1000.0;
 
         // 5. Autoregressive text decode (session CoreLease, zero-alloc mmap embeddings,
-        // pre-pinned 5-input DMA pools, fused AVX2 greedy i8 argmax)
+        // cached M-RoPE inverse frequencies, pre-pinned 5-input DMA pools, fused greedy i8 argmax)
         let zero_ds = vec![0.0f32; hidden];
         let mut tok_emb = Vec::with_capacity(hidden);
+        let mut step_rope = vec![0.0f32; text_pe_size];
         while llm_res.generated_tokens.len() < limit && !self.eos_ids.contains(&next) {
             self.embeddings.read_embedding_rows_into(
                 &self.embedding_name,
                 &[next],
                 &mut tok_emb,
             )?;
-            let p = [next_pos];
-            let step_rope = build_text_mrope_rotate_tensor(
-                &p,
-                &p,
-                &p,
-                head_dim,
-                text_pe_size,
-                rope_theta,
-                &mrope_section,
-            );
+            mrope_cache.fill_step_into(next_pos, next_pos, next_pos, &mut step_rope);
             next_pos += 1;
 
             dyn_regs.fill_into(1, self.seen_tokens as u32, &mut reg_scratch);
