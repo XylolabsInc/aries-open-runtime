@@ -19,6 +19,7 @@ pub mod expert_cache;
 pub mod mesh;
 pub mod mma;
 pub mod ops;
+pub mod pack_llm;
 pub mod schema;
 pub mod streaming;
 
@@ -40,6 +41,9 @@ pub use mma::{
 pub use ops::{
     AriesSubgraphRunner, HybridGraphExecutor, PrePostProcessor, RoutedExpert, SubgraphRunner,
     YoloDetection,
+};
+pub use pack_llm::{
+    Gemma4PackRunner, PackBackend, PackGenReport, PackLlmOptions, format_gemma4_chat_prompt,
 };
 pub use schema::{
     ARIES_C0_DYN_PARAM_BASE, ARIES_C1_DYN_PARAM_BASE, ARIES_DEFAULT_CARD_DDR_BYTES,
