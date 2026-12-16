@@ -10,6 +10,7 @@ description = "Pure-Rust multi-cluster inference engine, memory planner, vision 
 [dependencies]
 aries-ioctl.workspace = true
 aries-mxq.workspace = true
+aries-prof.workspace = true
 memmap2.workspace = true
 serde.workspace = true
 serde_json.workspace = true

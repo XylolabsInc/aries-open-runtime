@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+use super::profile::{ProfileArgs, ProfileSession};
 use super::{open_runtime, parse_mode_opt};
 use aries_ext::{
     AudioPackEncoder, EncodedAudioOutput, EncodedVisionOutput, MultimodalSpecialTokens,
@@ -61,6 +62,8 @@ pub(super) struct LlmArgs {
     /// Read back the first two @CAD ranges after generation, outside the timers
     #[arg(long)]
     probe_kv: bool,
+    #[command(flatten)]
+    profile: ProfileArgs,
     #[arg(long)]
     json: bool,
 }
@@ -142,11 +145,12 @@ impl LlmArgs {
             return Err("--audio requires --audio-pack <path>".into());
         }
         let mock = self.mock.then(|| Arc::new(MockDevice::new()));
-        let rt = if let Some(dev) = &mock {
+        let mut rt = if let Some(dev) = &mock {
             AriesRuntime::from_device(dev.clone())
         } else {
             open_runtime(&self.device, false)?
         };
+        let prof_session = ProfileSession::start(&self.profile, &mut rt);
 
         // Encode multimodal sidecars BEFORE loading the LLM so peak NPU DDR stays max(mm, llm).
         let encoded_vision: Option<EncodedVisionOutput> = if let Some(ref vp) = self.vision_pack {
@@ -172,7 +176,6 @@ impl LlmArgs {
         } else {
             None
         };
-
         let mut runner = LlmRunner::load(&rt, dir, mode).map_err(|e| e.to_string())?;
         if let Some(dev) = mock {
             let ids = runner
@@ -262,6 +265,9 @@ impl LlmArgs {
         } else {
             Vec::new()
         };
+        if let Some(session) = prof_session {
+            session.finish(self.json)?;
+        }
         Ok(Report {
             backend: rt.device().backend_name(),
             generation,

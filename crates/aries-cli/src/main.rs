@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+use crate::profile::{ProfileArgs, ProfileSession, cmd_profile_report};
 use aries_ext::{
     AriesSubgraphRunner, DynParamValues, DynParamWriter, Gemma4MmEncoder, Gemma4PackRunner,
     HybridGraphExecutor, MxqPackArchive, PackBackend, PackLlmOptions, extract_xylo_ext_from_file,
@@ -65,6 +66,8 @@ enum Command {
         input: Option<PathBuf>,
         #[arg(long, default_value_t = 1)]
         iters: usize,
+        #[command(flatten)]
+        profile: ProfileArgs,
         #[arg(long)]
         json: bool,
     },
@@ -83,6 +86,8 @@ enum Command {
         iters: usize,
         #[arg(long, default_value_t = 4)]
         workers: usize,
+        #[command(flatten)]
+        profile: ProfileArgs,
         #[arg(long)]
         json: bool,
     },
@@ -117,6 +122,8 @@ enum Command {
         max_new: usize,
         #[arg(long, default_value_t = 0.0)]
         temperature: f32,
+        #[command(flatten)]
+        profile: ProfileArgs,
         #[arg(long)]
         json: bool,
     },
@@ -139,6 +146,8 @@ enum Command {
         mode: Option<String>,
         #[arg(long, default_value_t = 64)]
         max_new: usize,
+        #[command(flatten)]
+        profile: ProfileArgs,
         #[arg(long)]
         json: bool,
     },
@@ -167,6 +176,8 @@ enum Command {
         mode: Option<String>,
         #[arg(long, default_value_t = 5)]
         iters: usize,
+        #[command(flatten)]
+        profile: ProfileArgs,
         #[arg(long)]
         json: bool,
     },
@@ -231,6 +242,20 @@ enum Command {
         /// Verbose layer-by-layer loading logs
         #[arg(long)]
         verbose: bool,
+    },
+    /// Analyze a Perfetto / Chrome Trace JSON file and report per-subgraph roofline & bottlenecks
+    ProfileReport {
+        /// Path to Chrome Trace JSON produced by --profile
+        trace: PathBuf,
+        /// Number of slowest subgraphs to display
+        #[arg(long, default_value_t = 10)]
+        top: usize,
+        /// Emit machine-readable JSON summary to stdout
+        #[arg(long)]
+        json: bool,
+        /// Optional path to write machine-readable JSON summary
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
 }
 
@@ -531,6 +556,7 @@ fn cmd_inspect(path: &Path, verify_checksums: bool, json: bool) -> Result<(), St
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_run(
     model_path: &Path,
     device: &Path,
@@ -538,9 +564,11 @@ fn cmd_run(
     mode: &Option<String>,
     input_path: Option<&Path>,
     iters: usize,
+    profile: &ProfileArgs,
     json: bool,
 ) -> Result<(), String> {
-    let rt = open_runtime(device, mock)?;
+    let mut rt = open_runtime(device, mock)?;
+    let prof_session = ProfileSession::start(profile, &mut rt);
     let core_mode = parse_mode_opt(mode)?;
     let loaded = rt
         .load_mxq(model_path, core_mode)
@@ -571,6 +599,9 @@ fn cmd_run(
             let r = loaded
                 .infer_f32(&input, None, None)
                 .map_err(|e| e.to_string())?;
+            if let Some(ref session) = prof_session {
+                session.record_frames(1);
+            }
             total_us += r.elapsed_us;
             last_out_len = r.outputs.first().map(Vec::len).unwrap_or(0);
         }
@@ -608,11 +639,16 @@ fn cmd_run(
             );
         }
     }
+    if let Some(session) = prof_session {
+        session.finish(json)?;
+    }
     Ok(())
 }
 
 mod llm;
+mod profile;
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_bench(
     model_path: Option<&Path>,
     device: &Path,
@@ -620,9 +656,11 @@ fn cmd_bench(
     mode: &Option<String>,
     iters: usize,
     workers: usize,
+    profile: &ProfileArgs,
     json: bool,
 ) -> Result<(), String> {
-    let rt = open_runtime(device, mock)?;
+    let mut rt = open_runtime(device, mock)?;
+    let prof_session = ProfileSession::start(profile, &mut rt);
     let core_mode = parse_mode_opt(mode)?;
 
     if let Some(path) = model_path {
@@ -761,10 +799,16 @@ fn cmd_bench(
 
         warmup_barrier.wait();
         loaded.reset_stage_profile();
+        if let Some(ref session) = prof_session {
+            session.reset_after_warmup();
+        }
         start_barrier.wait();
         let t0 = Instant::now();
         end_barrier.wait();
         let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if let Some(ref session) = prof_session {
+            session.record_frames(iters as u64);
+        }
         if aries_rt::stage_profiling_enabled() {
             let p = loaded.stage_profile_snapshot();
             eprintln!(
@@ -826,6 +870,9 @@ fn cmd_bench(
                 sum_us as f64 / (iters.max(1) as f64)
             );
         }
+        if let Some(session) = prof_session {
+            session.finish(json)?;
+        }
         return Ok(());
     }
 
@@ -881,6 +928,9 @@ fn cmd_bench(
             dma_ms,
             cq_ms
         );
+    }
+    if let Some(session) = prof_session {
+        session.finish(json)?;
     }
     Ok(())
 }
@@ -1315,8 +1365,18 @@ fn main() -> ExitCode {
             mode,
             input,
             iters,
+            profile,
             json,
-        } => cmd_run(&model, &device, mock, &mode, input.as_deref(), iters, json),
+        } => cmd_run(
+            &model,
+            &device,
+            mock,
+            &mode,
+            input.as_deref(),
+            iters,
+            &profile,
+            json,
+        ),
         Command::Llm(args) => llm::run(args),
         Command::Vlm {
             model,
@@ -1328,6 +1388,7 @@ fn main() -> ExitCode {
             mode,
             max_new,
             temperature,
+            profile,
             json,
         } => cmd_vlm(
             &model,
@@ -1339,6 +1400,7 @@ fn main() -> ExitCode {
             &mode,
             max_new,
             temperature,
+            &profile,
             json,
         ),
         Command::Asr {
@@ -1349,6 +1411,7 @@ fn main() -> ExitCode {
             mock,
             mode,
             max_new,
+            profile,
             json,
         } => cmd_asr(
             &model,
@@ -1358,6 +1421,7 @@ fn main() -> ExitCode {
             mock,
             &mode,
             max_new,
+            &profile,
             json,
         ),
         Command::Bench {
@@ -1367,8 +1431,18 @@ fn main() -> ExitCode {
             mode,
             iters,
             workers,
+            profile,
             json,
-        } => cmd_bench(model.as_deref(), &device, mock, &mode, iters, workers, json),
+        } => cmd_bench(
+            model.as_deref(),
+            &device,
+            mock,
+            &mode,
+            iters,
+            workers,
+            &profile,
+            json,
+        ),
         Command::Selftest { device, mock } => cmd_selftest(&device, mock),
         Command::ExtInspect { file, json } => cmd_ext_inspect(&file, json),
         Command::BundleInspect { file, verify, json } => cmd_bundle_inspect(&file, verify, json),
@@ -1378,8 +1452,9 @@ fn main() -> ExitCode {
             mock,
             mode,
             iters,
+            profile,
             json,
-        } => cmd_bundle_run(&file, &device, mock, &mode, iters, json),
+        } => cmd_bundle_run(&file, &device, mock, &mode, iters, &profile, json),
         Command::PackLlm {
             pack,
             prompt,
@@ -1421,6 +1496,12 @@ fn main() -> ExitCode {
             json,
             verbose,
         ),
+        Command::ProfileReport {
+            trace,
+            top,
+            json,
+            out,
+        } => cmd_profile_report(&trace, top, json, out.as_deref()),
     };
 
     match res {
@@ -1586,12 +1667,14 @@ fn cmd_bundle_inspect(file: &Path, verify: bool, json: bool) -> Result<(), Strin
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_bundle_run(
     file: &Path,
     device: &Path,
     mock: bool,
     mode: &Option<String>,
     iters: usize,
+    profile: &ProfileArgs,
     json: bool,
 ) -> Result<(), String> {
     let archive = MxqPackArchive::open(file).map_err(|e| e.to_string())?;
@@ -1611,7 +1694,8 @@ fn cmd_bundle_run(
     std::fs::write(&tmp_path, &mxq_bytes).map_err(|e| e.to_string())?;
     let _guard = TempFileGuard(tmp_path.clone());
 
-    let rt = open_runtime(device, mock)?;
+    let mut rt = open_runtime(device, mock)?;
+    let prof_session = ProfileSession::start(profile, &mut rt);
     let core_mode = parse_mode_opt(mode)?;
     let loaded = rt
         .load_mxq(&tmp_path, core_mode)
@@ -1652,11 +1736,17 @@ fn cmd_bundle_run(
         runner.register(primary_name.clone(), loaded.clone());
         let exec = HybridGraphExecutor::new(hybrid.clone());
         let in_key = hybrid.inputs[0].clone();
+        let prof_ref = prof_session.as_ref().map(|s| s.profiler().as_ref());
         for _ in 0..n_iters {
             let t0 = Instant::now();
             let mut init = std::collections::BTreeMap::new();
             init.insert(in_key.clone(), input.clone());
-            let outs = exec.execute(&runner, init).map_err(|e| e.to_string())?;
+            let outs = exec
+                .execute_profiled(&runner, init, prof_ref)
+                .map_err(|e| e.to_string())?;
+            if let Some(ref session) = prof_session {
+                session.record_frames(1);
+            }
             total_us += t0.elapsed().as_micros() as u64;
             last_out_len = outs.values().next().map(Vec::len).unwrap_or(0);
         }
@@ -1666,6 +1756,9 @@ fn cmd_bundle_run(
             let r = loaded
                 .infer_f32(&input, None, None)
                 .map_err(|e| e.to_string())?;
+            if let Some(ref session) = prof_session {
+                session.record_frames(1);
+            }
             total_us += r.elapsed_us;
             last_out_len = r.outputs.first().map(Vec::len).unwrap_or(0);
         }
@@ -1709,6 +1802,9 @@ fn cmd_bundle_run(
             last_out_len
         );
     }
+    if let Some(session) = prof_session {
+        session.finish(json)?;
+    }
     Ok(())
 }
 
@@ -1723,6 +1819,7 @@ fn cmd_vlm(
     mode: &Option<String>,
     max_new: usize,
     temperature: f32,
+    profile: &ProfileArgs,
     json: bool,
 ) -> Result<(), String> {
     let mode_opt = parse_mode_opt(mode)?;
@@ -1750,11 +1847,12 @@ fn cmd_vlm(
         });
 
     let mock_dev = mock.then(|| Arc::new(MockDevice::new()));
-    let rt = if let Some(ref dev) = mock_dev {
+    let mut rt = if let Some(ref dev) = mock_dev {
         AriesRuntime::from_device(dev.clone())
     } else {
         open_runtime(device, false)?
     };
+    let prof_session = ProfileSession::start(profile, &mut rt);
 
     let gen_params = GenerationParams {
         max_new_tokens: max_new,
@@ -1872,6 +1970,9 @@ fn cmd_vlm(
         );
         println!("{}", res.llm.generated_text);
     }
+    if let Some(session) = prof_session {
+        session.finish(json)?;
+    }
     Ok(())
 }
 
@@ -1884,6 +1985,7 @@ fn cmd_asr(
     mock: bool,
     mode: &Option<String>,
     max_new: usize,
+    profile: &ProfileArgs,
     json: bool,
 ) -> Result<(), String> {
     let mode_opt = parse_mode_opt(mode)?;
@@ -1892,11 +1994,12 @@ fn cmd_asr(
         None => aries_rt::AudioWaveform::synthetic_sine(1.0, 440.0),
     };
     let mock_dev = mock.then(|| Arc::new(MockDevice::new()));
-    let rt = if let Some(ref dev) = mock_dev {
+    let mut rt = if let Some(ref dev) = mock_dev {
         AriesRuntime::from_device(dev.clone())
     } else {
         open_runtime(device, false)?
     };
+    let prof_session = ProfileSession::start(profile, &mut rt);
     let mut runner =
         aries_rt::AsrRunner::load(&rt, model_dir, mode_opt).map_err(|e| e.to_string())?;
     if let Some(dev) = mock_dev {
@@ -1950,6 +2053,9 @@ fn cmd_asr(
             res.llm.decode_tok_per_sec,
         );
         println!("{}", res.llm.generated_text);
+    }
+    if let Some(session) = prof_session {
+        session.finish(json)?;
     }
     Ok(())
 }
