@@ -10,6 +10,7 @@ description = "Runtime support for @MMA xylo_ext metadata, .mxqpack streaming/Mo
 [dependencies]
 aries-ioctl.workspace = true
 aries-mxq.workspace = true
+aries-prof.workspace = true
 aries-rt.workspace = true
 crc32fast.workspace = true
 lz4_flex.workspace = true
