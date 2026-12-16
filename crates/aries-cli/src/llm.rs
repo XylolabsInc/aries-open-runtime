@@ -2,9 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::{open_runtime, parse_mode_opt};
+use aries_ext::{
+    AudioPackEncoder, EncodedAudioOutput, EncodedVisionOutput, MultimodalSpecialTokens,
+    VisionPackEncoder, splice_multimodal_prompt,
+};
 use aries_ioctl::MockDevice;
 use aries_rt::{
-    AriesRuntime, GenerationParams, KvCacheState, LlmGenerationResult, LlmRunner, LoadedMemoryStats,
+    AriesRuntime, AudioWaveform, GenerationParams, KvCacheState, LlmGenerationResult, LlmRunner,
+    LoadedMemoryStats, RgbImage,
 };
 use clap::Args;
 use serde::Serialize;
@@ -32,6 +37,21 @@ pub(super) struct LlmArgs {
     /// Raw text without chat formatting
     #[arg(long, default_value = "Hello from ARIES open runtime")]
     prompt: String,
+    /// Optional multimodal vision sidecar .mxqpack (Qwen3-VL, Qwen2.5-VL, Qwen2-VL)
+    #[arg(long)]
+    vision_pack: Option<PathBuf>,
+    /// Input RGB image (.ppm or uncompressed 24/32-bit .bmp) for --vision-pack (synthetic if omitted)
+    #[arg(long)]
+    image: Option<PathBuf>,
+    /// Optional multimodal audio sidecar .mxqpack (Qwen3-ASR / Whisper mel)
+    #[arg(long)]
+    audio_pack: Option<PathBuf>,
+    /// Input WAV audio file (PCM16/F32) for --audio-pack (synthetic 1s tone if omitted)
+    #[arg(long)]
+    audio: Option<PathBuf>,
+    /// Optional dynamic-vision max pixel budget override for --vision-pack
+    #[arg(long)]
+    max_pixels: Option<usize>,
     /// Maximum output IDs including EOS. Zero loads and tokenizes without dispatch.
     #[arg(long, visible_alias = "max-tokens", default_value_t = 16)]
     max_new: usize,
@@ -53,6 +73,14 @@ pub(super) struct Report {
     memory: LoadedMemoryStats,
     kv_cache: KvCacheState,
     kv_probe: Vec<CacheProbe>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vision_tokens: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vision_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    audio_tokens: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    audio_ms: Option<f64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -107,12 +135,44 @@ impl LlmArgs {
         if !self.temperature.is_finite() || self.temperature < 0.0 {
             return Err("temperature must be finite and non-negative".into());
         }
+        if self.image.is_some() && self.vision_pack.is_none() {
+            return Err("--image requires --vision-pack <path>".into());
+        }
+        if self.audio.is_some() && self.audio_pack.is_none() {
+            return Err("--audio requires --audio-pack <path>".into());
+        }
         let mock = self.mock.then(|| Arc::new(MockDevice::new()));
         let rt = if let Some(dev) = &mock {
             AriesRuntime::from_device(dev.clone())
         } else {
             open_runtime(&self.device, false)?
         };
+
+        // Encode multimodal sidecars BEFORE loading the LLM so peak NPU DDR stays max(mm, llm).
+        let encoded_vision: Option<EncodedVisionOutput> = if let Some(ref vp) = self.vision_pack {
+            let enc = VisionPackEncoder::load(&rt, vp, mode).map_err(|e| e.to_string())?;
+            let img = match &self.image {
+                Some(p) => RgbImage::from_file(p).map_err(|e| e.to_string())?,
+                None => RgbImage::synthetic(128, 128),
+            };
+            Some(
+                enc.encode_image(&img, self.max_pixels)
+                    .map_err(|e| e.to_string())?,
+            )
+        } else {
+            None
+        };
+        let encoded_audio: Option<EncodedAudioOutput> = if let Some(ref ap) = self.audio_pack {
+            let enc = AudioPackEncoder::load(&rt, ap, mode).map_err(|e| e.to_string())?;
+            let wf = match &self.audio {
+                Some(p) => AudioWaveform::from_wav_file(p).map_err(|e| e.to_string())?,
+                None => AudioWaveform::synthetic_sine(1.0, 440.0),
+            };
+            Some(enc.encode_waveform(&wf).map_err(|e| e.to_string())?)
+        } else {
+            None
+        };
+
         let mut runner = LlmRunner::load(&rt, dir, mode).map_err(|e| e.to_string())?;
         if let Some(dev) = mock {
             let ids = runner
@@ -143,13 +203,60 @@ impl LlmArgs {
         if self.probe_kv {
             eprintln!("Loaded {memory:?}");
         }
-        let generation = runner.generate(&self.prompt, &params).map_err(|e| {
-            format!(
-                "{} after {} cached tokens, {e}",
-                runner.model().mode(),
-                runner.kv_cache().seen_tokens
+        let generation = if encoded_vision.is_some() || encoded_audio.is_some() {
+            let prompt_ids = runner
+                .encode_prompt(&self.prompt)
+                .map_err(|e| e.to_string())?;
+            let hidden = runner.hidden_size();
+            let vocab = runner.config().vocab_size.unwrap_or(151_936) as u32;
+            let clamp_tok = |id: u32| if id < vocab { id } else { 0 };
+            let special = MultimodalSpecialTokens {
+                vision_start_id: clamp_tok(
+                    runner.config().vision_start_token_id.unwrap_or(151_652),
+                ),
+                vision_end_id: clamp_tok(runner.config().vision_end_token_id.unwrap_or(151_653)),
+                image_pad_id: clamp_tok(runner.config().image_token_id.unwrap_or(151_655)),
+                audio_start_id: clamp_tok(151_669),
+                audio_end_id: clamp_tok(151_670),
+                audio_pad_id: clamp_tok(151_676),
+            };
+            let splice = splice_multimodal_prompt(
+                &[],
+                &prompt_ids,
+                encoded_vision.as_ref(),
+                encoded_audio.as_ref(),
+                hidden,
+                special,
+                |ids| {
+                    runner
+                        .lookup_embeddings(ids)
+                        .map_err(aries_ext::ExtRuntimeError::Runtime)
+                },
             )
-        })?;
+            .map_err(|e| e.to_string())?;
+            runner
+                .generate_from_embeddings(
+                    &self.prompt,
+                    splice.prompt_tokens,
+                    &splice.embeddings,
+                    &params,
+                )
+                .map_err(|e| {
+                    format!(
+                        "{} after {} cached tokens, {e}",
+                        runner.model().mode(),
+                        runner.kv_cache().seen_tokens
+                    )
+                })?
+        } else {
+            runner.generate(&self.prompt, &params).map_err(|e| {
+                format!(
+                    "{} after {} cached tokens, {e}",
+                    runner.model().mode(),
+                    runner.kv_cache().seen_tokens
+                )
+            })?
+        };
         let kv_probe = if self.probe_kv {
             probe_cache(&rt, &runner)?
         } else {
@@ -161,6 +268,10 @@ impl LlmArgs {
             memory,
             kv_cache: runner.kv_cache().clone(),
             kv_probe,
+            vision_tokens: encoded_vision.as_ref().map(|v| v.num_tokens),
+            vision_ms: encoded_vision.as_ref().map(|v| v.vision_ms),
+            audio_tokens: encoded_audio.as_ref().map(|a| a.num_tokens),
+            audio_ms: encoded_audio.as_ref().map(|a| a.audio_ms),
         })
     }
 }
@@ -178,6 +289,12 @@ pub(super) fn run(args: LlmArgs) -> Result<(), String> {
             "{} {} | {} KV buffers, {} bytes",
             report.backend, result.core_mode, result.kv_cache_buffers, report.kv_cache.total_bytes
         );
+        if let (Some(vt), Some(vms)) = (report.vision_tokens, report.vision_ms) {
+            println!("Vision pack:    {vt} tokens in {vms:.2} ms");
+        }
+        if let (Some(at), Some(ams)) = (report.audio_tokens, report.audio_ms) {
+            println!("Audio pack:     {at} tokens in {ams:.2} ms");
+        }
         println!("Prompt IDs:     {:?}", result.prompt_tokens);
         println!("Generated IDs:  {:?}", result.generated_tokens);
         println!("Generated text: {:?}", result.generated_text);
