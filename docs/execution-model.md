@@ -20,29 +20,29 @@ An ARIES (MLA100) device has 2 clusters, each with 4 local compute cores (`hw_id
 | Mode | Driver lock (`ARIES_IOC_LOCK_CORES`) | Dispatched trigger core(s) | Typical concurrency | Primary strength |
 | --- | --- | --- | --- | --- |
 | `single` | `ARIES_LOCK_CORE_SINGLE` (1 local core from `{1..4, 6..9}`) | 1 local core | Up to 8 independent replicas across both clusters (auto-replicated when DDR `<= 2 GiB`) | Highest aggregate throughput for small/medium vision CNNs |
-| `multi` | `ARIES_LOCK_CORE_CLUSTER` (1 cluster: `{0..4}` or `{5..9}`) | Cluster global core (`0` or `5`) | Up to 2 independent cluster replicas | Multi-core cluster execution splitting work across 4 local cores |
-| `global4` | `ARIES_LOCK_CORE_CLUSTER` (1 cluster: `{0..4}` or `{5..9}`) | Cluster global core (`0` or `5`) | Up to 2 independent cluster replicas | Low single-request latency with 4-core cluster parallelism |
-| `global8` | `ARIES_LOCK_CORE_ALL` (all 10 cores `{0..9}`) | Both global cores (`0` and `5`) | 1 at a time (2-arena ping-pong overlap when DDR `<= 512 MiB`) | Lowest single-request latency; required for large LLMs/VLMs |
+| `multi` | `ARIES_LOCK_CORE_CLUSTER` (1 cluster: `{0..4}` or `{5..9}`) | Cluster global core (`0` or `5`) | Up to 2 independent cluster replicas | Batch-4 cluster mode (4 independent inputs per cluster coordinated by the global core; one-input 4-core split is `global4`) |
+| `global4` | `ARIES_LOCK_CORE_CLUSTER` (1 cluster: `{0..4}` or `{5..9}`) | Cluster global core (`0` or `5`) | Up to 2 independent cluster replicas | Low single-request latency with one input split across 4 local cores |
+| `global8` | `ARIES_LOCK_CORE_ALL` (all 10 cores `{0..9}`) | Both global cores (`0` and `5`) | 1 at a time (2-arena ping-pong overlap when DDR `<= 1.5 GiB`) | Lowest single-request latency; required for large LLMs/VLMs |
 
 ### Latency vs Throughput Tradeoffs
 
-Measured on MLA100 (`fw 1.2.8`, 224x224 INT8 ImageNet models, `aries-rt bench` aggregate FPS vs 1-in-flight C ABI latency):
+Measured on MLA100 (`fw 1.2.8`, 224x224 INT8 ImageNet models, `aries-open-runtime@5f6424e` / `514ed02` / `215992d`, `aries-rt bench` aggregate calls/s at 1 image per call vs 1-in-flight C ABI latency):
 
-- `MobileNet_V2.tv2_in1k`: `single` hits `9,397.9` FPS across 8 cores (`0.63 ms` 1-in-flight); `global8` drops 1-in-flight latency to `0.40 ms` at `2,549.5` FPS.
-- `ResNet50.tv1_in1k`: `single` hits `1,983.4` FPS (`1.62 ms`); `global8` drops latency to `1.19 ms` at `839.2` FPS.
-- `Qwen2.5-0.5B-Instruct`: `global8` hits `136.77` tokens/s decode (`10.43 ms` TTFT), `global4` hits `130.02` tokens/s (`8.25 ms` TTFT), and `single` hits `119.63` tokens/s (`11.77 ms` TTFT, `489.1 MiB` DDR vs `1,628.0 MiB` in `global8`).
+- `MobileNet_V2.tv2_in1k`: `single` hits `9,834.1` FPS across 8 cores (`0.63 ms` 1-in-flight); `global8` drops 1-in-flight latency to `0.40 ms` at `2,832.2` FPS.
+- `ResNet50.tv1_in1k`: `single` hits `1,976.2` FPS (`1.61 ms`); `global8` drops latency to `1.19 ms` at `862.0` FPS.
+- `Qwen2.5-0.5B-Instruct`: `global8` hits `137.84` tokens/s decode (`10.72 ms` TTFT), `global4` hits `130.02` tokens/s (`8.25 ms` TTFT), and `single` hits `119.63` tokens/s (`11.77 ms` TTFT, `489.1 MiB` DDR vs `1,628.0 MiB` in `global8`).
 
 Pick `single` with multiple workers for independent vision streams, `global4` for two concurrent medium models on separate clusters, and `global8` for lowest single-stream latency or large transformers.
 
 ## Multi-Replica Arenas, Ping-Pong, and Pre-Pinned Buffers
 
 - Replica striping: when one replica fits under `MAX_REPLICATED_DDR_BYTES` (`2 GiB`), `aries-rt` replicates static weights and I/O arenas across free DDR banks so concurrent workers avoid bank contention.
-- Global8 ping-pong: under `MAX_PINGPONG_DDR_BYTES` (`512 MiB`), `PingPongPool` alternates two DDR I/O arenas so the next input quantizes and DMA-uploads while the previous inference finishes.
-- Pre-pinned polled DMA pools: `PinnedHostBuffer` 4 KiB-aligns and pins once via `ARIES_IOC_DMA_ALLOC` (up to `MAX_PINNED_POOL_BYTES = 64 MiB`, `16` slots/tensor). Mid-sized buffers in `(poll_dma_threshold, 4 * poll_dma_threshold]` (`64 KiB` threshold, e.g., `172 KiB` ImageNet inputs) register page-aligned `<= 64 KiB` sub-chunks for zero-IRQ polled DMA (disable via `ARIES_NO_CHUNKED_POLL=1`).
+- Multi-unit ping-pong: under `MAX_PINGPONG_DDR_BYTES` (`1,536 MiB` / `1.5 GiB`), `PingPongPool` alternates two DDR I/O arenas per execution unit so the next input quantizes and DMA-uploads while the previous inference finishes.
+- Pre-pinned polled DMA pools: `PinnedHostBuffer` 4 KiB-aligns and pins once via `ARIES_IOC_DMA_ALLOC` (up to `MAX_PINNED_POOL_BYTES = 64 MiB`, `MAX_PINNED_POOL_SLOTS = 24` slots/tensor). Mid-sized buffers in `(poll_dma_threshold, 4 * poll_dma_threshold]` (`64 KiB` threshold, e.g., `172 KiB` ImageNet inputs) register page-aligned `<= 64 KiB` sub-chunks for zero-IRQ polled DMA (disable via `ARIES_NO_CHUNKED_POLL=1`).
 
 ## `ImemTracker`: Lock-Free Multi-Model IMEM Sharing
 
-Every ARIES core runs its `0xFF14` bootstrap from shared IMEM (`0x1_0080_0000` .. `0x1_1880_0000`). When multiple `LoadedModel` instances share one `AriesRuntime` (e.g., VLM vision + text, ASR encoder + decoder, or MXQv8 `@IVG` variants), untracked IMEM overwrites execute stale code.
+Each of the 10 ARIES cores runs its `0xFF14` bootstrap from its own IMEM window (`0x1_0080_0000` .. `0x1_1880_0000`, 10 separate per-core windows). When multiple `LoadedModel` instances share one `AriesRuntime` (e.g., VLM vision + text, ASR encoder + decoder, or MXQv8 `@IVG` variants), untracked per-core IMEM overwrites execute stale code.
 
 - `ImemTracker` holds `[AtomicU64; 10]`, one atomic tag per flat core slot `0..9`.
 - Each bootstrap is tagged with `make_tag(model_uid, sub_id) = ((model_uid & 0xFFFF_FFFF) << 32) | sub_id`.
@@ -54,7 +54,7 @@ Every ARIES core runs its `0xFF14` bootstrap from shared IMEM (`0x1_0080_0000` .
 Two quirks in older `.mxq` files are handled automatically by `aries-rt`:
 
 1. Legacy self-overwriting `0xFF14` IMEM bootstrap (`> 128 B`, e.g., `320 B`): modern `128 B` bootstraps keep a re-entry trampoline for reuse. Older outputs emit `> 128 B` (typically `320 B`) bootstraps that overwrite `0x0880_0000` with `0xFF40` without restoring re-entry on `HALT`. `PinnedImemBlob` sets `always_reload = bytes.len() > 128` to reload IMEM before every dispatch.
-2. Legacy compiler `< 1.4` `@RMI` broadcast: graphs from compiler `< 1.4` (`compiler_major == 1 && compiler_minor < 4`) do not DMA-broadcast the cluster global core's BAR4 RMI table (`0x1_08C0_0000` / `0x1_18C0_0000`) to local cores. `default_static_rmi_writes()` writes RMI entries directly to all cluster local RMI SRAMs (`0x1_00C0_0000..0x1_03C0_0000` and `0x1_10C0_0000..0x1_13C0_0000`) as well as the global cores.
+2. Legacy compiler `< 1.4` `@RMI` broadcast: graphs from compiler `< 1.4` (`compiler_major == 1 && compiler_minor < 4`) do not DMA-broadcast the cluster global core's BAR4 RMI table (`0x1_08C0_0000` / `0x1_18C0_0000`) to local cores. `compute_static_rmi_writes()` writes RMI entries directly to all cluster local RMI SRAMs (`0x1_00C0_0000..0x1_03C0_0000` and `0x1_10C0_0000..0x1_13C0_0000`) as well as the global cores.
 
 ## Bounded Chunked DMA Transport (`<= 64 MiB`)
 

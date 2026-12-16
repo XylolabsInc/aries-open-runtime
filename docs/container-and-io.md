@@ -12,14 +12,14 @@
 
 ## Relocation and Multi-Bank Address Mapping
 
-Compiled `.mxq` blobs embed 40-bit NPU physical addresses from `0x8_0000_0000`. Because the driver allocates contiguous spans dynamically inside `4 GiB` banks, `aries-rt` patches instruction words before DDR upload.
+Compiled `.mxq` blobs embed NPU physical addresses from `0x8_0000_0000` (all observed ranges fit in 36 bits, `<= 0xF_FFFF_FFFF`; DMA bank fields carry bits `35:32`). Because the driver allocates contiguous spans dynamically inside `4 GiB` banks, `aries-rt` patches instruction words before DDR upload.
 
 ### `AddressMap` Modes
 
 | Variant | When used | Translation rule |
 | --- | --- | --- |
 | `AddressMap::FlatDelta(delta)` | Single-bank models (`<= 4 GiB` span) | Adds one signed byte offset `delta` to every DDR address `>= 0x8_0000_0000` (skipped when `0`). |
-| `AddressMap::PerBank { bank_deltas: [Option<i64>; 4] }` | Multi-bank models (`> 4 GiB`, e.g., `Llama-3.1-8B-Instruct` Banks 0 and 1) | Selects bank `(compiled_addr - 0x8_0000_0000) >> 32` and applies that bank's delta. |
+| `AddressMap::PerBank { bank_deltas: [Option<i64>; 4] }` | Multi-bank models (`> 4 GiB`, e.g., `Llama-3.1-8B-Instruct` Banks 0 and 1; runtime caps at `ARIES_MAX_DDR_BANKS = 4` / `16 GiB`) | Selects bank `(compiled_addr - 0x8_0000_0000) >> 32` and applies that bank's delta. |
 | `AddressMap::Regions { entries, fallback_delta }` | Independent per-region placement | Binary-searches sorted `(orig_start, orig_end, new_start)` ranges for `(delta_lo, bank_delta)`. |
 
 ### Patch Site Mechanics (`L0`, `L1`, `L2`)
