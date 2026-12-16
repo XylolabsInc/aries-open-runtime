@@ -1966,6 +1966,14 @@ impl Gemma4PackRunner {
             .and_then(|v| v.first().copied())
             .map(|v| v.round() as usize)
             .unwrap_or(0);
+        if reader.has_required_feature(crate::archive::FEATURE_HADAMARD_BLOCK_V1)
+            && hadamard_blk <= 1
+        {
+            return Err(ExtRuntimeError::Validation(
+                "MXQP v2 bundle declares hadamard_block_v1 without valid hadamard_max_block > 1"
+                    .into(),
+            ));
+        }
 
         let (embed_ple, ple_proj_norm, ple_model_proj, ple_model_proj_smooth_inv) = if cfg.has_ple()
         {
@@ -3604,6 +3612,7 @@ mod tests {
                 chunks: Vec::new(),
             },
             expert_table: None,
+            required_features: Vec::new(),
         };
 
         let mb = serde_json::to_vec(&manifest).expect("manifest json");

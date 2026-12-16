@@ -25,7 +25,7 @@ pub enum ExtRuntimeError {
     #[error("invalid MXQP magic: {0:?}")]
     InvalidMagic([u8; 4]),
 
-    #[error("unsupported MXQP version {0} (expected 1)")]
+    #[error("unsupported MXQP version {0} (supported: 1..=2)")]
     UnsupportedVersion(u16),
 
     #[error("truncated MXQP archive: need {needed} bytes at offset {offset}, total is {total}")]

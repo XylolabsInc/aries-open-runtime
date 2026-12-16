@@ -1641,6 +1641,9 @@ fn cmd_bundle_inspect(file: &Path, verify: bool, json: bool) -> Result<(), Strin
             .map(|e| e.experts.len())
             .unwrap_or(0)
     );
+    if !man.required_features.is_empty() {
+        println!("Features:      {}", man.required_features.join(", "));
+    }
     if let Some(ref arch) = man.xylo_ext.xylo_arch {
         println!(
             "Architecture:  {:?} (model={:?}, layers={:?}, hidden={:?})",
@@ -1678,6 +1681,12 @@ fn cmd_bundle_run(
     json: bool,
 ) -> Result<(), String> {
     let archive = MxqPackArchive::open(file).map_err(|e| e.to_string())?;
+    if archive.has_required_feature(aries_ext::FEATURE_HADAMARD_BLOCK_V1) {
+        return Err(
+            "bundle requires hadamard_block_v1 rotation; run with `aries-rt pack-llm` instead of `bundle-run`"
+                .to_owned(),
+        );
+    }
     let primary_name = archive
         .primary_mxq_name()
         .ok_or_else(|| "bundle contains no MxqSubgraph entry".to_owned())?

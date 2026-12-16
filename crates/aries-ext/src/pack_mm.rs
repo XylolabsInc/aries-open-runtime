@@ -934,6 +934,14 @@ impl Gemma4MmEncoder {
             .and_then(|v| v.first().copied())
             .map(|v| v.round() as usize)
             .unwrap_or(0);
+        if reader.has_required_feature(crate::archive::FEATURE_HADAMARD_BLOCK_V1)
+            && hadamard_blk <= 1
+        {
+            return Err(ExtRuntimeError::Validation(
+                "MXQP v2 sidecar declares hadamard_block_v1 without valid hadamard_max_block > 1"
+                    .into(),
+            ));
+        }
 
         let model = match kind {
             "gemma4_vision" => {
