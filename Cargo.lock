@@ -59,6 +59,7 @@ dependencies = [
  "aries-ext",
  "aries-ioctl",
  "aries-mxq",
+ "aries-prof",
  "aries-rt",
  "clap",
  "serde",
@@ -71,6 +72,7 @@ version = "0.1.0"
 dependencies = [
  "aries-ioctl",
  "aries-mxq",
+ "aries-prof",
  "aries-rt",
  "crc32fast",
  "lz4_flex",
@@ -88,7 +90,9 @@ version = "0.1.0"
 dependencies = [
  "aries-ioctl",
  "aries-mxq",
+ "aries-prof",
  "aries-rt",
+ "serde_json",
 ]
 
 [[package]]
@@ -112,11 +116,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "aries-prof"
+version = "0.1.0"
+dependencies = [
+ "aries-ioctl",
+ "aries-mxq",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "aries-rt"
 version = "0.1.0"
 dependencies = [
  "aries-ioctl",
  "aries-mxq",
+ "aries-prof",
  "memmap2",
  "serde",
  "serde_json",

@@ -380,6 +380,12 @@ impl LlmRunner {
     }
 
     pub fn lookup_embeddings(&self, token_ids: &[u32]) -> Result<Vec<f32>> {
+        let _pg = aries_prof::TraceGuard::host_op(
+            self.model.profiler().map(Arc::as_ref),
+            self.model.model_name(),
+            "embed_lookup",
+            token_ids.len().saturating_mul(self.hidden_size()),
+        );
         self.embeddings
             .read_embedding_rows(&self.embedding_name, token_ids)
     }
@@ -399,6 +405,19 @@ impl LlmRunner {
                 DmaDirection::ToDevice,
             )?);
         }
+        let total_clear_bytes: usize = self
+            .plan
+            .cache
+            .regions
+            .iter()
+            .map(|r| r.byte_size as usize)
+            .sum();
+        let _pg = aries_prof::TraceGuard::dma_h2d(
+            self.model.profiler().map(Arc::as_ref),
+            self.model.model_name(),
+            total_clear_bytes,
+            aries_prof::DmaTransferKind::Pinned,
+        );
         let zeros = self
             .zero_dma_buf
             .as_ref()
@@ -541,9 +560,16 @@ impl LlmRunner {
         greedy_fast: bool,
     ) -> Result<(LlmStepTrace, Option<u32>)> {
         let mut buf = std::mem::take(&mut self.embed_buf);
-        let read_res =
+        let read_res = {
+            let _pg = aries_prof::TraceGuard::host_op(
+                self.model.profiler().map(Arc::as_ref),
+                self.model.model_name(),
+                "embed_lookup",
+                tokens.len().saturating_mul(self.hidden_size()),
+            );
             self.embeddings
-                .read_embedding_rows_into(&self.embedding_name, tokens, &mut buf);
+                .read_embedding_rows_into(&self.embedding_name, tokens, &mut buf)
+        };
         if let Err(e) = read_res {
             self.embed_buf = buf;
             return Err(e);
@@ -646,6 +672,12 @@ impl LlmRunner {
 
         let mut state = params.seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut next = last_greedy.unwrap_or_else(|| {
+            let _pg = aries_prof::TraceGuard::host_op(
+                self.model.profiler().map(Arc::as_ref),
+                self.model.model_name(),
+                "sampling",
+                self.logits_buf.len(),
+            );
             sample_next_token(
                 &self.logits_buf,
                 params.temperature,
@@ -655,6 +687,9 @@ impl LlmRunner {
             )
         });
         result.generated_tokens.push(next);
+        if let Some(p) = self.model.profiler() {
+            p.record_tokens(1);
+        }
         let first = Instant::now();
         result.ttft_ms = first.duration_since(start).as_secs_f64() * 1000.0;
 
@@ -664,6 +699,12 @@ impl LlmRunner {
                 self.dispatch_step_leased(&session_lease, "decode", &[next], greedy_fast)?;
             result.steps.push(trace);
             next = tok.unwrap_or_else(|| {
+                let _pg = aries_prof::TraceGuard::host_op(
+                    self.model.profiler().map(Arc::as_ref),
+                    self.model.model_name(),
+                    "sampling",
+                    self.logits_buf.len(),
+                );
                 sample_next_token(
                     &self.logits_buf,
                     params.temperature,
@@ -673,6 +714,9 @@ impl LlmRunner {
                 )
             });
             result.generated_tokens.push(next);
+            if let Some(p) = self.model.profiler() {
+                p.record_tokens(1);
+            }
         }
         drop(session_lease);
 
@@ -758,6 +802,12 @@ impl LlmRunner {
 
         let mut state = params.seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut next = last_greedy.unwrap_or_else(|| {
+            let _pg = aries_prof::TraceGuard::host_op(
+                self.model.profiler().map(Arc::as_ref),
+                self.model.model_name(),
+                "sampling",
+                self.logits_buf.len(),
+            );
             sample_next_token(
                 &self.logits_buf,
                 params.temperature,
@@ -767,6 +817,9 @@ impl LlmRunner {
             )
         });
         result.generated_tokens.push(next);
+        if let Some(p) = self.model.profiler() {
+            p.record_tokens(1);
+        }
         let first = Instant::now();
         result.ttft_ms = first.duration_since(start).as_secs_f64() * 1000.0;
 
@@ -776,6 +829,12 @@ impl LlmRunner {
                 self.dispatch_step_leased(&session_lease, "decode", &[next], greedy_fast)?;
             result.steps.push(trace);
             next = tok.unwrap_or_else(|| {
+                let _pg = aries_prof::TraceGuard::host_op(
+                    self.model.profiler().map(Arc::as_ref),
+                    self.model.model_name(),
+                    "sampling",
+                    self.logits_buf.len(),
+                );
                 sample_next_token(
                     &self.logits_buf,
                     params.temperature,
@@ -785,6 +844,9 @@ impl LlmRunner {
                 )
             });
             result.generated_tokens.push(next);
+            if let Some(p) = self.model.profiler() {
+                p.record_tokens(1);
+            }
         }
         drop(session_lease);
 

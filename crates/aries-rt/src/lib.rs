@@ -18,6 +18,11 @@ pub mod tokenizer;
 pub mod vision;
 pub mod vlm;
 
+pub use aries_prof::{
+    BottleneckKind, ChromeTrace, DmaTransferKind, HostOpBreakdown, LatencyPercentiles, PhaseKind,
+    ProfileSummary, Profiler, ProfilerConfig, RooflineSpec, SubgraphSummary, SubgraphWorkload,
+    TelemetryPoller, TelemetrySample, TelemetrySummary, TraceEvent, TraceGuard,
+};
 pub use asr::{AsrRunner, AsrTranscriptionResult, AudioWaveform, extract_whisper_log_mel_chunks};
 pub use engine::{
     AriesRuntime, AsyncInferencePool, DeviceTelemetry, GreedyStepOutput, InferenceFuture,
