@@ -191,7 +191,8 @@ mod tests {
 
     #[test]
     fn vision_runner_and_async_pool_on_mock_device() {
-        let tmp = std::env::temp_dir().join("aries_rt_test_vision.mxq");
+        let tmp =
+            std::env::temp_dir().join(format!("aries_rt_test_vision_{}.mxq", std::process::id()));
         write_test_mxq(&tmp, 512);
 
         let mock = Arc::new(MockDevice::new());
@@ -261,7 +262,10 @@ mod tests {
 
     #[test]
     fn safetensors_f16_and_bf16_roundtrip() {
-        let tmp = std::env::temp_dir().join("aries_rt_test_emb.safetensors");
+        let tmp = std::env::temp_dir().join(format!(
+            "aries_rt_test_emb_{}.safetensors",
+            std::process::id()
+        ));
         // Write a 2x4 BF16 safetensors file
         let header = serde_json::json!({
             "model.embed_tokens.weight": {
@@ -555,7 +559,8 @@ mod tests {
 
     #[test]
     fn multi_replica_single_and_global4_with_mode_filtered_relocs() {
-        let tmp = std::env::temp_dir().join("aries_rt_test_replicas.mxq");
+        let tmp =
+            std::env::temp_dir().join(format!("aries_rt_test_replicas_{}.mxq", std::process::id()));
         write_relocatable_test_mxq(&tmp);
 
         let mock = Arc::new(MockDevice::new());
@@ -737,7 +742,10 @@ mod tests {
 
     #[test]
     fn per_region_axi4_alignment_relocation() {
-        let tmp = std::env::temp_dir().join("aries_rt_test_region_align.mxq");
+        let tmp = std::env::temp_dir().join(format!(
+            "aries_rt_test_region_align_{}.mxq",
+            std::process::id()
+        ));
         let mut out = Vec::new();
         out.extend_from_slice(&MXQ_MAGIC);
         out.extend_from_slice(&0u16.to_le_bytes());
@@ -1786,6 +1794,215 @@ mod tests {
             "Single must never execute stale Global4 local IMEM (0xE4)"
         );
 
+        assert_eq!(mock.active_ddr_allocations(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ping_pong_inline_to_worker_handoff_is_race_free() {
+        use aries_ioctl::{
+            AriesDevice, CoreLockGrant, CoreSelection, CqBatchOp, DmaDirection, DriverInfo,
+            FastInfo, HardwareTelemetry, LockCoreMode, ProcessInfo,
+        };
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        /// Thin `MockDevice` wrapper that simulates a ~3 ms on-chip compute window inside
+        /// `submit_batch` (without holding `MockDevice`'s internal state lock) so a second thread
+        /// deterministically arrives mid-inline-execution and triggers `unit_worker_loop` spawn.
+        struct SlowSubmitDevice {
+            inner: Arc<MockDevice>,
+            in_submit: Arc<AtomicBool>,
+            arm_delay: Arc<AtomicBool>,
+        }
+
+        impl AriesDevice for SlowSubmitDevice {
+            fn backend_name(&self) -> &'static str {
+                self.inner.backend_name()
+            }
+            fn driver_info(&self) -> aries_ioctl::Result<DriverInfo> {
+                self.inner.driver_info()
+            }
+            fn fast_info(&self) -> aries_ioctl::Result<Option<FastInfo>> {
+                self.inner.fast_info()
+            }
+            fn telemetry(&self) -> aries_ioctl::Result<HardwareTelemetry> {
+                self.inner.telemetry()
+            }
+            fn alloc_ddr(
+                &self,
+                size: u64,
+                align_log2: u8,
+                fixed_addr: Option<u64>,
+            ) -> aries_ioctl::Result<u64> {
+                self.inner.alloc_ddr(size, align_log2, fixed_addr)
+            }
+            fn free_ddr(&self, phy_addr: u64) -> aries_ioctl::Result<()> {
+                self.inner.free_ddr(phy_addr)
+            }
+            fn dma_write(&self, npu_phy_addr: u64, src: &[u8]) -> aries_ioctl::Result<()> {
+                self.inner.dma_write(npu_phy_addr, src)
+            }
+            fn dma_read(&self, npu_phy_addr: u64, dst: &mut [u8]) -> aries_ioctl::Result<()> {
+                self.inner.dma_read(npu_phy_addr, dst)
+            }
+            fn dma_write_fast(
+                &self,
+                npu_phy_addr: u64,
+                src: &[u8],
+                poll_timeout_us: u32,
+            ) -> aries_ioctl::Result<()> {
+                self.inner
+                    .dma_write_fast(npu_phy_addr, src, poll_timeout_us)
+            }
+            fn dma_read_fast(
+                &self,
+                npu_phy_addr: u64,
+                dst: &mut [u8],
+                poll_timeout_us: u32,
+            ) -> aries_ioctl::Result<()> {
+                self.inner.dma_read_fast(npu_phy_addr, dst, poll_timeout_us)
+            }
+            fn dma_pin(
+                &self,
+                user_ptr: u64,
+                byte_len: u64,
+                dir: DmaDirection,
+            ) -> aries_ioctl::Result<()> {
+                self.inner.dma_pin(user_ptr, byte_len, dir)
+            }
+            fn dma_unpin(
+                &self,
+                user_ptr: u64,
+                byte_len: u64,
+                dir: DmaDirection,
+            ) -> aries_ioctl::Result<()> {
+                self.inner.dma_unpin(user_ptr, byte_len, dir)
+            }
+            fn dma_write_pinned(
+                &self,
+                npu_phy_addr: u64,
+                user_ptr: u64,
+                offset: u32,
+                src: &[u8],
+            ) -> aries_ioctl::Result<()> {
+                self.inner
+                    .dma_write_pinned(npu_phy_addr, user_ptr, offset, src)
+            }
+            fn dma_read_pinned(
+                &self,
+                npu_phy_addr: u64,
+                user_ptr: u64,
+                offset: u32,
+                dst: &mut [u8],
+            ) -> aries_ioctl::Result<()> {
+                self.inner
+                    .dma_read_pinned(npu_phy_addr, user_ptr, offset, dst)
+            }
+            fn lock_cores(
+                &self,
+                requested: CoreSelection,
+                mode: LockCoreMode,
+            ) -> aries_ioctl::Result<CoreLockGrant> {
+                self.inner.lock_cores(requested, mode)
+            }
+            fn unlock_cores(&self, selection: CoreSelection) -> aries_ioctl::Result<()> {
+                self.inner.unlock_cores(selection)
+            }
+            fn post_infer(&self, selection: CoreSelection) -> aries_ioctl::Result<()> {
+                self.inner.post_infer(selection)
+            }
+            fn post_infer_cq(
+                &self,
+                selection: CoreSelection,
+                cq_value: u32,
+            ) -> aries_ioctl::Result<()> {
+                self.inner.post_infer_cq(selection, cq_value)
+            }
+            fn wait_done(
+                &self,
+                selection: CoreSelection,
+                timeout_ms: u64,
+            ) -> aries_ioctl::Result<()> {
+                self.inner.wait_done(selection, timeout_ms)
+            }
+            fn submit_batch(&self, ops: &[CqBatchOp]) -> aries_ioctl::Result<u32> {
+                if self.arm_delay.swap(false, Ordering::AcqRel) {
+                    self.in_submit.store(true, Ordering::Release);
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                self.inner.submit_batch(ops)
+            }
+            fn process_snapshots(&self) -> aries_ioctl::Result<Vec<ProcessInfo>> {
+                self.inner.process_snapshots()
+            }
+            fn reg_read32(&self, phys_off: u64) -> aries_ioctl::Result<u32> {
+                self.inner.reg_read32(phys_off)
+            }
+            fn reg_write32(&self, phys_off: u64, val: u32) -> aries_ioctl::Result<()> {
+                self.inner.reg_write32(phys_off, val)
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("aries_pp_handoff_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("handoff.mxq");
+        write_relocatable_test_mxq(&path);
+        let raw = inject_static_rmi_16_17(&std::fs::read(&path).unwrap());
+        std::fs::write(&path, raw).unwrap();
+
+        let mock = Arc::new(MockDevice::new());
+        let in_submit = Arc::new(AtomicBool::new(false));
+        let arm_delay = Arc::new(AtomicBool::new(false));
+        let dev: Arc<dyn AriesDevice> = Arc::new(SlowSubmitDevice {
+            inner: mock.clone(),
+            in_submit: in_submit.clone(),
+            arm_delay: arm_delay.clone(),
+        });
+        let rt = AriesRuntime::from_device(dev);
+        let input: Arc<[f32]> = Arc::from(vec![0.25f32; 4 * 4 * 3]);
+
+        // Deterministically force Thread 1 into inline `execute_sync` (`CoreLease` held) while
+        // Thread 2 arrives on the same unit (`pending_npu == 2`) and triggers `unit_worker_loop`.
+        for mode in [CoreMode::Global8, CoreMode::Global4, CoreMode::Single] {
+            let model = rt.load_mxq(&path, Some(mode)).unwrap();
+            in_submit.store(false, Ordering::Release);
+            arm_delay.store(true, Ordering::Release);
+
+            let m1 = model.clone();
+            let inp1 = input.clone();
+            let t1 = std::thread::spawn(move || {
+                let mut ob = vec![0.0f32; 8];
+                assert_eq!(m1.infer_f32_into(&inp1, &mut ob).unwrap(), 8);
+            });
+
+            while !in_submit.load(Ordering::Acquire) {
+                std::hint::spin_loop();
+            }
+
+            // Spawn enough concurrent callers to guarantee at least 2 arenas hit unit 0.
+            let extra_threads = match mode {
+                CoreMode::Global8 => 2,
+                CoreMode::Global4 => 4,
+                CoreMode::Single => 10,
+                CoreMode::Multi => 4,
+            };
+            let mut others = Vec::with_capacity(extra_threads);
+            for _ in 0..extra_threads {
+                let m = model.clone();
+                let inp = input.clone();
+                others.push(std::thread::spawn(move || {
+                    let mut ob = vec![0.0f32; 8];
+                    for _ in 0..4 {
+                        assert_eq!(m.infer_f32_into(&inp, &mut ob).unwrap(), 8);
+                    }
+                }));
+            }
+            t1.join().unwrap();
+            for h in others {
+                h.join().unwrap();
+            }
+        }
         assert_eq!(mock.active_ddr_allocations(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
