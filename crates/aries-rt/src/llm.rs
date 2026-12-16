@@ -881,7 +881,7 @@ pub fn sample_next_token(
     probs.last().map(|(i, _)| *i as u32).unwrap_or(0)
 }
 
-pub(crate) fn parse_dyn_reg_writes(
+pub fn parse_dyn_reg_writes(
     mode: CoreMode,
     rmi: &[RmiEntry],
     seq_len: u32,

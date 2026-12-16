@@ -55,8 +55,9 @@ aries-rt selftest --mock
 # Run a vision or generic .mxq model
 aries-rt run alexnet_IMAGENET1K_V1.mxq --mock --mode global4 --iters 10
 
-# Run an autoregressive LLM bundle
+# Run an autoregressive LLM bundle (with optional --vision-pack / --audio-pack multimodal sidecars)
 aries-rt llm Qwen2.5-0.5B-Instruct-aries-rb/ --mock --prompt "Hello" --max-tokens 16
+aries-rt llm Qwen3-VL-2B-Instruct-aries-rb/ --vision-pack vision.mxqpack --audio-pack audio.mxqpack --mock --max-new 16
 
 # Run multi-core throughput benchmark
 aries-rt bench alexnet_IMAGENET1K_V1.mxq --mock --mode multi --iters 50 --workers 4

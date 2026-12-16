@@ -243,15 +243,12 @@ mod imp {
             // SAFETY: Bounds and 4-byte alignment verified above; destination is a valid mmap page.
             unsafe {
                 let dst = (self.ptr as *mut u8).add(offset) as *mut u32;
-                for (i, chunk) in data.as_chunks::<4>().0.iter().enumerate() {
-                    let word = u32::from_le_bytes(*chunk);
-                    std::ptr::write_volatile(dst.add(i), word);
-                }
+                let last_word = super::write_bar4_words32(dst, data);
                 #[cfg(target_arch = "x86_64")]
                 std::arch::x86_64::_mm_sfence();
                 #[cfg(not(target_arch = "x86_64"))]
                 std::sync::atomic::fence(Ordering::SeqCst);
-                let _ = std::ptr::read_volatile(dst as *const u32);
+                let _ = std::ptr::read_volatile(last_word);
             }
             Ok(())
         }
@@ -869,17 +866,13 @@ mod imp {
             // for `&self`; `page_off + data.len() <= 4096` and 4-byte alignment verified above.
             unsafe {
                 let dst = base_ptr.add(page_off) as *mut u32;
-                let words = data.as_chunks::<4>().0;
-                for (i, chunk) in words.iter().enumerate() {
-                    std::ptr::write_volatile(dst.add(i), u32::from_le_bytes(*chunk));
-                }
+                let last_word = super::write_bar4_words32(dst, data);
                 #[cfg(target_arch = "x86_64")]
                 std::arch::x86_64::_mm_sfence();
                 #[cfg(not(target_arch = "x86_64"))]
                 std::sync::atomic::fence(Ordering::SeqCst);
                 // Non-posted PCIe readback of the LAST written dword drains all WC bursts for
                 // this BAR4 block to device SRAM before any subsequent BAR2 core launch.
-                let last_word = dst.add(words.len() - 1) as *const u32;
                 let _ = std::ptr::read_volatile(last_word);
             }
             Ok(true)
@@ -936,11 +929,16 @@ mod imp {
             if writes.is_empty() {
                 return Ok(true);
             }
-            // Validate all blocks up front before issuing any MMIO writes.
-            let mut resolved: [(u64, *mut u32, &[u8]); 10] = [(0, std::ptr::null_mut(), &[]); 10];
-            if writes.len() > resolved.len() {
-                return Ok(false);
-            }
+            // Validate all blocks up front before issuing any MMIO writes (stack fast path up to
+            // 16 blocks, Vec fallback for larger multi-core batches).
+            let mut stack_buf: [(u64, *mut u32, &[u8]); 16] = [(0, std::ptr::null_mut(), &[]); 16];
+            let mut heap_buf: Vec<(u64, *mut u32, &[u8])> = Vec::new();
+            let resolved: &mut [(u64, *mut u32, &[u8])] = if writes.len() <= stack_buf.len() {
+                &mut stack_buf[..writes.len()]
+            } else {
+                heap_buf.resize(writes.len(), (0, std::ptr::null_mut(), &[]));
+                &mut heap_buf
+            };
             for (idx, &(phys_addr, data)) in writes.iter().enumerate() {
                 if data.is_empty()
                     || (phys_addr & 3) != 0
@@ -963,22 +961,27 @@ mod imp {
                 let dst = unsafe { base_ptr.add(page_off) as *mut u32 };
                 resolved[idx] = (page_base, dst, data);
             }
-            let mut readbacks: [(u64, *const u32); 10] = [(0, std::ptr::null()); 10];
+            let mut readbacks: [(u64, *const u32); 16] = [(0, std::ptr::null()); 16];
             let mut rb_len = 0usize;
             // SAFETY: Every pointer and byte slice was validated above against its 4 KiB BAR4 page.
             unsafe {
-                for &(page_base, dst, data) in &resolved[..writes.len()] {
-                    let words = data.as_chunks::<4>().0;
-                    for (i, chunk) in words.iter().enumerate() {
-                        std::ptr::write_volatile(dst.add(i), u32::from_le_bytes(*chunk));
-                    }
-                    let last_word = dst.add(words.len() - 1) as *const u32;
-                    let _ = super::upsert_page_readback(
+                for &(page_base, dst, data) in resolved.iter() {
+                    let last_word = super::write_bar4_words32(dst, data);
+                    if !super::upsert_page_readback(
                         &mut readbacks,
                         &mut rb_len,
                         page_base,
                         last_word,
-                    );
+                    ) {
+                        super::flush_bar4_readbacks(&readbacks[..rb_len]);
+                        rb_len = 0;
+                        let _ = super::upsert_page_readback(
+                            &mut readbacks,
+                            &mut rb_len,
+                            page_base,
+                            last_word,
+                        );
+                    }
                 }
                 super::flush_bar4_readbacks(&readbacks[..rb_len]);
             }
@@ -1055,6 +1058,27 @@ pub use imp::LinuxDevice;
 #[cfg(target_os = "linux")]
 pub use imp::MappedBarWindow;
 
+/// Write a non-empty 4-byte-aligned BAR4 payload using strictly 32-bit DWORD volatile stores
+/// (never 64-bit QWORD MMIO stores) and return a pointer to the final written dword for WC tail
+/// readback.
+///
+/// # Safety
+/// `dst` must be 4-byte aligned and valid for `data.len()` bytes; `data.len()` must be a non-zero
+/// multiple of 4.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[inline]
+unsafe fn write_bar4_words32(dst: *mut u32, data: &[u8]) -> *const u32 {
+    let words = data.as_chunks::<4>().0;
+    debug_assert!(!words.is_empty() && data.len().is_multiple_of(4));
+    // SAFETY: Caller guarantees `dst` is 4-byte aligned and valid for `words.len()` `u32` stores.
+    unsafe {
+        for (i, chunk) in words.iter().enumerate() {
+            std::ptr::write_volatile(dst.add(i), u32::from_le_bytes(*chunk));
+        }
+        dst.add(words.len() - 1) as *const u32
+    }
+}
+
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[inline]
 fn upsert_page_readback<T: Copy, const N: usize>(
@@ -1097,7 +1121,40 @@ unsafe fn flush_bar4_readbacks(readbacks: &[(u64, *const u32)]) {
 
 #[cfg(test)]
 mod bar4_flush_tests {
-    use super::upsert_page_readback;
+    use super::{upsert_page_readback, write_bar4_words32};
+
+    #[test]
+    fn bar4_words32_writes_strict_dwords_and_returns_tail_pointer() {
+        let mut backing = [0u32; 8];
+        let payload: Vec<u8> = [
+            0x0102_0304u32,
+            0x0506_0708,
+            0x090A_0B0C,
+            0x0D0E_0F10,
+            0x2021_2223,
+        ]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+        // Start at an odd u32 index (4-byte aligned, NOT 8-byte aligned) to confirm strict 32-bit
+        // word writes without QWORD alignment assumptions.
+        // SAFETY: `backing[1..6]` is 5 valid 4-byte-aligned `u32` slots matching `payload.len()`.
+        let tail = unsafe { write_bar4_words32(backing.as_mut_ptr().add(1), &payload) };
+        assert_eq!(tail, unsafe { backing.as_ptr().add(5) });
+        assert_eq!(
+            backing,
+            [
+                0,
+                0x0102_0304,
+                0x0506_0708,
+                0x090A_0B0C,
+                0x0D0E_0F10,
+                0x2021_2223,
+                0,
+                0,
+            ]
+        );
+    }
 
     #[test]
     fn bar4_page_readback_tracks_last_dword_per_core_page() {
