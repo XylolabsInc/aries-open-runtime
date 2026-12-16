@@ -19,16 +19,16 @@
   <img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-555555">
 </p>
 
-Pure-Rust runtime (Edition 2024) for Mobilint ARIES / MLA100 accelerators without vendor user-space libraries. Reads `.mxq` v7/v8 containers and Hugging Face `mobilint/*-aries-rb` LLM bundles, talks to Linux `/dev/aries*` through [aries-open-driver](https://github.com/XylolabsInc/aries-open-driver), and ships with an in-process mock device for host development. Pairs with [aries-open-compiler](https://github.com/XylolabsInc/aries-open-compiler).
+Pure-Rust runtime (Edition 2024) for Mobilint ARIES / MLA100 accelerators with zero vendor user-space libraries. Reads `.mxq` v7/v8 containers and Hugging Face `mobilint/*-aries-rb` LLM bundles, talks to Linux `/dev/aries*` through [aries-open-driver](https://github.com/XylolabsInc/aries-open-driver), and includes an in-process mock device for host work. Pairs with [aries-open-compiler](https://github.com/XylolabsInc/aries-open-compiler).
 
 ## Workspace crates
 
 | Crate | Purpose |
 | --- | --- |
-| `crates/aries-mxq` | Zero-copy `.mxq` v7/v8 and Hugging Face bundle parser, MsgPack `@MMA` decoder, byte-sum checksum check, and `@IVG` variant selector. |
-| `crates/aries-ioctl` | Safe Rust ioctl/mmap bindings for `/dev/aries*` (standard ABI plus `FAST_ABI v1` polled DMA and batched CQ) and a `MockDevice` simulator. |
-| `crates/aries-rt` | Multi-cluster (2 clusters x 4 local + 1 global cores) inference engine (`SingleCore`, `MultiCore`, `Global4`, `Global8`), DMA buffer pool, NPU DDR planner, telemetry reader, vision classifier, and autoregressive LLM runner (`#![forbid(unsafe_code)]`). |
-| `crates/aries-ext` | `@MMA` `xylo_ext` extractor, zero-copy `.mxqpack` (`MXQP` v1) archive reader, 64 MiB streaming chunk uploader, MoE LRU expert cache, BAR4 dynamic parameter writer, host ops and hybrid DAG executor, and multi-card mesh coordinator. |
+| `crates/aries-mxq` | Zero-copy `.mxq` v7/v8 and HF bundle parser, MsgPack `@MMA` decoder, byte-sum checksum check, `@IVG` variant selector. |
+| `crates/aries-ioctl` | Safe Rust ioctl/mmap bindings for `/dev/aries*` (`1.15` ioctl ABI + `FAST_ABI v1` polled DMA and batched CQ) and `MockDevice`. |
+| `crates/aries-rt` | Multi-cluster (2 clusters x 4 local + 1 global cores) engine (`SingleCore`, `MultiCore`, `Global4`, `Global8`), DMA buffer pool, DDR planner, telemetry reader, vision classifier, and LLM/VLM/ASR runners (`#![forbid(unsafe_code)]`). |
+| `crates/aries-ext` | `@MMA` `xylo_ext` extractor, zero-copy `.mxqpack` (`MXQP` v1) reader, 64 MiB streaming chunk uploader, MoE LRU expert cache, BAR4 dynamic parameter writer, host ops and hybrid DAG executor, and multi-card mesh coordinator. |
 | `crates/aries-cli` | `aries-rt` CLI (`info`, `inspect`, `run`, `llm`, `bench`, `selftest`, `ext-inspect`, `bundle-inspect`, `bundle-run`). |
 | `crates/aries-ffi` | C ABI shared/static library (`libaries_open_rt`) and header (`include/aries_open_rt.h`). |
 
@@ -69,9 +69,9 @@ aries-rt bundle-run qwen3.mxqpack --mock --mode global8 --iters 5
 
 ## DMA staging
 
-General Linux DMA reads and writes (including model weight uploads and cache readbacks) use a single page-aligned staging buffer per open device, capped at 64 MiB by default (`ARIES_DMA_CHUNK_BYTES` overrides the decimal byte cap before opening the device; values below one system page are rejected). The effective chunk rounds down to a page and honors the driver's limit from `FAST_INFO`, `/sys/module/aries_open/parameters/max_dma_bytes`, or a 256 MiB fallback. Equal-sized chunks reuse one pin, final short fragments register at their exact byte length without padding card memory, and `EAGAIN`/`ENOMEM` retry with bounded backoff while halving the staging chunk down to one page on repeated pin pressure. Pre-pinned inference I/O buffers remain zero-copy via `dma_pin`/`dma_write_pinned`/`dma_read_pinned`.
+General Linux DMA reads and writes (weight uploads, cache readbacks) reuse one page-aligned staging buffer per open device, capped at 64 MiB by default (`ARIES_DMA_CHUNK_BYTES` sets a decimal byte cap before open; values below one page are rejected). The effective chunk rounds down to a page and obeys the driver cap from `FAST_INFO`, `/sys/module/aries_open/parameters/max_dma_bytes`, or a 256 MiB fallback. Equal-sized chunks reuse one pin, short final tails register at exact byte length without padding card memory, and `EAGAIN`/`ENOMEM` retry with bounded backoff while halving the chunk down to one page under pin pressure. Pre-pinned inference I/O buffers stay zero-copy via `dma_pin`/`dma_write_pinned`/`dma_read_pinned`.
 
-For a 1 GiB card round-trip check:
+1 GiB card round-trip check:
 
 ```sh
 ARIES_DMA_CHUNK_BYTES=67108864 cargo run --release -p aries-ioctl \
@@ -80,14 +80,14 @@ ARIES_DMA_CHUNK_BYTES=67108864 cargo run --release -p aries-ioctl \
 
 ## Documentation
 
-- [docs/README.md](docs/README.md): runtime engineering documentation index and cross-links across the ARIES open stack.
-- [docs/execution-model.md](docs/execution-model.md): `single`, `multi`, `global4`, and `global8` core modes, latency vs throughput, `ImemTracker` multi-model sharing, chunked DMA staging, and legacy bootstrap/RMI handling.
-- [docs/container-and-io.md](docs/container-and-io.md): `.mxq` v7/v8 loading, multi-bank relocations, INT8 (`0x0007`) and IEEE-754 FP16 (`0x8003`) flat/tiled64 I/O, `xylo_ext`, `.mxqpack`, and the `libaries_open_rt` C ABI.
-- [docs/llm-vlm-asr.md](docs/llm-vlm-asr.md): MXQv8 prefill/decode split, `@CAD` KV cache, multi-bank 7B-8B LLMs, clean-room `mxcc` LLM bundles, VLM (`Qwen2-VL`, `Qwen3-VL`), and ASR (`Qwen3-ASR`) pipelines.
+- [docs/README.md](docs/README.md): runtime docs index and ARIES stack cross-links.
+- [docs/execution-model.md](docs/execution-model.md): `single`, `multi`, `global4`, and `global8` core modes, latency vs throughput, `ImemTracker`, chunked DMA staging, and legacy bootstrap/RMI quirks.
+- [docs/container-and-io.md](docs/container-and-io.md): `.mxq` v7/v8 loading, multi-bank relocations, INT8 (`0x0007`) and IEEE-754 FP16 (`0x8003`) flat/tiled64 I/O, `xylo_ext`, `.mxqpack`, and `libaries_open_rt` C ABI.
+- [docs/llm-vlm-asr.md](docs/llm-vlm-asr.md): MXQv8 prefill/decode split, `@CAD` KV cache, multi-bank 7B-8B LLMs, `mxcc`-compiled LLM bundles, VLM (`Qwen2-VL`, `Qwen3-VL`), and ASR (`Qwen3-ASR`).
 
 ## License
 
-Licensed under `Apache-2.0`. See [LICENSE](LICENSE) and [ORIGINS.md](ORIGINS.md).
+`Apache-2.0`. See [LICENSE](LICENSE).
 
 Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
