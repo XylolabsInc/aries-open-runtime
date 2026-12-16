@@ -20,6 +20,7 @@ pub mod mesh;
 pub mod mma;
 pub mod ops;
 pub mod pack_llm;
+pub mod pack_mm;
 pub mod schema;
 pub mod streaming;
 
@@ -46,6 +47,7 @@ pub use pack_llm::{
     Gemma4PackRunner, PackBackend, PackGenReport, PackLlmOptions, format_gemma4_chat_prompt,
     runtime_build_info,
 };
+pub use pack_mm::Gemma4MmEncoder;
 pub use schema::{
     ARIES_C0_DYN_PARAM_BASE, ARIES_C1_DYN_PARAM_BASE, ARIES_DEFAULT_CARD_DDR_BYTES,
     ArchComponentRef, ArchFamily, AudioMelHint, CardMemoryBudget, ClassificationHint, CollectiveOp,

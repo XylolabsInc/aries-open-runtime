@@ -412,15 +412,15 @@ impl CpuSimLinear {
 // Device Allocation, Relocation, and Multi-Core Dispatch
 // ============================================================================
 
-struct BankAllocator {
+pub(crate) struct BankAllocator {
     num_banks: usize,
     cursors: Vec<u64>,
     rr: usize,
-    total_allocated: u64,
+    pub(crate) total_allocated: u64,
 }
 
 impl BankAllocator {
-    fn new(num_banks: usize) -> Self {
+    pub(crate) fn new(num_banks: usize) -> Self {
         let nb = num_banks.clamp(1, 8);
         Self {
             num_banks: nb,
@@ -556,7 +556,7 @@ fn align_up_4k(n: usize) -> Result<usize> {
         .ok_or_else(|| ExtRuntimeError::Validation("shared_io 4 KiB alignment overflow".into()))
 }
 
-struct SharedIoArena {
+pub(crate) struct SharedIoArena {
     _in_ddr: DdrAllocation,
     _out_ddr: DdrAllocation,
     in_phy: u64,
@@ -571,7 +571,7 @@ struct SharedIoArena {
 }
 
 impl SharedIoArena {
-    fn new(
+    pub(crate) fn new(
         dev: &Arc<dyn AriesDevice>,
         alloc: &mut BankAllocator,
         max_in: usize,
@@ -664,7 +664,7 @@ struct ResidentSubgraph {
     mxq_header: aries_mxq::MxqHeader,
 }
 
-struct ShardedProj {
+pub(crate) struct ShardedProj {
     shards: Vec<ResidentSubgraph>,
 }
 
@@ -810,7 +810,7 @@ fn load_subgraph(
     })
 }
 
-fn load_sharded_proj(
+pub(crate) fn load_sharded_proj(
     reader: &MxqPackArchive,
     base_name: &str,
     backend: &PackBackend,
@@ -916,7 +916,7 @@ fn dequant_into(raw: &[u8], out_scales: &[f32], inv_ratio: f32, dst: &mut [f32])
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_sharded_proj(
+pub(crate) fn run_sharded_proj(
     proj: &ShardedProj,
     x_f32: &[f32],
     backend: &PackBackend,
@@ -1261,7 +1261,7 @@ fn run_sharded_argmax(
 // Host Table Helpers (Q8 / BF16 / FP32) + Math Ops (Hadamard, RMSNorm, RoPE, GeGLU)
 // ============================================================================
 
-enum HostTable {
+pub(crate) enum HostTable {
     Q8 {
         data: Vec<u8>,
         scales: Vec<f32>,
@@ -1282,7 +1282,7 @@ enum HostTable {
 }
 
 impl HostTable {
-    fn decode_row_scaled(&self, row_idx: usize, scale_mul: f32, dst: &mut [f32]) {
+    pub(crate) fn decode_row_scaled(&self, row_idx: usize, scale_mul: f32, dst: &mut [f32]) {
         match self {
             HostTable::Q8 {
                 data,
@@ -1338,7 +1338,7 @@ impl HostTable {
     }
 }
 
-fn read_host_f32(reader: &MxqPackArchive, name: &str) -> Result<Vec<f32>> {
+pub(crate) fn read_host_f32(reader: &MxqPackArchive, name: &str) -> Result<Vec<f32>> {
     let meta = reader
         .manifest()
         .find_entry(name)
@@ -1360,14 +1360,14 @@ fn read_host_f32(reader: &MxqPackArchive, name: &str) -> Result<Vec<f32>> {
     })
 }
 
-fn read_host_f32_opt(reader: &MxqPackArchive, name: &str) -> Result<Option<Vec<f32>>> {
+pub(crate) fn read_host_f32_opt(reader: &MxqPackArchive, name: &str) -> Result<Option<Vec<f32>>> {
     if reader.manifest().find_entry(name).is_none() {
         return Ok(None);
     }
     read_host_f32(reader, name).map(Some)
 }
 
-fn read_host_table(
+pub(crate) fn read_host_table(
     reader: &MxqPackArchive,
     name: &str,
     scales_name: &str,
@@ -1425,7 +1425,7 @@ fn hadamard_block_for_dim(dim: usize, max_block: usize) -> usize {
 }
 
 #[inline]
-fn fwht_blocks_inplace(x: &mut [f32], max_block: usize) {
+pub(crate) fn fwht_blocks_inplace(x: &mut [f32], max_block: usize) {
     let b = hadamard_block_for_dim(x.len(), max_block);
     if b < 2 {
         return;
@@ -1452,7 +1452,7 @@ fn fwht_blocks_inplace(x: &mut [f32], max_block: usize) {
 }
 
 #[inline]
-fn rms_norm_into(x: &[f32], gamma: &[f32], eps: f32, dst: &mut [f32]) {
+pub(crate) fn rms_norm_into(x: &[f32], gamma: &[f32], eps: f32, dst: &mut [f32]) {
     let ms = x.iter().map(|&v| v * v).sum::<f32>() / (x.len() as f32);
     let inv = 1.0 / (ms + eps).sqrt();
     for ((&xv, &gv), d) in x.iter().zip(gamma.iter()).zip(dst.iter_mut()) {
@@ -1461,7 +1461,7 @@ fn rms_norm_into(x: &[f32], gamma: &[f32], eps: f32, dst: &mut [f32]) {
 }
 
 #[inline]
-fn rms_norm_add_into(x: &[f32], gamma: &[f32], eps: f32, acc: &mut [f32]) {
+pub(crate) fn rms_norm_add_into(x: &[f32], gamma: &[f32], eps: f32, acc: &mut [f32]) {
     let ms = x.iter().map(|&v| v * v).sum::<f32>() / (x.len() as f32);
     let inv = 1.0 / (ms + eps).sqrt();
     for ((&xv, &gv), a) in x.iter().zip(gamma.iter()).zip(acc.iter_mut()) {
@@ -1470,7 +1470,7 @@ fn rms_norm_add_into(x: &[f32], gamma: &[f32], eps: f32, acc: &mut [f32]) {
 }
 
 #[inline]
-fn rms_norm_heads_inplace(x: &mut [f32], gamma: &[f32], eps: f32) {
+pub(crate) fn rms_norm_heads_inplace(x: &mut [f32], gamma: &[f32], eps: f32) {
     let hd = gamma.len();
     for head in x.chunks_exact_mut(hd) {
         let ms = head.iter().map(|&v| v * v).sum::<f32>() / (hd as f32);
@@ -1482,7 +1482,7 @@ fn rms_norm_heads_inplace(x: &mut [f32], gamma: &[f32], eps: f32) {
 }
 
 #[inline]
-fn v_norm_heads_inplace(x: &mut [f32], head_dim: usize, eps: f32) {
+pub(crate) fn v_norm_heads_inplace(x: &mut [f32], head_dim: usize, eps: f32) {
     for head in x.chunks_exact_mut(head_dim) {
         let ms = head.iter().map(|&v| v * v).sum::<f32>() / (head_dim as f32);
         let inv = 1.0 / (ms + eps).sqrt();
@@ -1493,7 +1493,7 @@ fn v_norm_heads_inplace(x: &mut [f32], head_dim: usize, eps: f32) {
 }
 
 #[inline]
-fn fast_tanh_f32(x: f32) -> f32 {
+pub(crate) fn fast_tanh_f32(x: f32) -> f32 {
     // Padé [7/6] rational approximation: < 5e-6 error across all f32, 100% SIMD auto-vectorizable.
     let c = x.clamp(-4.97, 4.97);
     let x2 = c * c;
@@ -1503,7 +1503,7 @@ fn fast_tanh_f32(x: f32) -> f32 {
 }
 
 #[inline]
-fn gelu_pytorch_tanh(x: f32) -> f32 {
+pub(crate) fn gelu_pytorch_tanh(x: f32) -> f32 {
     const SQRT_2_OVER_PI: f32 = 0.797_884_6;
     0.5 * x * (1.0 + fast_tanh_f32(SQRT_2_OVER_PI * (x + 0.044_715 * x * x * x)))
 }
@@ -2340,9 +2340,56 @@ impl Gemma4PackRunner {
         format_gemma4_chat_prompt(user_prompt, use_thought_stub)
     }
 
-    /// Run the transformer stack for `token_id` at `pos` into `self.scratch.xn` (final-normed
-    /// + Hadamard-rotated input ready for `lm_head`), with ZERO heap allocations.
+    /// Build a Gemma 4 IT multimodal prompt token sequence with `<|image>` / `<|audio>` spans.
+    pub fn build_multimodal_prompt_ids(
+        &self,
+        user_prompt: &str,
+        n_image_tokens: usize,
+        n_audio_tokens: usize,
+        empty_thought: Option<bool>,
+    ) -> Result<Vec<u32>> {
+        let tok = self.tokenizer.as_ref().ok_or_else(|| {
+            ExtRuntimeError::Validation("pack missing tokenizer.json for multimodal prompt".into())
+        })?;
+        let use_thought_stub = empty_thought.unwrap_or(!self.cfg.has_ple());
+        let mut ids = tok
+            .encode("<bos><|turn>user\n")
+            .map_err(|e| ExtRuntimeError::Validation(e.to_string()))?;
+        if n_image_tokens > 0 {
+            ids.push(255_999); // <|image> (BOI)
+            ids.extend(std::iter::repeat_n(258_880u32, n_image_tokens)); // <|image|>
+            ids.push(258_882); // <image|> (EOI)
+        }
+        if n_audio_tokens > 0 {
+            ids.push(256_000); // <|audio> (BOA)
+            ids.extend(std::iter::repeat_n(258_881u32, n_audio_tokens)); // <|audio|>
+            ids.push(258_883); // <audio|> (EOA)
+        }
+        let suffix = if use_thought_stub {
+            format!("{user_prompt}<turn|>\n<|turn>model\n<|channel>thought\n<channel|>")
+        } else {
+            format!("{user_prompt}<turn|>\n<|turn>model\n")
+        };
+        let tail = tok
+            .encode(&suffix)
+            .map_err(|e| ExtRuntimeError::Validation(e.to_string()))?;
+        ids.extend(tail);
+        Ok(ids)
+    }
+
+    /// Run the transformer stack for `token_id` (or injected multimodal embedding `embed`) at `pos`
+    /// into `self.scratch.xn` (final-normed + Hadamard-rotated input ready for `lm_head`).
     fn forward_to_final_xn(&mut self, token_id: usize, pos: usize, npu_ns: &mut u64) -> Result<()> {
+        self.forward_to_final_xn_embed(None, token_id, pos, npu_ns)
+    }
+
+    fn forward_to_final_xn_embed(
+        &mut self,
+        embed: Option<&[f32]>,
+        token_id: usize,
+        pos: usize,
+        npu_ns: &mut u64,
+    ) -> Result<()> {
         if pos >= self.opts.max_seq_len {
             return Err(ExtRuntimeError::Validation(format!(
                 "position {pos} >= max_seq_len {}",
@@ -2357,8 +2404,18 @@ impl Gemma4PackRunner {
         let ple_dim = self.cfg.hidden_size_per_layer_input;
         let sc = &mut self.scratch;
 
-        self.embed_tokens
-            .decode_row_scaled(token_id, emb_scale, &mut sc.hidden);
+        if let Some(ev) = embed {
+            if ev.len() != h {
+                return Err(ExtRuntimeError::Validation(format!(
+                    "multimodal embed len {} != hidden_size {h}",
+                    ev.len()
+                )));
+            }
+            sc.hidden.copy_from_slice(ev);
+        } else {
+            self.embed_tokens
+                .decode_row_scaled(token_id, emb_scale, &mut sc.hidden);
+        }
 
         if has_ple {
             let n_l = self.cfg.num_hidden_layers;
@@ -2781,10 +2838,316 @@ impl Gemma4PackRunner {
         )
     }
 
+    /// Prefill a contiguous bidirectional image soft-token span `[start_pos..start_pos + embeds.len())`
+    /// for 12B (`use_bidirectional_attention == "vision"`): writes all span K/V entries into each
+    /// layer's cache BEFORE attending over `[0..start_pos + span_len)` so image tokens attend bidirectionally.
+    fn prefill_bidirectional_span(
+        &mut self,
+        embeds: &[Vec<f32>],
+        start_pos: usize,
+        npu_ns: &mut u64,
+    ) -> Result<()> {
+        let span = embeds.len();
+        if span == 0 {
+            return Ok(());
+        }
+        if start_pos + span > self.opts.max_seq_len {
+            return Err(ExtRuntimeError::Validation(format!(
+                "bidirectional span {}..{} exceeds max_seq_len {}",
+                start_pos,
+                start_pos + span,
+                self.opts.max_seq_len
+            )));
+        }
+        let h = self.cfg.hidden_size;
+        let eps = self.cfg.rms_norm_eps;
+        let hblk = self.hadamard_blk;
+        let mut h_states: Vec<Vec<f32>> = embeds.to_vec();
+        let sc = &mut self.scratch;
+
+        for l_idx in 0..self.layers.len() {
+            let layer = &self.layers[l_idx];
+            let q_dim = layer.q_dim;
+            let kv_dim = layer.kv_dim;
+            let hd = layer.head_dim;
+            let inter = layer.inter;
+            let rope = if layer.is_full {
+                &self.rope_full
+            } else {
+                &self.rope_sliding
+            };
+            let sw = if layer.is_full {
+                None
+            } else {
+                Some(self.cfg.sliding_window)
+            };
+
+            // Pass A: Q/K/V projections for all tokens in the image span + populate KV cache
+            let mut qs_span = Vec::with_capacity(span);
+            for (i, hs) in h_states.iter().enumerate() {
+                let pos = start_pos + i;
+                rms_norm_into(hs, &layer.in_ln, eps, &mut sc.xn);
+                if hblk > 1 {
+                    fwht_blocks_inplace(&mut sc.xn, hblk);
+                }
+                match &layer.attn_proj {
+                    AttnProj::QOnly(qp) => {
+                        run_sharded_proj(
+                            qp,
+                            &sc.xn,
+                            &self.opts.backend,
+                            self.dev.as_ref(),
+                            self.io.as_mut(),
+                            self.opts.timeout_ms,
+                            &mut sc.qkv_buf[..q_dim],
+                            npu_ns,
+                        )?;
+                        rms_norm_heads_inplace(&mut sc.qkv_buf[..q_dim], &layer.q_norm, eps);
+                        rope.apply_inplace(&mut sc.qkv_buf[..q_dim], pos);
+                        qs_span.push(sc.qkv_buf[..q_dim].to_vec());
+                    }
+                    AttnProj::FusedQk(qkp) => {
+                        run_sharded_proj(
+                            qkp,
+                            &sc.xn,
+                            &self.opts.backend,
+                            self.dev.as_ref(),
+                            self.io.as_mut(),
+                            self.opts.timeout_ms,
+                            &mut sc.qkv_buf[..q_dim + kv_dim],
+                            npu_ns,
+                        )?;
+                        let (q_s, k_s) = sc.qkv_buf[..q_dim + kv_dim].split_at_mut(q_dim);
+                        sc.attn_buf[..kv_dim].copy_from_slice(k_s);
+                        rms_norm_heads_inplace(q_s, &layer.q_norm, eps);
+                        rms_norm_heads_inplace(k_s, layer.k_norm.as_ref().expect("k_norm"), eps);
+                        rope.apply_inplace(q_s, pos);
+                        rope.apply_inplace(k_s, pos);
+                        v_norm_heads_inplace(&mut sc.attn_buf[..kv_dim], hd, eps);
+                        let kv = self.kv_caches.get_mut(&l_idx).expect("kv_cache");
+                        kv.write_pos(pos, k_s, &sc.attn_buf[..kv_dim]);
+                        qs_span.push(q_s.to_vec());
+                    }
+                    AttnProj::FusedQkv(qkvp) => {
+                        run_sharded_proj(
+                            qkvp,
+                            &sc.xn,
+                            &self.opts.backend,
+                            self.dev.as_ref(),
+                            self.io.as_mut(),
+                            self.opts.timeout_ms,
+                            &mut sc.qkv_buf[..q_dim + 2 * kv_dim],
+                            npu_ns,
+                        )?;
+                        let (q_s, kv_s) = sc.qkv_buf[..q_dim + 2 * kv_dim].split_at_mut(q_dim);
+                        let (k_s, v_s) = kv_s.split_at_mut(kv_dim);
+                        rms_norm_heads_inplace(q_s, &layer.q_norm, eps);
+                        rms_norm_heads_inplace(k_s, layer.k_norm.as_ref().expect("k_norm"), eps);
+                        rope.apply_inplace(q_s, pos);
+                        rope.apply_inplace(k_s, pos);
+                        v_norm_heads_inplace(v_s, hd, eps);
+                        let kv = self.kv_caches.get_mut(&l_idx).expect("kv_cache");
+                        kv.write_pos(pos, k_s, v_s);
+                        qs_span.push(q_s.to_vec());
+                    }
+                    AttnProj::SeparateQk { q, k } => {
+                        run_sharded_proj(
+                            q,
+                            &sc.xn,
+                            &self.opts.backend,
+                            self.dev.as_ref(),
+                            self.io.as_mut(),
+                            self.opts.timeout_ms,
+                            &mut sc.qkv_buf[..q_dim],
+                            npu_ns,
+                        )?;
+                        run_sharded_proj(
+                            k,
+                            &sc.xn,
+                            &self.opts.backend,
+                            self.dev.as_ref(),
+                            self.io.as_mut(),
+                            self.opts.timeout_ms,
+                            &mut sc.qkv_buf[q_dim..q_dim + kv_dim],
+                            npu_ns,
+                        )?;
+                        let (q_s, k_s) = sc.qkv_buf[..q_dim + kv_dim].split_at_mut(q_dim);
+                        sc.attn_buf[..kv_dim].copy_from_slice(k_s);
+                        rms_norm_heads_inplace(q_s, &layer.q_norm, eps);
+                        rms_norm_heads_inplace(k_s, layer.k_norm.as_ref().expect("k_norm"), eps);
+                        rope.apply_inplace(q_s, pos);
+                        rope.apply_inplace(k_s, pos);
+                        v_norm_heads_inplace(&mut sc.attn_buf[..kv_dim], hd, eps);
+                        let kv = self.kv_caches.get_mut(&l_idx).expect("kv_cache");
+                        kv.write_pos(pos, k_s, &sc.attn_buf[..kv_dim]);
+                        qs_span.push(q_s.to_vec());
+                    }
+                    AttnProj::SeparateQkv { q, k, v } => {
+                        run_sharded_proj(
+                            q,
+                            &sc.xn,
+                            &self.opts.backend,
+                            self.dev.as_ref(),
+                            self.io.as_mut(),
+                            self.opts.timeout_ms,
+                            &mut sc.qkv_buf[..q_dim],
+                            npu_ns,
+                        )?;
+                        run_sharded_proj(
+                            k,
+                            &sc.xn,
+                            &self.opts.backend,
+                            self.dev.as_ref(),
+                            self.io.as_mut(),
+                            self.opts.timeout_ms,
+                            &mut sc.qkv_buf[q_dim..q_dim + kv_dim],
+                            npu_ns,
+                        )?;
+                        run_sharded_proj(
+                            v,
+                            &sc.xn,
+                            &self.opts.backend,
+                            self.dev.as_ref(),
+                            self.io.as_mut(),
+                            self.opts.timeout_ms,
+                            &mut sc.qkv_buf[q_dim + kv_dim..q_dim + 2 * kv_dim],
+                            npu_ns,
+                        )?;
+                        let (q_s, kv_s) = sc.qkv_buf[..q_dim + 2 * kv_dim].split_at_mut(q_dim);
+                        let (k_s, v_s) = kv_s.split_at_mut(kv_dim);
+                        rms_norm_heads_inplace(q_s, &layer.q_norm, eps);
+                        rms_norm_heads_inplace(k_s, layer.k_norm.as_ref().expect("k_norm"), eps);
+                        rope.apply_inplace(q_s, pos);
+                        rope.apply_inplace(k_s, pos);
+                        v_norm_heads_inplace(v_s, hd, eps);
+                        let kv = self.kv_caches.get_mut(&l_idx).expect("kv_cache");
+                        kv.write_pos(pos, k_s, v_s);
+                        qs_span.push(q_s.to_vec());
+                    }
+                }
+            }
+
+            // Pass B: attend over full [0..start_pos + span) bidirectionally + O-proj + MLP
+            let kv_seq_len = start_pos + span;
+            let kv_src = if layer.is_shared {
+                layer.kv_source
+            } else {
+                l_idx
+            };
+            for (i, hs) in h_states.iter_mut().enumerate() {
+                let kv = &self.kv_caches[&kv_src];
+                kv.attend_into(
+                    &qs_span[i],
+                    kv_seq_len,
+                    self.cfg.num_attention_heads,
+                    1.0,
+                    sw,
+                    &mut sc.scores_buf,
+                    &mut sc.attn_buf[..q_dim],
+                );
+                apply_prep_inplace(
+                    &mut sc.attn_buf[..q_dim],
+                    hblk,
+                    layer.o_smooth_inv.as_deref(),
+                );
+                run_sharded_proj(
+                    &layer.o_proj,
+                    &sc.attn_buf[..q_dim],
+                    &self.opts.backend,
+                    self.dev.as_ref(),
+                    self.io.as_mut(),
+                    self.opts.timeout_ms,
+                    &mut sc.o_buf[..h],
+                    npu_ns,
+                )?;
+                rms_norm_add_into(&sc.o_buf[..h], &layer.post_attn_ln, eps, hs);
+
+                rms_norm_into(hs, &layer.pre_ff_ln, eps, &mut sc.xn);
+                if hblk > 1 {
+                    fwht_blocks_inplace(&mut sc.xn, hblk);
+                }
+                match &layer.gate_up {
+                    MlpGateUp::Fused(gu) => {
+                        run_sharded_proj(
+                            gu,
+                            &sc.xn,
+                            &self.opts.backend,
+                            self.dev.as_ref(),
+                            self.io.as_mut(),
+                            self.opts.timeout_ms,
+                            &mut sc.gu_buf[..2 * inter],
+                            npu_ns,
+                        )?;
+                    }
+                    MlpGateUp::Separate { gate, up } => {
+                        run_sharded_proj(
+                            gate,
+                            &sc.xn,
+                            &self.opts.backend,
+                            self.dev.as_ref(),
+                            self.io.as_mut(),
+                            self.opts.timeout_ms,
+                            &mut sc.gu_buf[..inter],
+                            npu_ns,
+                        )?;
+                        run_sharded_proj(
+                            up,
+                            &sc.xn,
+                            &self.opts.backend,
+                            self.dev.as_ref(),
+                            self.io.as_mut(),
+                            self.opts.timeout_ms,
+                            &mut sc.gu_buf[inter..2 * inter],
+                            npu_ns,
+                        )?;
+                    }
+                }
+                for j in 0..inter {
+                    sc.act_buf[j] = gelu_pytorch_tanh(sc.gu_buf[j]) * sc.gu_buf[inter + j];
+                }
+                apply_prep_inplace(
+                    &mut sc.act_buf[..inter],
+                    hblk,
+                    layer.down_smooth_inv.as_deref(),
+                );
+                run_sharded_proj(
+                    &layer.down_proj,
+                    &sc.act_buf[..inter],
+                    &self.opts.backend,
+                    self.dev.as_ref(),
+                    self.io.as_mut(),
+                    self.opts.timeout_ms,
+                    &mut sc.down_buf[..h],
+                    npu_ns,
+                )?;
+                rms_norm_add_into(&sc.down_buf[..h], &layer.post_ff_ln, eps, hs);
+
+                let ls = layer.layer_scalar;
+                for v in hs.iter_mut() {
+                    *v *= ls;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Run prefill + greedy autoregressive generation over `prompt_ids`.
     pub fn generate_ids(
         &mut self,
         prompt_ids: &[u32],
+        max_new_tokens: usize,
+        stop_on_eos: bool,
+    ) -> Result<PackGenReport> {
+        self.generate_multimodal(prompt_ids, None, None, max_new_tokens, stop_on_eos)
+    }
+
+    /// Run multimodal prefill (injecting soft tokens for `image_token_id=258880` and
+    /// `audio_token_id=258881`, with bidirectional vision spans on 12B) + greedy decode.
+    pub fn generate_multimodal(
+        &mut self,
+        prompt_ids: &[u32],
+        image_embeds: Option<&[Vec<f32>]>,
+        audio_embeds: Option<&[Vec<f32>]>,
         max_new_tokens: usize,
         stop_on_eos: bool,
     ) -> Result<PackGenReport> {
@@ -2794,11 +3157,76 @@ impl Gemma4PackRunner {
         let mut prefill_npu_ns = 0u64;
         let t_prefill = Instant::now();
         let mut last_logits = Vec::new();
-        for (pos, &tid) in prompt_ids.iter().enumerate() {
-            let need_logits = pos + 1 == prompt_ids.len();
-            if let Some(l) = self.step_token(tid as usize, pos, need_logits, &mut prefill_npu_ns)? {
-                last_logits = l;
+        let mut img_cursor = 0usize;
+        let mut aud_cursor = 0usize;
+        let use_bidir_vision = !self.cfg.has_ple();
+        let mut pos = 0usize;
+
+        while pos < prompt_ids.len() {
+            let tid = prompt_ids[pos];
+            // Contiguous image span on 12B uses bidirectional attention
+            if tid == 258_880
+                && use_bidir_vision
+                && let Some(imgs) = image_embeds
+            {
+                let span_start = pos;
+                while pos < prompt_ids.len() && prompt_ids[pos] == 258_880 {
+                    pos += 1;
+                }
+                let span_len = pos - span_start;
+                if img_cursor + span_len > imgs.len() {
+                    return Err(ExtRuntimeError::Validation(format!(
+                        "prompt has more image tokens ({}) than encoded features ({})",
+                        img_cursor + span_len,
+                        imgs.len()
+                    )));
+                }
+                self.prefill_bidirectional_span(
+                    &imgs[img_cursor..img_cursor + span_len],
+                    span_start,
+                    &mut prefill_npu_ns,
+                )?;
+                img_cursor += span_len;
+                continue;
             }
+
+            let need_logits = pos + 1 == prompt_ids.len();
+            if tid == 258_880
+                && let Some(imgs) = image_embeds
+            {
+                let emb = imgs.get(img_cursor).ok_or_else(|| {
+                    ExtRuntimeError::Validation("image_embeds exhausted during prefill".into())
+                })?;
+                img_cursor += 1;
+                // Gemma 4 PLE uses pad_token_id=0 for multimodal placeholder slots
+                self.forward_to_final_xn_embed(Some(emb), 0, pos, &mut prefill_npu_ns)?;
+            } else if tid == 258_881
+                && let Some(auds) = audio_embeds
+            {
+                let emb = auds.get(aud_cursor).ok_or_else(|| {
+                    ExtRuntimeError::Validation("audio_embeds exhausted during prefill".into())
+                })?;
+                aud_cursor += 1;
+                self.forward_to_final_xn_embed(Some(emb), 0, pos, &mut prefill_npu_ns)?;
+            } else {
+                self.forward_to_final_xn(tid as usize, pos, &mut prefill_npu_ns)?;
+            }
+
+            if need_logits {
+                run_sharded_proj(
+                    &self.lm_head,
+                    &self.scratch.xn,
+                    &self.opts.backend,
+                    self.dev.as_ref(),
+                    self.io.as_mut(),
+                    self.opts.timeout_ms,
+                    &mut self.scratch.logits,
+                    &mut prefill_npu_ns,
+                )?;
+                softcap_inplace(&mut self.scratch.logits, self.cfg.final_logit_softcapping);
+                last_logits = self.scratch.logits.clone();
+            }
+            pos += 1;
         }
         let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
 
