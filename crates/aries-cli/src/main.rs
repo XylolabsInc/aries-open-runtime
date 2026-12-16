@@ -6,8 +6,8 @@
 #![forbid(unsafe_code)]
 
 use aries_ext::{
-    AriesSubgraphRunner, DynParamValues, DynParamWriter, HybridGraphExecutor, MxqPackArchive,
-    extract_xylo_ext_from_file,
+    AriesSubgraphRunner, DynParamValues, DynParamWriter, Gemma4PackRunner, HybridGraphExecutor,
+    MxqPackArchive, PackBackend, PackLlmOptions, extract_xylo_ext_from_file,
 };
 use aries_ioctl::{
     ARIES_DRAM_BASE_ADDR, ARIES_OPEN_OP_USE_CQ, ARIES_OPEN_OP_WAIT_DONE, CoreSelection, CqBatchOp,
@@ -169,6 +169,53 @@ enum Command {
         iters: usize,
         #[arg(long)]
         json: bool,
+    },
+    /// Run a compiled .mxqpack LLM (Gemma 4 E2B/E4B/12B) on MLA100 silicon, --mock, or --cpu-sim
+    PackLlm {
+        /// Path to the .mxqpack bundle
+        pack: PathBuf,
+        /// Prompt text (encoded with embedded tokenizer.json)
+        #[arg(
+            long,
+            default_value = "What is the capital of France? Answer in one word."
+        )]
+        prompt: String,
+        /// Optional comma-separated raw prompt token IDs (overrides --prompt)
+        #[arg(long)]
+        prompt_ids: Option<String>,
+        /// Optional JSON/text file of prompts for single-load batch evaluation
+        #[arg(long)]
+        prompts_file: Option<PathBuf>,
+        /// Wrap --prompt in the Gemma 4 IT chat template
+        #[arg(long)]
+        chat: bool,
+        /// Override thought-channel stub (`true`/`false`); default auto-selects per model (E2B/E4B=false, 12B=true)
+        #[arg(long)]
+        thought_stub: Option<bool>,
+        /// Maximum new tokens to generate
+        #[arg(long, default_value_t = 32)]
+        max_tokens: usize,
+        /// Device node path
+        #[arg(long, default_value = "/dev/aries0")]
+        device: PathBuf,
+        /// Run against MockDevice (validates DDR relocations & DMA without hardware)
+        #[arg(long)]
+        mock: bool,
+        /// Run standalone host CPU reference simulation of ARIES @WEG/@PRM (zero hardware)
+        #[arg(long)]
+        cpu_sim: bool,
+        /// Number of 4 GiB LPDDR4X banks to stripe across
+        #[arg(long, default_value_t = 4)]
+        banks: usize,
+        /// Maximum KV sequence length
+        #[arg(long, default_value_t = 2048)]
+        max_seq_len: usize,
+        /// Print JSON report
+        #[arg(long)]
+        json: bool,
+        /// Verbose layer-by-layer loading logs
+        #[arg(long)]
+        verbose: bool,
     },
 }
 
@@ -1318,6 +1365,37 @@ fn main() -> ExitCode {
             iters,
             json,
         } => cmd_bundle_run(&file, &device, mock, &mode, iters, json),
+        Command::PackLlm {
+            pack,
+            prompt,
+            prompt_ids,
+            prompts_file,
+            chat,
+            thought_stub,
+            max_tokens,
+            device,
+            mock,
+            cpu_sim,
+            banks,
+            max_seq_len,
+            json,
+            verbose,
+        } => cmd_pack_llm(
+            &pack,
+            &prompt,
+            prompt_ids.as_deref(),
+            prompts_file.as_deref(),
+            chat,
+            thought_stub,
+            max_tokens,
+            &device,
+            mock,
+            cpu_sim,
+            banks,
+            max_seq_len,
+            json,
+            verbose,
+        ),
     };
 
     match res {
@@ -1853,3 +1931,199 @@ fn cmd_asr(
 
 #[cfg(test)]
 mod llm_tests;
+
+fn load_batch_prompts(path: &Path) -> Result<Vec<(String, String)>, String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("reading prompts file {}: {e}", path.display()))?;
+    let trimmed = raw.trim();
+    if trimmed.starts_with('[') {
+        let val: serde_json::Value = serde_json::from_str(trimmed)
+            .map_err(|e| format!("parsing JSON prompts file {}: {e}", path.display()))?;
+        let arr = val
+            .as_array()
+            .ok_or_else(|| "JSON prompts file must be an array".to_string())?;
+        let mut out = Vec::with_capacity(arr.len());
+        for (i, item) in arr.iter().enumerate() {
+            if let Some(s) = item.as_str() {
+                out.push((format!("q{i}"), s.to_string()));
+            } else if let Some(obj) = item.as_object() {
+                let id = obj
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+                    .unwrap_or_else(|| format!("q{i}"));
+                let prompt = obj
+                    .get("prompt")
+                    .or_else(|| obj.get("q"))
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| format!("prompt entry {i} missing 'prompt' string"))?;
+                out.push((id, prompt.to_string()));
+            } else {
+                return Err(format!("unsupported prompt entry at index {i}"));
+            }
+        }
+        Ok(out)
+    } else {
+        Ok(raw
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .enumerate()
+            .map(|(i, l)| (format!("q{i}"), l.to_string()))
+            .collect())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_pack_llm(
+    pack: &Path,
+    prompt: &str,
+    prompt_ids: Option<&str>,
+    prompts_file: Option<&Path>,
+    chat: bool,
+    thought_stub: Option<bool>,
+    max_tokens: usize,
+    device: &Path,
+    mock: bool,
+    cpu_sim: bool,
+    banks: usize,
+    max_seq_len: usize,
+    json: bool,
+    verbose: bool,
+) -> Result<(), String> {
+    let backend = if cpu_sim {
+        PackBackend::CpuSim
+    } else if mock {
+        PackBackend::Mock
+    } else {
+        PackBackend::Device(device.to_path_buf())
+    };
+    let opts = PackLlmOptions {
+        backend,
+        num_banks: banks,
+        max_seq_len,
+        verbose,
+        ..PackLlmOptions::default()
+    };
+    let mut runner = Gemma4PackRunner::load(pack, opts).map_err(|e| e.to_string())?;
+    if let Some(pf) = prompts_file {
+        let items = load_batch_prompts(pf)?;
+        let mut results = Vec::with_capacity(items.len());
+        for (id, p_text) in &items {
+            let formatted = if chat {
+                runner.format_chat_prompt(p_text, thought_stub)
+            } else {
+                p_text.clone()
+            };
+            let ids = runner
+                .tokenizer()
+                .ok_or_else(|| "pack missing tokenizer.json".to_string())?
+                .encode(&formatted)
+                .map_err(|e| e.to_string())?;
+            let rep = runner
+                .generate_ids(&ids, max_tokens, true)
+                .map_err(|e| e.to_string())?;
+            if !json {
+                println!(
+                    "[{id}] ({} -> {} tok, prefill={:.1}ms, dec={:.2} tok/s, host={:.2}ms/tok): {}",
+                    rep.prompt_tokens,
+                    rep.generated_tokens,
+                    rep.prefill_ms,
+                    rep.decode_tok_s,
+                    rep.host_ms_per_tok,
+                    rep.generated_text.replace('\n', " ")
+                );
+            }
+            results.push(serde_json::json!({
+                "id": id,
+                "prompt": p_text,
+                "prompt_tokens": rep.prompt_tokens,
+                "generated_tokens": rep.generated_tokens,
+                "generated_ids": rep.generated_ids,
+                "generated_text": rep.generated_text,
+                "prefill_ms": rep.prefill_ms,
+                "decode_ms": rep.decode_ms,
+                "decode_tok_s": rep.decode_tok_s,
+                "npu_ms_per_tok": rep.npu_ms_per_tok,
+                "host_ms_per_tok": rep.host_ms_per_tok,
+            }));
+        }
+        if json {
+            let (rt_ver, rt_sha) = aries_ext::runtime_build_info();
+            let out = serde_json::json!({
+                "pack": pack.display().to_string(),
+                "runtime_version": rt_ver,
+                "runtime_commit": rt_sha,
+                "pack_compiler": runner.pack_compiler(),
+                "load_ms": runner.load_ms(),
+                "ddr_mib": (runner.ddr_allocated_bytes() as f64) / (1024.0 * 1024.0),
+                "results": results,
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+            );
+        } else {
+            let (rt_ver, rt_sha) = aries_ext::runtime_build_info();
+            println!(
+                "Runtime: aries-ext {rt_ver} ({rt_sha}) | Compiler: {}",
+                runner.pack_compiler()
+            );
+        }
+        return Ok(());
+    }
+    let ids: Vec<u32> = if let Some(raw) = prompt_ids {
+        raw.split(|c: char| c == ',' || c.is_ascii_whitespace())
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                s.parse::<u32>()
+                    .map_err(|e| format!("bad token id {s:?}: {e}"))
+            })
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        let tok = runner
+            .tokenizer()
+            .ok_or_else(|| "pack missing tokenizer.json; pass --prompt-ids".to_string())?;
+        let text = if chat {
+            runner.format_chat_prompt(prompt, thought_stub)
+        } else {
+            prompt.to_string()
+        };
+        tok.encode(&text).map_err(|e| e.to_string())?
+    };
+
+    let rep = runner
+        .generate_ids(&ids, max_tokens, true)
+        .map_err(|e| e.to_string())?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "Model: {} ({}, backend={})",
+            rep.model_name, rep.arch_family, rep.backend
+        );
+        println!(
+            "Runtime: aries-ext {} ({}) | Compiler: {}",
+            rep.runtime_version, rep.runtime_commit, rep.pack_compiler
+        );
+        println!(
+            "Load: {:.1} ms | DDR: {:.2} MiB | Prefill ({} tok): {:.1} ms | Decode ({} tok): {:.1} ms ({:.2} tok/s; npu={:.2} ms/tok, host={:.2} ms/tok)",
+            rep.load_ms,
+            rep.ddr_allocated_mib,
+            rep.prompt_tokens,
+            rep.prefill_ms,
+            rep.generated_tokens,
+            rep.decode_ms,
+            rep.decode_tok_s,
+            rep.npu_ms_per_tok,
+            rep.host_ms_per_tok,
+        );
+        println!("Top-5 next: {:?}", rep.last_logits_top5);
+        println!("Generated IDs: {:?}", rep.generated_ids);
+        println!("Output: {}", rep.generated_text);
+    }
+    Ok(())
+}
