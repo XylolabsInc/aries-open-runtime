@@ -6,7 +6,8 @@
 use crate::error::{Result, RuntimeError};
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::path::Path;
 
 const QWEN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
@@ -19,6 +20,13 @@ enum SplitMode {
     Tiktoken(usize),
     /// Standard GPT-2 `ByteLevel { use_regex: true }`.
     Gpt2,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BpeMode {
+    ByteLevel,
+    /// SentencePiece-style BPE (Gemma 4): Replace(" " -> "\u{2581}") + UTF-8 char/byte_fallback `<0xHH>`.
+    SentencePieceBpe,
 }
 
 #[derive(Deserialize)]
@@ -140,6 +148,12 @@ fn bos_prefix(post: &Value, vocab: &HashMap<String, u32>) -> Result<Option<u32>>
     if post.is_null() || post["type"] == "ByteLevel" {
         return Ok(None);
     }
+    if post["type"] == "TemplateProcessing"
+        && let Some([only]) = post["single"].as_array().map(Vec::as_slice)
+        && only["Sequence"]["id"] == "A"
+    {
+        return Ok(None);
+    }
     // Llama's single-input template prepends the begin-of-sequence token before sequence A.
     if post["type"] == "Sequence"
         && let Some([bytes, template]) = post["processors"].as_array().map(Vec::as_slice)
@@ -168,11 +182,17 @@ pub struct SimpleTokenizer {
     nfc: bool,
     ignore_merges: bool,
     bos: Option<u32>,
+    bpe_mode: BpeMode,
+    byte_fallback_ids: Option<[u32; 256]>,
 }
 
 impl SimpleTokenizer {
     pub fn from_hf_json<P: AsRef<Path>>(path: P) -> Result<Self> {
         Self::parse(&std::fs::read(path)?)
+    }
+
+    pub fn from_hf_bytes(data: &[u8]) -> Result<Self> {
+        Self::parse(data)
     }
 
     /// Construct a Qwen/GPT-2 ByteLevel BPE tokenizer directly from `vocab.json`, `merges.txt`,
@@ -237,44 +257,102 @@ impl SimpleTokenizer {
         Self::parse(&serde_json::to_vec(&synth)?)
     }
 
+    fn parse_sp_byte_token(tok: &str) -> Option<u8> {
+        let b = tok.as_bytes();
+        if b.len() == 6 && b[0] == b'<' && b[1] == b'0' && b[2] == b'x' && b[5] == b'>' {
+            u8::from_str_radix(&tok[3..5], 16).ok()
+        } else {
+            None
+        }
+    }
+
+    fn is_sp_bpe_config(model: &Model, raw: &TokenizerFile) -> bool {
+        if model.kind != "BPE" || !model.byte_fallback.unwrap_or(false) {
+            return false;
+        }
+        let norm_ok = raw.normalizer["type"] == "Replace"
+            && raw.normalizer["pattern"]["String"] == " "
+            && raw.normalizer["content"] == "\u{2581}";
+        let dec_ok = raw.decoder["type"] == "Sequence"
+            && raw.decoder["decoders"]
+                .as_array()
+                .is_some_and(|d| d.iter().any(|x| x["type"] == "ByteFallback"));
+        norm_ok && dec_ok
+    }
+
     fn parse(data: &[u8]) -> Result<Self> {
         let raw: TokenizerFile = serde_json::from_slice(data)
             .map_err(|e| RuntimeError::Tokenizer(format!("invalid tokenizer.json: {e}")))?;
+        let sp_bpe = Self::is_sp_bpe_config(&raw.model, &raw);
         let model = raw.model;
         if model.kind != "BPE"
-            || model.byte_fallback.unwrap_or(false)
             || model.dropout.unwrap_or(0.0) != 0.0
             || !model
                 .continuing_subword_prefix
+                .as_deref()
                 .unwrap_or_default()
                 .is_empty()
-            || !model.end_of_word_suffix.unwrap_or_default().is_empty()
+            || !model
+                .end_of_word_suffix
+                .as_deref()
+                .unwrap_or_default()
+                .is_empty()
             || model.vocab.is_empty()
-            || raw.decoder["type"] != "ByteLevel"
         {
-            return Err(unsupported("expected deterministic ByteLevel BPE"));
+            return Err(unsupported("expected deterministic BPE"));
         }
-        let nfc = !raw.normalizer.is_null();
-        if nfc && raw.normalizer["type"] != "NFC" {
-            return Err(unsupported("unsupported normalizer"));
-        }
-        let split_mode = split_profile(&raw.pre_tokenizer)?;
+
         let alphabet = byte_alphabet();
-        let inverse: HashMap<_, _> = alphabet.iter().copied().zip(0..=255u8).collect();
         let mut vocab = model.vocab;
         let mut pieces = HashMap::with_capacity(vocab.len());
-        for (token, &id) in &vocab {
-            let bytes = token
-                .chars()
-                .map(|c| inverse.get(&c).copied())
-                .collect::<Option<Vec<_>>>()
-                .ok_or_else(|| unsupported("non-ByteLevel vocabulary entry"))?;
-            if token.is_empty() || pieces.insert(id, bytes).is_some() {
-                return Err(RuntimeError::Tokenizer(
-                    "empty token or duplicate ID".into(),
-                ));
+        let (bpe_mode, split_mode, nfc, byte_fallback_ids) = if sp_bpe {
+            let mut bf_ids = [0u32; 256];
+            let mut bf_seen = [false; 256];
+            for (token, &id) in &vocab {
+                let bytes = if let Some(b) = Self::parse_sp_byte_token(token) {
+                    bf_ids[b as usize] = id;
+                    bf_seen[b as usize] = true;
+                    vec![b]
+                } else {
+                    token.replace('\u{2581}', " ").into_bytes()
+                };
+                if token.is_empty() || pieces.insert(id, bytes).is_some() {
+                    return Err(RuntimeError::Tokenizer(
+                        "empty token or duplicate ID".into(),
+                    ));
+                }
             }
-        }
+            let fb = if bf_seen.iter().all(|&x| x) {
+                Some(bf_ids)
+            } else {
+                None
+            };
+            (BpeMode::SentencePieceBpe, SplitMode::None, false, fb)
+        } else {
+            if model.byte_fallback.unwrap_or(false) || raw.decoder["type"] != "ByteLevel" {
+                return Err(unsupported("expected deterministic ByteLevel BPE"));
+            }
+            let nfc = !raw.normalizer.is_null();
+            if nfc && raw.normalizer["type"] != "NFC" {
+                return Err(unsupported("unsupported normalizer"));
+            }
+            let split_mode = split_profile(&raw.pre_tokenizer)?;
+            let inverse: HashMap<_, _> = alphabet.iter().copied().zip(0..=255u8).collect();
+            for (token, &id) in &vocab {
+                let bytes = token
+                    .chars()
+                    .map(|c| inverse.get(&c).copied())
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(|| unsupported("non-ByteLevel vocabulary entry"))?;
+                if token.is_empty() || pieces.insert(id, bytes).is_some() {
+                    return Err(RuntimeError::Tokenizer(
+                        "empty token or duplicate ID".into(),
+                    ));
+                }
+            }
+            (BpeMode::ByteLevel, split_mode, nfc, None)
+        };
+
         let mut ranks = HashMap::with_capacity(model.merges.len());
         for (rank, merge) in model.merges.into_iter().enumerate() {
             let (a, b) = match &merge {
@@ -299,12 +377,10 @@ impl SimpleTokenizer {
             if vocab
                 .insert(t.content.clone(), t.id)
                 .is_some_and(|old| old != t.id)
-                || pieces
-                    .insert(t.id, t.content.as_bytes().to_vec())
-                    .is_some_and(|old| old != t.content.as_bytes())
             {
                 return Err(RuntimeError::Tokenizer("conflicting added token".into()));
             }
+            pieces.insert(t.id, t.content.as_bytes().to_vec());
             if !t.normalized {
                 added.push((t.content, t.id));
             }
@@ -320,6 +396,8 @@ impl SimpleTokenizer {
             nfc,
             ignore_merges: model.ignore_merges.unwrap_or(false),
             bos,
+            bpe_mode,
+            byte_fallback_ids,
         })
     }
 
@@ -370,44 +448,102 @@ impl SimpleTokenizer {
     }
 
     fn encode_piece(&self, piece: &str, out: &mut Vec<u32>) -> Result<()> {
-        let encoded: String = piece.bytes().map(|b| self.alphabet[b as usize]).collect();
-        if self.ignore_merges
-            && let Some(&id) = self.vocab.get(&encoded)
-        {
-            out.push(id);
+        let mut ids = Vec::with_capacity(piece.len());
+        match self.bpe_mode {
+            BpeMode::ByteLevel => {
+                let encoded: String = piece.bytes().map(|b| self.alphabet[b as usize]).collect();
+                if self.ignore_merges
+                    && let Some(&id) = self.vocab.get(&encoded)
+                {
+                    out.push(id);
+                    return Ok(());
+                }
+                for c in encoded.chars() {
+                    let mut buffer = [0; 4];
+                    let key = c.encode_utf8(&mut buffer);
+                    ids.push(*self.vocab.get(&*key).ok_or_else(|| {
+                        RuntimeError::Tokenizer(format!("missing ByteLevel symbol {c:?}"))
+                    })?);
+                }
+            }
+            BpeMode::SentencePieceBpe => {
+                let normalized = piece.replace(' ', "\u{2581}");
+                if self.ignore_merges
+                    && let Some(&id) = self.vocab.get(&normalized)
+                {
+                    out.push(id);
+                    return Ok(());
+                }
+                for c in normalized.chars() {
+                    let mut buffer = [0; 4];
+                    let key = c.encode_utf8(&mut buffer);
+                    if let Some(&id) = self.vocab.get(&*key) {
+                        ids.push(id);
+                    } else if let Some(bf) = self.byte_fallback_ids {
+                        for &b in key.as_bytes() {
+                            ids.push(bf[b as usize]);
+                        }
+                    } else {
+                        return Err(RuntimeError::Tokenizer(format!(
+                            "missing SentencePiece BPE symbol {c:?}"
+                        )));
+                    }
+                }
+            }
+        }
+        if ids.len() <= 1 {
+            out.extend(ids);
             return Ok(());
         }
-        let mut ids = Vec::with_capacity(piece.len());
-        for c in encoded.chars() {
-            let mut buffer = [0; 4];
-            let key = c.encode_utf8(&mut buffer);
-            ids.push(*self.vocab.get(&*key).ok_or_else(|| {
-                RuntimeError::Tokenizer(format!("missing ByteLevel symbol {c:?}"))
-            })?);
-        }
-        // Apply the earliest ranked adjacent pair, left to right within this piece only.
-        while let Some((pair, merged)) = ids
-            .windows(2)
-            .filter_map(|w| self.ranks.get_key_value(&(w[0], w[1])))
-            .min_by_key(|(_, (rank, _))| *rank)
-        {
-            let pair = *pair;
-            let merged_id = merged.1;
-            let mut write = 0;
-            let mut read = 0;
-            while read < ids.len() {
-                if read + 1 < ids.len() && (ids[read], ids[read + 1]) == pair {
-                    ids[write] = merged_id;
-                    read += 2;
-                } else {
-                    ids[write] = ids[read];
-                    read += 1;
-                }
-                write += 1;
+        // O(L log L) exact leftmost-earliest-rank BPE merge using doubly-linked slots + min-heap.
+        let n = ids.len();
+        let mut prev: Vec<usize> = (0..n).map(|i| i.wrapping_sub(1)).collect();
+        let mut next: Vec<usize> = (0..n)
+            .map(|i| if i + 1 < n { i + 1 } else { usize::MAX })
+            .collect();
+        let mut alive = vec![true; n];
+        let mut heap: BinaryHeap<Reverse<(usize, usize, u32, u32)>> = BinaryHeap::new();
+        for i in 0..n - 1 {
+            if let Some(&(rank, _)) = self.ranks.get(&(ids[i], ids[i + 1])) {
+                heap.push(Reverse((rank, i, ids[i], ids[i + 1])));
             }
-            ids.truncate(write);
         }
-        out.extend(ids);
+        while let Some(Reverse((_rank, i, a, b))) = heap.pop() {
+            if !alive[i] {
+                continue;
+            }
+            let j = next[i];
+            if j == usize::MAX || !alive[j] || ids[i] != a || ids[j] != b {
+                continue;
+            }
+            let Some(&(_, merged_id)) = self.ranks.get(&(a, b)) else {
+                continue;
+            };
+            ids[i] = merged_id;
+            alive[j] = false;
+            let k = next[j];
+            next[i] = k;
+            if k != usize::MAX {
+                prev[k] = i;
+                if let Some(&(nr, _)) = self.ranks.get(&(ids[i], ids[k])) {
+                    heap.push(Reverse((nr, i, ids[i], ids[k])));
+                }
+            }
+            let p_idx = prev[i];
+            if p_idx != usize::MAX
+                && alive[p_idx]
+                && let Some(&(pr, _)) = self.ranks.get(&(ids[p_idx], ids[i]))
+            {
+                heap.push(Reverse((pr, p_idx, ids[p_idx], ids[i])));
+            }
+        }
+        let mut cur = 0usize;
+        while cur != usize::MAX {
+            if alive[cur] {
+                out.push(ids[cur]);
+            }
+            cur = next[cur];
+        }
         Ok(())
     }
 
@@ -696,5 +832,44 @@ mod tests {
             s = rest;
         }
         assert!(s.is_empty());
+    }
+
+    #[test]
+    fn sentencepiece_bpe_gemma4_mode_and_byte_fallback() {
+        let mut vocab = serde_json::Map::new();
+        for b in 0..=255u16 {
+            vocab.insert(format!("<0x{b:02X}>"), json!(b));
+        }
+        vocab.insert("<bos>".into(), json!(256));
+        vocab.insert("<turn|>".into(), json!(257));
+        vocab.insert("\u{2581}".into(), json!(258));
+        vocab.insert("h".into(), json!(259));
+        vocab.insert("i".into(), json!(260));
+        vocab.insert("hi".into(), json!(261));
+        vocab.insert("\u{2581}hi".into(), json!(262));
+        let file = json!({
+            "model": {
+                "type": "BPE",
+                "byte_fallback": true,
+                "vocab": vocab,
+                "merges": [["h", "i"], ["\u{2581}", "hi"]]
+            },
+            "added_tokens": [
+                {"id": 256, "content": "<bos>", "normalized": false},
+                {"id": 257, "content": "<turn|>", "normalized": false}
+            ],
+            "normalizer": {"type": "Replace", "pattern": {"String": " "}, "content": "\u{2581}"},
+            "pre_tokenizer": {"type": "Split", "pattern": {"String": " "}, "behavior": "MergedWithPrevious", "invert": false},
+            "post_processor": {"type": "TemplateProcessing", "single": [{"Sequence": {"id": "A", "type_id": 0}}], "special_tokens": {}},
+            "decoder": {"type": "Sequence", "decoders": [
+                {"type": "Replace", "pattern": {"String": "\u{2581}"}, "content": " "},
+                {"type": "ByteFallback"},
+                {"type": "Fuse"}
+            ]}
+        });
+        let tok = tokenizer(file);
+        let ids = tok.encode("<bos>hi hi!<turn|>").unwrap();
+        assert_eq!(ids, vec![256, 261, 262, 0x21, 257]);
+        assert_eq!(tok.decode(&ids).unwrap(), "<bos>hi hi!<turn|>");
     }
 }
