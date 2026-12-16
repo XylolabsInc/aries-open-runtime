@@ -491,3 +491,51 @@ fn cli_llm_mock_accepts_vision_pack_and_audio_pack() {
     assert_eq!(report["audio_tokens"], 13);
     assert_eq!(report["generated_tokens"], serde_json::json!([66, 66]));
 }
+
+#[test]
+fn cli_llm_mock_profile_captures_tokens_telemetry_and_host_ops() {
+    let dir = Fixture::new();
+    let trace_path = dir.0.join("llm_trace.json");
+    let summary_path = dir.0.join("llm_summary.json");
+    let cli = Cli::try_parse_from([
+        "aries-rt",
+        "llm",
+        "--mock",
+        "--model",
+        dir.0.to_str().unwrap(),
+        "--prompt",
+        "ABCD",
+        "--max-new",
+        "4",
+        "--profile",
+        trace_path.to_str().unwrap(),
+        "--profile-json",
+        summary_path.to_str().unwrap(),
+        "--profile-interval-ms",
+        "5",
+    ])
+    .unwrap();
+    let Command::Llm(args) = cli.cmd else {
+        unreachable!()
+    };
+    let report = serde_json::to_value(args.execute().expect("llm --mock --profile")).unwrap();
+    assert_eq!(report["generated_tokens"].as_array().unwrap().len(), 4);
+
+    let summary = aries_prof::ProfileSummary::from_trace_file(&trace_path, 10).unwrap();
+    assert_eq!(summary.tokens_generated, 4);
+    assert!(summary.aggregate_latency.count >= 4);
+    assert!(
+        summary
+            .host_op_breakdown
+            .iter()
+            .any(|h| h.op == "embed_lookup")
+    );
+    assert!(
+        summary
+            .host_op_breakdown
+            .iter()
+            .any(|h| h.op == "quantize_pack")
+    );
+    assert!(summary.telemetry.is_some());
+    assert!(summary_path.exists());
+}

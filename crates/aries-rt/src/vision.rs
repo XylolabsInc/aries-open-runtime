@@ -5,6 +5,7 @@
 
 use crate::engine::LoadedModel;
 use crate::error::{Result, RuntimeError};
+use aries_prof::TraceGuard;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -75,6 +76,12 @@ impl VisionRunner {
             });
         }
 
+        let _pg = TraceGuard::host_op(
+            self.model.profiler().map(Arc::as_ref),
+            self.model.model_name(),
+            "vision_preprocess",
+            dst_h * dst_w * 3,
+        );
         let mut out = vec![0.0f32; dst_h * dst_w * 3];
         let scale_y = src_height as f32 / dst_h as f32;
         let scale_x = src_width as f32 / dst_w as f32;
@@ -132,7 +139,18 @@ impl VisionRunner {
             .outputs
             .first()
             .ok_or_else(|| RuntimeError::InvalidConfig("model produced no output tensor".into()))?;
-        let preds = softmax_top_k(logits, top_k);
+        let preds = {
+            let _pg = TraceGuard::host_op(
+                self.model.profiler().map(Arc::as_ref),
+                self.model.model_name(),
+                "softmax_topk",
+                logits.len(),
+            );
+            softmax_top_k(logits, top_k)
+        };
+        if let Some(p) = self.model.profiler() {
+            p.record_frames(1);
+        }
 
         Ok(VisionResult {
             top_k: preds,
