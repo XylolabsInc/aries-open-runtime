@@ -297,9 +297,10 @@ impl DmaBufferPool {
 /// Reusable pre-pinned host DMA buffer (`ARIES_IOC_DMA_ALLOC` once, unpinned on drop).
 ///
 /// Backing storage is 4 KiB page-aligned in safe Rust. For mid-sized buffers exceeding the
-/// driver's polled DMA threshold (e.g. `172 KiB` ImageNet inputs > `64 KiB` poll cap, up to
-/// `4 * poll_threshold`), the contiguous slice is pinned as page-aligned `<= poll_threshold`
-/// sub-chunks so every chunk hits the zero-repin polled DMA fast path with zero DMA IRQs.
+/// driver's polled DMA threshold (e.g. `172 KiB` ImageNet inputs or `512 KiB` LLM `lm_head`
+/// outputs > `64 KiB` poll cap, up to `16 * poll_threshold`), the contiguous slice is pinned as
+/// page-aligned `<= poll_threshold` sub-chunks so every chunk hits the zero-repin polled DMA fast
+/// path with zero DMA IRQs.
 pub struct PinnedHostBuffer {
     device: Arc<dyn AriesDevice>,
     storage: Box<[u8]>,
@@ -330,7 +331,7 @@ impl PinnedHostBuffer {
             .unwrap_or(0);
         let use_chunked_poll = poll_threshold >= PAGE_SIZE
             && byte_len > poll_threshold
-            && byte_len <= poll_threshold.saturating_mul(4)
+            && byte_len <= poll_threshold.saturating_mul(16)
             && std::env::var_os("ARIES_NO_CHUNKED_POLL").is_none();
 
         let planned_chunks: Vec<(usize, usize)> = if use_chunked_poll {

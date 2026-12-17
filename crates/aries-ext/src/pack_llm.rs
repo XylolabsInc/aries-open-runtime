@@ -12,7 +12,7 @@
 //!   uses the `Device` backend; zero compiler crate dependencies).
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -993,7 +993,18 @@ fn align_up_4k(n: usize) -> Result<usize> {
         .ok_or_else(|| ExtRuntimeError::Validation("shared_io 4 KiB alignment overflow".into()))
 }
 
+const MAX_EXACT_PIN_SLOTS: usize = 48;
+const MAX_EXACT_PIN_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+const MAX_FAILED_EXACT_PINS: usize = 64;
+
+#[derive(Clone, Copy)]
+struct WaveRead {
+    start: u64,
+    exact_len: Option<usize>,
+}
+
 pub(crate) struct SharedIoArena {
+    dev: Arc<dyn AriesDevice>,
     _in_ddr: DdrAllocation,
     _out_ddr: DdrAllocation,
     in_phy: u64,
@@ -1002,6 +1013,10 @@ pub(crate) struct SharedIoArena {
     out_ddr_size: usize,
     in_pin: PinnedHostBuffer,
     out_pin: PinnedHostBuffer,
+    in_exact_pins: BTreeMap<usize, PinnedHostBuffer>,
+    out_exact_pins: BTreeMap<usize, PinnedHostBuffer>,
+    failed_exact_pins: BTreeSet<(bool, usize)>,
+    exact_pin_bytes: usize,
     imem_pin: PinnedHostBuffer,
     use_mmap_imem: bool,
     shared_io_enabled: bool,
@@ -1040,6 +1055,7 @@ impl SharedIoArena {
         let imem_pin = PinnedHostBuffer::new(dev.clone(), 4096, DmaDirection::ToDevice)?;
         clear_all_cores_static_rmi(dev.as_ref())?;
         Ok(Self {
+            dev: dev.clone(),
             _in_ddr: in_ddr,
             _out_ddr: out_ddr,
             in_phy,
@@ -1048,11 +1064,66 @@ impl SharedIoArena {
             out_ddr_size: out_cap,
             in_pin,
             out_pin,
+            in_exact_pins: BTreeMap::new(),
+            out_exact_pins: BTreeMap::new(),
+            failed_exact_pins: BTreeSet::new(),
+            exact_pin_bytes: 0,
             imem_pin,
             use_mmap_imem,
             shared_io_enabled,
             aborted_reason: None,
         })
+    }
+
+    fn in_buf_for_len(&mut self, len: usize) -> &mut PinnedHostBuffer {
+        if len == 0 || len == self.in_pin.len() || !self.in_pin.is_pinned() {
+            return &mut self.in_pin;
+        }
+        if !self.in_exact_pins.contains_key(&len)
+            && !self.failed_exact_pins.contains(&(false, len))
+            && self.in_exact_pins.len() + self.out_exact_pins.len() < MAX_EXACT_PIN_SLOTS
+            && self.exact_pin_bytes.saturating_add(len) <= MAX_EXACT_PIN_TOTAL_BYTES
+        {
+            match PinnedHostBuffer::new(self.dev.clone(), len, DmaDirection::ToDevice) {
+                Ok(buf) if buf.is_pinned() => {
+                    self.exact_pin_bytes += len;
+                    self.in_exact_pins.insert(len, buf);
+                }
+                _ => {
+                    if self.failed_exact_pins.len() < MAX_FAILED_EXACT_PINS {
+                        self.failed_exact_pins.insert((false, len));
+                    }
+                }
+            }
+        }
+        self.in_exact_pins.get_mut(&len).unwrap_or(&mut self.in_pin)
+    }
+
+    fn out_buf_for_len(&mut self, len: usize) -> (&mut PinnedHostBuffer, Option<usize>) {
+        if len == 0 || len == self.out_pin.len() || !self.out_pin.is_pinned() {
+            return (&mut self.out_pin, None);
+        }
+        if !self.out_exact_pins.contains_key(&len)
+            && !self.failed_exact_pins.contains(&(true, len))
+            && self.in_exact_pins.len() + self.out_exact_pins.len() < MAX_EXACT_PIN_SLOTS
+            && self.exact_pin_bytes.saturating_add(len) <= MAX_EXACT_PIN_TOTAL_BYTES
+        {
+            match PinnedHostBuffer::new(self.dev.clone(), len, DmaDirection::FromDevice) {
+                Ok(buf) if buf.is_pinned() => {
+                    self.exact_pin_bytes += len;
+                    self.out_exact_pins.insert(len, buf);
+                }
+                _ => {
+                    if self.failed_exact_pins.len() < MAX_FAILED_EXACT_PINS {
+                        self.failed_exact_pins.insert((true, len));
+                    }
+                }
+            }
+        }
+        match self.out_exact_pins.get_mut(&len) {
+            Some(buf) => (buf, Some(len)),
+            None => (&mut self.out_pin, None),
+        }
     }
 
     fn ensure_usable(&self) -> Result<()> {
@@ -1104,6 +1175,50 @@ impl SharedIoArena {
         Ok(())
     }
 
+    fn upload_imem_batch(&mut self, dev: &dyn AriesDevice, writes: &[(u64, &[u8])]) -> Result<()> {
+        for &(_, bytes) in writes {
+            if bytes.len() > ARIES_IMEM_WINDOW_BYTES {
+                return Err(ExtRuntimeError::Validation(format!(
+                    "IMEM bootstrap length {} exceeds {}-byte per-core IMEM window",
+                    bytes.len(),
+                    ARIES_IMEM_WINDOW_BYTES
+                )));
+            }
+        }
+        let mut stack_buf: [(u64, &[u8]); 16] = [(0, &[]); 16];
+        let mut stack_len = 0usize;
+        let mut heap_buf: Vec<(u64, &[u8])> = Vec::new();
+        for &(addr, bytes) in writes {
+            if bytes.is_empty() {
+                continue;
+            }
+            if heap_buf.is_empty() && stack_len < stack_buf.len() {
+                stack_buf[stack_len] = (addr, bytes);
+                stack_len += 1;
+            } else {
+                if heap_buf.is_empty() {
+                    heap_buf.extend_from_slice(&stack_buf[..stack_len]);
+                }
+                heap_buf.push((addr, bytes));
+            }
+        }
+        let active: &[(u64, &[u8])] = if heap_buf.is_empty() {
+            &stack_buf[..stack_len]
+        } else {
+            &heap_buf
+        };
+        if active.is_empty() {
+            return Ok(());
+        }
+        if self.use_mmap_imem && dev.bar4_write_blocks_batch(active).unwrap_or(false) {
+            return Ok(());
+        }
+        for &(imem_addr, bytes) in active {
+            self.upload_imem(dev, imem_addr, bytes)?;
+        }
+        Ok(())
+    }
+
     fn validate_pin_capacity(&self, shards: &[ResidentSubgraph]) -> Result<()> {
         for shard in shards {
             for (pin, len, cap) in [
@@ -1129,13 +1244,15 @@ impl SharedIoArena {
     ) -> Result<(u32, [f32; LOCAL_CORES.len()])> {
         let mut core_mask = 0;
         let mut inv_ratios = [1.0; LOCAL_CORES.len()];
+        let mut imem_writes: Vec<(u64, &[u8])> = Vec::with_capacity(wave.len().max(2));
         for (idx, shard) in wave.iter().enumerate() {
             let addr = shard.in_ddr_addr;
             let staged = wave[..idx].iter().position(|p| p.in_ddr_addr == addr);
             inv_ratios[idx] = if let Some(prev) = staged {
                 inv_ratios[prev]
             } else {
-                let dst = &mut self.in_pin.as_mut_slice()[..shard.in_bytes];
+                let in_buf = self.in_buf_for_len(shard.in_bytes);
+                let dst = &mut in_buf.as_mut_slice()[..shard.in_bytes];
                 let inv_ratio = if shard.in_is_16 {
                     // Use one input and one accumulator guard for every shard reading this address.
                     let max_w_l2 = wave[idx..]
@@ -1147,13 +1264,13 @@ impl SharedIoArena {
                 } else {
                     quantize_input_dynamic(input, shard.in_scale, dst)
                 };
-                self.in_pin.write_to_npu(addr, shard.in_bytes)?;
+                in_buf.write_to_npu(addr, shard.in_bytes)?;
                 inv_ratio
             };
             if matches!(shard.exec_mode, CoreMode::Global4 | CoreMode::Global8) {
                 for &(seq, ref boot) in &shard.imem_boots {
                     let imem_addr = core_seq_to_imem_addr(seq).expect("global core IMEM");
-                    self.upload_imem(dev, imem_addr, boot)?;
+                    imem_writes.push((imem_addr, boot.as_slice()));
                     if seq == 0 || seq == 5 {
                         core_mask |= 1u32 << seq;
                     }
@@ -1161,14 +1278,15 @@ impl SharedIoArena {
             } else {
                 let seq = LOCAL_CORES[idx];
                 let imem_addr = core_seq_to_imem_addr(seq).expect("local core IMEM");
-                self.upload_imem(dev, imem_addr, &shard.imem_boots[0].1)?;
+                imem_writes.push((imem_addr, shard.imem_boots[0].1.as_slice()));
                 core_mask |= 1u32 << seq;
             }
         }
+        self.upload_imem_batch(dev, &imem_writes)?;
         Ok((core_mask, inv_ratios))
     }
 
-    fn read_wave_output(&mut self, wave: &[ResidentSubgraph]) -> Result<Option<u64>> {
+    fn read_wave_output(&mut self, wave: &[ResidentSubgraph]) -> Result<Option<WaveRead>> {
         if !self.shared_io_enabled {
             return Ok(None);
         }
@@ -1189,33 +1307,44 @@ impl SharedIoArena {
         if len > self.out_pin.len() {
             return Ok(None);
         }
-        self.out_pin.read_from_npu(start, len)?;
-        Ok(Some(start))
+        let (buf, exact_len) = self.out_buf_for_len(len);
+        buf.read_from_npu(start, len)?;
+        Ok(Some(WaveRead { start, exact_len }))
     }
 
     fn read_shard_output(
         &mut self,
         shard: &ResidentSubgraph,
-        wave_start: Option<u64>,
+        wave_read: Option<WaveRead>,
     ) -> Result<&[u8]> {
-        let data = if let Some(start) = wave_start {
+        let out_cap = self.out_pin.len();
+        let data = if let Some(wr) = wave_read {
             // read_wave_output checked the span and each address in the wave.
-            self.out_pin
-                .as_slice()
-                .get((shard.out_ddr_addr - start) as usize..)
-        } else if shard.out_bytes <= self.out_pin.len() {
-            self.out_pin
-                .read_from_npu(shard.out_ddr_addr, shard.out_bytes)?;
-            Some(self.out_pin.as_slice())
+            let slice = match wr.exact_len {
+                Some(len) => self
+                    .out_exact_pins
+                    .get(&len)
+                    .map(PinnedHostBuffer::as_slice)
+                    .unwrap_or_else(|| self.out_pin.as_slice()),
+                None => self.out_pin.as_slice(),
+            };
+            shard
+                .out_ddr_addr
+                .checked_sub(wr.start)
+                .and_then(|d| usize::try_from(d).ok())
+                .and_then(|off| slice.get(off..))
+        } else if shard.out_bytes <= out_cap {
+            let (buf, _) = self.out_buf_for_len(shard.out_bytes);
+            buf.read_from_npu(shard.out_ddr_addr, shard.out_bytes)?;
+            Some(buf.as_slice())
         } else {
             None
         };
         data.and_then(|data| data.get(..shard.out_bytes))
             .ok_or_else(|| {
                 ExtRuntimeError::Validation(format!(
-                    "{}: output range exceeds SharedIoArena out_pin capacity {}",
+                    "{}: output range exceeds SharedIoArena out_pin capacity {out_cap}",
                     shard.name,
-                    self.out_pin.len()
                 ))
             })
     }
@@ -1258,6 +1387,7 @@ impl SharedIoArena {
         let mut core_mask = 0u32;
         let mut inv_ratios: Vec<Vec<f32>> = Vec::with_capacity(wave.len());
         let mut row_major_scratch = Vec::new();
+        let mut imem_writes: Vec<(u64, &[u8])> = Vec::with_capacity(wave.len().max(2));
         for (idx, shard) in wave.iter().enumerate() {
             let var = shard.variant_for_rows(m_rows).ok_or_else(|| {
                 ExtRuntimeError::Validation(format!(
@@ -1279,7 +1409,8 @@ impl SharedIoArena {
                 } else {
                     0.0
                 };
-                let dst = &mut self.in_pin.as_mut_slice()[..var.in_bytes];
+                let in_buf = self.in_buf_for_len(var.in_bytes);
+                let dst = &mut in_buf.as_mut_slice()[..var.in_bytes];
                 let ratios = stage_batched_rows_into(
                     shard,
                     var,
@@ -1289,14 +1420,14 @@ impl SharedIoArena {
                     dst,
                     &mut row_major_scratch,
                 );
-                self.in_pin.write_to_npu(addr, var.in_bytes)?;
+                in_buf.write_to_npu(addr, var.in_bytes)?;
                 ratios
             };
             inv_ratios.push(ratios);
             if matches!(shard.exec_mode, CoreMode::Global4 | CoreMode::Global8) {
                 for &(seq, ref boot) in &var.imem_boots {
                     let imem_addr = core_seq_to_imem_addr(seq).expect("global core IMEM");
-                    self.upload_imem(dev, imem_addr, boot)?;
+                    imem_writes.push((imem_addr, boot.as_slice()));
                     if seq == 0 || seq == 5 {
                         core_mask |= 1u32 << seq;
                     }
@@ -1304,10 +1435,11 @@ impl SharedIoArena {
             } else {
                 let seq = LOCAL_CORES[idx];
                 let imem_addr = core_seq_to_imem_addr(seq).expect("local core IMEM");
-                self.upload_imem(dev, imem_addr, &var.imem_boots[0].1)?;
+                imem_writes.push((imem_addr, var.imem_boots[0].1.as_slice()));
                 core_mask |= 1u32 << seq;
             }
         }
+        self.upload_imem_batch(dev, &imem_writes)?;
         Ok((core_mask, inv_ratios))
     }
 
@@ -1315,7 +1447,7 @@ impl SharedIoArena {
         &mut self,
         wave: &[ResidentSubgraph],
         m_rows: usize,
-    ) -> Result<Option<u64>> {
+    ) -> Result<Option<WaveRead>> {
         if !self.shared_io_enabled {
             return Ok(None);
         }
@@ -1339,34 +1471,45 @@ impl SharedIoArena {
         if len > self.out_pin.len() {
             return Ok(None);
         }
-        self.out_pin.read_from_npu(start, len)?;
-        Ok(Some(start))
+        let (buf, exact_len) = self.out_buf_for_len(len);
+        buf.read_from_npu(start, len)?;
+        Ok(Some(WaveRead { start, exact_len }))
     }
 
     fn read_shard_output_batched(
         &mut self,
         shard: &ResidentSubgraph,
         var: &BatchedVariant,
-        wave_start: Option<u64>,
+        wave_read: Option<WaveRead>,
     ) -> Result<&[u8]> {
-        let data = if let Some(start) = wave_start {
-            self.out_pin
-                .as_slice()
-                .get((shard.out_ddr_addr - start) as usize..)
-        } else if var.out_bytes <= self.out_pin.len() {
-            self.out_pin
-                .read_from_npu(shard.out_ddr_addr, var.out_bytes)?;
-            Some(self.out_pin.as_slice())
+        let out_cap = self.out_pin.len();
+        let data = if let Some(wr) = wave_read {
+            let slice = match wr.exact_len {
+                Some(len) => self
+                    .out_exact_pins
+                    .get(&len)
+                    .map(PinnedHostBuffer::as_slice)
+                    .unwrap_or_else(|| self.out_pin.as_slice()),
+                None => self.out_pin.as_slice(),
+            };
+            shard
+                .out_ddr_addr
+                .checked_sub(wr.start)
+                .and_then(|d| usize::try_from(d).ok())
+                .and_then(|off| slice.get(off..))
+        } else if var.out_bytes <= out_cap {
+            let (buf, _) = self.out_buf_for_len(var.out_bytes);
+            buf.read_from_npu(shard.out_ddr_addr, var.out_bytes)?;
+            Some(buf.as_slice())
         } else {
             None
         };
         data.and_then(|data| data.get(..var.out_bytes))
             .ok_or_else(|| {
                 ExtRuntimeError::Validation(format!(
-                    "{}: batched output range ({} B) exceeds SharedIoArena out_pin capacity {}",
+                    "{}: batched output range ({} B) exceeds SharedIoArena out_pin capacity {out_cap}",
                     shard.name,
                     var.out_bytes,
-                    self.out_pin.len()
                 ))
             })
     }
@@ -9958,5 +10101,314 @@ mod tests {
             &mut got_o8,
         );
         assert_f32_bits(&got_o8, &ref_o8);
+    }
+
+    #[test]
+    fn shared_io_arena_caches_exact_size_pins_batches_bar4_and_falls_back_on_pin_error() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct DmaAuditDevice {
+            inner: Arc<MockDevice>,
+            active_pins: Mutex<BTreeMap<(u64, bool), u64>>,
+            pin_calls: AtomicUsize,
+            unpin_calls: AtomicUsize,
+            exact_writes: AtomicUsize,
+            exact_reads: AtomicUsize,
+            mismatched_pinned_ops: AtomicUsize,
+            bar4_batch_calls: AtomicUsize,
+            bar4_batch_blocks: AtomicUsize,
+            bar4_single_calls: AtomicUsize,
+            fail_pins: AtomicBool,
+        }
+
+        impl DmaAuditDevice {
+            fn new(inner: Arc<MockDevice>) -> Self {
+                Self {
+                    inner,
+                    active_pins: Mutex::new(BTreeMap::new()),
+                    pin_calls: AtomicUsize::new(0),
+                    unpin_calls: AtomicUsize::new(0),
+                    exact_writes: AtomicUsize::new(0),
+                    exact_reads: AtomicUsize::new(0),
+                    mismatched_pinned_ops: AtomicUsize::new(0),
+                    bar4_batch_calls: AtomicUsize::new(0),
+                    bar4_batch_blocks: AtomicUsize::new(0),
+                    bar4_single_calls: AtomicUsize::new(0),
+                    fail_pins: AtomicBool::new(false),
+                }
+            }
+        }
+
+        impl AriesDevice for DmaAuditDevice {
+            fn backend_name(&self) -> &'static str {
+                "dma-audit-mock"
+            }
+            fn driver_info(&self) -> aries_ioctl::Result<aries_ioctl::DriverInfo> {
+                self.inner.driver_info()
+            }
+            fn fast_info(&self) -> aries_ioctl::Result<Option<aries_ioctl::FastInfo>> {
+                self.inner.fast_info()
+            }
+            fn telemetry(&self) -> aries_ioctl::Result<aries_ioctl::HardwareTelemetry> {
+                self.inner.telemetry()
+            }
+            fn alloc_ddr(
+                &self,
+                byte_size: u64,
+                align_log2: u8,
+                fixed_addr: Option<u64>,
+            ) -> aries_ioctl::Result<u64> {
+                self.inner.alloc_ddr(byte_size, align_log2, fixed_addr)
+            }
+            fn free_ddr(&self, phy_addr: u64) -> aries_ioctl::Result<()> {
+                self.inner.free_ddr(phy_addr)
+            }
+            fn dma_write(&self, npu_phy_addr: u64, src: &[u8]) -> aries_ioctl::Result<()> {
+                self.inner.dma_write(npu_phy_addr, src)
+            }
+            fn dma_read(&self, npu_phy_addr: u64, dst: &mut [u8]) -> aries_ioctl::Result<()> {
+                self.inner.dma_read(npu_phy_addr, dst)
+            }
+            fn dma_pin(
+                &self,
+                user_ptr: u64,
+                byte_size: u64,
+                dir: DmaDirection,
+            ) -> aries_ioctl::Result<()> {
+                self.pin_calls.fetch_add(1, Ordering::SeqCst);
+                if self.fail_pins.load(Ordering::SeqCst) {
+                    return Err(aries_ioctl::IoctlError::InvalidArgument(
+                        "injected dma_pin ENOMEM".into(),
+                    ));
+                }
+                self.inner.dma_pin(user_ptr, byte_size, dir)?;
+                let is_from_dev = matches!(dir, DmaDirection::FromDevice);
+                self.active_pins
+                    .lock()
+                    .unwrap()
+                    .insert((user_ptr, is_from_dev), byte_size);
+                Ok(())
+            }
+            fn dma_unpin(
+                &self,
+                user_ptr: u64,
+                byte_size: u64,
+                dir: DmaDirection,
+            ) -> aries_ioctl::Result<()> {
+                self.unpin_calls.fetch_add(1, Ordering::SeqCst);
+                let is_from_dev = matches!(dir, DmaDirection::FromDevice);
+                let removed = self
+                    .active_pins
+                    .lock()
+                    .unwrap()
+                    .remove(&(user_ptr, is_from_dev));
+                assert_eq!(removed, Some(byte_size));
+                self.inner.dma_unpin(user_ptr, byte_size, dir)
+            }
+            fn dma_write_pinned(
+                &self,
+                npu_phy_addr: u64,
+                buf_ptr: u64,
+                byte_offset: u32,
+                src: &[u8],
+            ) -> aries_ioctl::Result<()> {
+                let exact = byte_offset == 0
+                    && self.active_pins.lock().unwrap().get(&(buf_ptr, false))
+                        == Some(&(src.len() as u64));
+                if exact {
+                    self.exact_writes.fetch_add(1, Ordering::SeqCst);
+                } else {
+                    self.mismatched_pinned_ops.fetch_add(1, Ordering::SeqCst);
+                }
+                self.inner
+                    .dma_write_pinned(npu_phy_addr, buf_ptr, byte_offset, src)
+            }
+            fn dma_read_pinned(
+                &self,
+                npu_phy_addr: u64,
+                buf_ptr: u64,
+                byte_offset: u32,
+                dst: &mut [u8],
+            ) -> aries_ioctl::Result<()> {
+                let exact = byte_offset == 0
+                    && self.active_pins.lock().unwrap().get(&(buf_ptr, true))
+                        == Some(&(dst.len() as u64));
+                if exact {
+                    self.exact_reads.fetch_add(1, Ordering::SeqCst);
+                } else {
+                    self.mismatched_pinned_ops.fetch_add(1, Ordering::SeqCst);
+                }
+                self.inner
+                    .dma_read_pinned(npu_phy_addr, buf_ptr, byte_offset, dst)
+            }
+            fn lock_cores(
+                &self,
+                requested: CoreSelection,
+                mode: LockCoreMode,
+            ) -> aries_ioctl::Result<aries_ioctl::CoreLockGrant> {
+                self.inner.lock_cores(requested, mode)
+            }
+            fn unlock_cores(&self, selection: CoreSelection) -> aries_ioctl::Result<()> {
+                self.inner.unlock_cores(selection)
+            }
+            fn post_infer(&self, selection: CoreSelection) -> aries_ioctl::Result<()> {
+                self.inner.post_infer(selection)
+            }
+            fn post_infer_cq(
+                &self,
+                selection: CoreSelection,
+                cq_value: u32,
+            ) -> aries_ioctl::Result<()> {
+                self.inner.post_infer_cq(selection, cq_value)
+            }
+            fn wait_done(
+                &self,
+                selection: CoreSelection,
+                timeout_ms: u64,
+            ) -> aries_ioctl::Result<()> {
+                self.inner.wait_done(selection, timeout_ms)
+            }
+            fn submit_batch(&self, ops: &[CqBatchOp]) -> aries_ioctl::Result<u32> {
+                self.inner.submit_batch(ops)
+            }
+            fn process_snapshots(&self) -> aries_ioctl::Result<Vec<aries_ioctl::ProcessInfo>> {
+                self.inner.process_snapshots()
+            }
+            fn bar4_write_cached(
+                &self,
+                _phys_addr: u64,
+                _data: &[u8],
+            ) -> aries_ioctl::Result<bool> {
+                self.bar4_single_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(true)
+            }
+            fn bar4_write_blocks_batch(
+                &self,
+                writes: &[(u64, &[u8])],
+            ) -> aries_ioctl::Result<bool> {
+                self.bar4_batch_calls.fetch_add(1, Ordering::SeqCst);
+                self.bar4_batch_blocks
+                    .fetch_add(writes.len(), Ordering::SeqCst);
+                Ok(true)
+            }
+        }
+
+        let k = 64usize;
+        let n = 512usize;
+        let weights = vec![1u8; 8 * 4096];
+        let mut params = vec![0u8; 8 * 512];
+        for ob in 0..8 {
+            params[ob * 512 + 192..ob * 512 + 256].fill(1);
+            params[ob * 512 + 320..ob * 512 + 384].fill(1);
+            params[ob * 512 + 496] = 7;
+        }
+        let scales = vec![0.02f32; n];
+        let mxq = build_synthetic_dual_variant_global8_mxq(
+            &weights,
+            &params,
+            &scales,
+            4,
+            "planar_tile_major",
+            0x20000,
+            false,
+        );
+        let archive = MxqArchive::parse(&mxq).unwrap();
+
+        let mock = Arc::new(MockDevice::new());
+        let audit = Arc::new(DmaAuditDevice::new(mock.clone()));
+        let dev: Arc<dyn AriesDevice> = audit.clone();
+        dev.lock_cores(CoreSelection::all(), LockCoreMode::All)
+            .unwrap();
+        let mut alloc = BankAllocator::new(4);
+        let mut io = SharedIoArena::new(&dev, &mut alloc, 4096, 524_288, true, true).unwrap();
+        let sg = load_subgraph_archive(
+            "proj",
+            &archive,
+            false,
+            true,
+            &PackBackend::Mock,
+            Some(&dev),
+            &mut alloc,
+            Some((io.in_phy, io.out_phy)),
+        )
+        .unwrap();
+        let shards = [sg];
+
+        // 1. Decode wave (64 B in, 512 B out) + repeated wave: 100% exact-size pins, reused on 2nd call,
+        // and 1 batched BAR4 IMEM call per wave (2 Global8 blocks), 0 single BAR4 calls.
+        let input = vec![0.5f32; k];
+        let (mask1, _) = io.stage_wave(dev.as_ref(), &shards, &input).unwrap();
+        assert_eq!(mask1, (1 << 0) | (1 << 5));
+        let wr1 = io.read_wave_output(&shards).unwrap();
+        assert_eq!(wr1.unwrap().exact_len, Some(512));
+        let _ = io.read_shard_output(&shards[0], wr1).unwrap();
+        let pins_after_first = audit.pin_calls.load(Ordering::SeqCst);
+
+        let _ = io.stage_wave(dev.as_ref(), &shards, &input).unwrap();
+        let wr2 = io.read_wave_output(&shards).unwrap();
+        let _ = io.read_shard_output(&shards[0], wr2).unwrap();
+        assert_eq!(
+            audit.pin_calls.load(Ordering::SeqCst),
+            pins_after_first,
+            "second decode wave must reuse cached exact-size pins"
+        );
+        assert_eq!(audit.mismatched_pinned_ops.load(Ordering::SeqCst), 0);
+        assert_eq!(audit.bar4_batch_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(audit.bar4_batch_blocks.load(Ordering::SeqCst), 4);
+        assert_eq!(audit.bar4_single_calls.load(Ordering::SeqCst), 0);
+
+        // 2. Batched wave (rows=4: 256 B in, 2048 B out) uses exact-size pins + batched BAR4 IMEM.
+        let x4 = vec![0.25f32; 4 * k];
+        let (mask_b, _) = io
+            .stage_wave_batched(dev.as_ref(), &shards, 4, 4, &x4)
+            .unwrap();
+        assert_eq!(mask_b, (1 << 0) | (1 << 5));
+        let wr_b = io.read_wave_output_batched(&shards, 4).unwrap();
+        assert_eq!(wr_b.unwrap().exact_len, Some(2048));
+        assert_eq!(audit.mismatched_pinned_ops.load(Ordering::SeqCst), 0);
+        assert_eq!(audit.bar4_batch_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(audit.bar4_batch_blocks.load(Ordering::SeqCst), 6);
+
+        // 3. 524,288 B (lm_head-sized) output read uses 8 chunked polled exact-size pins, 0 IRQ ops.
+        let lm_len = 524_288usize;
+        let expected_lm: Vec<u8> = (0..lm_len).map(|i| ((i * 29 + 7) & 0xFF) as u8).collect();
+        mock.dma_write(io.out_phy, &expected_lm).unwrap();
+        let irq_before = mock.stats().dma_irq_ops;
+        let polled_before = mock.stats().dma_polled_ops;
+        let out_phy = io.out_phy;
+        let (lm_buf, lm_exact) = io.out_buf_for_len(lm_len);
+        assert_eq!(lm_exact, Some(lm_len));
+        lm_buf.read_from_npu(out_phy, lm_len).unwrap();
+        assert_eq!(lm_buf.as_slice(), expected_lm.as_slice());
+        assert_eq!(mock.stats().dma_irq_ops, irq_before);
+        assert_eq!(mock.stats().dma_polled_ops - polled_before, 8);
+        assert_eq!(audit.mismatched_pinned_ops.load(Ordering::SeqCst), 0);
+        assert_eq!(audit.exact_writes.load(Ordering::SeqCst), 3);
+        assert_eq!(audit.exact_reads.load(Ordering::SeqCst), 11);
+
+        // 4. Pin failure (ENOMEM) falls back transparently to in_pin/out_pin and remembers failure.
+        audit.fail_pins.store(true, Ordering::SeqCst);
+        let pins_before_fail = audit.pin_calls.load(Ordering::SeqCst);
+        let fallback_len = 12_288usize;
+        let fb = io.in_buf_for_len(fallback_len);
+        assert_eq!(fb.len(), io.in_pin.len());
+        let pins_after_fail = audit.pin_calls.load(Ordering::SeqCst);
+        assert_eq!(pins_after_fail, pins_before_fail + 1);
+        let fb_again = io.in_buf_for_len(fallback_len);
+        assert_eq!(fb_again.len(), io.in_pin.len());
+        assert_eq!(
+            audit.pin_calls.load(Ordering::SeqCst),
+            pins_after_fail,
+            "failed exact-size pin must not retry dma_pin on every wave"
+        );
+
+        // 5. Drop releases every pinned buffer cleanly.
+        drop(io);
+        assert!(audit.active_pins.lock().unwrap().is_empty());
+        assert_eq!(
+            audit.pin_calls.load(Ordering::SeqCst) - 1, // exclude the 1 injected ENOMEM failure
+            audit.unpin_calls.load(Ordering::SeqCst)
+        );
     }
 }
