@@ -1064,12 +1064,14 @@ mod tests {
         write_test_mxq(&tmp, 256);
         let mock = Arc::new(MockDevice::new());
         let dev = Arc::new(WaitTimeoutDevice {
-            inner: mock,
+            inner: mock.clone(),
             post_calls: AtomicUsize::new(0),
             unlock_calls: AtomicUsize::new(0),
         });
         let rt = AriesRuntime::from_device(dev.clone());
         let model = rt.load_mxq(&tmp, Some(CoreMode::Single)).unwrap();
+        let allocs_loaded = mock.active_ddr_allocations();
+        assert!(allocs_loaded > 0);
 
         let input = vec![1u8; 8 * 8 * 3];
         let err1 = model.infer_raw_with_timeout(&input, 50).unwrap_err();
@@ -1091,13 +1093,18 @@ mod tests {
             1,
             "poisoned model must not issue a second post_infer"
         );
-        // Dropping the model MUST NOT release the quarantined CoreLease, and reloading on the same
-        // runtime MUST remain blocked at device/runtime scope with zero new posts.
+        // Dropping the model MUST NOT release the quarantined CoreLease OR free its DDR while the
+        // runtime is still unquiesced, and reloading on the same runtime MUST remain blocked.
         drop(model);
         assert_eq!(
             dev.unlock_calls.load(Ordering::SeqCst),
             0,
             "dropping model after uncertain fault must not unlock quarantined core lease"
+        );
+        assert_eq!(
+            mock.active_ddr_allocations(),
+            allocs_loaded,
+            "dropping model after uncertain fault must keep model DDR allocated while lease is held"
         );
         let reload_err = rt.load_mxq(&tmp, Some(CoreMode::Single)).err().unwrap();
         assert!(
@@ -1105,6 +1112,7 @@ mod tests {
             "reload on poisoned runtime must fail closed, got: {reload_err}"
         );
         assert_eq!(dev.post_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.active_ddr_allocations(), allocs_loaded);
         let _ = std::fs::remove_file(&tmp);
     }
 
@@ -1390,151 +1398,172 @@ mod tests {
             FaultMode::InputDmaTimeout,
             FaultMode::OutputDmaTimeout,
         ] {
+            let mock = Arc::new(MockDevice::new());
             let dev = Arc::new(RawFaultDevice {
-                inner: Arc::new(MockDevice::new()),
+                inner: mock.clone(),
                 mode,
                 posts: AtomicUsize::new(0),
                 unlocks: AtomicUsize::new(0),
             });
             let rt = AriesRuntime::from_device(dev.clone());
             let model = rt.load_mxq(&tmp, Some(CoreMode::Single)).unwrap();
+            let active_ddr = mock.active_ddr_allocations();
+            assert_eq!(active_ddr, 1);
             assert!(model.infer_raw_with_timeout(&input, 50).is_err());
             assert_eq!(dev.unlocks.load(Ordering::SeqCst), 0);
+            assert_eq!(mock.active_ddr_allocations(), active_ddr);
             let posts_after_first = dev.posts.load(Ordering::SeqCst);
             assert!(model.infer_raw_with_timeout(&input, 50).is_err());
             assert_eq!(dev.posts.load(Ordering::SeqCst), posts_after_first);
             drop(model);
             assert_eq!(dev.unlocks.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                mock.active_ddr_allocations(),
+                active_ddr,
+                "dropping model after uncertain fault must retain DDR alongside core lease"
+            );
             assert!(rt.load_mxq(&tmp, Some(CoreMode::Single)).is_err());
+            assert_eq!(mock.active_ddr_allocations(), active_ddr);
         }
         let _ = std::fs::remove_file(&tmp);
     }
 
     #[test]
     fn standalone_batched_o8_partial_tile_raw_infer_reads_full_padded_planar_bytes() {
-        // Reproduces G2-R2 standalone O8 partial-tile raw readback:
+        // Reproduces G2-R2 & G2-R3 standalone O8 partial-tile raw readback across BOTH
+        // PlanarTileMajor and RowMajor input layouts (with and without explicit out_layout):
         // Single W8, M=4, K=64, N=65, O8 -> DDR has 512 B with [1,2,3,4] at offsets 256,320,384,448.
         let tmp = std::env::temp_dir().join(format!(
             "aries_rt_test_o8_partial_{}.mxq",
             std::process::id()
         ));
-        let mut out = Vec::new();
-        out.extend_from_slice(&MXQ_MAGIC);
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&7u16.to_le_bytes());
-        out.extend_from_slice(&3u32.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.push(4);
-        out.push(1);
-        out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(&0x0808_0065u32.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
-
-        // @MMA MsgPack with provenance: {batched_m: 4, act_layout: "PlanarTileMajor"}
         let mp_str = |b: &mut Vec<u8>, s: &str| {
             b.push(0xa0 | (s.len() as u8));
             b.extend_from_slice(s.as_bytes());
         };
-        let mut mp = Vec::new();
-        mp.push(0x82); // map(2): info, provenance
-        mp_str(&mut mp, "info");
-        mp.push(0x80);
-        mp_str(&mut mp, "provenance");
-        mp.push(0x82);
-        mp_str(&mut mp, "batched_m");
-        mp.push(4);
-        mp_str(&mut mp, "act_layout");
-        mp_str(&mut mp, "PlanarTileMajor");
 
-        out.extend_from_slice(b"@MMA");
-        out.extend_from_slice(&1u32.to_le_bytes());
-        out.extend_from_slice(&0x1fe0u32.to_le_bytes());
-        out.extend_from_slice(&(mp.len() as u32).to_le_bytes());
-        out.extend_from_slice(&mp);
-        out.extend_from_slice(&mxq_byte_sum(&mp).to_le_bytes());
-        out.extend_from_slice(&MXQ_SENTINEL);
-        out.extend_from_slice(&MXQ_SENTINEL);
-
-        out.extend_from_slice(b"@BDY");
-        out.extend_from_slice(&1u32.to_le_bytes());
-        out.extend_from_slice(b"@MTA");
-        out.extend_from_slice(&0u64.to_le_bytes());
-        out.extend_from_slice(&MXQ_SENTINEL);
-
-        out.extend_from_slice(b"@CRE");
-        out.extend_from_slice(&1u32.to_le_bytes());
-        out.extend_from_slice(&1i16.to_le_bytes());
-        out.extend_from_slice(&1u16.to_le_bytes());
-        out.extend_from_slice(&0x20u32.to_le_bytes());
-        out.extend_from_slice(&MXQ_SENTINEL);
-        out.extend_from_slice(&MXQ_SENTINEL);
-
-        let in_orig = ARIES_DRAM_BASE_ADDR;
-        let out_orig = ARIES_DRAM_BASE_ADDR + 0x1000;
-        let write_tensor =
-            |buf: &mut Vec<u8>, tag: &[u8; 4], name: &[u8], addr: u64, lch: u32, pch: u32| {
-                buf.extend_from_slice(tag);
-                buf.extend_from_slice(&1u32.to_le_bytes());
-                buf.extend_from_slice(&(name.len() as u32).to_le_bytes());
-                buf.extend_from_slice(name);
-                buf.extend_from_slice(&1u32.to_le_bytes());
-                buf.extend_from_slice(&1i16.to_le_bytes());
-                buf.extend_from_slice(&1u16.to_le_bytes());
-                buf.extend_from_slice(&0x20u32.to_le_bytes());
-                buf.extend_from_slice(&0x3fu32.to_le_bytes());
-                buf.extend_from_slice(&0u32.to_le_bytes());
-                buf.extend_from_slice(&addr.to_le_bytes());
-                buf.extend_from_slice(&0u64.to_le_bytes());
-                buf.extend_from_slice(&0u32.to_le_bytes());
-                buf.extend_from_slice(&7u16.to_le_bytes());
-                buf.extend_from_slice(&1u16.to_le_bytes());
-                for d in [4u32, 1, lch, 4, 1, lch, 4, 1, pch] {
-                    buf.extend_from_slice(&d.to_le_bytes());
-                }
-                for d in [-1i32, -1, -1] {
-                    buf.extend_from_slice(&d.to_le_bytes());
-                }
-                buf.extend_from_slice(&0u32.to_le_bytes());
-                let sc = 1.0f32.to_le_bytes();
-                buf.extend_from_slice(&sc);
-                buf.extend_from_slice(&mxq_byte_sum(&sc).to_le_bytes());
-                buf.extend_from_slice(&0u32.to_le_bytes());
-                buf.extend_from_slice(&MXQ_SENTINEL);
-                buf.extend_from_slice(&MXQ_SENTINEL);
-            };
-        write_tensor(&mut out, b"@IPT", b"in", in_orig, 64, 64);
-        write_tensor(&mut out, b"@OPT", b"out", out_orig, 65, 128);
-
-        for tag in [b"@SQL", b"@BIN", b"@RMI", b"@CAD", b"@RLC"] {
-            out.extend_from_slice(tag);
+        for &(act_layout, out_layout) in &[
+            ("PlanarTileMajor", None),
+            ("RowMajor", None),
+            ("RowMajor", Some("PlanarPerOcTile")),
+        ] {
+            let mut out = Vec::new();
+            out.extend_from_slice(&MXQ_MAGIC);
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&7u16.to_le_bytes());
+            out.extend_from_slice(&3u32.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.push(4);
+            out.push(1);
             out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&0x0808_0065u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+
+            let mut mp = Vec::new();
+            mp.push(0x82); // map(2): info, provenance
+            mp_str(&mut mp, "info");
+            mp.push(0x80);
+            mp_str(&mut mp, "provenance");
+            mp.push(if out_layout.is_some() { 0x83 } else { 0x82 });
+            mp_str(&mut mp, "batched_m");
+            mp.push(4);
+            mp_str(&mut mp, "act_layout");
+            mp_str(&mut mp, act_layout);
+            if let Some(ol) = out_layout {
+                mp_str(&mut mp, "out_layout");
+                mp_str(&mut mp, ol);
+            }
+
+            out.extend_from_slice(b"@MMA");
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&0x1fe0u32.to_le_bytes());
+            out.extend_from_slice(&(mp.len() as u32).to_le_bytes());
+            out.extend_from_slice(&mp);
+            out.extend_from_slice(&mxq_byte_sum(&mp).to_le_bytes());
             out.extend_from_slice(&MXQ_SENTINEL);
+            out.extend_from_slice(&MXQ_SENTINEL);
+
+            out.extend_from_slice(b"@BDY");
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(b"@MTA");
+            out.extend_from_slice(&0u64.to_le_bytes());
+            out.extend_from_slice(&MXQ_SENTINEL);
+
+            out.extend_from_slice(b"@CRE");
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&1i16.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&0x20u32.to_le_bytes());
+            out.extend_from_slice(&MXQ_SENTINEL);
+            out.extend_from_slice(&MXQ_SENTINEL);
+
+            let in_orig = ARIES_DRAM_BASE_ADDR;
+            let out_orig = ARIES_DRAM_BASE_ADDR + 0x1000;
+            let write_tensor =
+                |buf: &mut Vec<u8>, tag: &[u8; 4], name: &[u8], addr: u64, lch: u32, pch: u32| {
+                    buf.extend_from_slice(tag);
+                    buf.extend_from_slice(&1u32.to_le_bytes());
+                    buf.extend_from_slice(&(name.len() as u32).to_le_bytes());
+                    buf.extend_from_slice(name);
+                    buf.extend_from_slice(&1u32.to_le_bytes());
+                    buf.extend_from_slice(&1i16.to_le_bytes());
+                    buf.extend_from_slice(&1u16.to_le_bytes());
+                    buf.extend_from_slice(&0x20u32.to_le_bytes());
+                    buf.extend_from_slice(&0x3fu32.to_le_bytes());
+                    buf.extend_from_slice(&0u32.to_le_bytes());
+                    buf.extend_from_slice(&addr.to_le_bytes());
+                    buf.extend_from_slice(&0u64.to_le_bytes());
+                    buf.extend_from_slice(&0u32.to_le_bytes());
+                    buf.extend_from_slice(&7u16.to_le_bytes());
+                    buf.extend_from_slice(&1u16.to_le_bytes());
+                    for d in [4u32, 1, lch, 4, 1, lch, 4, 1, pch] {
+                        buf.extend_from_slice(&d.to_le_bytes());
+                    }
+                    for d in [-1i32, -1, -1] {
+                        buf.extend_from_slice(&d.to_le_bytes());
+                    }
+                    buf.extend_from_slice(&0u32.to_le_bytes());
+                    let sc = 1.0f32.to_le_bytes();
+                    buf.extend_from_slice(&sc);
+                    buf.extend_from_slice(&mxq_byte_sum(&sc).to_le_bytes());
+                    buf.extend_from_slice(&0u32.to_le_bytes());
+                    buf.extend_from_slice(&MXQ_SENTINEL);
+                    buf.extend_from_slice(&MXQ_SENTINEL);
+                };
+            write_tensor(&mut out, b"@IPT", b"in", in_orig, 64, 64);
+            write_tensor(&mut out, b"@OPT", b"out", out_orig, 65, 128);
+
+            for tag in [b"@SQL", b"@BIN", b"@RMI", b"@CAD", b"@RLC"] {
+                out.extend_from_slice(tag);
+                out.extend_from_slice(&0u32.to_le_bytes());
+                out.extend_from_slice(&MXQ_SENTINEL);
+            }
+            out.extend_from_slice(&MXQ_SENTINEL);
+            let csum = mxq_byte_sum(&out);
+            out.extend_from_slice(&csum.to_le_bytes());
+            std::fs::write(&tmp, &out).unwrap();
+
+            let mock = Arc::new(MockDevice::new());
+            let rt = AriesRuntime::from_device(mock.clone());
+            let model = rt.load_mxq(&tmp, Some(CoreMode::Single)).unwrap();
+            let out_phy = model.translate_addr(out_orig);
+            mock.set_compute_hook(Arc::new(move |_sel, _req, mem| {
+                let mut tile_out = vec![0u8; 512];
+                tile_out[256] = 1;
+                tile_out[320] = 2;
+                tile_out[384] = 3;
+                tile_out[448] = 4;
+                mem.write(out_phy, &tile_out);
+            }));
+
+            let got = model.infer_raw_with_timeout(&vec![0u8; 256], 1000).unwrap();
+            assert_eq!(
+                got.len(),
+                512,
+                "act_layout={act_layout} out_layout={out_layout:?} must return full padded 512 B planar output"
+            );
+            assert_eq!([got[256], got[320], got[384], got[448]], [1, 2, 3, 4]);
         }
-        out.extend_from_slice(&MXQ_SENTINEL);
-        let csum = mxq_byte_sum(&out);
-        out.extend_from_slice(&csum.to_le_bytes());
-        std::fs::write(&tmp, &out).unwrap();
-
-        let mock = Arc::new(MockDevice::new());
-        let rt = AriesRuntime::from_device(mock.clone());
-        let model = rt.load_mxq(&tmp, Some(CoreMode::Single)).unwrap();
-        let out_phy = model.translate_addr(out_orig);
-        mock.set_compute_hook(Arc::new(move |_sel, _req, mem| {
-            let mut tile_out = vec![0u8; 512];
-            tile_out[256] = 1;
-            tile_out[320] = 2;
-            tile_out[384] = 3;
-            tile_out[448] = 4;
-            mem.write(out_phy, &tile_out);
-        }));
-
-        let got = model.infer_raw_with_timeout(&vec![0u8; 256], 1000).unwrap();
-        assert_eq!(
-            got.len(),
-            512,
-            "must return full padded 512 B planar output"
-        );
-        assert_eq!([got[256], got[320], got[384], got[448]], [1, 2, 3, 4]);
         let _ = std::fs::remove_file(&tmp);
     }
 
@@ -1622,14 +1651,17 @@ mod tests {
 
         for bad_count in [0u32, 2u32] {
             // 1. Synchronous ping-pong `infer_f32_into`
+            let mock_sync = Arc::new(MockDevice::new());
             let dev_sync = Arc::new(BadSubmitCountDevice {
-                inner: Arc::new(MockDevice::new()),
+                inner: mock_sync.clone(),
                 ret_count: AtomicU32::new(bad_count),
                 submits: AtomicUsize::new(0),
             });
             let rt_sync = AriesRuntime::from_device(dev_sync.clone());
             let model_sync = rt_sync.load_mxq(&tmp, Some(CoreMode::Single)).unwrap();
             assert!(model_sync.supports_pipelined());
+            let pp_ddr_sync = mock_sync.active_ddr_allocations();
+            assert!(pp_ddr_sync > 0);
             let input = vec![0.1f32; model_sync.input_descs()[0].logical_elements()];
             let mut out = vec![0.0f32; model_sync.output_descs()[0].logical_elements()];
             assert!(
@@ -1642,15 +1674,23 @@ mod tests {
                 "poisoned runtime must block reuse after Ok({bad_count})"
             );
             assert_eq!(dev_sync.submits.load(Ordering::SeqCst), 1);
+            drop(model_sync);
+            assert_eq!(
+                mock_sync.active_ddr_allocations(),
+                pp_ddr_sync,
+                "dropping ping-pong model after uncertain submit_batch must retain DDR"
+            );
 
             // 2. Async pipelined `submit_f32_pipelined(...).wait_into(...)`
+            let mock_async = Arc::new(MockDevice::new());
             let dev_async = Arc::new(BadSubmitCountDevice {
-                inner: Arc::new(MockDevice::new()),
+                inner: mock_async.clone(),
                 ret_count: AtomicU32::new(bad_count),
                 submits: AtomicUsize::new(0),
             });
             let rt_async = AriesRuntime::from_device(dev_async.clone());
             let model_async = rt_async.load_mxq(&tmp, Some(CoreMode::Single)).unwrap();
+            let pp_ddr_async = mock_async.active_ddr_allocations();
             let pending = model_async.submit_f32_pipelined(&input).unwrap();
             assert!(
                 pending.wait_into(&mut out).is_err(),
@@ -1662,6 +1702,12 @@ mod tests {
                 "poisoned runtime must block subsequent submit_f32_pipelined"
             );
             assert_eq!(dev_async.submits.load(Ordering::SeqCst), 1);
+            drop(model_async);
+            assert_eq!(
+                mock_async.active_ddr_allocations(),
+                pp_ddr_async,
+                "dropping async ping-pong model after uncertain submit_batch must retain DDR"
+            );
         }
         let _ = std::fs::remove_file(&tmp);
     }

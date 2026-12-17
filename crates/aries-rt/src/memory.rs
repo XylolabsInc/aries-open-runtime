@@ -294,12 +294,33 @@ impl DmaBufferPool {
     }
 }
 
-/// Runtime-scoped quiescence guard retaining any `CoreLease` whose hardware/DMA completion became
-/// uncertain, preventing core unlock or reuse even across `LoadedModel` drop and reload until the
-/// `AriesRuntime` is torn down or reset.
+struct QuarantinedDdr {
+    device: Arc<dyn AriesDevice>,
+    phy_addr: u64,
+    #[allow(dead_code)]
+    byte_size: u64,
+}
+
+impl Drop for QuarantinedDdr {
+    fn drop(&mut self) {
+        let _ = self.device.free_ddr(self.phy_addr);
+    }
+}
+
+struct FaultGuardState {
+    reason: String,
+    /// Retained leases drop before `quarantined_ddr` on full runtime teardown so DDR is never
+    /// freed while a core lease is still held.
+    leases: Vec<CoreLease>,
+    quarantined_ddr: Vec<QuarantinedDdr>,
+}
+
+/// Runtime-scoped quiescence guard retaining any `CoreLease` and model DDR allocations whose
+/// hardware/DMA completion became uncertain, preventing core unlock, DDR free, or reuse even
+/// across `LoadedModel` drop and reload until the `AriesRuntime` is torn down or reset.
 #[derive(Default)]
 pub(crate) struct DeviceFaultGuard {
-    state: Mutex<Option<(String, Vec<CoreLease>)>>,
+    state: Mutex<Option<FaultGuardState>>,
 }
 
 impl DeviceFaultGuard {
@@ -310,9 +331,10 @@ impl DeviceFaultGuard {
     }
 
     pub(crate) fn check(&self, context: &str) -> Result<()> {
-        if let Some((ref reason, _)) = *self.state.lock().expect("device fault guard lock") {
+        if let Some(ref st) = *self.state.lock().expect("device fault guard lock") {
             return Err(RuntimeError::InvalidConfig(format!(
-                "device runtime poisoned after prior uncertain fault ({reason}); quiesce/reset device before {context}"
+                "device runtime poisoned after prior uncertain fault ({}); quiesce/reset device before {context}",
+                st.reason
             )));
         }
         Ok(())
@@ -321,9 +343,9 @@ impl DeviceFaultGuard {
     pub(crate) fn poison(&self, reason: String, lease: Option<CoreLease>) {
         let mut guard = self.state.lock().expect("device fault guard lock");
         match *guard {
-            Some((_, ref mut leases)) => {
+            Some(ref mut st) => {
                 if let Some(l) = lease {
-                    leases.push(l);
+                    st.leases.push(l);
                 }
             }
             None => {
@@ -331,8 +353,33 @@ impl DeviceFaultGuard {
                 if let Some(l) = lease {
                     leases.push(l);
                 }
-                *guard = Some((reason, leases));
+                *guard = Some(FaultGuardState {
+                    reason,
+                    leases,
+                    quarantined_ddr: Vec::new(),
+                });
             }
+        }
+    }
+
+    /// If the runtime is currently poisoned, take ownership of `phy_addr` so `DdrAllocation::drop`
+    /// does not free device memory while unconfirmed work may still be reading or writing it.
+    pub(crate) fn quarantine_ddr_if_poisoned(
+        &self,
+        device: Arc<dyn AriesDevice>,
+        phy_addr: u64,
+        byte_size: u64,
+    ) -> bool {
+        let mut guard = self.state.lock().expect("device fault guard lock");
+        if let Some(ref mut st) = *guard {
+            st.quarantined_ddr.push(QuarantinedDdr {
+                device,
+                phy_addr,
+                byte_size,
+            });
+            true
+        } else {
+            false
         }
     }
 }
@@ -904,11 +951,13 @@ impl Drop for PinnedBufferGuard {
     }
 }
 
-/// RAII handle for an on-card NPU DDR region allocated via `ARIES_IOC_ALLOC_NPU_DDR`.
+/// RAII handle for an on-card NPU DDR region allocated via `ARIES_IOC_ALLOC_NPU_DDR`
+/// (freed automatically on Drop unless quarantined by an active `DeviceFaultGuard`).
 pub struct DdrAllocation {
     device: Arc<dyn AriesDevice>,
     phy_addr: u64,
     byte_size: u64,
+    fault_guard: Option<Arc<DeviceFaultGuard>>,
 }
 
 impl DdrAllocation {
@@ -923,7 +972,12 @@ impl DdrAllocation {
             device,
             phy_addr,
             byte_size,
+            fault_guard: None,
         })
+    }
+
+    pub(crate) fn attach_fault_guard(&mut self, fault_guard: Arc<DeviceFaultGuard>) {
+        self.fault_guard = Some(fault_guard);
     }
 
     pub fn phy_addr(&self) -> u64 {
@@ -937,6 +991,11 @@ impl DdrAllocation {
 
 impl Drop for DdrAllocation {
     fn drop(&mut self) {
+        if let Some(fg) = self.fault_guard.take()
+            && fg.quarantine_ddr_if_poisoned(self.device.clone(), self.phy_addr, self.byte_size)
+        {
+            return;
+        }
         let _ = self.device.free_ddr(self.phy_addr);
     }
 }
@@ -2083,8 +2142,9 @@ impl MxqMemoryPlan {
         if let Some(plan) = pp_plan {
             ping_pong_units = plan.num_units;
             for spec in &plan.specs {
-                let ddr_region =
+                let mut ddr_region =
                     alloc_ddr_in_bank(device.clone(), aligned_span, spec.bank_hint, num_banks)?;
+                ddr_region.attach_fault_guard(Arc::clone(&fault_guard));
                 let relocation_delta =
                     (ddr_region.phy_addr() as i128 - original_base as i128) as i64;
                 let addr_map = match &aligned_template {
@@ -2195,8 +2255,9 @@ impl MxqMemoryPlan {
                         }
                         let b_span = ((b_raw + 0xFFFF) & !0xFFFF)
                             .clamp(64 * 1024, aries_mxq::ARIES_DRAM_BANK_BYTES);
-                        let alloc =
+                        let mut alloc =
                             alloc_ddr_in_bank(device.clone(), b_span, bank_idx, num_banks.max(4))?;
+                        alloc.attach_fault_guard(Arc::clone(&fault_guard));
                         let compiled_bank_base =
                             ARIES_DRAM_BASE + (bank_idx as u64) * aries_mxq::ARIES_DRAM_BANK_BYTES;
                         let delta = (alloc.phy_addr() as i128 - compiled_bank_base as i128) as i64;
@@ -2216,7 +2277,7 @@ impl MxqMemoryPlan {
                         AddressMap::PerBank { bank_deltas },
                     )
                 } else {
-                    let ddr_region = if replicated && num_banks > 1 {
+                    let mut ddr_region = if replicated && num_banks > 1 {
                         let bank_hint = match mode {
                             CoreMode::Single => {
                                 SINGLE_BANK_ORDER[rep_idx % SINGLE_BANK_ORDER.len()]
@@ -2228,6 +2289,7 @@ impl MxqMemoryPlan {
                     } else {
                         DdrAllocation::alloc(device.clone(), aligned_span, 16, None)?
                     };
+                    ddr_region.attach_fault_guard(Arc::clone(&fault_guard));
                     let relocation_delta =
                         (ddr_region.phy_addr() as i128 - original_base as i128) as i64;
                     let addr_map = match &aligned_template {
