@@ -2217,42 +2217,12 @@ fn validate_distinct_option_ids(ids: [u32; 4], context: &str) -> Result<(), Stri
     Ok(())
 }
 
-fn resolve_mmlu_prompt_and_options(
-    q: &MmluQuestion,
-    tok: Option<&aries_rt::SimpleTokenizer>,
+fn derive_mmlu_prompt_continuations(
+    p_text: &str,
+    tok: &aries_rt::SimpleTokenizer,
     manifest: &PinnedMmluManifest,
+    ctx: &str,
 ) -> Result<(Vec<u32>, [u32; 4]), String> {
-    let ctx = format!("MMLU question {}", q.id);
-    if let Some(ref pre) = q.input_ids {
-        if pre.is_empty() {
-            return Err(format!("{ctx}: input_ids must not be empty"));
-        }
-        if let Some(ref p_text) = q.prompt
-            && !p_text.ends_with(&manifest.answer_cue)
-        {
-            return Err(format!(
-                "{ctx}: prompt does not end with pinned answer cue {:?} (policy={})",
-                manifest.answer_cue, manifest.prompt_policy
-            ));
-        }
-        let opt_ids = q.option_token_ids.ok_or_else(|| {
-            format!("{ctx}: pre-tokenized input_ids require explicit distinct option_token_ids")
-        })?;
-        validate_distinct_option_ids(opt_ids, &ctx)?;
-        return Ok((pre.clone(), opt_ids));
-    }
-
-    let p_text = q
-        .prompt
-        .as_deref()
-        .ok_or_else(|| format!("{ctx}: missing prompt and input_ids"))?;
-    if !p_text.ends_with(&manifest.answer_cue) {
-        return Err(format!(
-            "{ctx}: text prompt must end with pinned answer cue {:?} (policy={})",
-            manifest.answer_cue, manifest.prompt_policy
-        ));
-    }
-    let tok = tok.ok_or_else(|| "pack missing tokenizer.json for text MMLU prompts".to_string())?;
     let mut full: [Vec<u32>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
     for (i, opt_str) in manifest.option_strings.iter().enumerate() {
         let combined = format!("{p_text}{opt_str}");
@@ -2284,7 +2254,78 @@ fn resolve_mmlu_prompt_and_options(
         }
         derived_opt_ids[i] = seq[lcp_len];
     }
-    validate_distinct_option_ids(derived_opt_ids, &ctx)?;
+    validate_distinct_option_ids(derived_opt_ids, ctx)?;
+    Ok((full[0][..lcp_len].to_vec(), derived_opt_ids))
+}
+
+fn resolve_mmlu_prompt_and_options(
+    q: &MmluQuestion,
+    tok: Option<&aries_rt::SimpleTokenizer>,
+    bos_token_id: Option<u32>,
+    manifest: &PinnedMmluManifest,
+) -> Result<(Vec<u32>, [u32; 4]), String> {
+    let ctx = format!("MMLU question {}", q.id);
+    if let Some(ref pre) = q.input_ids {
+        if pre.is_empty() {
+            return Err(format!("{ctx}: input_ids must not be empty"));
+        }
+        if let Some(ref p_text) = q.prompt
+            && !p_text.ends_with(&manifest.answer_cue)
+        {
+            return Err(format!(
+                "{ctx}: prompt does not end with pinned answer cue {:?} (policy={})",
+                manifest.answer_cue, manifest.prompt_policy
+            ));
+        }
+        let opt_ids = q.option_token_ids.ok_or_else(|| {
+            format!("{ctx}: pre-tokenized input_ids require explicit distinct option_token_ids")
+        })?;
+        validate_distinct_option_ids(opt_ids, &ctx)?;
+        if let (Some(p_text), Some(tok)) = (q.prompt.as_deref(), tok) {
+            let (derived_prefix, derived_opt_ids) =
+                derive_mmlu_prompt_continuations(p_text, tok, manifest, &ctx)?;
+            if opt_ids != derived_opt_ids {
+                return Err(format!(
+                    "{ctx}: pre-tokenized option_token_ids {opt_ids:?} do not match prompt continuation tokens {derived_opt_ids:?}"
+                ));
+            }
+            let allowed_bos = bos_token_id.or_else(|| {
+                ["<bos>", "<s>", "<|begin_of_text|>"].iter().find_map(|s| {
+                    let ids = tok.encode(s).ok()?;
+                    (ids.len() == 1).then_some(ids[0])
+                })
+            });
+            let prefix_matches = pre.as_slice() == derived_prefix.as_slice()
+                || allowed_bos.is_some_and(|bos| {
+                    derived_prefix.first() != Some(&bos)
+                        && pre.len() == derived_prefix.len() + 1
+                        && pre[0] == bos
+                        && pre[1..] == derived_prefix[..]
+                });
+            if !prefix_matches {
+                return Err(format!(
+                    "{ctx}: pre-tokenized input_ids (len={}) do not match prompt continuation prefix (len={}, bos={allowed_bos:?})",
+                    pre.len(),
+                    derived_prefix.len()
+                ));
+            }
+        }
+        return Ok((pre.clone(), opt_ids));
+    }
+
+    let p_text = q
+        .prompt
+        .as_deref()
+        .ok_or_else(|| format!("{ctx}: missing prompt and input_ids"))?;
+    if !p_text.ends_with(&manifest.answer_cue) {
+        return Err(format!(
+            "{ctx}: text prompt must end with pinned answer cue {:?} (policy={})",
+            manifest.answer_cue, manifest.prompt_policy
+        ));
+    }
+    let tok = tok.ok_or_else(|| "pack missing tokenizer.json for text MMLU prompts".to_string())?;
+    let (derived_prefix, derived_opt_ids) =
+        derive_mmlu_prompt_continuations(p_text, tok, manifest, &ctx)?;
     if let Some(explicit) = q.option_token_ids {
         validate_distinct_option_ids(explicit, &ctx)?;
         if explicit != derived_opt_ids {
@@ -2293,7 +2334,32 @@ fn resolve_mmlu_prompt_and_options(
             ));
         }
     }
-    Ok((full[0][..lcp_len].to_vec(), derived_opt_ids))
+    Ok((derived_prefix, derived_opt_ids))
+}
+
+fn build_pinned_manifest_report(
+    manifest: &PinnedMmluManifest,
+    manifest_sha256: &str,
+    sha256_match: bool,
+    ordered_indices_match: bool,
+    pinned_verified: bool,
+) -> serde_json::Value {
+    serde_json::json!({
+        "subset_name": manifest.subset_name,
+        "manifest_sha256": manifest_sha256,
+        "dataset_repo": manifest.dataset_repo,
+        "dataset_config": manifest.dataset_config,
+        "dataset_split": manifest.dataset_split,
+        "dataset_revision": manifest.dataset_revision,
+        "seed": manifest.seed,
+        "stratification": manifest.stratification,
+        "num_questions": manifest.num_questions,
+        "num_subjects": manifest.num_subjects,
+        "expected_jsonl_sha256": manifest.expected_jsonl_sha256,
+        "sha256_match": sha256_match,
+        "ordered_indices_match": ordered_indices_match,
+        "verified": pinned_verified,
+    })
 }
 
 fn load_mmlu_jsonl(path: &Path) -> Result<MmluDataset, String> {
@@ -2621,6 +2687,9 @@ fn cmd_pack_llm(
                     .to_string(),
             );
         }
+        let manifest_sha256 = aries_ext::hex_encode(&aries_ext::sha256_bytes(
+            PINNED_MMLU_1000_MANIFEST_JSON.as_bytes(),
+        ));
         let dataset = load_mmlu_jsonl(mmlu_path)?;
         let manifest = load_pinned_mmlu_manifest();
         let sha256_match = dataset.input_sha256 == manifest.expected_jsonl_sha256;
@@ -2657,7 +2726,12 @@ fn cmd_pack_llm(
         let t_all = std::time::Instant::now();
 
         for (idx, q) in questions.iter().enumerate() {
-            let (ids, opt_ids) = resolve_mmlu_prompt_and_options(q, runner.tokenizer(), &manifest)?;
+            let (ids, opt_ids) = resolve_mmlu_prompt_and_options(
+                q,
+                runner.tokenizer(),
+                runner.bos_token_id(),
+                &manifest,
+            )?;
             let (logits, prefill_ms, prefill_npu_ms) =
                 runner.eval_last_logits(&ids).map_err(|e| e.to_string())?;
             let mut choice_logits = [f32::NEG_INFINITY; 4];
@@ -2751,21 +2825,13 @@ fn cmd_pack_llm(
             "input_sha256": dataset.input_sha256,
             "prompt_policy": manifest.prompt_policy,
             "answer_cue": manifest.answer_cue,
-            "pinned_manifest": {
-                "subset_name": manifest.subset_name,
-                "dataset_repo": manifest.dataset_repo,
-                "dataset_config": manifest.dataset_config,
-                "dataset_split": manifest.dataset_split,
-                "dataset_revision": manifest.dataset_revision,
-                "seed": manifest.seed,
-                "stratification": manifest.stratification,
-                "num_questions": manifest.num_questions,
-                "num_subjects": manifest.num_subjects,
-                "expected_jsonl_sha256": manifest.expected_jsonl_sha256,
-                "sha256_match": sha256_match,
-                "ordered_indices_match": ordered_indices_match,
-                "verified": pinned_verified,
-            },
+            "pinned_manifest": build_pinned_manifest_report(
+                &manifest,
+                &manifest_sha256,
+                sha256_match,
+                ordered_indices_match,
+                pinned_verified,
+            ),
             "runtime_version": rt_ver,
             "runtime_commit": rt_sha,
             "pack_compiler": runner.pack_compiler(),
