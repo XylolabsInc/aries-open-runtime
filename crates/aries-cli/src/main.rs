@@ -2289,12 +2289,7 @@ fn resolve_mmlu_prompt_and_options(
                     "{ctx}: pre-tokenized option_token_ids {opt_ids:?} do not match prompt continuation tokens {derived_opt_ids:?}"
                 ));
             }
-            let allowed_bos = bos_token_id.or_else(|| {
-                ["<bos>", "<s>", "<|begin_of_text|>"].iter().find_map(|s| {
-                    let ids = tok.encode(s).ok()?;
-                    (ids.len() == 1).then_some(ids[0])
-                })
-            });
+            let allowed_bos = bos_token_id.or_else(|| tok.declared_bos_token_id());
             let prefix_matches = pre.as_slice() == derived_prefix.as_slice()
                 || allowed_bos.is_some_and(|bos| {
                     derived_prefix.first() != Some(&bos)
