@@ -15,14 +15,15 @@ use aries_ioctl::{AriesDevice, CoreSelection, LockCoreMode, MockDevice};
 use aries_rt::{AriesRuntime, SimpleTokenizer};
 use serde_json::Value;
 
-use crate::archive::MxqPackArchive;
+use crate::archive::{FEATURE_A16_S8S8_V1, MxqPackArchive};
 use crate::error::{ExtRuntimeError, Result};
 use crate::pack_llm::{
     BankAllocator, FlatKvCache, HostTable, MlpGateUp, PackBackend, PackGenReport, PackLlmOptions,
-    ShardedProj, SharedIoArena, apply_prep_inplace, checked_dimension, extract_pack_compiler_info,
-    fwht_blocks_inplace, load_sharded_proj, parse_hadamard_max_block, prompt_logits_buffer,
-    read_host_f32, read_host_table, rms_norm_heads_inplace, rms_norm_into, run_sharded_argmax,
-    run_sharded_proj, runtime_build_info, validate_length, zeroed_f32,
+    ShardedProj, SharedIoArena, apply_prep_inplace, checked_arena_bytes, checked_dimension,
+    extract_pack_compiler_info, fwht_blocks_inplace, has_proj_entry, load_sharded_proj,
+    parse_hadamard_max_block, prompt_logits_buffer, read_host_f32, read_host_table,
+    rms_norm_heads_inplace, rms_norm_into, run_sharded_argmax, run_sharded_proj,
+    runtime_build_info, validate_length, zeroed_f32,
 };
 use crate::schema::{ArchFamily, XyloArch};
 
@@ -1031,17 +1032,6 @@ impl Drop for QwenLlamaPackRunner {
     }
 }
 
-fn has_proj_entry(reader: &MxqPackArchive, base_name: &str) -> bool {
-    reader
-        .manifest()
-        .find_entry(&format!("{base_name}.mxq"))
-        .is_some()
-        || reader
-            .manifest()
-            .find_entry(&format!("{base_name}_s0.mxq"))
-            .is_some()
-}
-
 impl QwenLlamaPackRunner {
     pub fn load(pack_path: &Path, opts: PackLlmOptions) -> Result<Self> {
         if opts.max_seq_len == 0 {
@@ -1092,6 +1082,26 @@ impl QwenLlamaPackRunner {
         let hadamard_blk = parse_hadamard_max_block(&reader)?;
         let h = cfg.hidden_size;
         let inter = cfg.intermediate_size;
+        let q_dim = cfg.q_dim;
+        let kv_dim = cfg.kv_dim;
+        let gdn_dims = cfg.gdn.unwrap_or_default();
+        let qkv_buf_len = cfg.qkv_proj_dim.max(gdn_dims.in_proj_dim);
+        let a16_scale = if reader.has_required_feature(FEATURE_A16_S8S8_V1) {
+            2
+        } else {
+            1
+        };
+        let max_in = checked_arena_bytes(
+            h.max(inter).max(q_dim).max(gdn_dims.val_dim),
+            a16_scale,
+            "Qwen/Llama input arena",
+        )?;
+        let max_out = checked_arena_bytes(
+            cfg.vocab_size.max(cfg.gate_up_dim).max(qkv_buf_len),
+            a16_scale,
+            "Qwen/Llama output arena",
+        )?;
+
         let embed_tokens = read_host_table(
             &reader,
             "embed_tokens",
@@ -1128,15 +1138,7 @@ impl QwenLlamaPackRunner {
             PackBackend::CpuSim => None,
         };
 
-        let q_dim = cfg.q_dim;
-        let kv_dim = cfg.kv_dim;
-        let gdn_dims = cfg.gdn.unwrap_or_default();
-        let qkv_buf_len = cfg.qkv_proj_dim.max(gdn_dims.in_proj_dim);
-
         let mut alloc = BankAllocator::new(opts.num_banks);
-        let max_in = h.max(inter).max(q_dim).max(gdn_dims.val_dim);
-        let max_out = cfg.vocab_size.max(cfg.gate_up_dim).max(qkv_buf_len);
-
         let io = if let Some(ref d) = dev {
             Some(SharedIoArena::new(
                 d,
@@ -2345,6 +2347,31 @@ pub(crate) mod tests {
             }
             Err(other) => panic!("expected validation error about {expected}, got {other}"),
             Ok(_) => panic!("expected validation error about {expected}"),
+        }
+    }
+
+    #[test]
+    fn qwen_llama_load_rejects_overflowing_arena_dimensions() {
+        for family in [ArchFamily::Qwen3, ArchFamily::Llama3] {
+            for (field, value, expected) in [
+                ("hidden_size", usize::MAX, "input arena: dimension overflow"),
+                ("vocab_size", usize::MAX, "output arena: dimension overflow"),
+                (
+                    "intermediate_size",
+                    usize::MAX / 2,
+                    "output arena: dimension overflow",
+                ),
+            ] {
+                let mut config = tiny_config();
+                config["head_dim"] = json!(32);
+                config[field] = json!(value);
+                let pack = write_synthetic_pack(family, config, 0, &[]);
+                let opts = PackLlmOptions {
+                    backend: PackBackend::Mock,
+                    ..cpu_opts()
+                };
+                assert_validation(QwenLlamaPackRunner::load(&pack.0, opts), expected);
+            }
         }
     }
 

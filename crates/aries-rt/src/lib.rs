@@ -316,6 +316,10 @@ mod tests {
     }
 
     fn write_relocatable_test_mxq(path: &std::path::Path) {
+        write_relocatable_test_mxq_with_a16(path, false);
+    }
+
+    fn write_relocatable_test_mxq_with_a16(path: &std::path::Path, a16: bool) {
         let mut out = Vec::new();
         out.extend_from_slice(&MXQ_MAGIC);
         out.extend_from_slice(&0u16.to_le_bytes());
@@ -328,13 +332,17 @@ mod tests {
         out.extend_from_slice(&0x12345678u32.to_le_bytes());
         out.extend_from_slice(&0u32.to_le_bytes());
 
-        let mp = vec![0x81, 0xa4, b'i', b'n', b'f', b'o', 0x80];
+        let mp = if a16 {
+            &b"\x81\xa8mxcc_sim\x82\xabin_act_bits\x10\xacout_act_bits\x10"[..]
+        } else {
+            &b"\x81\xa4info\x80"[..]
+        };
         out.extend_from_slice(b"@MMA");
         out.extend_from_slice(&1u32.to_le_bytes());
         out.extend_from_slice(&0x1fe0u32.to_le_bytes());
         out.extend_from_slice(&(mp.len() as u32).to_le_bytes());
-        out.extend_from_slice(&mp);
-        out.extend_from_slice(&mxq_byte_sum(&mp).to_le_bytes());
+        out.extend_from_slice(mp);
+        out.extend_from_slice(&mxq_byte_sum(mp).to_le_bytes());
         out.extend_from_slice(&MXQ_SENTINEL);
         out.extend_from_slice(&MXQ_SENTINEL);
 
@@ -360,7 +368,7 @@ mod tests {
         }
         out.extend_from_slice(&MXQ_SENTINEL);
 
-        // @IPT: 4x4x3 (all 4 modes at 0x8_0000_0000)
+        // @IPT (all 4 modes at 0x8_0000_0000)
         out.extend_from_slice(b"@IPT");
         out.extend_from_slice(&1u32.to_le_bytes());
         out.extend_from_slice(&2u32.to_le_bytes());
@@ -378,7 +386,12 @@ mod tests {
         out.extend_from_slice(&0u32.to_le_bytes());
         out.extend_from_slice(&7u16.to_le_bytes());
         out.extend_from_slice(&1u16.to_le_bytes());
-        for d in [4u32, 4, 3, 4, 4, 3, 4, 4, 3] {
+        let in_shapes = if a16 {
+            [1u32, 1, 64, 1, 1, 64, 1, 1, 128]
+        } else {
+            [4u32, 4, 3, 4, 4, 3, 4, 4, 3]
+        };
+        for d in in_shapes {
             out.extend_from_slice(&d.to_le_bytes());
         }
         for d in [-1i32, -1, -1] {
@@ -392,7 +405,7 @@ mod tests {
         out.extend_from_slice(&MXQ_SENTINEL);
         out.extend_from_slice(&MXQ_SENTINEL);
 
-        // @OPT: 1x1x8 at 0x8_0000_1000
+        // @OPT at 0x8_0000_1000
         out.extend_from_slice(b"@OPT");
         out.extend_from_slice(&1u32.to_le_bytes());
         out.extend_from_slice(&3u32.to_le_bytes());
@@ -410,7 +423,9 @@ mod tests {
         out.extend_from_slice(&0u32.to_le_bytes());
         out.extend_from_slice(&7u16.to_le_bytes());
         out.extend_from_slice(&1u16.to_le_bytes());
-        for d in [1u32, 1, 8, 1, 1, 8, 1, 1, 8] {
+        let channels = if a16 { 64 } else { 8 };
+        let padded = if a16 { 128 } else { 8 };
+        for d in [1u32, 1, channels, 1, 1, channels, 1, 1, padded] {
             out.extend_from_slice(&d.to_le_bytes());
         }
         for d in [-1i32, -1, -1] {
@@ -574,6 +589,85 @@ mod tests {
         push_rlc(&mut out, 0x1_1880_0000, 20);
 
         std::fs::write(path, out).expect("write relocatable mxq");
+    }
+
+    #[test]
+    fn a16_o16_mxq_rejects_float_inference_and_preserves_raw_tiles() {
+        let path = std::env::temp_dir().join(format!("aries_rt_a16_{}.mxq", std::process::id()));
+        write_relocatable_test_mxq_with_a16(&path, true);
+        let mock = Arc::new(MockDevice::new());
+        let rt = AriesRuntime::from_device(mock.clone());
+        let model = rt.load_mxq(&path, Some(CoreMode::Global8));
+        std::fs::remove_file(path).unwrap();
+        let model = model.expect("load A16/O16 MXQ");
+
+        let require_a16_error = |error: Option<RuntimeError>| {
+            assert!(matches!(
+                error,
+                Some(RuntimeError::InvalidConfig(message)) if message.contains("infer_raw")
+                    && message.contains("pack-llm")
+            ));
+        };
+        let input = [0.25; 64];
+        let mut output = [0.0; 64];
+        require_a16_error(model.infer_f32(&input, None, None).err());
+        require_a16_error(model.infer_f32_into(&input, &mut output).err());
+        require_a16_error(
+            model
+                .infer_f32_with_regs_into(&input, None, &[], &mut output)
+                .err(),
+        );
+        require_a16_error(
+            model
+                .infer_multi_f32_with_regs(&[&input], None, None, &[], None)
+                .err(),
+        );
+        require_a16_error(model.submit_f32_pipelined(&input).err());
+        assert!(!model.supports_pipelined());
+        assert!(!model.supports_greedy_i8_output());
+        {
+            let lease = model.acquire_session_lease().unwrap();
+            require_a16_error(
+                model
+                    .infer_f32_with_regs_leased_into(&lease, &input, None, &[], &mut output)
+                    .err(),
+            );
+            require_a16_error(
+                model
+                    .infer_multi_f32_with_regs_leased_into(
+                        &lease,
+                        &[&input],
+                        None,
+                        &[],
+                        &mut output,
+                    )
+                    .err(),
+            );
+            require_a16_error(
+                model
+                    .infer_greedy_i8_with_regs_leased(&lease, &input, None, &[])
+                    .err(),
+            );
+            require_a16_error(
+                model
+                    .infer_multi_greedy_i8_with_regs_leased(&lease, &[&input], None, &[])
+                    .err(),
+            );
+        }
+
+        let in_addr = model.translate_addr(ARIES_DRAM_BASE_ADDR);
+        let out_addr = model.translate_addr(ARIES_DRAM_BASE_ADDR + 0x1000);
+        mock.set_compute_hook(Arc::new(move |_, _, mem| {
+            let mut tile = [0; 128];
+            mem.read(in_addr, &mut tile);
+            mem.write(out_addr, &tile);
+        }));
+        let raw = std::array::from_fn::<u8, 128, _>(|i| i as u8);
+        assert!(matches!(
+            model.infer_raw(&raw[..127]),
+            Err(RuntimeError::InvalidConfig(message)) if message.contains("requires 128 bytes")
+        ));
+        assert_eq!(model.infer_raw(&raw).unwrap(), raw);
     }
 
     #[test]

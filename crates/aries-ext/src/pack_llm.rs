@@ -20,14 +20,17 @@ use aries_ioctl::{
     ARIES_OPEN_OP_WAIT_DONE, AriesDevice, CoreSelection, CqBatchOp, DmaDirection, LockCoreMode,
     MockDevice,
 };
-use aries_mxq::{ARIES_DRAM_BASE, BlobKind, CoreMode, MxqArchive, RelocGroup};
+use aries_mxq::{ARIES_DRAM_BASE, BlobKind, CoreMode, MxqArchive, RelocGroup, TensorDesc};
 use aries_rt::quant::unpack_f16_to_f32_into;
 use aries_rt::{
     AriesRuntime, DdrAllocation, PinnedHostBuffer, SimpleTokenizer, core_seq_to_imem_addr,
 };
 use serde::{Deserialize, Serialize};
 
-use crate::archive::{FEATURE_HADAMARD_BLOCK_V1, HostTensorDtype, MxqPackArchive};
+use crate::archive::{
+    FEATURE_A16_S8S8_V1, FEATURE_HADAMARD_BLOCK_V1, HostTensorDtype, MxqPackArchive,
+    validate_subgraph_activations,
+};
 use crate::error::{ExtRuntimeError, Result};
 use crate::schema::ArchFamily;
 
@@ -37,6 +40,17 @@ const BANK_STRIDE: u64 = 0x1_0000_0000; // 4 GiB per LPDDR4X bank
 const ARIES_TILE_OC: usize = 64;
 const ARIES_TILE_IC: usize = 64;
 const ARIES_POST_MAC_SHIFT_OFFSET: i32 = 23;
+const ARIES_POST_MAC_HW_Q7_OFFSET: i32 = 7;
+/// Hardware 16-bit activation (`PL_HL_S8S8`) bounds (`V = 256*hi_s8 + lo_s8`).
+const ARIES_A16_MIN: i32 = -32_768;
+const ARIES_A16_MAX: i32 = 32_639;
+/// Signed 30-bit saturating MAC accumulator bounds (`[-2^29, 2^29 - 1]`).
+const ARIES_ACC_I30_MIN: i64 = -(1i64 << 29);
+const ARIES_ACC_I30_MAX: i64 = (1i64 << 29) - 1;
+/// Conservative Cauchy-Schwarz guard (`< 2^29 = 536,870,912`) preventing `i30` saturation.
+const ARIES_ACC_I30_GUARD_MAX: f32 = 500_000_000.0;
+/// Silicon-verified O16 `byte[496]` shift offset (`exp = byte[496] + nib - 15`).
+const ARIES_O16_SHIFT_DELTA: i32 = 8;
 const DMA_INIT_CHUNK_BYTES: usize = 32 * 1024 * 1024;
 /// Required I/O region alignment and separation for shared Bank-0 buffers (matches compiler
 /// Single MXQv7 4 KiB-aligned kind 1/2 I/O regions).
@@ -203,9 +217,28 @@ fn decode_post_mac_params(bytes: &[u8], oc: usize) -> Vec<PostMacParam> {
 }
 
 #[inline]
+fn encode_a16_s8s8_lane(v: i32) -> (i8, i8) {
+    let vc = v.clamp(ARIES_A16_MIN, ARIES_A16_MAX);
+    let hi = ((vc + 128) >> 8) as i8;
+    let lo = (vc - 256 * i32::from(hi)) as i8;
+    (hi, lo)
+}
+
+#[inline]
+fn decode_a16_s8s8_lane(hi: i8, lo: i8) -> i32 {
+    256 * i32::from(hi) + i32::from(lo)
+}
+
+#[inline]
 fn rounded_i8(n: i128, d: i128) -> i8 {
     let mag = (n.abs() + d / 2) / d;
     (n.signum() * mag).clamp(-128, 127) as i8
+}
+
+#[inline]
+fn rounded_o16(n: i128, d: i128) -> i32 {
+    let mag = (n.abs() + d / 2) / d;
+    (n.signum() * mag).clamp(i128::from(ARIES_A16_MIN), i128::from(ARIES_A16_MAX)) as i32
 }
 
 #[inline]
@@ -223,6 +256,127 @@ fn requant_fixed(acc: i64, p: PostMacParam) -> i8 {
     } else {
         (n << (-bits)).clamp(-128, 127) as i8
     }
+}
+
+#[inline]
+fn requant_fixed_o16(acc: i64, p: PostMacParam) -> i32 {
+    let (mult, shift) = if acc < 0 {
+        (p.mult_neg, p.shift_hi)
+    } else {
+        (p.mult_pos, p.shift_lo)
+    };
+    let bits = i32::from(p.base_shift_hw) + i32::from(shift)
+        - (ARIES_POST_MAC_HW_Q7_OFFSET + ARIES_O16_SHIFT_DELTA);
+    let n = i128::from(acc) * i128::from(mult);
+    if bits > 0 {
+        rounded_o16(n, 1i128 << bits)
+    } else {
+        (n << (-bits)).clamp(i128::from(ARIES_A16_MIN), i128::from(ARIES_A16_MAX)) as i32
+    }
+}
+
+/// Compute `max_o ||W_q[o, :]||_2` directly from a packed `@WEG` blob in one sequential pass
+/// (row L2 norm is invariant under IC tile bank interleaving; padding channels are zero).
+fn max_weight_row_l2_from_archive(archive: &MxqArchive, oc: usize, ic: usize) -> Result<f32> {
+    let bundle = archive
+        .bundles
+        .first()
+        .ok_or_else(|| ExtRuntimeError::Validation("empty MXQ bundle".into()))?;
+    let weg_blob = bundle
+        .static_blobs
+        .iter()
+        .find(|b| b.kind == BlobKind::Weights)
+        .ok_or_else(|| ExtRuntimeError::Validation("MXQ missing Weight blob".into()))?;
+    let weg = archive.blob_bytes(weg_blob);
+    let oc_blocks = oc.div_ceil(ARIES_TILE_OC);
+    let ic_blocks = ic.div_ceil(ARIES_TILE_IC);
+    let unit = checked_dimension(
+        oc_blocks
+            .checked_mul(ic_blocks)
+            .and_then(|n| n.checked_mul(512)),
+        "@WEG tile size",
+    )?;
+    if unit == 0 || !weg.len().is_multiple_of(unit) {
+        return Err(ExtRuntimeError::Validation(format!(
+            "unexpected @WEG size {} for oc={oc}, ic={ic}",
+            weg.len()
+        )));
+    }
+    let bits = weg.len() / unit;
+    let mut row_sq = vec![0u64; oc];
+    match bits {
+        8 => {
+            let tile_bytes = ARIES_TILE_IC * ARIES_TILE_OC;
+            for ob in 0..oc_blocks {
+                let oc_base = ob * ARIES_TILE_OC;
+                let oc_lim = ARIES_TILE_OC.min(oc - oc_base);
+                for ib in 0..ic_blocks {
+                    let tile = &weg[(ob * ic_blocks + ib) * tile_bytes..][..tile_bytes];
+                    for ii in 0..ARIES_TILE_IC {
+                        let row = &tile[ii * ARIES_TILE_OC..][..oc_lim];
+                        for (oi, &b) in row.iter().enumerate() {
+                            let w = i64::from(b as i8);
+                            row_sq[oc_base + oi] += (w * w) as u64;
+                        }
+                    }
+                }
+            }
+        }
+        4 => {
+            let tile_bytes = ARIES_TILE_IC * 32;
+            for ob in 0..oc_blocks {
+                let oc_base = ob * ARIES_TILE_OC;
+                let oc_lim = ARIES_TILE_OC.min(oc - oc_base);
+                for ib in 0..ic_blocks {
+                    let tile = &weg[(ob * ic_blocks + ib) * tile_bytes..][..tile_bytes];
+                    for ii in 0..ARIES_TILE_IC {
+                        let row32 = &tile[ii * 32..][..32];
+                        for (c, &b) in row32.iter().enumerate() {
+                            let o0 = 2 * c;
+                            if o0 < oc_lim {
+                                let lo = i64::from(((b & 0x0f) << 4) as i8 >> 4);
+                                row_sq[oc_base + o0] += (lo * lo) as u64;
+                            }
+                            let o1 = o0 + 1;
+                            if o1 < oc_lim {
+                                let hi = i64::from((b & 0xf0) as i8 >> 4);
+                                row_sq[oc_base + o1] += (hi * hi) as u64;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        2 => {
+            let tile_bytes = ARIES_TILE_IC * 16;
+            for ob in 0..oc_blocks {
+                let oc_base = ob * ARIES_TILE_OC;
+                let oc_lim = ARIES_TILE_OC.min(oc - oc_base);
+                for ib in 0..ic_blocks {
+                    let tile = &weg[(ob * ic_blocks + ib) * tile_bytes..][..tile_bytes];
+                    for ii in 0..ARIES_TILE_IC {
+                        let row16 = &tile[ii * 16..][..16];
+                        for (c, &b) in row16.iter().enumerate() {
+                            for k in 0..4 {
+                                let oi = 4 * c + k;
+                                if oi < oc_lim {
+                                    let q = i64::from((((b >> (2 * k)) & 0x03) << 6) as i8 >> 6);
+                                    row_sq[oc_base + oi] += (q * q) as u64;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        other => {
+            return Err(ExtRuntimeError::Validation(format!(
+                "unsupported ARIES weight bits={other}"
+            )));
+        }
+    }
+    let max_sq = row_sq.into_iter().max().unwrap_or(0);
+    Ok((max_sq as f64).sqrt() as f32)
 }
 
 fn unpack_aries_i8_fc(packed: &[u8], oc: usize, ic: usize, bank_interleave: bool) -> Vec<i8> {
@@ -302,10 +456,11 @@ struct CpuSimLinear {
     params: Vec<PostMacParam>,
     oc: usize,
     ic: usize,
+    out_is_16: bool,
 }
 
 impl CpuSimLinear {
-    fn from_archive(archive: &MxqArchive, oc: usize, ic: usize) -> Result<Self> {
+    fn from_archive(archive: &MxqArchive, oc: usize, ic: usize, out_is_16: bool) -> Result<Self> {
         let bundle = archive
             .bundles
             .first()
@@ -357,8 +512,14 @@ impl CpuSimLinear {
         }
         let params = decode_post_mac_params(prm, oc);
         if params.iter().any(|p| {
-            16 + i32::from(p.base_shift_hw) - ARIES_POST_MAC_SHIFT_OFFSET + i32::from(p.shift_lo)
-                >= 127
+            let eff_shift = if out_is_16 {
+                i32::from(p.base_shift_hw) + i32::from(p.shift_lo)
+                    - (ARIES_POST_MAC_HW_Q7_OFFSET + ARIES_O16_SHIFT_DELTA)
+            } else {
+                16 + i32::from(p.base_shift_hw) - ARIES_POST_MAC_SHIFT_OFFSET
+                    + i32::from(p.shift_lo)
+            };
+            eff_shift >= 127
         }) {
             return Err(ExtRuntimeError::Validation(
                 "@PRM shift out of range".into(),
@@ -369,6 +530,7 @@ impl CpuSimLinear {
             params,
             oc,
             ic,
+            out_is_16,
         })
     }
 
@@ -377,6 +539,7 @@ impl CpuSimLinear {
         let fallback = out_scales.first().copied().unwrap_or(1.0);
         let ic = self.ic;
         let oc = self.oc;
+        let out_is_16 = self.out_is_16;
         let w_q = &self.w_q;
         let params = &self.params;
 
@@ -395,9 +558,12 @@ impl CpuSimLinear {
                 for k in 0..ic {
                     acc += i64::from(x_q[k]) * i64::from(w_row[k]);
                 }
-                let qv = requant_fixed(acc, params[o]);
-                let os = if per_ch { out_scales[o] } else { fallback };
-                dst[o] = (f32::from(qv) * os) * inv_ratio;
+                let sc = (if per_ch { out_scales[o] } else { fallback }) * inv_ratio;
+                dst[o] = if out_is_16 {
+                    (requant_fixed_o16(acc, params[o]) as f32) * sc
+                } else {
+                    f32::from(requant_fixed(acc, params[o])) * sc
+                };
             }
         } else {
             let chunk = oc.div_ceil(n_threads);
@@ -412,9 +578,72 @@ impl CpuSimLinear {
                             for k in 0..ic {
                                 acc += i64::from(x_q[k]) * i64::from(w_row[k]);
                             }
-                            let qv = requant_fixed(acc, params[o]);
-                            let os = if per_ch { out_scales[o] } else { fallback };
-                            *d_val = (f32::from(qv) * os) * inv_ratio;
+                            let sc = (if per_ch { out_scales[o] } else { fallback }) * inv_ratio;
+                            *d_val = if out_is_16 {
+                                (requant_fixed_o16(acc, params[o]) as f32) * sc
+                            } else {
+                                f32::from(requant_fixed(acc, params[o])) * sc
+                            };
+                        }
+                    });
+                }
+            });
+        }
+    }
+
+    fn run_a16_into(&self, x_q: &[i32], out_scales: &[f32], inv_ratio: f32, dst: &mut [f32]) {
+        let per_ch = out_scales.len() >= self.oc;
+        let fallback = out_scales.first().copied().unwrap_or(1.0);
+        let ic = self.ic;
+        let oc = self.oc;
+        let out_is_16 = self.out_is_16;
+        let w_q = &self.w_q;
+        let params = &self.params;
+
+        let n_threads = if oc * ic >= 524_288 {
+            std::thread::available_parallelism()
+                .map(|n| n.get().min(10))
+                .unwrap_or(1)
+        } else {
+            1
+        };
+        if n_threads <= 1 {
+            for o in 0..oc {
+                let w_row = &w_q[o * ic..(o + 1) * ic];
+                let mut dot = 0i64;
+                for k in 0..ic {
+                    dot = (dot + i64::from(x_q[k]) * i64::from(w_row[k]))
+                        .clamp(ARIES_ACC_I30_MIN, ARIES_ACC_I30_MAX);
+                }
+                let acc = dot + i64::from(params[o].bias_i24);
+                let sc = (if per_ch { out_scales[o] } else { fallback }) * inv_ratio;
+                dst[o] = if out_is_16 {
+                    (requant_fixed_o16(acc, params[o]) as f32) * sc
+                } else {
+                    f32::from(requant_fixed(acc, params[o])) * sc
+                };
+            }
+        } else {
+            let chunk = oc.div_ceil(n_threads);
+            std::thread::scope(|s| {
+                for (ti, dst_chunk) in dst[..oc].chunks_mut(chunk).enumerate() {
+                    let o_start = ti * chunk;
+                    s.spawn(move || {
+                        for (lo, d_val) in dst_chunk.iter_mut().enumerate() {
+                            let o = o_start + lo;
+                            let w_row = &w_q[o * ic..(o + 1) * ic];
+                            let mut dot = 0i64;
+                            for k in 0..ic {
+                                dot = (dot + i64::from(x_q[k]) * i64::from(w_row[k]))
+                                    .clamp(ARIES_ACC_I30_MIN, ARIES_ACC_I30_MAX);
+                            }
+                            let acc = dot + i64::from(params[o].bias_i24);
+                            let sc = (if per_ch { out_scales[o] } else { fallback }) * inv_ratio;
+                            *d_val = if out_is_16 {
+                                (requant_fixed_o16(acc, params[o]) as f32) * sc
+                            } else {
+                                f32::from(requant_fixed(acc, params[o])) * sc
+                            };
                         }
                     });
                 }
@@ -672,12 +901,123 @@ impl SharedIoArena {
         }
         Ok(())
     }
+
+    fn validate_pin_capacity(&self, shards: &[ResidentSubgraph]) -> Result<()> {
+        for shard in shards {
+            for (pin, len, cap) in [
+                ("in_pin", shard.in_bytes, self.in_pin.len()),
+                ("out_pin", shard.out_bytes, self.out_pin.len()),
+            ] {
+                if len > cap {
+                    return Err(ExtRuntimeError::Validation(format!(
+                        "{}: transfer length {len} exceeds SharedIoArena {pin} capacity {cap}",
+                        shard.name
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn stage_wave(
+        &mut self,
+        dev: &dyn AriesDevice,
+        wave: &[ResidentSubgraph],
+        input: &[f32],
+    ) -> Result<(u32, [f32; LOCAL_CORES.len()])> {
+        let mut core_mask = 0;
+        let mut inv_ratios = [1.0; LOCAL_CORES.len()];
+        for (idx, shard) in wave.iter().enumerate() {
+            let addr = shard.in_ddr_addr;
+            let staged = wave[..idx].iter().position(|p| p.in_ddr_addr == addr);
+            inv_ratios[idx] = if let Some(prev) = staged {
+                inv_ratios[prev]
+            } else {
+                let dst = &mut self.in_pin.as_mut_slice()[..shard.in_bytes];
+                let inv_ratio = if shard.in_is_16 {
+                    // Use one input and one accumulator guard for every shard reading this address.
+                    let max_w_l2 = wave[idx..]
+                        .iter()
+                        .filter(|p| p.in_ddr_addr == addr)
+                        .map(|p| p.max_w_l2)
+                        .fold(0.0, f32::max);
+                    quantize_input_dynamic_a16(&input[..shard.k], shard.in_scale, max_w_l2, dst)
+                } else {
+                    quantize_input_dynamic(input, shard.in_scale, dst)
+                };
+                self.in_pin.write_to_npu(addr, shard.in_bytes)?;
+                inv_ratio
+            };
+            let seq = LOCAL_CORES[idx];
+            let imem_addr = core_seq_to_imem_addr(seq).expect("local core IMEM");
+            self.upload_imem(dev, imem_addr, &shard.imem_boot)?;
+            core_mask |= 1u32 << seq;
+        }
+        Ok((core_mask, inv_ratios))
+    }
+
+    fn read_wave_output(&mut self, wave: &[ResidentSubgraph]) -> Result<Option<u64>> {
+        if !self.shared_io_enabled {
+            return Ok(None);
+        }
+        let start = wave[0].out_ddr_addr;
+        let mut end = start;
+        for shard in wave {
+            if shard.out_ddr_addr < end {
+                return Ok(None);
+            }
+            let Some(shard_end) = shard.out_ddr_addr.checked_add(shard.out_bytes as u64) else {
+                return Ok(None);
+            };
+            end = shard_end;
+        }
+        let Ok(len) = usize::try_from(end - start) else {
+            return Ok(None);
+        };
+        if len > self.out_pin.len() {
+            return Ok(None);
+        }
+        self.out_pin.read_from_npu(start, len)?;
+        Ok(Some(start))
+    }
+
+    fn read_shard_output(
+        &mut self,
+        shard: &ResidentSubgraph,
+        wave_start: Option<u64>,
+    ) -> Result<&[u8]> {
+        let data = if let Some(start) = wave_start {
+            // read_wave_output checked the span and each address in the wave.
+            self.out_pin
+                .as_slice()
+                .get((shard.out_ddr_addr - start) as usize..)
+        } else if shard.out_bytes <= self.out_pin.len() {
+            self.out_pin
+                .read_from_npu(shard.out_ddr_addr, shard.out_bytes)?;
+            Some(self.out_pin.as_slice())
+        } else {
+            None
+        };
+        data.and_then(|data| data.get(..shard.out_bytes))
+            .ok_or_else(|| {
+                ExtRuntimeError::Validation(format!(
+                    "{}: output range exceeds SharedIoArena out_pin capacity {}",
+                    shard.name,
+                    self.out_pin.len()
+                ))
+            })
+    }
 }
 
 struct ResidentSubgraph {
     name: String,
     k: usize,
     n: usize,
+    in_is_16: bool,
+    out_is_16: bool,
+    in_bytes: usize,
+    out_bytes: usize,
+    max_w_l2: f32,
     in_scale: f32,
     out_scales: Vec<f32>,
     _ddr: Option<DdrAllocation>,
@@ -686,6 +1026,25 @@ struct ResidentSubgraph {
     imem_boot: Vec<u8>,
     cpu_sim: Option<CpuSimLinear>,
     mxq_header: aries_mxq::MxqHeader,
+}
+
+fn validate_shared_inputs(shards: &[ResidentSubgraph]) -> Result<()> {
+    for (idx, shard) in shards.iter().enumerate() {
+        if let Some(other) = shards[..idx].iter().find(|other| {
+            shard.in_ddr_addr != 0
+                && shard.in_ddr_addr == other.in_ddr_addr
+                && (shard.in_is_16 != other.in_is_16
+                    || shard.k != other.k
+                    || shard.in_bytes != other.in_bytes
+                    || shard.in_scale.to_bits() != other.in_scale.to_bits())
+        }) {
+            return Err(ExtRuntimeError::Validation(format!(
+                "{} and {}: incompatible inputs at shared input DDR address 0x{:x}",
+                other.name, shard.name, shard.in_ddr_addr,
+            )));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) struct ShardedProj {
@@ -716,6 +1075,53 @@ impl ShardedProj {
         Ok(())
     }
 
+    fn validate_input_dimensions(&self) -> Result<()> {
+        if let Some((first, rest)) = self.shards.split_first() {
+            for shard in rest {
+                if shard.in_is_16 != first.in_is_16 {
+                    return Err(ExtRuntimeError::Validation(format!(
+                        "{}: input activation width differs from {}",
+                        shard.name, first.name,
+                    )));
+                }
+                if shard.k != first.k {
+                    return Err(ExtRuntimeError::Validation(format!(
+                        "{}: input dimension {}, expected {} to match {}",
+                        shard.name, shard.k, first.k, first.name,
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_buffers(&self, input_len: usize, output_len: usize) -> Result<usize> {
+        self.validate_input_dimensions()?;
+        for wave in self.shards.chunks(LOCAL_CORES.len()) {
+            validate_shared_inputs(wave)?;
+        }
+        let total_n = checked_dimension(
+            self.shards
+                .iter()
+                .try_fold(0usize, |n, shard| n.checked_add(shard.n)),
+            "projection output",
+        )?;
+        if output_len < total_n {
+            return Err(ExtRuntimeError::Validation(format!(
+                "projection output needs {total_n} elements, got {output_len}"
+            )));
+        }
+        for shard in &self.shards {
+            if input_len < shard.k {
+                return Err(ExtRuntimeError::Validation(format!(
+                    "{}: projection input needs {} elements, got {input_len}",
+                    shard.name, shard.k
+                )));
+            }
+        }
+        Ok(total_n)
+    }
+
     #[cfg(test)]
     pub(crate) fn empty_for_test() -> Self {
         Self { shards: Vec::new() }
@@ -725,12 +1131,14 @@ impl ShardedProj {
 fn load_subgraph(
     name: &str,
     mxq_bytes: &[u8],
+    allow_a16: bool,
     backend: &PackBackend,
     dev: Option<&Arc<dyn AriesDevice>>,
     alloc: &mut BankAllocator,
     shared_io: Option<(u64, u64)>,
 ) -> Result<ResidentSubgraph> {
     let archive = MxqArchive::parse(mxq_bytes)?;
+    validate_subgraph_activations(name, &archive, allow_a16)?;
     let bundle = archive
         .bundles
         .first()
@@ -743,18 +1151,36 @@ fn load_subgraph(
         .outputs
         .first()
         .ok_or_else(|| ExtRuntimeError::Validation(format!("{name}: no outputs")))?;
-    let elements = |shape: [u32; 3]| {
-        shape
-            .into_iter()
-            .try_fold(1usize, |len, dim| len.checked_mul(dim as usize))
+    let activation_size = |desc: &TensorDesc, is_16, io| {
+        let logical = desc
+            .checked_logical_elements()
+            .filter(|&len| len > 0)
+            .ok_or_else(|| {
+                ExtRuntimeError::Validation(format!(
+                    "{name}: invalid {io} dimensions {:?}",
+                    desc.logical_shape
+                ))
+            })?;
+        let padded = desc
+            .checked_padded_elements()
+            .filter(|&len| len >= logical)
+            .ok_or_else(|| {
+                ExtRuntimeError::Validation(format!(
+                    "{name}: invalid {io} padded dimensions {:?} for {logical} elements",
+                    desc.padded_shape
+                ))
+            })?;
+        Ok::<_, ExtRuntimeError>((logical, if is_16 { padded } else { logical }))
     };
-    let logical_elements = |shape, io| {
-        elements(shape).filter(|&len| len > 0).ok_or_else(|| {
-            ExtRuntimeError::Validation(format!("{name}: invalid {io} dimensions {shape:?}"))
-        })
+    let in_is_16 = archive.graph.in_act_bits == 16;
+    let out_is_16 = archive.graph.out_act_bits == 16;
+    let (k, in_bytes) = activation_size(in_desc, in_is_16, "input")?;
+    let (n, out_bytes) = activation_size(out_desc, out_is_16, "output")?;
+    let max_w_l2 = if in_is_16 {
+        max_weight_row_l2_from_archive(&archive, n, k)?
+    } else {
+        0.0
     };
-    let k = logical_elements(in_desc.logical_shape, "input")?;
-    let n = logical_elements(out_desc.logical_shape, "output")?;
     let in_scale = in_desc.scales.first().copied().unwrap_or(1.0);
     let out_scales = if out_desc.scales.is_empty() {
         vec![1.0]
@@ -763,11 +1189,16 @@ fn load_subgraph(
     };
 
     if matches!(backend, PackBackend::CpuSim) {
-        let sim = CpuSimLinear::from_archive(&archive, n, k)?;
+        let sim = CpuSimLinear::from_archive(&archive, n, k, out_is_16)?;
         return Ok(ResidentSubgraph {
             name: name.to_string(),
             k,
             n,
+            in_is_16,
+            out_is_16,
+            in_bytes,
+            out_bytes,
+            max_w_l2,
             in_scale,
             out_scales,
             _ddr: None,
@@ -779,18 +1210,6 @@ fn load_subgraph(
         });
     }
 
-    for tensor in archive
-        .bundles
-        .iter()
-        .flat_map(|b| b.inputs.iter().chain(&b.outputs))
-    {
-        if elements(tensor.padded_shape).is_none() || elements(tensor.logical_shape).is_none() {
-            return Err(ExtRuntimeError::Validation(format!(
-                "{name}: dimensions overflow for {}",
-                tensor.name
-            )));
-        }
-    }
     let dev = dev.expect("device required for Device/Mock");
     let in_compiled = in_desc
         .addr_for_mode(CoreMode::Single)
@@ -869,6 +1288,11 @@ fn load_subgraph(
         name: name.to_string(),
         k,
         n,
+        in_is_16,
+        out_is_16,
+        in_bytes,
+        out_bytes,
+        max_w_l2,
         in_scale,
         out_scales,
         _ddr: Some(ddr),
@@ -880,6 +1304,14 @@ fn load_subgraph(
     })
 }
 
+pub(crate) fn has_proj_entry(reader: &MxqPackArchive, base_name: &str) -> bool {
+    let manifest = reader.manifest();
+    manifest.find_entry(&format!("{base_name}.mxq")).is_some()
+        || manifest
+            .find_entry(&format!("{base_name}_s0.mxq"))
+            .is_some()
+}
+
 pub(crate) fn load_sharded_proj(
     reader: &MxqPackArchive,
     base_name: &str,
@@ -888,23 +1320,24 @@ pub(crate) fn load_sharded_proj(
     alloc: &mut BankAllocator,
     io: Option<&SharedIoArena>,
 ) -> Result<ShardedProj> {
+    let allow_a16 = reader.has_required_feature(FEATURE_A16_S8S8_V1);
     let active_arena = io.filter(|a| a.shared_io_enabled);
     let shared_base = active_arena.map(|a| (a.in_phy, a.out_phy));
     let single = format!("{base_name}.mxq");
     if reader.manifest().find_entry(&single).is_some() {
         let raw = reader.read_entry(&single)?;
-        let sg = load_subgraph(&single, &raw, backend, dev, alloc, shared_base)?;
+        let sg = load_subgraph(&single, &raw, allow_a16, backend, dev, alloc, shared_base)?;
         if let Some(arena) = active_arena {
-            if sg.k > arena.in_ddr_size {
+            if sg.in_bytes > arena.in_ddr_size {
                 return Err(ExtRuntimeError::Validation(format!(
                     "{single}: shared_io input size {} exceeds arena in_ddr_size {}",
-                    sg.k, arena.in_ddr_size
+                    sg.in_bytes, arena.in_ddr_size
                 )));
             }
-            if align_up_4k(sg.n)? > arena.out_ddr_size {
+            if align_up_4k(sg.out_bytes)? > arena.out_ddr_size {
                 return Err(ExtRuntimeError::Validation(format!(
                     "{single}: shared_io output size {} exceeds arena out_ddr_size {}",
-                    sg.n, arena.out_ddr_size
+                    sg.out_bytes, arena.out_ddr_size
                 )));
             }
         }
@@ -932,16 +1365,16 @@ pub(crate) fn load_sharded_proj(
         } else {
             None
         };
-        let sg = load_subgraph(&name, &raw, backend, dev, alloc, sio)?;
-        let stride = align_up_4k(sg.n)?;
+        let sg = load_subgraph(&name, &raw, allow_a16, backend, dev, alloc, sio)?;
+        let stride = align_up_4k(sg.out_bytes)?;
         let next_off = wave_out_off.checked_add(stride).ok_or_else(|| {
             ExtRuntimeError::Validation(format!("{name}: shared_io wave offset overflow"))
         })?;
         if let Some(arena) = active_arena {
-            if sg.k > arena.in_ddr_size {
+            if sg.in_bytes > arena.in_ddr_size {
                 return Err(ExtRuntimeError::Validation(format!(
                     "{name}: shared_io input size {} exceeds arena in_ddr_size {}",
-                    sg.k, arena.in_ddr_size
+                    sg.in_bytes, arena.in_ddr_size
                 )));
             }
             if next_off > arena.out_ddr_size {
@@ -957,7 +1390,10 @@ pub(crate) fn load_sharded_proj(
     if shards.is_empty() {
         return Err(ExtRuntimeError::EntryNotFound(format!("{base_name}.mxq")));
     }
-    Ok(ShardedProj { shards })
+    let proj = ShardedProj { shards };
+    proj.validate_input_dimensions()?;
+    validate_shared_inputs(&proj.shards)?;
+    Ok(proj)
 }
 
 #[inline]
@@ -967,6 +1403,77 @@ fn quantize_input_dynamic(x_f32: &[f32], in_scale: f32, dst_u8: &mut [u8]) -> f3
     let inv_dyn = 1.0 / dyn_in;
     for (d, &v) in dst_u8.iter_mut().zip(x_f32.iter()) {
         *d = (v * inv_dyn).round().clamp(-128.0, 127.0) as i8 as u8;
+    }
+    dyn_in / in_scale.max(1e-12)
+}
+
+#[inline]
+fn quantize_input_dynamic_a16_i32(x_f32: &[f32], max_w_l2: f32, dst_i32: &mut [i32]) -> f32 {
+    let mut amax = 0.0f32;
+    let mut sum_sq = 0.0f64;
+    for &v in x_f32 {
+        amax = amax.max(v.abs());
+        sum_sq += f64::from(v) * f64::from(v);
+    }
+    let l2 = sum_sq.sqrt() as f32;
+    let guard_min = if max_w_l2 > 0.0 {
+        (l2 * max_w_l2) / ARIES_ACC_I30_GUARD_MAX
+    } else {
+        0.0
+    };
+    let dyn_in = (amax / (ARIES_A16_MAX as f32)).max(guard_min).max(1e-9);
+    let inv_dyn = 1.0 / dyn_in;
+    for (d, &v) in dst_i32.iter_mut().zip(x_f32.iter()) {
+        *d = (v * inv_dyn)
+            .round()
+            .clamp(ARIES_A16_MIN as f32, ARIES_A16_MAX as f32) as i32;
+    }
+    dyn_in
+}
+
+/// Pack `x_f32` into planar `PL_HL_S8S8` 128-byte K-tiles (`bytes[0..64]=hi_s8, bytes[64..128]=lo_s8`)
+/// with dynamic peak scaling + Cauchy-Schwarz `i30` saturation guard, returning `dyn_in / in_scale`.
+#[inline]
+fn quantize_input_dynamic_a16(
+    x_f32: &[f32],
+    in_scale: f32,
+    max_w_l2: f32,
+    dst_u8: &mut [u8],
+) -> f32 {
+    let mut amax = 0.0f32;
+    let mut sum_sq = 0.0f64;
+    for &v in x_f32 {
+        amax = amax.max(v.abs());
+        sum_sq += f64::from(v) * f64::from(v);
+    }
+    let l2 = sum_sq.sqrt() as f32;
+    let guard_min = if max_w_l2 > 0.0 {
+        (l2 * max_w_l2) / ARIES_ACC_I30_GUARD_MAX
+    } else {
+        0.0
+    };
+    let dyn_in = (amax / (ARIES_A16_MAX as f32)).max(guard_min).max(1e-9);
+    let inv_dyn = 1.0 / dyn_in;
+    let tiles = x_f32.len().div_ceil(ARIES_TILE_IC);
+    debug_assert!(dst_u8.len() >= tiles * 128);
+    for t in 0..tiles {
+        let base = t * 128;
+        let x0 = t * ARIES_TILE_IC;
+        for c in 0..ARIES_TILE_IC {
+            let idx = x0 + c;
+            if idx < x_f32.len() {
+                let q = (x_f32[idx] * inv_dyn)
+                    .round()
+                    .clamp(ARIES_A16_MIN as f32, ARIES_A16_MAX as f32)
+                    as i32;
+                let (hi, lo) = encode_a16_s8s8_lane(q);
+                dst_u8[base + c] = hi as u8;
+                dst_u8[base + ARIES_TILE_IC + c] = lo as u8;
+            } else {
+                dst_u8[base + c] = 0;
+                dst_u8[base + ARIES_TILE_IC + c] = 0;
+            }
+        }
     }
     dyn_in / in_scale.max(1e-12)
 }
@@ -985,6 +1492,27 @@ fn dequant_into(raw: &[u8], out_scales: &[f32], inv_ratio: f32, dst: &mut [f32])
     }
 }
 
+#[inline]
+fn dequant_o16_into(raw: &[u8], n: usize, out_scales: &[f32], inv_ratio: f32, dst: &mut [f32]) {
+    let per_ch = out_scales.len() >= n;
+    let fallback = out_scales.first().copied().unwrap_or(1.0) * inv_ratio;
+    let tiles = n.div_ceil(ARIES_TILE_OC);
+    for t in 0..tiles {
+        let base = t * 128;
+        let o0 = t * ARIES_TILE_OC;
+        let lim = ARIES_TILE_OC.min(n - o0);
+        for c in 0..lim {
+            let v = decode_a16_s8s8_lane(raw[base + c] as i8, raw[base + ARIES_TILE_OC + c] as i8);
+            let sc = if per_ch {
+                out_scales[o0 + c] * inv_ratio
+            } else {
+                fallback
+            };
+            dst[o0 + c] = (v as f32) * sc;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_sharded_proj(
     proj: &ShardedProj,
@@ -996,20 +1524,36 @@ pub(crate) fn run_sharded_proj(
     dst: &mut [f32],
     npu_ns: &mut u64,
 ) -> Result<()> {
+    proj.validate_buffers(x_f32.len(), dst.len())?;
     let t0 = Instant::now();
     if matches!(backend, PackBackend::CpuSim) {
-        let mut x_q = vec![0i8; x_f32.len()];
-        let amax = x_f32.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
-        let dyn_in = (amax / 127.0).max(1e-7);
-        let inv_dyn = 1.0 / dyn_in;
-        for (d, &v) in x_q.iter_mut().zip(x_f32.iter()) {
-            *d = (v * inv_dyn).round().clamp(-128.0, 127.0) as i8;
-        }
+        let any_a8 = proj.shards.iter().any(|sh| !sh.in_is_16);
+        let (x_q8, dyn_in_8) = if any_a8 {
+            let mut x_q = vec![0i8; x_f32.len()];
+            let amax = x_f32.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+            let dyn_in = (amax / 127.0).max(1e-7);
+            let inv_dyn = 1.0 / dyn_in;
+            for (d, &v) in x_q.iter_mut().zip(x_f32.iter()) {
+                *d = (v * inv_dyn).round().clamp(-128.0, 127.0) as i8;
+            }
+            (x_q, dyn_in)
+        } else {
+            (Vec::new(), 1.0)
+        };
+        let mut x_q16 = Vec::new();
         let mut off = 0usize;
         for sh in &proj.shards {
             let sim = sh.cpu_sim.as_ref().expect("cpu_sim");
-            let inv_ratio = dyn_in / sh.in_scale.max(1e-12);
-            sim.run_i8_into(&x_q, &sh.out_scales, inv_ratio, &mut dst[off..off + sh.n]);
+            if sh.in_is_16 {
+                x_q16.resize(sh.k, 0);
+                let dyn_in =
+                    quantize_input_dynamic_a16_i32(&x_f32[..sh.k], sh.max_w_l2, &mut x_q16);
+                let inv_ratio = dyn_in / sh.in_scale.max(1e-12);
+                sim.run_a16_into(&x_q16, &sh.out_scales, inv_ratio, &mut dst[off..off + sh.n]);
+            } else {
+                let inv_ratio = dyn_in_8 / sh.in_scale.max(1e-12);
+                sim.run_i8_into(&x_q8, &sh.out_scales, inv_ratio, &mut dst[off..off + sh.n]);
+            }
             off += sh.n;
         }
         *npu_ns += t0.elapsed().as_nanos() as u64;
@@ -1018,53 +1562,11 @@ pub(crate) fn run_sharded_proj(
 
     let dev = dev.expect("device required");
     let io = io.expect("SharedIoArena required");
-    if x_f32.len() > io.in_pin.len() {
-        return Err(ExtRuntimeError::Validation(format!(
-            "input length {} exceeds SharedIoArena in_pin capacity {}",
-            x_f32.len(),
-            io.in_pin.len()
-        )));
-    }
+    io.validate_pin_capacity(&proj.shards)?;
     let mut global_off = 0usize;
-    let mut inv_ratios = [1.0f32; 8];
 
     for chunk in proj.shards.chunks(LOCAL_CORES.len()) {
-        let mut core_mask = 0u32;
-        let first_in = chunk[0].in_ddr_addr;
-        let first_scale_bits = chunk[0].in_scale.to_bits();
-        let all_share_in = chunk
-            .iter()
-            .all(|p| p.in_ddr_addr == first_in && p.in_scale.to_bits() == first_scale_bits);
-
-        if all_share_in {
-            let inv_ratio = quantize_input_dynamic(
-                x_f32,
-                chunk[0].in_scale,
-                &mut io.in_pin.as_mut_slice()[..x_f32.len()],
-            );
-            io.in_pin.write_to_npu(first_in, x_f32.len())?;
-            for (idx, p) in chunk.iter().enumerate() {
-                let seq = LOCAL_CORES[idx];
-                let imem_addr = core_seq_to_imem_addr(seq).expect("local core IMEM");
-                io.upload_imem(dev.as_ref(), imem_addr, &p.imem_boot)?;
-                inv_ratios[idx] = inv_ratio;
-                core_mask |= 1u32 << seq;
-            }
-        } else {
-            for (idx, p) in chunk.iter().enumerate() {
-                let seq = LOCAL_CORES[idx];
-                let imem_addr = core_seq_to_imem_addr(seq).expect("local core IMEM");
-                let inv_ratio = quantize_input_dynamic(
-                    x_f32,
-                    p.in_scale,
-                    &mut io.in_pin.as_mut_slice()[..x_f32.len()],
-                );
-                io.upload_imem(dev.as_ref(), imem_addr, &p.imem_boot)?;
-                io.in_pin.write_to_npu(p.in_ddr_addr, x_f32.len())?;
-                inv_ratios[idx] = inv_ratio;
-                core_mask |= 1u32 << seq;
-            }
-        }
+        let (core_mask, inv_ratios) = io.stage_wave(dev.as_ref(), chunk, x_f32)?;
 
         let op = CqBatchOp {
             core_mask,
@@ -1076,65 +1578,22 @@ pub(crate) fn run_sharded_proj(
             ExtRuntimeError::Validation(format!("{}: submit_batch: {e}", chunk[0].name))
         })?;
 
-        let first_out = chunk[0].out_ddr_addr;
-        let mut prev_end = first_out;
-        let mut single_span_ok = io.shared_io_enabled;
-        let mut span_bytes = 0usize;
-        if single_span_ok {
-            for p in chunk {
-                if p.out_ddr_addr < prev_end {
-                    single_span_ok = false;
-                    break;
-                }
-                let Some(end) = p.out_ddr_addr.checked_add(p.n as u64) else {
-                    single_span_ok = false;
-                    break;
-                };
-                let Some(span_u64) = end.checked_sub(first_out) else {
-                    single_span_ok = false;
-                    break;
-                };
-                let Ok(span) = usize::try_from(span_u64) else {
-                    single_span_ok = false;
-                    break;
-                };
-                prev_end = end;
-                span_bytes = span;
+        let wave_start = io.read_wave_output(chunk)?;
+        for (idx, p) in chunk.iter().enumerate() {
+            let end = checked_dimension(global_off.checked_add(p.n), &p.name)?;
+            let output = dst.get_mut(global_off..end).ok_or_else(|| {
+                ExtRuntimeError::Validation(format!(
+                    "{}: output range {global_off}..{end} exceeds projection output capacity",
+                    p.name
+                ))
+            })?;
+            let raw = io.read_shard_output(p, wave_start)?;
+            if p.out_is_16 {
+                dequant_o16_into(raw, p.n, &p.out_scales, inv_ratios[idx], output);
+            } else {
+                dequant_into(raw, &p.out_scales, inv_ratios[idx], output);
             }
-        }
-
-        if single_span_ok && span_bytes <= io.out_pin.len() {
-            io.out_pin.read_from_npu(first_out, span_bytes)?;
-            let raw_all = io.out_pin.as_slice();
-            for (idx, p) in chunk.iter().enumerate() {
-                let off = (p.out_ddr_addr - first_out) as usize;
-                dequant_into(
-                    &raw_all[off..off + p.n],
-                    &p.out_scales,
-                    inv_ratios[idx],
-                    &mut dst[global_off..global_off + p.n],
-                );
-                global_off += p.n;
-            }
-        } else {
-            for (idx, p) in chunk.iter().enumerate() {
-                if p.n > io.out_pin.len() {
-                    return Err(ExtRuntimeError::Validation(format!(
-                        "{}: output length {} exceeds SharedIoArena out_pin capacity {}",
-                        p.name,
-                        p.n,
-                        io.out_pin.len()
-                    )));
-                }
-                io.out_pin.read_from_npu(p.out_ddr_addr, p.n)?;
-                dequant_into(
-                    &io.out_pin.as_slice()[..p.n],
-                    &p.out_scales,
-                    inv_ratios[idx],
-                    &mut dst[global_off..global_off + p.n],
-                );
-                global_off += p.n;
-            }
+            global_off = end;
         }
     }
     *npu_ns += t0.elapsed().as_nanos() as u64;
@@ -1168,6 +1627,34 @@ fn argmax_raw_bytes(raw: &[u8], out_scales: &[f32], inv_ratio: f32) -> (usize, f
     (best_i, best_v)
 }
 
+#[inline]
+fn argmax_raw_o16_bytes(raw: &[u8], n: usize, out_scales: &[f32], inv_ratio: f32) -> (usize, f32) {
+    let mut best_i = 0usize;
+    let mut best_v = f32::NEG_INFINITY;
+    let per_ch = out_scales.len() >= n;
+    let fallback = out_scales.first().copied().unwrap_or(1.0) * inv_ratio;
+    let tiles = n.div_ceil(ARIES_TILE_OC);
+    for t in 0..tiles {
+        let base = t * 128;
+        let o0 = t * ARIES_TILE_OC;
+        let lim = ARIES_TILE_OC.min(n - o0);
+        for c in 0..lim {
+            let q = decode_a16_s8s8_lane(raw[base + c] as i8, raw[base + ARIES_TILE_OC + c] as i8);
+            let sc = if per_ch {
+                out_scales[o0 + c] * inv_ratio
+            } else {
+                fallback
+            };
+            let v = (q as f32) * sc;
+            if v > best_v {
+                best_v = v;
+                best_i = o0 + c;
+            }
+        }
+    }
+    (best_i, best_v)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_sharded_argmax(
     proj: &ShardedProj,
@@ -1179,7 +1666,9 @@ pub(crate) fn run_sharded_argmax(
     scratch_logits: &mut [f32],
     npu_ns: &mut u64,
 ) -> Result<u32> {
+    let total_n = proj.validate_buffers(x_f32.len(), scratch_logits.len())?;
     if matches!(backend, PackBackend::CpuSim) {
+        let scratch_logits = &mut scratch_logits[..total_n];
         run_sharded_proj(
             proj,
             x_f32,
@@ -1202,54 +1691,12 @@ pub(crate) fn run_sharded_argmax(
     let t0 = Instant::now();
     let dev = dev.expect("device required");
     let io = io.expect("SharedIoArena required");
-    if x_f32.len() > io.in_pin.len() {
-        return Err(ExtRuntimeError::Validation(format!(
-            "input length {} exceeds SharedIoArena in_pin capacity {}",
-            x_f32.len(),
-            io.in_pin.len()
-        )));
-    }
+    io.validate_pin_capacity(&proj.shards)?;
     let mut global_off = 0usize;
     let mut best = (0usize, f32::NEG_INFINITY);
-    let mut inv_ratios = [1.0f32; 8];
 
     for chunk in proj.shards.chunks(LOCAL_CORES.len()) {
-        let mut core_mask = 0u32;
-        let first_in = chunk[0].in_ddr_addr;
-        let first_scale_bits = chunk[0].in_scale.to_bits();
-        let all_share_in = chunk
-            .iter()
-            .all(|p| p.in_ddr_addr == first_in && p.in_scale.to_bits() == first_scale_bits);
-
-        if all_share_in {
-            let inv_ratio = quantize_input_dynamic(
-                x_f32,
-                chunk[0].in_scale,
-                &mut io.in_pin.as_mut_slice()[..x_f32.len()],
-            );
-            io.in_pin.write_to_npu(first_in, x_f32.len())?;
-            for (idx, p) in chunk.iter().enumerate() {
-                let seq = LOCAL_CORES[idx];
-                let imem_addr = core_seq_to_imem_addr(seq).expect("local core IMEM");
-                io.upload_imem(dev.as_ref(), imem_addr, &p.imem_boot)?;
-                inv_ratios[idx] = inv_ratio;
-                core_mask |= 1u32 << seq;
-            }
-        } else {
-            for (idx, p) in chunk.iter().enumerate() {
-                let seq = LOCAL_CORES[idx];
-                let imem_addr = core_seq_to_imem_addr(seq).expect("local core IMEM");
-                let inv_ratio = quantize_input_dynamic(
-                    x_f32,
-                    p.in_scale,
-                    &mut io.in_pin.as_mut_slice()[..x_f32.len()],
-                );
-                io.upload_imem(dev.as_ref(), imem_addr, &p.imem_boot)?;
-                io.in_pin.write_to_npu(p.in_ddr_addr, x_f32.len())?;
-                inv_ratios[idx] = inv_ratio;
-                core_mask |= 1u32 << seq;
-            }
-        }
+        let (core_mask, inv_ratios) = io.stage_wave(dev.as_ref(), chunk, x_f32)?;
 
         let op = CqBatchOp {
             core_mask,
@@ -1261,66 +1708,18 @@ pub(crate) fn run_sharded_argmax(
             ExtRuntimeError::Validation(format!("{}: submit_batch: {e}", chunk[0].name))
         })?;
 
-        let first_out = chunk[0].out_ddr_addr;
-        let mut prev_end = first_out;
-        let mut single_span_ok = io.shared_io_enabled;
-        let mut span_bytes = 0usize;
-        if single_span_ok {
-            for p in chunk {
-                if p.out_ddr_addr < prev_end {
-                    single_span_ok = false;
-                    break;
-                }
-                let Some(end) = p.out_ddr_addr.checked_add(p.n as u64) else {
-                    single_span_ok = false;
-                    break;
-                };
-                let Some(span_u64) = end.checked_sub(first_out) else {
-                    single_span_ok = false;
-                    break;
-                };
-                let Ok(span) = usize::try_from(span_u64) else {
-                    single_span_ok = false;
-                    break;
-                };
-                prev_end = end;
-                span_bytes = span;
+        let wave_start = io.read_wave_output(chunk)?;
+        for (idx, p) in chunk.iter().enumerate() {
+            let raw = io.read_shard_output(p, wave_start)?;
+            let (li, lv) = if p.out_is_16 {
+                argmax_raw_o16_bytes(raw, p.n, &p.out_scales, inv_ratios[idx])
+            } else {
+                argmax_raw_bytes(raw, &p.out_scales, inv_ratios[idx])
+            };
+            if lv > best.1 {
+                best = (global_off + li, lv);
             }
-        }
-
-        if single_span_ok && span_bytes <= io.out_pin.len() {
-            io.out_pin.read_from_npu(first_out, span_bytes)?;
-            let raw_all = io.out_pin.as_slice();
-            for (idx, p) in chunk.iter().enumerate() {
-                let off = (p.out_ddr_addr - first_out) as usize;
-                let (li, lv) =
-                    argmax_raw_bytes(&raw_all[off..off + p.n], &p.out_scales, inv_ratios[idx]);
-                if lv > best.1 {
-                    best = (global_off + li, lv);
-                }
-                global_off += p.n;
-            }
-        } else {
-            for (idx, p) in chunk.iter().enumerate() {
-                if p.n > io.out_pin.len() {
-                    return Err(ExtRuntimeError::Validation(format!(
-                        "{}: output length {} exceeds SharedIoArena out_pin capacity {}",
-                        p.name,
-                        p.n,
-                        io.out_pin.len()
-                    )));
-                }
-                io.out_pin.read_from_npu(p.out_ddr_addr, p.n)?;
-                let (li, lv) = argmax_raw_bytes(
-                    &io.out_pin.as_slice()[..p.n],
-                    &p.out_scales,
-                    inv_ratios[idx],
-                );
-                if lv > best.1 {
-                    best = (global_off + li, lv);
-                }
-                global_off += p.n;
-            }
+            global_off += p.n;
         }
     }
     *npu_ns += t0.elapsed().as_nanos() as u64;
@@ -1333,6 +1732,16 @@ pub(crate) fn run_sharded_argmax(
 
 pub(crate) fn checked_dimension(value: Option<usize>, name: &str) -> Result<usize> {
     value.ok_or_else(|| ExtRuntimeError::Validation(format!("{name}: dimension overflow")))
+}
+
+pub(crate) fn checked_arena_bytes(elems: usize, a16_scale: usize, context: &str) -> Result<usize> {
+    checked_dimension(
+        elems
+            .div_ceil(ARIES_TILE_IC)
+            .checked_mul(ARIES_TILE_IC)
+            .and_then(|n| n.checked_mul(a16_scale)),
+        context,
+    )
 }
 
 pub(crate) fn zeroed_f32(len: usize, name: &str) -> Result<Vec<f32>> {
@@ -1697,14 +2106,15 @@ impl RopeTable {
         head_dim: usize,
         theta: f64,
         partial_rotary_factor: Option<f64>,
-    ) -> Self {
+    ) -> Result<Self> {
         let half = head_dim / 2;
         let rot_pairs = match partial_rotary_factor {
             Some(f) if f < 1.0 => (((head_dim as f64) * f).round() as usize / 2).min(half),
             _ => half,
         };
-        let mut cos = vec![0.0f32; max_seq * rot_pairs];
-        let mut sin = vec![0.0f32; max_seq * rot_pairs];
+        let len = checked_dimension(max_seq.checked_mul(rot_pairs), "Gemma 4 RoPE table")?;
+        let mut cos = zeroed_f32(len, "Gemma 4 RoPE cosine")?;
+        let mut sin = zeroed_f32(len, "Gemma 4 RoPE sine")?;
         for d in 0..rot_pairs {
             let freq = 1.0 / theta.powf((2 * d) as f64 / (head_dim as f64));
             for pos in 0..max_seq {
@@ -1713,12 +2123,12 @@ impl RopeTable {
                 sin[pos * rot_pairs + d] = angle.sin() as f32;
             }
         }
-        Self {
+        Ok(Self {
             head_dim,
             rot_pairs,
             cos,
             sin,
-        }
+        })
     }
 
     #[inline]
@@ -1910,20 +2320,29 @@ impl Gemma4PackConfig {
             self.num_key_value_heads
         }
     }
-    fn q_dim(&self, l: usize) -> usize {
-        self.num_attention_heads * self.head_dim(l)
+    fn q_dim(&self, l: usize) -> Result<usize> {
+        checked_dimension(
+            self.num_attention_heads.checked_mul(self.head_dim(l)),
+            "Gemma 4 query dimension",
+        )
     }
-    fn kv_dim(&self, l: usize) -> usize {
-        self.kv_heads(l) * self.head_dim(l)
+    fn kv_dim(&self, l: usize) -> Result<usize> {
+        checked_dimension(
+            self.kv_heads(l).checked_mul(self.head_dim(l)),
+            "Gemma 4 key/value dimension",
+        )
     }
     fn k_eq_v(&self, l: usize) -> bool {
         self.attention_k_eq_v && self.is_full(l)
     }
-    fn inter(&self, l: usize) -> usize {
+    fn inter(&self, l: usize) -> Result<usize> {
         if self.use_double_wide_mlp && self.is_shared(l) {
-            self.intermediate_size * 2
+            checked_dimension(
+                self.intermediate_size.checked_mul(2),
+                "Gemma 4 double-wide MLP",
+            )
         } else {
-            self.intermediate_size
+            Ok(self.intermediate_size)
         }
     }
     fn has_ple(&self) -> bool {
@@ -2067,6 +2486,50 @@ impl Gemma4PackRunner {
         let g4_raw = reader.read_entry("gemma4_config.json")?;
         let cfg: Gemma4PackConfig = serde_json::from_slice(&g4_raw)
             .map_err(|e| ExtRuntimeError::Validation(format!("gemma4_config.json: {e}")))?;
+        if cfg.num_hidden_layers > reader.manifest().entries.len() {
+            return Err(ExtRuntimeError::Validation(format!(
+                "num_hidden_layers {} exceeds the number of pack entries",
+                cfg.num_hidden_layers,
+            )));
+        }
+
+        let (mut max_inter, mut max_q, mut max_kv) = if cfg.num_hidden_layers == 0 {
+            (cfg.intermediate_size, cfg.hidden_size, cfg.hidden_size)
+        } else {
+            (0, 0, 0)
+        };
+        for l in 0..cfg.num_hidden_layers {
+            max_inter = max_inter.max(cfg.inter(l)?);
+            max_q = max_q.max(cfg.q_dim(l)?);
+            max_kv = max_kv.max(cfg.kv_dim(l)?);
+        }
+        let gate_up_dim = checked_dimension(max_inter.checked_mul(2), "Gemma 4 gate/up")?;
+        let attn_out_dim = checked_dimension(max_q.checked_mul(2), "Gemma 4 attention output")?;
+        let qkv_buf_len = checked_dimension(
+            max_kv.checked_mul(2).and_then(|n| max_q.checked_add(n)),
+            "Gemma 4 QKV projection",
+        )?;
+        let ple_dim = cfg.hidden_size_per_layer_input;
+        let total_ple = checked_dimension(
+            cfg.num_hidden_layers.checked_mul(ple_dim),
+            "Gemma 4 per-layer input",
+        )?;
+        let a16_scale = if reader.has_required_feature(FEATURE_A16_S8S8_V1) {
+            2
+        } else {
+            1
+        };
+        let h = cfg.hidden_size;
+        let max_in = checked_arena_bytes(
+            h.max(max_inter).max(max_q),
+            a16_scale,
+            "Gemma 4 input arena",
+        )?;
+        let max_out = checked_arena_bytes(
+            cfg.vocab_size.max(gate_up_dim).max(attn_out_dim),
+            a16_scale,
+            "Gemma 4 output arena",
+        )?;
         let hadamard_blk = parse_hadamard_max_block(&reader)?;
 
         let tokenizer = if reader.manifest().find_entry("tokenizer.json").is_some() {
@@ -2096,17 +2559,6 @@ impl Gemma4PackRunner {
         };
 
         let mut alloc = BankAllocator::new(opts.num_banks);
-        let max_inter = (0..cfg.num_hidden_layers)
-            .map(|l| cfg.inter(l))
-            .max()
-            .unwrap_or(cfg.intermediate_size);
-        let max_q = (0..cfg.num_hidden_layers)
-            .map(|l| cfg.q_dim(l))
-            .max()
-            .unwrap_or(cfg.hidden_size);
-        let max_in = cfg.hidden_size.max(max_inter).max(max_q);
-        let max_out = cfg.vocab_size.max(2 * max_inter).max(max_q * 2);
-
         let io = if let Some(ref d) = dev {
             Some(SharedIoArena::new(
                 d,
@@ -2120,7 +2572,6 @@ impl Gemma4PackRunner {
             None
         };
 
-        let h = cfg.hidden_size;
         let embed_tokens = read_host_table(
             &reader,
             "embed_tokens",
@@ -2130,7 +2581,6 @@ impl Gemma4PackRunner {
         )?;
         let (embed_ple, ple_proj_norm, ple_model_proj, ple_model_proj_smooth_inv) = if cfg.has_ple()
         {
-            let ple_dim = cfg.hidden_size_per_layer_input;
             // Each token has one row (and one quantization scale) per layer.
             let ple_rows = checked_dimension(
                 cfg.ple_vocab_size().checked_mul(cfg.num_hidden_layers),
@@ -2171,10 +2621,10 @@ impl Gemma4PackRunner {
             let is_shared = cfg.is_shared(l);
             let kv_source = cfg.kv_source(l);
             let k_eq_v = cfg.k_eq_v(l);
-            let q_dim = cfg.q_dim(l);
-            let kv_dim = cfg.kv_dim(l);
+            let q_dim = cfg.q_dim(l)?;
+            let kv_dim = cfg.kv_dim(l)?;
             let head_dim = cfg.head_dim(l);
-            let inter = cfg.inter(l);
+            let inter = cfg.inter(l)?;
 
             let in_ln = read_host_f32(&reader, &format!("layer_{l:02}_input_layernorm"))?;
             let q_norm = read_host_f32(&reader, &format!("layer_{l:02}_q_norm"))?;
@@ -2184,6 +2634,7 @@ impl Gemma4PackRunner {
                 Some(read_host_f32(&reader, &format!("layer_{l:02}_k_norm"))?)
             };
 
+            let qkv_name = format!("layer_{l:02}_qkv_proj");
             let attn_proj = if is_shared {
                 AttnProj::QOnly(load_sharded_proj(
                     &reader,
@@ -2194,15 +2645,16 @@ impl Gemma4PackRunner {
                     io.as_ref(),
                 )?)
             } else if k_eq_v {
-                if let Ok(qk) = load_sharded_proj(
-                    &reader,
-                    &format!("layer_{l:02}_qk_proj"),
-                    &opts.backend,
-                    dev.as_ref(),
-                    &mut alloc,
-                    io.as_ref(),
-                ) {
-                    AttnProj::FusedQk(qk)
+                let qk_name = format!("layer_{l:02}_qk_proj");
+                if has_proj_entry(&reader, &qk_name) {
+                    AttnProj::FusedQk(load_sharded_proj(
+                        &reader,
+                        &qk_name,
+                        &opts.backend,
+                        dev.as_ref(),
+                        &mut alloc,
+                        io.as_ref(),
+                    )?)
                 } else {
                     let q = load_sharded_proj(
                         &reader,
@@ -2222,15 +2674,15 @@ impl Gemma4PackRunner {
                     )?;
                     AttnProj::SeparateQk { q, k }
                 }
-            } else if let Ok(qkv) = load_sharded_proj(
-                &reader,
-                &format!("layer_{l:02}_qkv_proj"),
-                &opts.backend,
-                dev.as_ref(),
-                &mut alloc,
-                io.as_ref(),
-            ) {
-                AttnProj::FusedQkv(qkv)
+            } else if has_proj_entry(&reader, &qkv_name) {
+                AttnProj::FusedQkv(load_sharded_proj(
+                    &reader,
+                    &qkv_name,
+                    &opts.backend,
+                    dev.as_ref(),
+                    &mut alloc,
+                    io.as_ref(),
+                )?)
             } else {
                 let q = load_sharded_proj(
                     &reader,
@@ -2273,15 +2725,16 @@ impl Gemma4PackRunner {
             let pre_ff_ln =
                 read_host_f32(&reader, &format!("layer_{l:02}_pre_feedforward_layernorm"))?;
 
-            let gate_up = if let Ok(gu) = load_sharded_proj(
-                &reader,
-                &format!("layer_{l:02}_gate_up_proj"),
-                &opts.backend,
-                dev.as_ref(),
-                &mut alloc,
-                io.as_ref(),
-            ) {
-                MlpGateUp::Fused(gu)
+            let gate_up_name = format!("layer_{l:02}_gate_up_proj");
+            let gate_up = if has_proj_entry(&reader, &gate_up_name) {
+                MlpGateUp::Fused(load_sharded_proj(
+                    &reader,
+                    &gate_up_name,
+                    &opts.backend,
+                    dev.as_ref(),
+                    &mut alloc,
+                    io.as_ref(),
+                )?)
             } else {
                 let gate = load_sharded_proj(
                     &reader,
@@ -2394,38 +2847,30 @@ impl Gemma4PackRunner {
         )?;
 
         let rope_sliding =
-            RopeTable::new(opts.max_seq_len, cfg.head_dim, cfg.sliding_rope_theta, None);
+            RopeTable::new(opts.max_seq_len, cfg.head_dim, cfg.sliding_rope_theta, None)?;
         let rope_full = RopeTable::new(
             opts.max_seq_len,
             cfg.global_head_dim,
             cfg.full_rope_theta,
             Some(cfg.full_partial_rotary_factor),
-        );
-
-        let max_kv_dim = layers.iter().map(|l| l.kv_dim).max().unwrap_or(h);
-        let ple_dim = cfg.hidden_size_per_layer_input;
-        let total_ple = if cfg.has_ple() {
-            cfg.num_hidden_layers * ple_dim
-        } else {
-            0
-        };
+        )?;
         let scratch = Gemma4Scratch {
-            hidden: vec![0.0f32; h],
-            xn: vec![0.0f32; h],
-            qkv_buf: vec![0.0f32; max_q + 2 * max_kv_dim],
-            attn_buf: vec![0.0f32; max_q],
-            o_buf: vec![0.0f32; h],
-            gu_buf: vec![0.0f32; 2 * max_inter],
-            act_buf: vec![0.0f32; max_inter],
-            down_buf: vec![0.0f32; h],
-            scores_buf: vec![0.0f32; opts.max_seq_len],
-            pg_buf: vec![0.0f32; ple_dim.max(1)],
-            pp_buf: vec![0.0f32; h],
-            tok_ple: vec![0.0f32; total_ple],
-            ctx_all: vec![0.0f32; total_ple],
-            ple_tmp_s: vec![0.0f32; ple_dim.max(1)],
-            ple_tmp_n: vec![0.0f32; ple_dim.max(1)],
-            logits: vec![0.0f32; cfg.vocab_size],
+            hidden: zeroed_f32(h, "hidden state")?,
+            xn: zeroed_f32(h, "projection input")?,
+            qkv_buf: zeroed_f32(qkv_buf_len, "attention projection")?,
+            attn_buf: zeroed_f32(max_q, "attention output")?,
+            o_buf: zeroed_f32(h, "output projection")?,
+            gu_buf: zeroed_f32(gate_up_dim, "gate/up projection")?,
+            act_buf: zeroed_f32(max_inter, "MLP activation")?,
+            down_buf: zeroed_f32(h, "down projection")?,
+            scores_buf: zeroed_f32(opts.max_seq_len, "attention scores")?,
+            pg_buf: zeroed_f32(ple_dim.max(1), "per-layer gate")?,
+            pp_buf: zeroed_f32(h, "per-layer projection")?,
+            tok_ple: zeroed_f32(total_ple, "per-layer token embeddings")?,
+            ctx_all: zeroed_f32(total_ple, "per-layer context")?,
+            ple_tmp_s: zeroed_f32(ple_dim.max(1), "per-layer input")?,
+            ple_tmp_n: zeroed_f32(ple_dim.max(1), "per-layer normalized input")?,
+            logits: zeroed_f32(cfg.vocab_size, "logits")?,
         };
 
         let pack_compiler = extract_pack_compiler_info(&reader, lm_head.first_header());
@@ -3630,7 +4075,7 @@ mod tests {
         assert!((sc[1] + 30.0 * 2.0f32.tanh()).abs() < 1e-5);
         assert_eq!(sc[2], 0.0);
 
-        let rt = RopeTable::new(4, 128, 1_000_000.0, Some(0.25));
+        let rt = RopeTable::new(4, 128, 1_000_000.0, Some(0.25)).unwrap();
         assert_eq!(rt.rot_pairs, 16);
         let mut x = vec![1.0f32; 128];
         rt.apply_inplace(&mut x, 2);
@@ -3638,6 +4083,61 @@ mod tests {
         assert_eq!(x[16], 1.0);
         assert_eq!(x[64 + 16], 1.0);
         assert!((x[0] - 1.0).abs() > 1e-3);
+    }
+
+    #[test]
+    fn arena_bytes_rejects_padding_and_a16_scaling_overflow() {
+        assert_eq!(checked_arena_bytes(65, 1, "arena").unwrap(), 128);
+        assert_eq!(checked_arena_bytes(65, 2, "arena").unwrap(), 256);
+        for (elems, scale) in [(usize::MAX, 1), (usize::MAX / 2, 2)] {
+            assert!(matches!(
+                checked_arena_bytes(elems, scale, "arena"),
+                Err(ExtRuntimeError::Validation(message)) if message == "arena: dimension overflow"
+            ));
+        }
+    }
+
+    #[test]
+    fn gemma4_load_rejects_overflowing_config_dimensions() {
+        let config = json!({
+            "model_name": "synthetic-gemma4",
+            "hidden_size": 64, "intermediate_size": 64, "vocab_size": 64,
+            "num_hidden_layers": 1, "use_double_wide_mlp": true,
+            "layer_types": ["sliding_attention"], "num_kv_shared_layers": 1,
+            "num_attention_heads": 2, "num_key_value_heads": 1, "num_global_key_value_heads": 1,
+            "head_dim": 32, "global_head_dim": 64,
+            "sliding_window": 4, "sliding_rope_theta": 10_000.0,
+            "full_rope_theta": 1_000_000.0, "full_partial_rotary_factor": 0.25,
+            "rms_norm_eps": 1e-6, "final_logit_softcapping": 30.0,
+        });
+        for (field, value, expected) in [
+            ("intermediate_size", usize::MAX / 2 + 1, "double-wide MLP"),
+            ("intermediate_size", usize::MAX / 4 + 1, "gate/up"),
+            ("num_attention_heads", usize::MAX / 2, "query dimension"),
+            ("num_attention_heads", usize::MAX / 32, "attention output"),
+            ("num_key_value_heads", usize::MAX / 2, "key/value dimension"),
+            ("num_key_value_heads", usize::MAX / 32, "QKV projection"),
+            ("num_key_value_heads", usize::MAX / 64, "QKV projection"),
+            ("hidden_size", usize::MAX, "input arena"),
+            ("vocab_size", usize::MAX, "output arena"),
+        ] {
+            let mut config = config.clone();
+            config[field] = json!(value);
+            let pack = write_synthetic_pack(ArchFamily::Gemma4, config, 0, &[]);
+            let opts = PackLlmOptions {
+                backend: PackBackend::Mock,
+                ..PackLlmOptions::default()
+            };
+            let error = Gemma4PackRunner::load(&pack.0, opts).err();
+            assert!(
+                matches!(
+                    &error,
+                    Some(ExtRuntimeError::Validation(message))
+                        if message.contains(expected) && message.contains("overflow")
+                ),
+                "{field}={value}: expected {expected}, got {error:?}"
+            );
+        }
     }
 
     fn assert_f32_bits(actual: &[f32], expected: &[f32]) {
@@ -4177,11 +4677,14 @@ mod tests {
     }
 
     /// Build an in-memory `.mxqpack` containing arbitrary named `MxqSubgraph` entries.
-    fn build_synthetic_mxqpack_entries(entries: &[(&str, Vec<u8>)]) -> MxqPackArchive {
+    fn build_synthetic_mxqpack_entries(
+        entries: &[(&str, Vec<u8>)],
+        declare_a16: bool,
+    ) -> MxqPackArchive {
         use crate::archive::{
-            BundleEntryMeta, CompressionKind, EntryKind, FLAG_HAS_XYLO_EXT, MXQP_MAGIC,
-            MXQP_VERSION, MxqPackManifest, PAYLOAD_ALIGN, StreamChunkTable, TOC_ENTRY_SIZE,
-            TocEntry, hex_encode, sha256_bytes,
+            BundleEntryMeta, CompressionKind, EntryKind, FLAG_HAS_A16_ACTIVATIONS,
+            FLAG_HAS_XYLO_EXT, MXQP_MAGIC, MXQP_VERSION, MXQP_VERSION_EXTENDED, MxqPackManifest,
+            PAYLOAD_ALIGN, StreamChunkTable, TOC_ENTRY_SIZE, TocEntry, hex_encode, sha256_bytes,
         };
         use crate::schema::{XyloArch, XyloExt};
 
@@ -4233,8 +4736,17 @@ mod tests {
             "compiler_commit".into(),
             serde_json::Value::String("6061089".into()),
         );
+        let (version, flags, required_features) = if declare_a16 {
+            (
+                MXQP_VERSION_EXTENDED,
+                FLAG_HAS_XYLO_EXT | FLAG_HAS_A16_ACTIVATIONS,
+                vec![FEATURE_A16_S8S8_V1.into()],
+            )
+        } else {
+            (MXQP_VERSION, FLAG_HAS_XYLO_EXT, Vec::new())
+        };
         let manifest = MxqPackManifest {
-            format_version: MXQP_VERSION,
+            format_version: version,
             bundle_name: "shard-align-test".into(),
             default_chunk_bytes: 64 * 1024 * 1024,
             xylo_ext: XyloExt {
@@ -4247,7 +4759,7 @@ mod tests {
                 chunks: Vec::new(),
             },
             expert_table: None,
-            required_features: Vec::new(),
+            required_features,
         };
 
         let mb = serde_json::to_vec(&manifest).expect("manifest json");
@@ -4278,8 +4790,8 @@ mod tests {
 
         let mut hdr = [0u8; 64];
         hdr[0..4].copy_from_slice(&MXQP_MAGIC);
-        hdr[4..6].copy_from_slice(&MXQP_VERSION.to_le_bytes());
-        hdr[6..8].copy_from_slice(&FLAG_HAS_XYLO_EXT.to_le_bytes());
+        hdr[4..6].copy_from_slice(&version.to_le_bytes());
+        hdr[6..8].copy_from_slice(&flags.to_le_bytes());
         hdr[0x08..0x10].copy_from_slice(&64u64.to_le_bytes());
         hdr[0x10..0x18].copy_from_slice(&(mb.len() as u64).to_le_bytes());
         hdr[0x18..0x1C].copy_from_slice(&crc32fast::hash(&mb).to_le_bytes());
@@ -4340,7 +4852,7 @@ mod tests {
             .iter()
             .map(|(name, raw)| (name.as_str(), raw.clone()))
             .collect();
-        let archive = build_synthetic_mxqpack_entries(&refs);
+        let archive = build_synthetic_mxqpack_entries(&refs, false);
 
         let proj = load_sharded_proj(
             &archive,
@@ -4432,5 +4944,683 @@ mod tests {
         let compiler_info = extract_pack_compiler_info(&archive, proj.first_header());
         assert!(compiler_info.contains("compiler_commit=6061089"));
         assert!(compiler_info.contains("mxcc@60610890"));
+    }
+
+    #[test]
+    fn a16_s8s8_codec_o16_requant_and_i30_guard() {
+        // 1. PL_HL_S8S8 boundary & saturation checks matching live MLA100 silicon (a16_02b_o16_edges)
+        let edge_cases: &[(i32, (i8, i8), i32)] = &[
+            (0, (0, 0), 0),
+            (1, (0, 1), 1),
+            (-1, (0, -1), -1),
+            (127, (0, 127), 127),
+            (128, (1, -128), 128),
+            (-128, (0, -128), -128),
+            (-129, (-1, 127), -129),
+            (200, (1, -56), 200),
+            (-200, (-1, 56), -200),
+            (32_639, (127, 127), 32_639),
+            (32_640, (127, 127), 32_639),
+            (100_000, (127, 127), 32_639),
+            (-32_768, (-128, 0), -32_768),
+            (-32_769, (-128, 0), -32_768),
+            (-100_000, (-128, 0), -32_768),
+        ];
+        for &(val, exp_hl, exp_dec) in edge_cases {
+            let hl = encode_a16_s8s8_lane(val);
+            assert_eq!(hl, exp_hl, "encode_a16_s8s8_lane({val})");
+            assert_eq!(
+                decode_a16_s8s8_lane(hl.0, hl.1),
+                exp_dec,
+                "decode_a16_s8s8_lane({hl:?})"
+            );
+        }
+
+        // 2. O16 requantization unity check (base_shift_hw = 30, mult = 32768, nib = 0 -> eff = 1.0)
+        let unity_o16 = PostMacParam {
+            bias_i24: 0,
+            mult_pos: 32_768,
+            mult_neg: 32_768,
+            shift_lo: 0,
+            shift_hi: 0,
+            base_shift_hw: 30,
+        };
+        assert_eq!(requant_fixed_o16(12_345, unity_o16), 12_345);
+        assert_eq!(requant_fixed_o16(-32_768, unity_o16), -32_768);
+        assert_eq!(requant_fixed_o16(50_000, unity_o16), 32_639);
+        assert_eq!(requant_fixed_o16(-50_000, unity_o16), -32_768);
+
+        // 3. Cauchy-Schwarz i30 guard prevents accumulator saturation on extreme L2 inputs
+        let x_flat = vec![1.0f32; 128];
+        let mut packed = vec![0u8; 256];
+        let max_w_l2 = 20_000.0f32;
+        let inv_ratio = quantize_input_dynamic_a16(&x_flat, 1.0 / 32_639.0, max_w_l2, &mut packed);
+        let dyn_in = inv_ratio / 32_639.0;
+        let x_l2 = (128.0f32).sqrt();
+        assert!(
+            (x_l2 / dyn_in) * max_w_l2 <= ARIES_ACC_I30_GUARD_MAX * 1.001,
+            "Cauchy-Schwarz i30 guard failed: bound={}",
+            (x_l2 / dyn_in) * max_w_l2
+        );
+
+        // 4. dequant_o16_into + argmax_raw_o16_bytes roundtrip on 2 OC tiles (128 channels)
+        let mut raw_o16 = vec![0u8; 256];
+        let mut vals = vec![0i32; 128];
+        for (i, v) in vals.iter_mut().enumerate() {
+            *v = (i as i32 - 64) * 300;
+        }
+        vals[95] = 31_000;
+        for t in 0..2 {
+            for c in 0..64 {
+                let (hi, lo) = encode_a16_s8s8_lane(vals[t * 64 + c]);
+                raw_o16[t * 128 + c] = hi as u8;
+                raw_o16[t * 128 + 64 + c] = lo as u8;
+            }
+        }
+        let scales = vec![0.01f32; 128];
+        let mut dst = vec![0.0f32; 128];
+        dequant_o16_into(&raw_o16, 128, &scales, 2.0, &mut dst);
+        for i in 0..128 {
+            let exp = (vals[i] as f32) * 0.02;
+            assert!((dst[i] - exp).abs() < 1e-4, "ch {i}: {} != {exp}", dst[i]);
+        }
+        let (best_i, best_v) = argmax_raw_o16_bytes(&raw_o16, 128, &scales, 2.0);
+        assert_eq!(best_i, 95);
+        assert!((best_v - 31_000.0 * 0.02).abs() < 1e-3);
+    }
+
+    // A 64×64 identity projection with independently configurable I/O metadata and padding.
+    fn make_a16_shard(
+        in_act_bits: Option<u8>,
+        out_act_bits: Option<u8>,
+        in_padded: u32,
+        out_padded: u32,
+    ) -> Vec<u8> {
+        use aries_mxq::{MXQ_MAGIC, MXQ_SENTINEL, mxq_byte_sum};
+        let mut out = Vec::new();
+        out.extend_from_slice(&MXQ_MAGIC);
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&7u16.to_le_bytes()); // MXQv7
+        out.extend_from_slice(&3u32.to_le_bytes()); // aries-rb
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.push(4);
+        out.push(1);
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0x0102_0304u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // 0 build components
+        let mut mp = b"\x81\xa8mxcc_sim".to_vec();
+        mp.push(0x80 + u8::from(in_act_bits.is_some()) + u8::from(out_act_bits.is_some()));
+        if let Some(width) = in_act_bits {
+            mp.extend_from_slice(b"\xabin_act_bits");
+            mp.push(width);
+        }
+        if let Some(width) = out_act_bits {
+            mp.extend_from_slice(b"\xacout_act_bits");
+            mp.push(width);
+        }
+        out.extend_from_slice(b"@MMA");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&0x1fe0u32.to_le_bytes());
+        out.extend_from_slice(&(mp.len() as u32).to_le_bytes());
+        out.extend_from_slice(&mp);
+        out.extend_from_slice(&mxq_byte_sum(&mp).to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(b"@BDY");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(b"@MTA");
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(b"@CRE");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&1i16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&0x20u32.to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(&MXQ_SENTINEL);
+        // @IPT: logical=[1,1,64], in_scale=1/32639
+        out.extend_from_slice(b"@IPT");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(b"in0");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&1i16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&0x20u32.to_le_bytes());
+        out.extend_from_slice(&0x3fu32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&ARIES_DRAM_BASE.to_le_bytes());
+        out.extend_from_slice(&[0u8; 12]);
+        out.extend_from_slice(&7u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        for d in [1u32, 1, 64, 1, 1, 64, 1, 1, in_padded] {
+            out.extend_from_slice(&d.to_le_bytes());
+        }
+        for d in [-1i32, -1, -1] {
+            out.extend_from_slice(&d.to_le_bytes());
+        }
+        out.extend_from_slice(&0u32.to_le_bytes());
+        let in_sc = (1.0f32 / 32_639.0).to_le_bytes();
+        out.extend_from_slice(&in_sc);
+        out.extend_from_slice(&mxq_byte_sum(&in_sc).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(&MXQ_SENTINEL);
+        // @OPT: logical=[1,1,64], out_scale=1/32639
+        out.extend_from_slice(b"@OPT");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(b"out0");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&1i16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&0x20u32.to_le_bytes());
+        out.extend_from_slice(&0x3fu32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&(ARIES_DRAM_BASE + 0x1000).to_le_bytes());
+        out.extend_from_slice(&[0u8; 12]);
+        out.extend_from_slice(&7u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        for d in [1u32, 1, 64, 1, 1, 64, 1, 1, out_padded] {
+            out.extend_from_slice(&d.to_le_bytes());
+        }
+        for d in [-1i32, -1, -1] {
+            out.extend_from_slice(&d.to_le_bytes());
+        }
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&in_sc);
+        out.extend_from_slice(&mxq_byte_sum(&in_sc).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(b"@SQL");
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+        // @BIN: 4096B W8 identity @WEG + 512B O16 unity @PRM + 72B IMEM
+        out.extend_from_slice(b"@BIN");
+        out.extend_from_slice(&3u32.to_le_bytes());
+        let mut weights = vec![0u8; 4096];
+        for i in 0..64 {
+            weights[i * 64 + i] = 1;
+        }
+        let mut prm = vec![0u8; 512];
+        for i in 0..64 {
+            prm[256 + i] = 0x80;
+            prm[384 + i] = 0x80;
+        }
+        prm[496] = 30;
+        let imem = vec![0x01u8; 72];
+        for (tag, addr, data) in [
+            (0xFF4Cu32, ARIES_DRAM_BASE + 0x2000, weights.as_slice()),
+            (0xFF44u32, ARIES_DRAM_BASE + 0x4000, prm.as_slice()),
+            (0xFF14u32, 0x1_0080_0000u64, imem.as_slice()),
+        ] {
+            out.extend_from_slice(&tag.to_le_bytes());
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&1i16.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&0x20u32.to_le_bytes());
+            out.extend_from_slice(&0x3fu32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&addr.to_le_bytes());
+            out.extend_from_slice(&(data.len() as u64).to_le_bytes());
+            out.extend_from_slice(data);
+            out.extend_from_slice(&mxq_byte_sum(data).to_le_bytes());
+            out.extend_from_slice(&MXQ_SENTINEL);
+        }
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(b"@RMI");
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(b"@CAD");
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(b"@RLC");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&ARIES_DRAM_BASE.to_le_bytes());
+        out.extend_from_slice(&0x6000u64.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out
+    }
+
+    #[test]
+    fn a16_s8s8_v2_cpu_sim_and_mock_roundtrip() {
+        let mock = Arc::new(MockDevice::new());
+        let dev: Arc<dyn AriesDevice> = mock.clone();
+        dev.lock_cores(CoreSelection::all(), LockCoreMode::All)
+            .unwrap();
+        let mut alloc = BankAllocator::new(4);
+        let mut io = SharedIoArena::new(&dev, &mut alloc, 2048, 8192, false, true).unwrap();
+
+        let shard = make_a16_shard(Some(16), Some(16), 128, 128);
+        let archive = build_synthetic_mxqpack_entries(
+            &[("p_s0.mxq", shard.clone()), ("p_s1.mxq", shard)],
+            true,
+        );
+        assert_eq!(archive.verify_all().unwrap().entries_verified, 2);
+
+        // CpuSim identity roundtrip preserves high-precision dynamic A16->O16 values (257x finer than A8)
+        let proj_sim = load_sharded_proj(
+            &archive,
+            "p",
+            &PackBackend::CpuSim,
+            None,
+            &mut BankAllocator::new(1),
+            None,
+        )
+        .expect("CpuSim load A16->O16");
+        assert!(proj_sim.shards[0].in_is_16 && proj_sim.shards[0].out_is_16);
+        assert_eq!(proj_sim.shards[0].in_bytes, 128);
+        assert_eq!(proj_sim.shards[0].out_bytes, 128);
+        let mut x_spike = vec![0.01f32; 64];
+        x_spike[0] = 10.0; // 1000x spike: A8 would crush 0.01 to 0, A16 preserves it!
+        x_spike[1] = -0.025;
+        let mut out_sim = vec![0.0f32; 128];
+        let mut npu_ns = 0u64;
+        run_sharded_proj(
+            &proj_sim,
+            &x_spike,
+            &PackBackend::CpuSim,
+            None,
+            None,
+            1000,
+            &mut out_sim,
+            &mut npu_ns,
+        )
+        .expect("CpuSim run A16->O16");
+        assert!((out_sim[0] - 10.0).abs() < 1e-3);
+        assert!(
+            (out_sim[1] - (-0.025)).abs() < 5e-4,
+            "A16->O16 must preserve small values beside 1000x outlier: got {}",
+            out_sim[1]
+        );
+        assert!((out_sim[64 + 1] - (-0.025)).abs() < 5e-4);
+
+        // MockDevice copies the 128B PL_HL_S8S8 input into both shards' 4 KiB-separated O16 output slots
+        let proj_mock = load_sharded_proj(
+            &archive,
+            "p",
+            &PackBackend::Mock,
+            Some(&dev),
+            &mut alloc,
+            Some(&io),
+        )
+        .expect("Mock load A16->O16");
+        let in_addr = proj_mock.shards[0].in_ddr_addr;
+        let out_addrs: Vec<u64> = proj_mock.shards.iter().map(|s| s.out_ddr_addr).collect();
+        mock.set_compute_hook(Arc::new(move |_sel, _cq, mem| {
+            let mut in_buf = vec![0u8; 128];
+            mem.read(in_addr, &mut in_buf);
+            for &oa in &out_addrs {
+                mem.write(oa, &in_buf);
+            }
+        }));
+        let mut out_mock = vec![0.0f32; 128];
+        run_sharded_proj(
+            &proj_mock,
+            &x_spike,
+            &PackBackend::Mock,
+            Some(&dev),
+            Some(&mut io),
+            1000,
+            &mut out_mock,
+            &mut npu_ns,
+        )
+        .expect("Mock run A16->O16");
+        assert_eq!(
+            out_mock, out_sim,
+            "MockDevice A16->O16 must match CpuSim bit-exact"
+        );
+    }
+
+    fn assert_shard_rejected(archive: &MxqPackArchive, reason: &str) {
+        let result = load_sharded_proj(
+            archive,
+            "p",
+            &PackBackend::CpuSim,
+            None,
+            &mut BankAllocator::new(1),
+            None,
+        );
+        assert!(matches!(
+            result,
+            Err(ExtRuntimeError::Validation(message)) if message.contains(reason)
+        ));
+        let result = archive.verify_all();
+        assert!(matches!(
+            result,
+            Err(ExtRuntimeError::Validation(message)) if message.contains(reason)
+        ));
+    }
+
+    #[test]
+    fn mxqp_v1_rejects_explicit_and_undeclared_a16_shards() {
+        for (in_bits, out_bits) in [(Some(16), Some(16)), (None, None)] {
+            let shard = make_a16_shard(in_bits, out_bits, 128, 128);
+            let archive = build_synthetic_mxqpack_entries(&[("p_s0.mxq", shard)], false);
+            assert_shard_rejected(&archive, "MXQP v2 feature a16_s8s8_v1");
+        }
+    }
+
+    #[test]
+    fn mxqp_v2_rejects_activation_width_layout_mismatches() {
+        for (in_bits, out_bits, in_padded, out_padded, reason) in [
+            (Some(16), Some(16), 64, 128, "in_act_bits=16 requires"),
+            (None, Some(16), 128, 128, "explicit in_act_bits=16"),
+            (Some(8), Some(16), 128, 128, "explicit in_act_bits=16"),
+            (Some(16), Some(16), 128, 64, "out_act_bits=16 requires"),
+            (Some(16), Some(8), 128, 128, "explicit out_act_bits=16"),
+        ] {
+            let shard = make_a16_shard(in_bits, out_bits, in_padded, out_padded);
+            let archive = build_synthetic_mxqpack_entries(&[("p.mxq", shard)], true);
+            assert_shard_rejected(&archive, reason);
+        }
+    }
+
+    #[test]
+    fn sharded_load_rejects_mixed_input_widths_and_lengths() {
+        let a8 = make_a16_shard(Some(8), Some(8), 64, 64);
+        let a16 = make_a16_shard(Some(16), Some(16), 128, 128);
+        let short = build_synthetic_i8_mxq(32, 64, &[0; 4096], &[0; 512], &[1.0]);
+        for (other, expected) in [(a16, "input activation width"), (short, "input dimension")] {
+            let archive = build_synthetic_mxqpack_entries(
+                &[("p_s0.mxq", a8.clone()), ("p_s1.mxq", other)],
+                true,
+            );
+            assert_eq!(archive.verify_all().unwrap().entries_verified, 2);
+            for shared_io in [true, false] {
+                let dev: Arc<dyn AriesDevice> = Arc::new(MockDevice::new());
+                let mut alloc = BankAllocator::new(1);
+                let io = SharedIoArena::new(&dev, &mut alloc, 128, 128, false, shared_io).unwrap();
+                for (backend, device) in
+                    [(PackBackend::CpuSim, None), (PackBackend::Mock, Some(&dev))]
+                {
+                    let error =
+                        load_sharded_proj(&archive, "p", &backend, device, &mut alloc, Some(&io))
+                            .err();
+                    assert!(
+                        matches!(
+                            &error,
+                            Some(ExtRuntimeError::Validation(message)) if message.contains(expected)
+                        ),
+                        "{backend:?}, shared_io={shared_io}: expected {expected}, got {error:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sharded_load_rejects_distinct_scales_at_a_shared_address() {
+        let first = make_a16_shard(Some(8), Some(8), 64, 64);
+        let second = build_synthetic_i8_mxq(64, 64, &[0; 4096], &[0; 512], &[1.0]);
+        let archive =
+            build_synthetic_mxqpack_entries(&[("p_s0.mxq", first), ("p_s1.mxq", second)], true);
+        for shared_io in [true, false] {
+            let dev: Arc<dyn AriesDevice> = Arc::new(MockDevice::new());
+            let mut alloc = BankAllocator::new(1);
+            let io = SharedIoArena::new(&dev, &mut alloc, 128, 128, false, shared_io).unwrap();
+            let result = load_sharded_proj(
+                &archive,
+                "p",
+                &PackBackend::Mock,
+                Some(&dev),
+                &mut alloc,
+                Some(&io),
+            );
+            if shared_io {
+                assert!(matches!(
+                    result,
+                    Err(ExtRuntimeError::Validation(message)) if message.contains("shared input DDR")
+                ));
+            } else {
+                assert!(result.is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn sharded_execution_rejects_incompatible_inputs_before_dispatch() {
+        let mock = Arc::new(MockDevice::new());
+        mock.set_compute_hook(Arc::new(|_, _, _| {
+            panic!("incompatible inputs reached dispatch")
+        }));
+        let dev: Arc<dyn AriesDevice> = mock;
+        dev.lock_cores(CoreSelection::all(), LockCoreMode::All)
+            .unwrap();
+        let mut alloc = BankAllocator::new(1);
+        let mut io = SharedIoArena::new(&dev, &mut alloc, 128, 128, false, false).unwrap();
+        let backend = PackBackend::Mock;
+        let raw = make_a16_shard(Some(16), Some(16), 128, 128);
+        let mut proj = ShardedProj {
+            shards: (0..3)
+                .map(|i| {
+                    load_subgraph(
+                        &format!("p_s{i}.mxq"),
+                        &raw,
+                        true,
+                        &backend,
+                        Some(&dev),
+                        &mut alloc,
+                        None,
+                    )
+                    .unwrap()
+                })
+                .collect(),
+        };
+        // Shards 1 and 2 alias each other while shard 0 has its own input buffer.
+        let shared_addr = proj.shards[1].in_ddr_addr;
+        assert_ne!(shared_addr, 0);
+        assert_ne!(shared_addr, proj.shards[0].in_ddr_addr);
+        proj.shards[2].in_ddr_addr = shared_addr;
+        let scale = proj.shards[1].in_scale;
+        for (is_16, k, bytes, in_scale, expected) in [
+            (false, 64, 64, scale, "input activation width"),
+            (true, 32, 128, scale, "input dimension"),
+            (true, 64, 256, scale, "shared input DDR"),
+            (true, 64, 128, scale * 2.0, "shared input DDR"),
+        ] {
+            let shard = &mut proj.shards[2];
+            shard.in_is_16 = is_16;
+            shard.k = k;
+            shard.in_bytes = bytes;
+            shard.in_scale = in_scale;
+            let mut output = [42.0; 192];
+            let mut npu_ns = 0;
+            let result = run_sharded_proj(
+                &proj,
+                &[1.0; 64],
+                &backend,
+                Some(&dev),
+                Some(&mut io),
+                1,
+                &mut output,
+                &mut npu_ns,
+            );
+            assert!(matches!(
+                result,
+                Err(ExtRuntimeError::Validation(message)) if message.contains(expected)
+            ));
+            let result = run_sharded_argmax(
+                &proj,
+                &[1.0; 64],
+                &backend,
+                Some(&dev),
+                Some(&mut io),
+                1,
+                &mut output,
+                &mut npu_ns,
+            );
+            assert!(matches!(
+                result,
+                Err(ExtRuntimeError::Validation(message)) if message.contains(expected)
+            ));
+            assert_eq!(output, [42.0; 192]);
+            assert_eq!(npu_ns, 0);
+        }
+    }
+
+    #[test]
+    fn a16_wave_uses_one_quantization_per_shared_input_address() {
+        let dev: Arc<dyn AriesDevice> = Arc::new(MockDevice::new());
+        let mut alloc = BankAllocator::new(1);
+        let mut io = SharedIoArena::new(&dev, &mut alloc, 128, 128, false, false).unwrap();
+        let raw = make_a16_shard(Some(16), Some(16), 128, 128);
+        let mut wave: Vec<_> = (0..3)
+            .map(|i| {
+                load_subgraph(
+                    &format!("p_s{i}.mxq"),
+                    &raw,
+                    true,
+                    &PackBackend::Mock,
+                    Some(&dev),
+                    &mut alloc,
+                    None,
+                )
+                .unwrap()
+            })
+            .collect();
+        let addr = wave[0].in_ddr_addr;
+        wave[2].in_ddr_addr = addr;
+        wave[2].max_w_l2 = 65_536.0;
+        validate_shared_inputs(&wave).unwrap();
+
+        let input = [1.0; 64];
+        let mut expected = [0; 128];
+        let expected_ratio =
+            quantize_input_dynamic_a16(&input, wave[0].in_scale, wave[2].max_w_l2, &mut expected);
+        let (_, ratios) = io.stage_wave(dev.as_ref(), &wave, &input).unwrap();
+        assert_eq!(ratios[0], expected_ratio);
+        assert_eq!(ratios[2], expected_ratio);
+        assert!(ratios[1] < expected_ratio);
+        let mut actual = [0; 128];
+        dev.dma_read(addr, &mut actual).unwrap();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn sharded_execution_rejects_short_buffers_on_cpu_sim_and_mock() {
+        let shard = make_a16_shard(Some(16), Some(16), 128, 128);
+        let archive = build_synthetic_mxqpack_entries(
+            &[("p_s0.mxq", shard.clone()), ("p_s1.mxq", shard)],
+            true,
+        );
+        let mock = Arc::new(MockDevice::new());
+        mock.set_compute_hook(Arc::new(|_, _, _| {
+            panic!("invalid buffers reached dispatch")
+        }));
+        let dev: Arc<dyn AriesDevice> = mock;
+        dev.lock_cores(CoreSelection::all(), LockCoreMode::All)
+            .unwrap();
+        let mut alloc = BankAllocator::new(1);
+        let io = SharedIoArena::new(&dev, &mut alloc, 128, 128, false, true).unwrap();
+
+        for (backend, device, mut io) in [
+            (PackBackend::CpuSim, None, None),
+            (PackBackend::Mock, Some(&dev), Some(io)),
+        ] {
+            let proj = load_sharded_proj(&archive, "p", &backend, device, &mut alloc, io.as_ref())
+                .unwrap();
+            let mut npu_ns = 0;
+            for (input_len, output_len, reason) in [
+                (64, 127, "projection output needs 128"),
+                (63, 128, "projection input needs 64"),
+            ] {
+                let input = [1.0; 64];
+                let mut output = [42.0; 128];
+                let result = run_sharded_proj(
+                    &proj,
+                    &input[..input_len],
+                    &backend,
+                    device,
+                    io.as_mut(),
+                    1,
+                    &mut output[..output_len],
+                    &mut npu_ns,
+                );
+                assert!(matches!(
+                    result,
+                    Err(ExtRuntimeError::Validation(message)) if message.contains(reason)
+                ));
+                let result = run_sharded_argmax(
+                    &proj,
+                    &input[..input_len],
+                    &backend,
+                    device,
+                    io.as_mut(),
+                    1,
+                    &mut output[..output_len],
+                    &mut npu_ns,
+                );
+                assert!(matches!(
+                    result,
+                    Err(ExtRuntimeError::Validation(message)) if message.contains(reason)
+                ));
+                assert_eq!(output, [42.0; 128]);
+            }
+        }
+    }
+
+    #[test]
+    fn sharded_execution_rejects_overflow_and_oversized_output_transfers() {
+        let shard = make_a16_shard(Some(16), Some(16), 128, 128);
+        let archive = build_synthetic_mxqpack_entries(
+            &[("p_s0.mxq", shard.clone()), ("p_s1.mxq", shard)],
+            true,
+        );
+        let dev: Arc<dyn AriesDevice> = Arc::new(MockDevice::new());
+        let mut alloc = BankAllocator::new(1);
+        let mut io = SharedIoArena::new(&dev, &mut alloc, 128, 128, false, true).unwrap();
+        let mut proj = load_sharded_proj(
+            &archive,
+            "p",
+            &PackBackend::Mock,
+            Some(&dev),
+            &mut alloc,
+            Some(&io),
+        )
+        .unwrap();
+        let mut output = [0.0; 128];
+        let mut npu_ns = 0;
+
+        proj.shards[0].out_bytes = io.out_pin.len() + 1;
+        for (n, reason) in [(64, "out_pin capacity"), (usize::MAX, "dimension overflow")] {
+            proj.shards[0].n = n;
+            let result = run_sharded_proj(
+                &proj,
+                &[1.0; 64],
+                &PackBackend::Mock,
+                Some(&dev),
+                Some(&mut io),
+                1,
+                &mut output,
+                &mut npu_ns,
+            );
+            assert!(matches!(
+                result,
+                Err(ExtRuntimeError::Validation(message)) if message.contains(reason)
+            ));
+            let result = run_sharded_argmax(
+                &proj,
+                &[1.0; 64],
+                &PackBackend::Mock,
+                Some(&dev),
+                Some(&mut io),
+                1,
+                &mut output,
+                &mut npu_ns,
+            );
+            assert!(matches!(
+                result,
+                Err(ExtRuntimeError::Validation(message)) if message.contains(reason)
+            ));
+        }
     }
 }

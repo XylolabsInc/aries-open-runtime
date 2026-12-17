@@ -15,8 +15,8 @@ use std::sync::Arc;
 
 use aries_ext::{
     ArchFamily, AudioMelHint, AudioPackEncoder, BundleEntryMeta, CompressionKind, EntryKind,
-    FLAG_HAS_XYLO_EXT, HostTensorDtype, MXQP_HEADER_SIZE, MXQP_MAGIC, MXQP_VERSION,
-    MultimodalPackFamily, MultimodalSpecialTokens, MxqPackManifest, PAYLOAD_ALIGN,
+    ExtRuntimeError, FLAG_HAS_XYLO_EXT, HostTensorDtype, MXQP_HEADER_SIZE, MXQP_MAGIC,
+    MXQP_VERSION, MultimodalPackFamily, MultimodalSpecialTokens, MxqPackManifest, PAYLOAD_ALIGN,
     StreamChunkTable, TOC_ENTRY_SIZE, VisionPackEncoder, XyloArch, XyloExt, XyloIoHints,
     crc32_hash, detect_multimodal_pack_family, hex_encode, sha256_bytes, splice_multimodal_prompt,
 };
@@ -35,7 +35,7 @@ struct TensorSpec<'a> {
     scale: f32,
 }
 
-fn push_tensor_section(out: &mut Vec<u8>, tag: &[u8; 4], specs: &[TensorSpec<'_>]) {
+fn push_tensor_section(out: &mut Vec<u8>, tag: &[u8; 4], specs: &[TensorSpec<'_>], a16: bool) {
     out.extend_from_slice(tag);
     out.extend_from_slice(&(specs.len() as u32).to_le_bytes());
     for s in specs {
@@ -53,10 +53,9 @@ fn push_tensor_section(out: &mut Vec<u8>, tag: &[u8; 4], specs: &[TensorSpec<'_>
         out.extend_from_slice(&flags.to_le_bytes());
         out.extend_from_slice(&7u16.to_le_bytes()); // INT8
         out.extend_from_slice(&1u16.to_le_bytes());
-        for d in [
-            s.shape[0], s.shape[1], s.shape[2], s.shape[0], s.shape[1], s.shape[2], s.shape[0],
-            s.shape[1], s.shape[2],
-        ] {
+        let [h, w, c] = s.shape;
+        let padded_c = if a16 { c.div_ceil(64) * 128 } else { c };
+        for d in [h, w, c, h, w, c, h, w, padded_c] {
             out.extend_from_slice(&d.to_le_bytes());
         }
         let dyn_axes = if s.dynamic {
@@ -78,6 +77,14 @@ fn push_tensor_section(out: &mut Vec<u8>, tag: &[u8; 4], specs: &[TensorSpec<'_>
 }
 
 fn build_synthetic_mxq(inputs: &[TensorSpec<'_>], outputs: &[TensorSpec<'_>]) -> Vec<u8> {
+    build_synthetic_mxq_with_a16(inputs, outputs, false)
+}
+
+fn build_synthetic_mxq_with_a16(
+    inputs: &[TensorSpec<'_>],
+    outputs: &[TensorSpec<'_>],
+    a16: bool,
+) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&MXQ_MAGIC);
     out.extend_from_slice(&0u16.to_le_bytes());
@@ -90,13 +97,17 @@ fn build_synthetic_mxq(inputs: &[TensorSpec<'_>], outputs: &[TensorSpec<'_>]) ->
     out.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
 
-    let mp = vec![0x81, 0xa4, b'i', b'n', b'f', b'o', 0x80];
+    let mp = if a16 {
+        &b"\x81\xa8mxcc_sim\x82\xabin_act_bits\x10\xacout_act_bits\x10"[..]
+    } else {
+        &b"\x81\xa4info\x80"[..]
+    };
     out.extend_from_slice(b"@MMA");
     out.extend_from_slice(&1u32.to_le_bytes());
     out.extend_from_slice(&0x1fe0u32.to_le_bytes());
     out.extend_from_slice(&(mp.len() as u32).to_le_bytes());
-    out.extend_from_slice(&mp);
-    out.extend_from_slice(&mxq_byte_sum(&mp).to_le_bytes());
+    out.extend_from_slice(mp);
+    out.extend_from_slice(&mxq_byte_sum(mp).to_le_bytes());
     out.extend_from_slice(&MXQ_SENTINEL);
     out.extend_from_slice(&MXQ_SENTINEL);
 
@@ -114,8 +125,8 @@ fn build_synthetic_mxq(inputs: &[TensorSpec<'_>], outputs: &[TensorSpec<'_>]) ->
     out.extend_from_slice(&MXQ_SENTINEL);
     out.extend_from_slice(&MXQ_SENTINEL);
 
-    push_tensor_section(&mut out, b"@IPT", inputs);
-    push_tensor_section(&mut out, b"@OPT", outputs);
+    push_tensor_section(&mut out, b"@IPT", inputs, a16);
+    push_tensor_section(&mut out, b"@OPT", outputs, a16);
 
     for tag in [b"@SQL", b"@BIN", b"@RMI", b"@CAD", b"@RLC"] {
         out.extend_from_slice(tag);
@@ -127,6 +138,64 @@ fn build_synthetic_mxq(inputs: &[TensorSpec<'_>], outputs: &[TensorSpec<'_>]) ->
     let csum = mxq_byte_sum(&out[..0x14]).wrapping_add(mxq_byte_sum(&out[0x18..]));
     out[0x14..0x18].copy_from_slice(&csum.to_le_bytes());
     out
+}
+
+#[test]
+fn vision_and_audio_sidecars_reject_a16_subgraphs_in_mxqp_v1() {
+    let mxq = build_synthetic_mxq_with_a16(
+        &[TensorSpec {
+            name: "input",
+            addr: ARIES_DRAM_BASE_ADDR,
+            shape: [1, 1, 64],
+            dynamic: false,
+            scale: 1.0,
+        }],
+        &[TensorSpec {
+            name: "output",
+            addr: ARIES_DRAM_BASE_ADDR + 0x1000,
+            shape: [1, 1, 64],
+            dynamic: false,
+            scale: 1.0,
+        }],
+        true,
+    );
+    let mock = Arc::new(MockDevice::new());
+    let rt = AriesRuntime::from_device(mock.clone());
+    let path =
+        std::env::temp_dir().join(format!("aries_sidecar_a16_{}.mxqpack", std::process::id()));
+    let archive = build_mxqpack(
+        "Qwen3-VL-2B-Instruct-vision",
+        XyloExt::default(),
+        &[
+            PackPayload {
+                name: "vision_encoder.mxq",
+                kind: EntryKind::MxqSubgraph,
+                dtype: None,
+                shape: Vec::new(),
+                data: &mxq,
+            },
+            PackPayload {
+                name: "audio_encoder.mxq",
+                kind: EntryKind::MxqSubgraph,
+                dtype: None,
+                shape: Vec::new(),
+                data: &mxq,
+            },
+        ],
+    );
+    std::fs::write(&path, archive).unwrap();
+    let errors = [
+        VisionPackEncoder::load(&rt, &path, Some(CoreMode::Global8)).err(),
+        AudioPackEncoder::load(&rt, &path, Some(CoreMode::Global8)).err(),
+    ];
+    std::fs::remove_file(path).unwrap();
+    for error in errors {
+        assert!(matches!(
+            error,
+            Some(ExtRuntimeError::Validation(message)) if message.contains("MXQP v2 feature a16_s8s8_v1")
+        ));
+    }
+    assert_eq!(mock.active_ddr_allocations(), 0);
 }
 
 struct PackPayload<'a> {
