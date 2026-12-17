@@ -3436,12 +3436,40 @@ pub(crate) mod tests {
             "eos_token_id": [63]
         });
 
+        let build_varied_i8_mxq = |ic: usize, oc: usize, seed: u64| -> Vec<u8> {
+            let n_oc_blocks = oc.div_ceil(64);
+            let n_ic_blocks = ic.div_ceil(64);
+            let mut s = seed ^ 0x517c_c1b7_2722_0a95;
+            let mut weg_bytes = vec![0u8; n_oc_blocks * n_ic_blocks * 64 * 64];
+            for b in &mut weg_bytes {
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let v = (((s >> 48) as i32 % 127) - 63) as i8;
+                *b = v as u8;
+            }
+            let mut prm_bytes = vec![0u8; n_oc_blocks * 512];
+            for blk in 0..n_oc_blocks {
+                let base = blk * 512;
+                for lane in 0..64 {
+                    prm_bytes[base + 192 + lane] = 1; // mult_pos = 1
+                    prm_bytes[base + 320 + lane] = 1; // mult_neg = 1
+                }
+                prm_bytes[base + 496] = 15; // eff_shift = 15 - 7 = 8 (preserves full nonzero dynamic range)
+            }
+            build_synthetic_i8_mxq(ic, oc, &weg_bytes, &prm_bytes, &[0.05])
+        };
+
         let embed = det_f32(vocab * h, 0x1111, 0.75);
-        let in_proj_a = det_f32(hv * h, 0x2222, 0.35);
-        let in_proj_b = det_f32(hv * h, 0x3333, 0.35);
+        // Keep `in_proj_a = 0` so every step evaluates `softplus(dt_bias)`:
+        // - head 0 (`3.0858998`) hits a macOS `libSystem logf` 1-ULP error (2.38e-7) on all 1,024 steps
+        // - head 1 (`-1.9947`) hits a Linux `glibc logf` 1-ULP error (1.49e-8) on all 1,024 steps
+        // With `a_log = [-1.5, 0.5]`, decays stay in ~0.50..0.81 and accumulate into quantized flips.
+        let in_proj_a = vec![0.0f32; hv * h];
+        let in_proj_b = det_f32(hv * h, 0x3333, 0.45);
         let conv1d = det_f32(conv_dim * conv_k, 0x4444, 0.25);
-        let a_log = vec![-0.75f32, -1.25f32];
-        let dt_bias = vec![0.375f32, -0.625f32];
+        let a_log = vec![-1.5f32, 0.5f32];
+        let dt_bias = vec![3.085_899_8_f32, -1.994_7_f32];
         let ones_h = vec![1.0f32; h];
         let ones_hd = vec![1.0f32; hd];
         let ones_dv = vec![1.0f32; dv];
@@ -3451,7 +3479,7 @@ pub(crate) mod tests {
             SynthEntry::tensor("layer_00_input_layernorm", vec![h as u64], &ones_h),
             SynthEntry::mxq(
                 "layer_00_gdn_in_proj.mxq",
-                build_synthetic_single_i8_mxq(h, conv_dim + val_dim, 1),
+                build_varied_i8_mxq(h, conv_dim + val_dim, 0x1001),
             ),
             SynthEntry::tensor(
                 "layer_00_gdn_in_proj_a",
@@ -3473,39 +3501,39 @@ pub(crate) mod tests {
             SynthEntry::tensor("layer_00_gdn_norm", vec![dv as u64], &ones_dv),
             SynthEntry::mxq(
                 "layer_00_gdn_out_proj.mxq",
-                build_synthetic_single_i8_mxq(val_dim, h, 1),
+                build_varied_i8_mxq(val_dim, h, 0x1002),
             ),
             SynthEntry::tensor("layer_00_post_attention_layernorm", vec![h as u64], &ones_h),
             SynthEntry::mxq(
                 "layer_00_gate_up_proj.mxq",
-                build_synthetic_single_i8_mxq(h, 2 * inter, 1),
+                build_varied_i8_mxq(h, 2 * inter, 0x1003),
             ),
             SynthEntry::mxq(
                 "layer_00_down_proj.mxq",
-                build_synthetic_single_i8_mxq(inter, h, 1),
+                build_varied_i8_mxq(inter, h, 0x1004),
             ),
             SynthEntry::tensor("layer_01_input_layernorm", vec![h as u64], &ones_h),
             SynthEntry::mxq(
                 "layer_01_qkv_proj.mxq",
-                build_synthetic_single_i8_mxq(h, q_proj_dim + 2 * kv_dim, 1),
+                build_varied_i8_mxq(h, q_proj_dim + 2 * kv_dim, 0x1005),
             ),
             SynthEntry::tensor("layer_01_q_norm", vec![hd as u64], &ones_hd),
             SynthEntry::tensor("layer_01_k_norm", vec![hd as u64], &ones_hd),
             SynthEntry::mxq(
                 "layer_01_o_proj.mxq",
-                build_synthetic_single_i8_mxq(n_heads * hd, h, 1),
+                build_varied_i8_mxq(n_heads * hd, h, 0x1006),
             ),
             SynthEntry::tensor("layer_01_post_attention_layernorm", vec![h as u64], &ones_h),
             SynthEntry::mxq(
                 "layer_01_gate_up_proj.mxq",
-                build_synthetic_single_i8_mxq(h, 2 * inter, 1),
+                build_varied_i8_mxq(h, 2 * inter, 0x1007),
             ),
             SynthEntry::mxq(
                 "layer_01_down_proj.mxq",
-                build_synthetic_single_i8_mxq(inter, h, 1),
+                build_varied_i8_mxq(inter, h, 0x1008),
             ),
             SynthEntry::tensor("final_norm", vec![h as u64], &ones_h),
-            SynthEntry::mxq("lm_head.mxq", build_synthetic_single_i8_mxq(h, vocab, 1)),
+            SynthEntry::mxq("lm_head.mxq", build_varied_i8_mxq(h, vocab, 0x1009)),
         ];
 
         let pack = write_synthetic_pack(ArchFamily::Qwen3_5, cfg, 64, &entries);
@@ -3526,13 +3554,25 @@ pub(crate) mod tests {
             .expect("eval 1024-tok Qwen3.5 logits");
         assert_eq!(logits.len(), 1024 * vocab);
         assert!(logits.iter().all(|v| v.is_finite()));
+        let nonzero = logits.iter().filter(|&&v| v != 0.0).count();
+        let min_v = logits.iter().copied().fold(f32::INFINITY, f32::min);
+        let max_v = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            nonzero > (logits.len() * 3) / 4,
+            "degenerate Qwen3.5 regression logits: nonzero={nonzero}/{}",
+            logits.len()
+        );
+        assert!(
+            max_v - min_v > 1.0,
+            "degenerate Qwen3.5 regression logit spread: min={min_v} max={max_v}"
+        );
         let mut fnv = 0xcbf2_9ce4_8422_2325u64;
         for &v in &logits {
             fnv = (fnv ^ u64::from(v.to_bits())).wrapping_mul(0x0000_0100_0000_01b3);
         }
         assert_eq!(
-            fnv, 0xeb05_052e_a5b6_2325,
-            "1024-token Qwen3.5 GDN logits drifted from cross-host bit-exact golden"
+            fnv, 0xc98b_8c6d_a7aa_3435,
+            "1024-token Qwen3.5 GDN logits drifted (nonzero={nonzero}, range=[{min_v:.3}, {max_v:.3}], fnv={fnv:#018x})"
         );
     }
 }
