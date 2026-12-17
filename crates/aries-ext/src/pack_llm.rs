@@ -780,21 +780,19 @@ impl BankAllocator {
 
     fn alloc(&mut self, dev: &Arc<dyn AriesDevice>, span: u64) -> Result<DdrAllocation> {
         let aligned = Self::aligned_span(span)?;
-        if self.num_banks > 1 {
-            for attempt in 0..self.num_banks {
-                let bank = (self.rr + attempt) % self.num_banks;
-                let cur = self.cursors[bank];
-                if cur
-                    .checked_add(aligned)
-                    .is_some_and(|end| end <= BANK_STRIDE - (64 * 1024 * 1024))
-                {
-                    let fixed = ARIES_DRAM_BASE + (bank as u64) * BANK_STRIDE + cur;
-                    if let Ok(a) = DdrAllocation::alloc(dev.clone(), aligned, 16, Some(fixed)) {
-                        self.cursors[bank] = cur + aligned;
-                        self.rr = (bank + 1) % self.num_banks;
-                        self.total_allocated += aligned;
-                        return Ok(a);
-                    }
+        for attempt in 0..self.num_banks {
+            let bank = (self.rr + attempt) % self.num_banks;
+            let cur = self.cursors[bank];
+            if cur
+                .checked_add(aligned)
+                .is_some_and(|end| end <= BANK_STRIDE - (64 * 1024 * 1024))
+            {
+                let fixed = ARIES_DRAM_BASE + (bank as u64) * BANK_STRIDE + cur;
+                if let Ok(a) = DdrAllocation::alloc(dev.clone(), aligned, 16, Some(fixed)) {
+                    self.cursors[bank] = cur + aligned;
+                    self.rr = (bank + 1) % self.num_banks;
+                    self.total_allocated += aligned;
+                    return Ok(a);
                 }
             }
         }
@@ -806,6 +804,20 @@ impl BankAllocator {
         if (base >> 32) != (end >> 32) {
             return Err(ExtRuntimeError::Validation(format!(
                 "DDR alloc 0x{base:010x}..0x{end:010x} crosses 4 GiB bank boundary"
+            )));
+        }
+        let bank = base
+            .checked_sub(ARIES_DRAM_BASE)
+            .map(|rel| (rel / BANK_STRIDE) as usize)
+            .ok_or_else(|| {
+                ExtRuntimeError::Validation(format!(
+                    "DDR alloc 0x{base:010x} below DRAM base 0x{ARIES_DRAM_BASE:010x}"
+                ))
+            })?;
+        if bank >= self.num_banks {
+            return Err(ExtRuntimeError::Validation(format!(
+                "DDR allocation of {aligned} B landed in bank {bank} (0x{base:010x}), exceeding configured --banks {} physical bank limit",
+                self.num_banks
             )));
         }
         self.total_allocated += aligned;
@@ -901,6 +913,7 @@ fn apply_reloc_regions_multibank(
 
 /// Zero the first 16 BAR4 RMI dwords across all 10 ARIES cores (`0..10`) once at runner startup so
 /// stale dynamic-RMI offsets left by earlier jobs cannot shift Single, Global4, or Global8 I/O.
+/// Fails closed if either the batched BAR4 write or any fallback register write errors.
 fn clear_all_cores_static_rmi(dev: &dyn AriesDevice) -> Result<()> {
     let mut writes = Vec::with_capacity(10 * 16);
     for seq in 0..10 {
@@ -910,11 +923,21 @@ fn clear_all_cores_static_rmi(dev: &dyn AriesDevice) -> Result<()> {
             }
         }
     }
-    if dev.bar4_write_regs_batch(&writes).unwrap_or(false) {
-        return Ok(());
+    match dev.bar4_write_regs_batch(&writes) {
+        Ok(true) => return Ok(()),
+        Ok(false) => {}
+        Err(e) => {
+            return Err(ExtRuntimeError::Validation(format!(
+                "clearing static RMI via BAR4 batch failed: {e}"
+            )));
+        }
     }
     for &(addr, val) in &writes {
-        let _ = dev.reg_write32(addr, val);
+        dev.reg_write32(addr, val).map_err(|e| {
+            ExtRuntimeError::Validation(format!(
+                "clearing static RMI register 0x{addr:010x} failed: {e}"
+            ))
+        })?;
     }
     Ok(())
 }
@@ -961,6 +984,7 @@ pub(crate) struct SharedIoArena {
     imem_pin: PinnedHostBuffer,
     use_mmap_imem: bool,
     shared_io_enabled: bool,
+    aborted_reason: Option<String>,
 }
 
 impl SharedIoArena {
@@ -1006,7 +1030,23 @@ impl SharedIoArena {
             imem_pin,
             use_mmap_imem,
             shared_io_enabled,
+            aborted_reason: None,
         })
+    }
+
+    fn ensure_usable(&self) -> Result<()> {
+        if let Some(ref reason) = self.aborted_reason {
+            return Err(ExtRuntimeError::Validation(format!(
+                "runner poisoned after prior device submission fault ({reason}); quiesce/reset device and recreate runner"
+            )));
+        }
+        Ok(())
+    }
+
+    fn mark_aborted(&mut self, reason: String) {
+        if self.aborted_reason.is_none() {
+            self.aborted_reason = Some(reason);
+        }
     }
 
     fn upload_imem(&mut self, dev: &dyn AriesDevice, imem_addr: u64, bytes: &[u8]) -> Result<()> {
@@ -1411,11 +1451,26 @@ fn load_subgraph_archive(
     });
     let needs_inst_reloc = any_bank_shifted || in_redirect.is_some() || out_redirect.is_some();
 
+    let selected_v8_variant = if !bundle.instruction_blobs.is_empty() {
+        if !bundle.variant_tables.is_empty() {
+            let var = archive.select_variant(exec_mode, 1, 0).ok_or_else(|| {
+                ExtRuntimeError::Validation(format!(
+                    "{name}: MXQv8 @IVG has no matching variant for mode {exec_mode:?}"
+                ))
+            })?;
+            Some(var.variant_idx)
+        } else {
+            Some(0)
+        }
+    } else {
+        None
+    };
+
     let mut imem_boots: Vec<(usize, Vec<u8>)> = Vec::new();
-    for blob in &bundle.static_blobs {
+    let mut process_blob = |blob: &aries_mxq::BlobDesc| -> Result<()> {
         let addrs = blob.addrs_for_mode(exec_mode);
         if addrs.is_empty() {
-            continue;
+            return Ok(());
         }
         let raw = archive.blob_bytes(blob);
         for target_addr in addrs {
@@ -1423,16 +1478,26 @@ fn load_subgraph_archive(
                 let dst = translate_multibank_addr(target_addr, &bank_bases)?;
                 if blob.kind == BlobKind::Instruction && needs_inst_reloc {
                     let mut patched = raw.to_vec();
-                    for rg in &bundle.reloc_groups {
-                        if rg.target_blobs.iter().any(|tb| tb.blob_addr == target_addr) {
-                            apply_reloc_regions_multibank(
-                                &mut patched,
-                                rg,
-                                &bank_bases,
-                                in_redirect,
-                                out_redirect,
-                            )?;
-                            break;
+                    if let Some(ref rg) = blob.inline_reloc {
+                        apply_reloc_regions_multibank(
+                            &mut patched,
+                            rg,
+                            &bank_bases,
+                            in_redirect,
+                            out_redirect,
+                        )?;
+                    } else {
+                        for rg in &bundle.reloc_groups {
+                            if rg.target_blobs.iter().any(|tb| tb.blob_addr == target_addr) {
+                                apply_reloc_regions_multibank(
+                                    &mut patched,
+                                    rg,
+                                    &bank_bases,
+                                    in_redirect,
+                                    out_redirect,
+                                )?;
+                                break;
+                            }
                         }
                     }
                     upload_ddr_init(dev.as_ref(), dst, &patched)?;
@@ -1442,16 +1507,20 @@ fn load_subgraph_archive(
             } else if blob.kind == BlobKind::ImemBootstrap {
                 let mut patched = raw.to_vec();
                 if any_bank_shifted {
-                    for rg in &bundle.reloc_groups {
-                        if rg.target_blobs.iter().any(|tb| tb.blob_addr == target_addr) {
-                            apply_reloc_regions_multibank(
-                                &mut patched,
-                                rg,
-                                &bank_bases,
-                                None,
-                                None,
-                            )?;
-                            break;
+                    if let Some(ref rg) = blob.inline_reloc {
+                        apply_reloc_regions_multibank(&mut patched, rg, &bank_bases, None, None)?;
+                    } else {
+                        for rg in &bundle.reloc_groups {
+                            if rg.target_blobs.iter().any(|tb| tb.blob_addr == target_addr) {
+                                apply_reloc_regions_multibank(
+                                    &mut patched,
+                                    rg,
+                                    &bank_bases,
+                                    None,
+                                    None,
+                                )?;
+                                break;
+                            }
                         }
                     }
                 }
@@ -1468,6 +1537,17 @@ fn load_subgraph_archive(
                 } else {
                     imem_boots.push((core_seq, patched));
                 }
+            }
+        }
+        Ok(())
+    };
+    for blob in &bundle.static_blobs {
+        process_blob(blob)?;
+    }
+    if let Some(vid) = selected_v8_variant {
+        for blob in &bundle.instruction_blobs {
+            if blob.variant_id.is_none_or(|bvid| bvid == vid) {
+                process_blob(blob)?;
             }
         }
     }
@@ -1782,7 +1862,6 @@ pub(crate) fn run_sharded_proj(
     npu_ns: &mut u64,
 ) -> Result<()> {
     proj.validate_buffers(x_f32.len(), dst.len())?;
-    let t0 = Instant::now();
     if matches!(backend, PackBackend::CpuSim) {
         let any_a8 = proj.shards.iter().any(|sh| !sh.in_is_16);
         let (x_q8, dyn_in_8) = if any_a8 {
@@ -1831,12 +1910,13 @@ pub(crate) fn run_sharded_proj(
                 off += sh.n;
             }
         }
-        *npu_ns += t0.elapsed().as_nanos() as u64;
+        // CpuSim executes strictly on host CPU; zero hardware NPU dispatch time is charged.
         return Ok(());
     }
 
     let dev = dev.expect("device required");
     let io = io.expect("SharedIoArena required");
+    io.ensure_usable()?;
     io.validate_pin_capacity(&proj.shards)?;
     let mut global_off = 0usize;
 
@@ -1849,9 +1929,13 @@ pub(crate) fn run_sharded_proj(
             flags: ARIES_OPEN_OP_WAIT_DONE,
             timeout_ms,
         };
-        dev.submit_batch(&[op]).map_err(|e| {
-            ExtRuntimeError::Validation(format!("{}: submit_batch: {e}", chunk[0].name))
-        })?;
+        let t_submit = Instant::now();
+        if let Err(e) = dev.submit_batch(&[op]) {
+            let msg = format!("{}: submit_batch: {e}", chunk[0].name);
+            io.mark_aborted(msg.clone());
+            return Err(ExtRuntimeError::Validation(msg));
+        }
+        *npu_ns += t_submit.elapsed().as_nanos() as u64;
 
         let wave_start = io.read_wave_output(chunk)?;
         for (idx, p) in chunk.iter().enumerate() {
@@ -1871,7 +1955,6 @@ pub(crate) fn run_sharded_proj(
             global_off = end;
         }
     }
-    *npu_ns += t0.elapsed().as_nanos() as u64;
     Ok(())
 }
 
@@ -1963,9 +2046,9 @@ pub(crate) fn run_sharded_argmax(
         return Ok(best);
     }
 
-    let t0 = Instant::now();
     let dev = dev.expect("device required");
     let io = io.expect("SharedIoArena required");
+    io.ensure_usable()?;
     io.validate_pin_capacity(&proj.shards)?;
     let mut global_off = 0usize;
     let mut best = (0usize, f32::NEG_INFINITY);
@@ -1979,9 +2062,13 @@ pub(crate) fn run_sharded_argmax(
             flags: ARIES_OPEN_OP_WAIT_DONE,
             timeout_ms,
         };
-        dev.submit_batch(&[op]).map_err(|e| {
-            ExtRuntimeError::Validation(format!("{}: submit_batch: {e}", chunk[0].name))
-        })?;
+        let t_submit = Instant::now();
+        if let Err(e) = dev.submit_batch(&[op]) {
+            let msg = format!("{}: submit_batch: {e}", chunk[0].name);
+            io.mark_aborted(msg.clone());
+            return Err(ExtRuntimeError::Validation(msg));
+        }
+        *npu_ns += t_submit.elapsed().as_nanos() as u64;
 
         let wave_start = io.read_wave_output(chunk)?;
         for (idx, p) in chunk.iter().enumerate() {
@@ -1997,7 +2084,6 @@ pub(crate) fn run_sharded_argmax(
             global_off += p.n;
         }
     }
-    *npu_ns += t0.elapsed().as_nanos() as u64;
     Ok(best.0 as u32)
 }
 
@@ -6832,8 +6918,786 @@ mod tests {
         let all_logits = runner.eval_prompt_logits(&prompt).unwrap();
         let (last_logits, prefill_ms, prefill_npu_ms) = runner.eval_last_logits(&prompt).unwrap();
         assert_f32_bits(&last_logits, &all_logits[all_logits.len() - vocab..]);
-        assert!(prefill_ms >= 0.0 && prefill_npu_ms >= 0.0);
+        assert!(prefill_ms >= 0.0 && prefill_npu_ms == 0.0);
         let rep = runner.generate_ids(&prompt, 2, false).unwrap();
-        assert!(rep.prefill_ms >= 0.0 && rep.prefill_npu_ms >= 0.0 && rep.prefill_host_ms >= 0.0);
+        assert!(rep.prefill_ms >= 0.0 && rep.prefill_npu_ms == 0.0 && rep.prefill_host_ms >= 0.0);
+    }
+
+    struct FaultDevice {
+        inner: Arc<MockDevice>,
+        fail_bar4_regs_batch: std::sync::atomic::AtomicBool,
+        fail_reg_write_at: Option<u64>,
+        fail_submit_timeout: std::sync::atomic::AtomicBool,
+        bar4_block_delay_ms: u64,
+        submit_calls: std::sync::atomic::AtomicUsize,
+        imem_write_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl FaultDevice {
+        fn new(inner: Arc<MockDevice>) -> Self {
+            Self {
+                inner,
+                fail_bar4_regs_batch: std::sync::atomic::AtomicBool::new(false),
+                fail_reg_write_at: None,
+                fail_submit_timeout: std::sync::atomic::AtomicBool::new(false),
+                bar4_block_delay_ms: 0,
+                submit_calls: std::sync::atomic::AtomicUsize::new(0),
+                imem_write_calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl AriesDevice for FaultDevice {
+        fn backend_name(&self) -> &'static str {
+            "fault-mock"
+        }
+        fn driver_info(&self) -> aries_ioctl::Result<aries_ioctl::DriverInfo> {
+            self.inner.driver_info()
+        }
+        fn fast_info(&self) -> aries_ioctl::Result<Option<aries_ioctl::FastInfo>> {
+            self.inner.fast_info()
+        }
+        fn telemetry(&self) -> aries_ioctl::Result<aries_ioctl::HardwareTelemetry> {
+            self.inner.telemetry()
+        }
+        fn alloc_ddr(
+            &self,
+            byte_size: u64,
+            align_log2: u8,
+            fixed_addr: Option<u64>,
+        ) -> aries_ioctl::Result<u64> {
+            self.inner.alloc_ddr(byte_size, align_log2, fixed_addr)
+        }
+        fn free_ddr(&self, phy_addr: u64) -> aries_ioctl::Result<()> {
+            self.inner.free_ddr(phy_addr)
+        }
+        fn dma_write(&self, npu_phy_addr: u64, src: &[u8]) -> aries_ioctl::Result<()> {
+            if npu_phy_addr < ARIES_DRAM_BASE {
+                self.imem_write_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if self.bar4_block_delay_ms > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(self.bar4_block_delay_ms));
+                }
+            }
+            self.inner.dma_write(npu_phy_addr, src)
+        }
+        fn dma_read(&self, npu_phy_addr: u64, dst: &mut [u8]) -> aries_ioctl::Result<()> {
+            self.inner.dma_read(npu_phy_addr, dst)
+        }
+        fn lock_cores(
+            &self,
+            requested: CoreSelection,
+            mode: LockCoreMode,
+        ) -> aries_ioctl::Result<aries_ioctl::CoreLockGrant> {
+            self.inner.lock_cores(requested, mode)
+        }
+        fn unlock_cores(&self, selection: CoreSelection) -> aries_ioctl::Result<()> {
+            self.inner.unlock_cores(selection)
+        }
+        fn post_infer(&self, selection: CoreSelection) -> aries_ioctl::Result<()> {
+            self.inner.post_infer(selection)
+        }
+        fn post_infer_cq(
+            &self,
+            selection: CoreSelection,
+            cq_value: u32,
+        ) -> aries_ioctl::Result<()> {
+            self.inner.post_infer_cq(selection, cq_value)
+        }
+        fn wait_done(&self, selection: CoreSelection, timeout_ms: u64) -> aries_ioctl::Result<()> {
+            self.inner.wait_done(selection, timeout_ms)
+        }
+        fn submit_batch(&self, ops: &[CqBatchOp]) -> aries_ioctl::Result<u32> {
+            self.submit_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self
+                .fail_submit_timeout
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(aries_ioctl::IoctlError::Timeout { timeout_ms: 1000 });
+            }
+            self.inner.submit_batch(ops)
+        }
+        fn process_snapshots(&self) -> aries_ioctl::Result<Vec<aries_ioctl::ProcessInfo>> {
+            self.inner.process_snapshots()
+        }
+        fn reg_read32(&self, phys_off: u64) -> aries_ioctl::Result<u32> {
+            self.inner.reg_read32(phys_off)
+        }
+        fn reg_write32(&self, phys_off: u64, val: u32) -> aries_ioctl::Result<()> {
+            if self.fail_reg_write_at == Some(phys_off) {
+                return Err(aries_ioctl::IoctlError::InvalidArgument(format!(
+                    "injected reg_write32 fault at 0x{phys_off:x}"
+                )));
+            }
+            self.inner.reg_write32(phys_off, val)
+        }
+        fn bar4_write_regs_batch(&self, writes: &[(u64, u32)]) -> aries_ioctl::Result<bool> {
+            if self
+                .fail_bar4_regs_batch
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Ok(false);
+            }
+            self.inner.bar4_write_regs_batch(writes)
+        }
+        fn bar4_write_blocks_batch(&self, writes: &[(u64, &[u8])]) -> aries_ioctl::Result<bool> {
+            for (addr, _) in writes {
+                if *addr < ARIES_DRAM_BASE {
+                    self.imem_write_calls
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if self.bar4_block_delay_ms > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(
+                            self.bar4_block_delay_ms,
+                        ));
+                    }
+                }
+            }
+            self.inner.bar4_write_blocks_batch(writes)
+        }
+    }
+
+    fn build_synthetic_v8_inb_mxq(
+        mode: CoreMode,
+        ivg_mode_id: u32,
+        weights: &[u8],
+        params: &[u8],
+        out_scales: &[f32],
+    ) -> Vec<u8> {
+        use aries_mxq::{MXQ_MAGIC, MXQ_SENTINEL, mxq_byte_sum};
+        let k = 64u32;
+        let n = out_scales.len() as u32;
+        let mut out = Vec::new();
+        out.extend_from_slice(&MXQ_MAGIC);
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&8u16.to_le_bytes()); // MXQv8
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.push(4);
+        out.push(1);
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0x0102_0308u32.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(b"mxcc");
+        out.extend_from_slice(b"b32822b8");
+
+        let mut mp = Vec::new();
+        mp.push(0x82);
+        mp.push(0xa4);
+        mp.extend_from_slice(b"info");
+        mp.push(0x84);
+        mp.push(0xa6);
+        mp.extend_from_slice(b"source");
+        mp.push(0xa8);
+        mp.extend_from_slice(b"mxcc-llm");
+        mp.push(0xaa);
+        mp.extend_from_slice(b"layerOrder");
+        mp.push(0x91);
+        mp.push(0xa3);
+        mp.extend_from_slice(b"sg0");
+        mp.push(0xae);
+        mp.extend_from_slice(b"modelInputList");
+        mp.push(0x91);
+        mp.push(0xa3);
+        mp.extend_from_slice(b"in0");
+        mp.push(0xaf);
+        mp.extend_from_slice(b"modelOutputList");
+        mp.push(0x91);
+        mp.push(0xa4);
+        mp.extend_from_slice(b"out0");
+        mp.push(0xa8);
+        mp.extend_from_slice(b"mxcc_sim");
+        mp.push(0x82);
+        mp.push(0xab);
+        mp.extend_from_slice(b"in_act_bits");
+        mp.push(8);
+        mp.push(0xac);
+        mp.extend_from_slice(b"out_act_bits");
+        mp.push(8);
+
+        out.extend_from_slice(b"@MMA");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&0x1fe0u32.to_le_bytes());
+        out.extend_from_slice(&(mp.len() as u32).to_le_bytes());
+        out.extend_from_slice(&mp);
+        out.extend_from_slice(&mxq_byte_sum(&mp).to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(&MXQ_SENTINEL);
+
+        out.extend_from_slice(b"@BDY");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(b"@MTA");
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+
+        let (mode_nibble, loc_cid, boots_seq): (u32, i16, Vec<usize>) = match mode {
+            CoreMode::Single => (0x00, 1, vec![1]),
+            CoreMode::Global4 => (0x03, -2, vec![0]),
+            CoreMode::Global8 => (0x04, -2, vec![0, 5]),
+            _ => unreachable!(),
+        };
+
+        out.extend_from_slice(b"@CRE");
+        match mode {
+            CoreMode::Single => {
+                out.extend_from_slice(&1u32.to_le_bytes());
+                out.extend_from_slice(&1i16.to_le_bytes());
+                out.extend_from_slice(&1u16.to_le_bytes());
+                out.extend_from_slice(&0x00u32.to_le_bytes());
+                out.extend_from_slice(&MXQ_SENTINEL);
+            }
+            CoreMode::Global4 => {
+                out.extend_from_slice(&5u32.to_le_bytes());
+                for (cid, mm) in [
+                    (1i16, 0x23u32),
+                    (2, 0x43),
+                    (3, 0x83),
+                    (4, 0x103),
+                    (-2, 0x03),
+                ] {
+                    out.extend_from_slice(&cid.to_le_bytes());
+                    out.extend_from_slice(&1u16.to_le_bytes());
+                    out.extend_from_slice(&mm.to_le_bytes());
+                    out.extend_from_slice(&MXQ_SENTINEL);
+                }
+            }
+            CoreMode::Global8 => {
+                out.extend_from_slice(&10u32.to_le_bytes());
+                for cl in 1u16..=2 {
+                    for (cid, mm) in [
+                        (1i16, 0x24u32),
+                        (2, 0x44),
+                        (3, 0x84),
+                        (4, 0x104),
+                        (-2, 0x04),
+                    ] {
+                        out.extend_from_slice(&cid.to_le_bytes());
+                        out.extend_from_slice(&cl.to_le_bytes());
+                        out.extend_from_slice(&mm.to_le_bytes());
+                        out.extend_from_slice(&MXQ_SENTINEL);
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+        out.extend_from_slice(&MXQ_SENTINEL);
+
+        let in_addr = ARIES_DRAM_BASE;
+        let out_addr = ARIES_DRAM_BASE + 0x1000;
+        let multi_bank = mode == CoreMode::Global8;
+        let w_addrs: Vec<u64> = if multi_bank {
+            vec![
+                ARIES_DRAM_BASE + 0x2000,
+                ARIES_DRAM_BASE + BANK_STRIDE,
+                ARIES_DRAM_BASE + 2 * BANK_STRIDE,
+                ARIES_DRAM_BASE + 3 * BANK_STRIDE,
+            ]
+        } else {
+            vec![ARIES_DRAM_BASE + 0x2000]
+        };
+        let p_addr = ARIES_DRAM_BASE + 0x1_0000;
+        let isa_addr = ARIES_DRAM_BASE + 0x1_2000;
+
+        let write_loc = |buf: &mut Vec<u8>, addr: u64| {
+            buf.extend_from_slice(&1u32.to_le_bytes());
+            buf.extend_from_slice(&loc_cid.to_le_bytes());
+            buf.extend_from_slice(&1u16.to_le_bytes());
+            buf.extend_from_slice(&mode_nibble.to_le_bytes());
+            buf.extend_from_slice(&0x3fu32.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&addr.to_le_bytes());
+        };
+
+        // @IPT & @OPT
+        for (tag, tname, addr, ch, scales_opt) in [
+            (b"@IPT", b"in0".as_slice(), in_addr, k, None),
+            (b"@OPT", b"out0".as_slice(), out_addr, n, Some(out_scales)),
+        ] {
+            out.extend_from_slice(tag);
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&(tname.len() as u32).to_le_bytes());
+            out.extend_from_slice(tname);
+            write_loc(&mut out, addr);
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            let flags = scales_opt.map_or(0u32, |s| u32::from(s.len() > 1));
+            out.extend_from_slice(&flags.to_le_bytes());
+            out.extend_from_slice(&7u16.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            for d in [1u32, 1, ch, 1, 1, ch, 1, 1, ch] {
+                out.extend_from_slice(&d.to_le_bytes());
+            }
+            for d in [-1i32, -1, -1] {
+                out.extend_from_slice(&d.to_le_bytes());
+            }
+            out.extend_from_slice(&0u32.to_le_bytes());
+            let mut sc_bytes = Vec::new();
+            match scales_opt {
+                None => sc_bytes.extend_from_slice(&(1.0f32 / 127.0).to_le_bytes()),
+                Some(sc) => {
+                    for &s in sc {
+                        sc_bytes.extend_from_slice(&s.to_le_bytes());
+                    }
+                }
+            }
+            out.extend_from_slice(&sc_bytes);
+            out.extend_from_slice(&mxq_byte_sum(&sc_bytes).to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&MXQ_SENTINEL);
+            out.extend_from_slice(&MXQ_SENTINEL);
+        }
+
+        // @SQL (0)
+        out.extend_from_slice(b"@SQL");
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+
+        // @BIN: ONLY static weights + params (NO 0xFF40 or 0xFF14 here!)
+        let bank_w = weights.len() / w_addrs.len();
+        out.extend_from_slice(b"@BIN");
+        out.extend_from_slice(&((w_addrs.len() + 1) as u32).to_le_bytes());
+        let write_blob_head = |buf: &mut Vec<u8>, kind: u32, addr: u64, data: &[u8]| {
+            buf.extend_from_slice(&kind.to_le_bytes());
+            write_loc(buf, addr);
+            buf.extend_from_slice(&(data.len() as u64).to_le_bytes());
+            buf.extend_from_slice(data);
+            buf.extend_from_slice(&mxq_byte_sum(data).to_le_bytes());
+            buf.extend_from_slice(&MXQ_SENTINEL);
+        };
+        for (b, &wa) in w_addrs.iter().enumerate() {
+            write_blob_head(&mut out, 0xFF4C, wa, &weights[b * bank_w..(b + 1) * bank_w]);
+        }
+        write_blob_head(&mut out, 0xFF44, p_addr, params);
+        out.extend_from_slice(&MXQ_SENTINEL);
+
+        // @RMI (0) + @CAD (0)
+        out.extend_from_slice(b"@RMI");
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(b"@CAD");
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+
+        // @INB: 0xFF40 ISA stream + 0xFF14 bootstrap(s), each with inline relocation + variant_id=0
+        let mut isa_bytes = Vec::with_capacity(w_addrs.len() * 16);
+        for (b, &wa) in w_addrs.iter().enumerate() {
+            isa_bytes.extend_from_slice(&((wa & 0xFFFF_FFFF) as u32).to_le_bytes());
+            isa_bytes.extend_from_slice(&0x2000_0022u32.to_le_bytes());
+            isa_bytes.extend_from_slice(&((8 + b as u32) << 8).to_le_bytes());
+            isa_bytes.extend_from_slice(&0x0c20_0000u32.to_le_bytes());
+        }
+        let write_regions = |buf: &mut Vec<u8>| {
+            let n_reg = 3 + w_addrs.len();
+            buf.extend_from_slice(&(n_reg as u32).to_le_bytes());
+            for (addr, sz, kind) in [(in_addr, 4096u64, 1u32), (out_addr, 4096, 2)] {
+                buf.extend_from_slice(&addr.to_le_bytes());
+                buf.extend_from_slice(&sz.to_le_bytes());
+                buf.extend_from_slice(&kind.to_le_bytes());
+                buf.extend_from_slice(&MXQ_SENTINEL);
+            }
+            for &wa in &w_addrs {
+                buf.extend_from_slice(&wa.to_le_bytes());
+                buf.extend_from_slice(&(bank_w as u64).to_le_bytes());
+                buf.extend_from_slice(&5u32.to_le_bytes());
+                buf.extend_from_slice(&MXQ_SENTINEL);
+            }
+            buf.extend_from_slice(&p_addr.to_le_bytes());
+            buf.extend_from_slice(&4096u64.to_le_bytes());
+            buf.extend_from_slice(&6u32.to_le_bytes());
+            buf.extend_from_slice(&MXQ_SENTINEL);
+        };
+
+        out.extend_from_slice(b"@INB");
+        out.extend_from_slice(&((1 + boots_seq.len()) as u32).to_le_bytes());
+        // 0xFF40 ISA with inline patches for all weight banks
+        write_blob_head(&mut out, 0xFF40, isa_addr, &isa_bytes);
+        write_regions(&mut out);
+        out.extend_from_slice(&(w_addrs.len() as u32).to_le_bytes());
+        for (b, &wa) in w_addrs.iter().enumerate() {
+            out.extend_from_slice(&wa.to_le_bytes());
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&((2 * b) as u32).to_le_bytes());
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&((2 * b + 1) as u32).to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&MXQ_SENTINEL);
+        }
+        out.extend_from_slice(&0u32.to_le_bytes()); // variant_id = 0
+
+        // 0xFF14 IMEM bootstrap(s) with inline patch for isa_addr
+        for &seq in &boots_seq {
+            let boot_addr = core_seq_to_imem_addr(seq).unwrap();
+            let mut boot = vec![0u8; 72];
+            boot[0..8].copy_from_slice(&[0x40, 0, 0, 0, 0x00, 0, 0, 0x68]);
+            boot[8..12].copy_from_slice(&((isa_addr & 0xFFFF_FFFF) as u32).to_le_bytes());
+            boot[12..16].copy_from_slice(&0x2000_0004u32.to_le_bytes());
+            boot[48..52].copy_from_slice(&0x6284_0801u32.to_le_bytes());
+            boot[52..56].copy_from_slice(&0x0c02_0410u32.to_le_bytes());
+            boot[64] = seq as u8;
+            write_blob_head(&mut out, 0xFF14, boot_addr, &boot);
+            write_regions(&mut out);
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&isa_addr.to_le_bytes());
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&6u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&MXQ_SENTINEL);
+            out.extend_from_slice(&0u32.to_le_bytes()); // variant_id = 0
+        }
+        out.extend_from_slice(&MXQ_SENTINEL);
+
+        // @IVG: 1 mode table with ivg_mode_id and 1 unconditional variant (idx 0)
+        out.extend_from_slice(b"@IVG");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&ivg_mode_id.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        let vname = b"default";
+        out.extend_from_slice(&(vname.len() as u32).to_le_bytes());
+        out.extend_from_slice(vname);
+        out.extend_from_slice(&0u32.to_le_bytes()); // variant_idx
+        for _ in 0..4 {
+            out.extend_from_slice(&0u32.to_le_bytes());
+        }
+        out.extend_from_slice(&0u32.to_le_bytes()); // cond count
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out
+    }
+
+    #[test]
+    fn mxqv8_inb_single_global4_global8_loads_relocates_and_dispatches_1_and_4_banks() {
+        let k = 64usize;
+        let n = 512usize;
+        let weights = vec![1u8; 8 * 4096];
+        let mut params = vec![0u8; 8 * 512];
+        for ob in 0..8 {
+            params[ob * 512 + 192..ob * 512 + 256].fill(1);
+            params[ob * 512 + 320..ob * 512 + 384].fill(1);
+            params[ob * 512 + 496] = 7;
+        }
+        let scales = vec![0.02f32; n];
+        let input = vec![0.5f32; k];
+
+        for (mode, ivg_id, expected_mask, expected_seqs) in [
+            (CoreMode::Single, 0x80u32, 1u32 << 1, vec![1usize]),
+            (CoreMode::Global4, 0x83, 1u32 << 0, vec![0usize]),
+            (
+                CoreMode::Global8,
+                0x84,
+                (1u32 << 0) | (1u32 << 5),
+                vec![0usize, 5],
+            ),
+        ] {
+            let v8_mxq = build_synthetic_v8_inb_mxq(mode, ivg_id, &weights, &params, &scales);
+            let pack = build_synthetic_mxqpack_entries(&[("proj.mxq", v8_mxq)], false);
+
+            for num_banks in [1usize, 4usize] {
+                let mock = Arc::new(MockDevice::new());
+                let dev: Arc<dyn AriesDevice> = mock.clone();
+                dev.lock_cores(CoreSelection::all(), LockCoreMode::All)
+                    .unwrap();
+                let mut alloc = BankAllocator::new(num_banks);
+                let mut io = SharedIoArena::new(&dev, &mut alloc, 4096, 8192, false, true).unwrap();
+                let proj = load_sharded_proj(
+                    &pack,
+                    "proj",
+                    &PackBackend::Mock,
+                    Some(&dev),
+                    &mut alloc,
+                    Some(&io),
+                    true,
+                )
+                .unwrap_or_else(|e| panic!("v8 {mode:?} banks={num_banks} load failed: {e}"));
+                assert_eq!(proj.shards[0].exec_mode, mode);
+                let loaded_seqs: Vec<usize> =
+                    proj.shards[0].imem_boots.iter().map(|(s, _)| *s).collect();
+                assert_eq!(loaded_seqs, expected_seqs);
+
+                let seen_masks = Arc::new(std::sync::Mutex::new(Vec::<u32>::new()));
+                let seen_cb = seen_masks.clone();
+                mock.set_compute_hook(Arc::new(move |sel, _req, _mem| {
+                    let mut mask = 0u32;
+                    for (i, &on) in sel.cores.iter().enumerate() {
+                        if on {
+                            mask |= 1u32 << i;
+                        }
+                    }
+                    seen_cb.lock().unwrap().push(mask);
+                }));
+                let mut out = vec![0.0f32; n];
+                let mut ns = 0u64;
+                run_sharded_proj(
+                    &proj,
+                    &input,
+                    &PackBackend::Mock,
+                    Some(&dev),
+                    Some(&mut io),
+                    1000,
+                    &mut out,
+                    &mut ns,
+                )
+                .unwrap();
+                assert_eq!(*seen_masks.lock().unwrap(), vec![expected_mask]);
+
+                // Confirm Global8 inline relocations updated bank nibbles correctly on both 1 and 4 banks.
+                if mode == CoreMode::Global8 {
+                    let isa_phy = proj.shards[0]._ddr[0].phy_addr() + 0x1_2000;
+                    let mut isa_rb = vec![0u8; 64];
+                    dev.dma_read(isa_phy, &mut isa_rb).unwrap();
+                    for b in 0..4usize {
+                        let dma_lo = u32::from_le_bytes(
+                            isa_rb[(2 * b + 1) * 8..(2 * b + 1) * 8 + 4]
+                                .try_into()
+                                .unwrap(),
+                        );
+                        let expected_bank = if num_banks == 1 { 8 } else { 8 + b };
+                        assert_eq!(((dma_lo >> 8) & 0xf) as usize, expected_bank);
+                    }
+                }
+            }
+        }
+
+        // Mismatched @IVG mode_id (Global8 @CRE labeled with Single 0x80) MUST be rejected.
+        let bad_v8 =
+            build_synthetic_v8_inb_mxq(CoreMode::Global8, 0x80, &weights, &params, &scales);
+        let bad_pack = build_synthetic_mxqpack_entries(&[("proj.mxq", bad_v8)], false);
+        let mock = Arc::new(MockDevice::new());
+        let dev: Arc<dyn AriesDevice> = mock.clone();
+        dev.lock_cores(CoreSelection::all(), LockCoreMode::All)
+            .unwrap();
+        let mut alloc = BankAllocator::new(4);
+        let io = SharedIoArena::new(&dev, &mut alloc, 4096, 8192, false, true).unwrap();
+        let err = load_sharded_proj(
+            &bad_pack,
+            "proj",
+            &PackBackend::Mock,
+            Some(&dev),
+            &mut alloc,
+            Some(&io),
+            true,
+        )
+        .err()
+        .expect("mismatched @IVG must fail");
+        assert!(err.to_string().contains("@IVG"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn static_rmi_clear_propagates_register_write_error() {
+        let mock = Arc::new(MockDevice::new());
+        let c1_global_rmi1 = core_seq_to_rmi_base(5).unwrap() + 4;
+        mock.reg_write32(c1_global_rmi1, 0x1357).unwrap();
+
+        let mut fault = FaultDevice::new(mock.clone());
+        fault
+            .fail_bar4_regs_batch
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        fault.fail_reg_write_at = Some(c1_global_rmi1);
+        let dev: Arc<dyn AriesDevice> = Arc::new(fault);
+        dev.lock_cores(CoreSelection::all(), LockCoreMode::All)
+            .unwrap();
+        let mut alloc = BankAllocator::new(4);
+        let err = SharedIoArena::new(&dev, &mut alloc, 4096, 8192, false, true)
+            .err()
+            .expect("RMI clear failure must propagate");
+        assert!(
+            err.to_string().contains("RMI") || err.to_string().contains("injected"),
+            "expected propagated RMI clear error, got: {err}"
+        );
+        assert_eq!(mock.reg_read32(c1_global_rmi1).unwrap(), 0x1357);
+    }
+
+    #[test]
+    fn submit_batch_timeout_poisons_runner_and_blocks_retry() {
+        let k = 64usize;
+        let n = 512usize;
+        let weights = vec![1u8; 8 * 4096];
+        let mut params = vec![0u8; 8 * 512];
+        for ob in 0..8 {
+            params[ob * 512 + 192..ob * 512 + 256].fill(1);
+            params[ob * 512 + 320..ob * 512 + 384].fill(1);
+            params[ob * 512 + 496] = 7;
+        }
+        let scales = vec![0.02f32; n];
+        let g8_mxq = build_synthetic_global8_4bank_mxq(&weights, &params, &scales, false);
+        let pack = build_synthetic_mxqpack_entries(&[("proj.mxq", g8_mxq)], false);
+
+        let mock = Arc::new(MockDevice::new());
+        let fault = Arc::new(FaultDevice::new(mock));
+        fault
+            .fail_submit_timeout
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let dev: Arc<dyn AriesDevice> = fault.clone();
+        dev.lock_cores(CoreSelection::all(), LockCoreMode::All)
+            .unwrap();
+        let mut alloc = BankAllocator::new(4);
+        let mut io = SharedIoArena::new(&dev, &mut alloc, 4096, 8192, false, true).unwrap();
+        let proj = load_sharded_proj(
+            &pack,
+            "proj",
+            &PackBackend::Mock,
+            Some(&dev),
+            &mut alloc,
+            Some(&io),
+            true,
+        )
+        .unwrap();
+
+        let input = vec![0.5f32; k];
+        let mut out = vec![0.0f32; n];
+        let mut ns = 0u64;
+        let first_err = run_sharded_proj(
+            &proj,
+            &input,
+            &PackBackend::Mock,
+            Some(&dev),
+            Some(&mut io),
+            1000,
+            &mut out,
+            &mut ns,
+        )
+        .unwrap_err();
+        assert!(
+            first_err.to_string().contains("timed out")
+                || first_err.to_string().contains("Timeout")
+        );
+        let submits_after_first = fault.submit_calls.load(std::sync::atomic::Ordering::SeqCst);
+        let imems_after_first = fault
+            .imem_write_calls
+            .load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(submits_after_first, 1);
+        assert!(imems_after_first > 0);
+
+        // Even if the device would accept another submit, the poisoned arena MUST block retry
+        // before touching IMEM or submitting again.
+        fault
+            .fail_submit_timeout
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let second_err = run_sharded_proj(
+            &proj,
+            &input,
+            &PackBackend::Mock,
+            Some(&dev),
+            Some(&mut io),
+            1000,
+            &mut out,
+            &mut ns,
+        )
+        .unwrap_err();
+        assert!(
+            second_err.to_string().contains("poisoned"),
+            "expected poisoned runner error, got: {second_err}"
+        );
+        assert_eq!(
+            fault.submit_calls.load(std::sync::atomic::Ordering::SeqCst),
+            submits_after_first
+        );
+        assert_eq!(
+            fault
+                .imem_write_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            imems_after_first
+        );
+    }
+
+    #[test]
+    fn bank_allocator_enforces_strict_one_bank_limit() {
+        let mock = Arc::new(MockDevice::new());
+        let dev: Arc<dyn AriesDevice> = mock.clone();
+        // Fill all but 64 KiB of Bank 0 (4 GiB) so one 64 KiB block fits and the next must fail.
+        let bank_bytes = 4u64 * 1024 * 1024 * 1024;
+        let _hold = dev
+            .alloc_ddr(bank_bytes - 65_536, 12, Some(ARIES_DRAM_BASE))
+            .expect("reserve all but 64 KiB of bank 0");
+
+        let mut alloc = BankAllocator::new(1);
+        // One 64 KiB block still fits in Bank 0 and must stay in Bank 0.
+        let small = alloc.alloc(&dev, 4096).expect("64 KiB fits in bank 0");
+        assert_eq!((small.phy_addr() - ARIES_DRAM_BASE) / BANK_STRIDE, 0);
+
+        // Bank 0 is now full: both alloc() and alloc_in_bank(1, ..) MUST fail instead of spilling to Bank 1.
+        let err_alloc = alloc
+            .alloc(&dev, 65_536)
+            .err()
+            .expect("alloc must fail when 1-bank limit is exhausted");
+        assert!(
+            err_alloc.to_string().contains("--banks 1") || err_alloc.to_string().contains("bank 1"),
+            "unexpected alloc error: {err_alloc}"
+        );
+        let err_in_bank = alloc
+            .alloc_in_bank(&dev, 1, 65_536)
+            .err()
+            .expect("alloc_in_bank must fail when 1-bank limit is exhausted");
+        assert!(
+            err_in_bank.to_string().contains("--banks 1")
+                || err_in_bank.to_string().contains("bank 1"),
+            "unexpected alloc_in_bank error: {err_in_bank}"
+        );
+    }
+
+    #[test]
+    fn prefill_npu_ms_measures_only_submit_wait_excluding_bar4_staging() {
+        let k = 64usize;
+        let n = 512usize;
+        let weights = vec![1u8; 8 * 4096];
+        let mut params = vec![0u8; 8 * 512];
+        for ob in 0..8 {
+            params[ob * 512 + 192..ob * 512 + 256].fill(1);
+            params[ob * 512 + 320..ob * 512 + 384].fill(1);
+            params[ob * 512 + 496] = 7;
+        }
+        let scales = vec![0.02f32; n];
+        let g8_mxq = build_synthetic_global8_4bank_mxq(&weights, &params, &scales, false);
+        let pack = build_synthetic_mxqpack_entries(&[("proj.mxq", g8_mxq)], false);
+
+        let mock = Arc::new(MockDevice::new());
+        let mut fault = FaultDevice::new(mock);
+        fault.bar4_block_delay_ms = 12;
+        let dev: Arc<dyn AriesDevice> = Arc::new(fault);
+        dev.lock_cores(CoreSelection::all(), LockCoreMode::All)
+            .unwrap();
+        let mut alloc = BankAllocator::new(4);
+        let mut io = SharedIoArena::new(&dev, &mut alloc, 4096, 8192, false, true).unwrap();
+        let proj = load_sharded_proj(
+            &pack,
+            "proj",
+            &PackBackend::Mock,
+            Some(&dev),
+            &mut alloc,
+            Some(&io),
+            true,
+        )
+        .unwrap();
+
+        let input = vec![0.5f32; k];
+        let mut out = vec![0.0f32; n];
+        let mut npu_ns = 0u64;
+        let t0 = Instant::now();
+        run_sharded_proj(
+            &proj,
+            &input,
+            &PackBackend::Mock,
+            Some(&dev),
+            Some(&mut io),
+            1000,
+            &mut out,
+            &mut npu_ns,
+        )
+        .unwrap();
+        let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let npu_ms = npu_ns as f64 / 1e6;
+        assert!(
+            wall_ms >= 20.0,
+            "expected >= 20 ms BAR4 staging delay, got wall={wall_ms:.2} ms"
+        );
+        assert!(
+            npu_ms < 5.0,
+            "npu_ms must measure only submit_batch wait (got {npu_ms:.2} ms vs wall {wall_ms:.2} ms)"
+        );
     }
 }

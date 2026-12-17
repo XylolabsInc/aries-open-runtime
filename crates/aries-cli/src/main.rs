@@ -201,12 +201,28 @@ enum Command {
         /// Optional JSON/text file of prompts for single-load batch evaluation
         #[arg(long)]
         prompts_file: Option<PathBuf>,
-        /// Optional JSONL file for single-load logit-based MMLU evaluation (A/B/C/D option token argmax)
-        #[arg(long, value_name = "PATH", conflicts_with_all = ["prompts_file", "eval_logits_out", "image", "audio"])]
+        /// Optional JSONL file for single-load logit-based MMLU evaluation (plain-completion Hendrycks A/B/C/D continuation argmax)
+        #[arg(
+            long,
+            value_name = "PATH",
+            conflicts_with_all = [
+                "prompts_file",
+                "eval_logits_out",
+                "image",
+                "audio",
+                "chat",
+                "chat_date",
+                "thought_stub",
+                "prompt_ids"
+            ]
+        )]
         mmlu_eval: Option<PathBuf>,
         /// Optional path to write full JSON MMLU evaluation results (summary + per-question items)
         #[arg(long, value_name = "PATH", requires = "mmlu_eval")]
         mmlu_out: Option<PathBuf>,
+        /// Require --mmlu-eval JSONL to match the embedded pinned 1,000-question manifest (SHA-256 and ordered indices)
+        #[arg(long, requires = "mmlu_eval")]
+        mmlu_require_pinned: bool,
         /// Optional Gemma 4 vision/unified multimodal sidecar .mxqpack
         #[arg(long)]
         vision_pack: Option<PathBuf>,
@@ -1476,6 +1492,7 @@ fn main() -> ExitCode {
             prompts_file,
             mmlu_eval,
             mmlu_out,
+            mmlu_require_pinned,
             vision_pack,
             image,
             audio_pack,
@@ -1500,6 +1517,7 @@ fn main() -> ExitCode {
             prompts_file.as_deref(),
             mmlu_eval.as_deref(),
             mmlu_out.as_deref(),
+            mmlu_require_pinned,
             vision_pack.as_deref(),
             image.as_deref(),
             audio_pack.as_deref(),
@@ -2140,8 +2158,38 @@ fn load_batch_prompts(path: &Path) -> Result<Vec<(String, String)>, String> {
     }
 }
 
+const PINNED_MMLU_1000_MANIFEST_JSON: &str = include_str!("../assets/mmlu_1000_manifest.json");
+
+#[derive(Debug, Clone, serde::Deserialize)]
+struct PinnedMmluManifest {
+    #[allow(dead_code)]
+    schema_version: String,
+    subset_name: String,
+    dataset_repo: String,
+    dataset_config: String,
+    dataset_split: String,
+    dataset_revision: String,
+    seed: u64,
+    stratification: String,
+    num_questions: usize,
+    num_subjects: usize,
+    prompt_policy: String,
+    #[allow(dead_code)]
+    prompt_template: String,
+    answer_cue: String,
+    option_strings: [String; 4],
+    expected_jsonl_sha256: String,
+    ordered_mmlu_indices: Vec<u64>,
+}
+
+fn load_pinned_mmlu_manifest() -> PinnedMmluManifest {
+    serde_json::from_str(PINNED_MMLU_1000_MANIFEST_JSON)
+        .expect("embedded assets/mmlu_1000_manifest.json must be valid")
+}
+
 struct MmluQuestion {
     id: String,
+    mmlu_index: Option<u64>,
     subject: String,
     category: String,
     input_ids: Option<Vec<u32>>,
@@ -2150,9 +2198,110 @@ struct MmluQuestion {
     answer: usize,
 }
 
-fn load_mmlu_jsonl(path: &Path) -> Result<Vec<MmluQuestion>, String> {
-    let raw = std::fs::read_to_string(path)
-        .map_err(|e| format!("reading MMLU file {}: {e}", path.display()))?;
+struct MmluDataset {
+    questions: Vec<MmluQuestion>,
+    input_sha256: String,
+}
+
+fn validate_distinct_option_ids(ids: [u32; 4], context: &str) -> Result<(), String> {
+    for i in 0..4 {
+        for j in (i + 1)..4 {
+            if ids[i] == ids[j] {
+                return Err(format!(
+                    "{context}: duplicate MMLU option token id {} at positions {i} and {j} (all four options must map to distinct tokens)",
+                    ids[i]
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn resolve_mmlu_prompt_and_options(
+    q: &MmluQuestion,
+    tok: Option<&aries_rt::SimpleTokenizer>,
+    manifest: &PinnedMmluManifest,
+) -> Result<(Vec<u32>, [u32; 4]), String> {
+    let ctx = format!("MMLU question {}", q.id);
+    if let Some(ref pre) = q.input_ids {
+        if pre.is_empty() {
+            return Err(format!("{ctx}: input_ids must not be empty"));
+        }
+        if let Some(ref p_text) = q.prompt
+            && !p_text.ends_with(&manifest.answer_cue)
+        {
+            return Err(format!(
+                "{ctx}: prompt does not end with pinned answer cue {:?} (policy={})",
+                manifest.answer_cue, manifest.prompt_policy
+            ));
+        }
+        let opt_ids = q.option_token_ids.ok_or_else(|| {
+            format!("{ctx}: pre-tokenized input_ids require explicit distinct option_token_ids")
+        })?;
+        validate_distinct_option_ids(opt_ids, &ctx)?;
+        return Ok((pre.clone(), opt_ids));
+    }
+
+    let p_text = q
+        .prompt
+        .as_deref()
+        .ok_or_else(|| format!("{ctx}: missing prompt and input_ids"))?;
+    if !p_text.ends_with(&manifest.answer_cue) {
+        return Err(format!(
+            "{ctx}: text prompt must end with pinned answer cue {:?} (policy={})",
+            manifest.answer_cue, manifest.prompt_policy
+        ));
+    }
+    let tok = tok.ok_or_else(|| "pack missing tokenizer.json for text MMLU prompts".to_string())?;
+    let mut full: [Vec<u32>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    for (i, opt_str) in manifest.option_strings.iter().enumerate() {
+        let combined = format!("{p_text}{opt_str}");
+        full[i] = tok.encode(&combined).map_err(|e| e.to_string())?;
+    }
+    let min_len = full.iter().map(Vec::len).min().unwrap_or(0);
+    let mut lcp_len = 0usize;
+    while lcp_len < min_len {
+        let t0 = full[0][lcp_len];
+        if full[1][lcp_len] == t0 && full[2][lcp_len] == t0 && full[3][lcp_len] == t0 {
+            lcp_len += 1;
+        } else {
+            break;
+        }
+    }
+    if lcp_len == 0 {
+        return Err(format!(
+            "{ctx}: prompt continuations share no common token prefix"
+        ));
+    }
+    let mut derived_opt_ids = [0u32; 4];
+    for (i, seq) in full.iter().enumerate() {
+        if seq.len() != lcp_len + 1 {
+            return Err(format!(
+                "{ctx}: option {:?} produces {} tokens after shared prefix (lcp={lcp_len}); expected a single distinguishing continuation token",
+                manifest.option_strings[i],
+                seq.len().saturating_sub(lcp_len)
+            ));
+        }
+        derived_opt_ids[i] = seq[lcp_len];
+    }
+    validate_distinct_option_ids(derived_opt_ids, &ctx)?;
+    if let Some(explicit) = q.option_token_ids {
+        validate_distinct_option_ids(explicit, &ctx)?;
+        if explicit != derived_opt_ids {
+            return Err(format!(
+                "{ctx}: explicit option_token_ids {explicit:?} do not match continuation tokens {derived_opt_ids:?}"
+            ));
+        }
+    }
+    Ok((full[0][..lcp_len].to_vec(), derived_opt_ids))
+}
+
+fn load_mmlu_jsonl(path: &Path) -> Result<MmluDataset, String> {
+    let raw_bytes =
+        std::fs::read(path).map_err(|e| format!("reading MMLU file {}: {e}", path.display()))?;
+    let input_sha256 = aries_ext::hex_encode(&aries_ext::sha256_bytes(&raw_bytes));
+    let raw = String::from_utf8(raw_bytes)
+        .map_err(|e| format!("MMLU file {} is not valid UTF-8: {e}", path.display()))?;
     let mut out = Vec::new();
     for (idx, line) in raw.lines().enumerate() {
         let trimmed = line.trim();
@@ -2169,6 +2318,7 @@ fn load_mmlu_jsonl(path: &Path) -> Result<Vec<MmluQuestion>, String> {
             Some(serde_json::Value::Number(n)) => n.to_string(),
             _ => format!("q{idx}"),
         };
+        let mmlu_index = obj.get("mmlu_index").and_then(|v| v.as_u64());
         let subject = obj
             .get("subject")
             .and_then(|v| v.as_str())
@@ -2197,8 +2347,27 @@ fn load_mmlu_jsonl(path: &Path) -> Result<Vec<MmluQuestion>, String> {
             Ok(Some(ids))
         };
         let input_ids = match parse_u32_vec("input_ids")? {
-            Some(v) => Some(v),
-            None => parse_u32_vec("prompt_ids")?,
+            Some(v) => {
+                if v.is_empty() {
+                    return Err(format!(
+                        "MMLU line {} 'input_ids' must not be empty",
+                        idx + 1
+                    ));
+                }
+                Some(v)
+            }
+            None => match parse_u32_vec("prompt_ids")? {
+                Some(v) => {
+                    if v.is_empty() {
+                        return Err(format!(
+                            "MMLU line {} 'prompt_ids' must not be empty",
+                            idx + 1
+                        ));
+                    }
+                    Some(v)
+                }
+                None => None,
+            },
         };
         let prompt = obj
             .get("prompt")
@@ -2220,7 +2389,9 @@ fn load_mmlu_jsonl(path: &Path) -> Result<Vec<MmluQuestion>, String> {
                             v.len()
                         ));
                     }
-                    Some([v[0], v[1], v[2], v[3]])
+                    let ids = [v[0], v[1], v[2], v[3]];
+                    validate_distinct_option_ids(ids, &format!("MMLU line {}", idx + 1))?;
+                    Some(ids)
                 }
                 None => None,
             };
@@ -2259,6 +2430,7 @@ fn load_mmlu_jsonl(path: &Path) -> Result<Vec<MmluQuestion>, String> {
         };
         out.push(MmluQuestion {
             id,
+            mmlu_index,
             subject,
             category,
             input_ids,
@@ -2273,7 +2445,10 @@ fn load_mmlu_jsonl(path: &Path) -> Result<Vec<MmluQuestion>, String> {
             path.display()
         ));
     }
-    Ok(out)
+    Ok(MmluDataset {
+        questions: out,
+        input_sha256,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2285,6 +2460,7 @@ fn cmd_pack_llm(
     prompts_file: Option<&Path>,
     mmlu_eval: Option<&Path>,
     mmlu_out: Option<&Path>,
+    mmlu_require_pinned: bool,
     vision_pack: Option<&Path>,
     image: Option<&Path>,
     audio_pack: Option<&Path>,
@@ -2439,16 +2615,35 @@ fn cmd_pack_llm(
         }
     };
     if let Some(mmlu_path) = mmlu_eval {
-        let questions = load_mmlu_jsonl(mmlu_path)?;
-        let default_opt_ids: Option<[u32; 4]> = runner.tokenizer().and_then(|tok| {
-            let mut ids = [0u32; 4];
-            for (i, label) in [" A", " B", " C", " D"].iter().enumerate() {
-                let enc = tok.encode(label).ok()?;
-                let last = *enc.last()?;
-                ids[i] = last;
-            }
-            Some(ids)
-        });
+        if chat {
+            return Err(
+                "--mmlu-eval uses plain-completion Hendrycks prompts and cannot be combined with --chat"
+                    .to_string(),
+            );
+        }
+        let dataset = load_mmlu_jsonl(mmlu_path)?;
+        let manifest = load_pinned_mmlu_manifest();
+        let sha256_match = dataset.input_sha256 == manifest.expected_jsonl_sha256;
+        let ordered_indices_match = dataset.questions.len() == manifest.ordered_mmlu_indices.len()
+            && dataset
+                .questions
+                .iter()
+                .zip(manifest.ordered_mmlu_indices.iter())
+                .all(|(q, &expected)| q.mmlu_index == Some(expected));
+        let pinned_verified = sha256_match && ordered_indices_match;
+        if mmlu_require_pinned && !pinned_verified {
+            return Err(format!(
+                "MMLU file {} does not match pinned subset '{}' (expected sha256={} and {} ordered indices; got sha256={}, questions={}, ordered_indices_match={})",
+                mmlu_path.display(),
+                manifest.subset_name,
+                manifest.expected_jsonl_sha256,
+                manifest.ordered_mmlu_indices.len(),
+                dataset.input_sha256,
+                dataset.questions.len(),
+                ordered_indices_match,
+            ));
+        }
+        let questions = dataset.questions;
         let letters = ["A", "B", "C", "D"];
         let mut correct = 0usize;
         let mut total_tokens = 0usize;
@@ -2462,21 +2657,7 @@ fn cmd_pack_llm(
         let t_all = std::time::Instant::now();
 
         for (idx, q) in questions.iter().enumerate() {
-            let ids = if let Some(ref pre) = q.input_ids {
-                pre.clone()
-            } else {
-                let p_text = q.prompt.as_deref().unwrap_or("");
-                let tok = runner.tokenizer().ok_or_else(|| {
-                    "pack missing tokenizer.json for text MMLU prompts".to_string()
-                })?;
-                tok.encode(p_text).map_err(|e| e.to_string())?
-            };
-            let opt_ids = q.option_token_ids.or(default_opt_ids).ok_or_else(|| {
-                format!(
-                    "MMLU question {} missing option_token_ids and pack has no tokenizer",
-                    q.id
-                )
-            })?;
+            let (ids, opt_ids) = resolve_mmlu_prompt_and_options(q, runner.tokenizer(), &manifest)?;
             let (logits, prefill_ms, prefill_npu_ms) =
                 runner.eval_last_logits(&ids).map_err(|e| e.to_string())?;
             let mut choice_logits = [f32::NEG_INFINITY; 4];
@@ -2489,6 +2670,12 @@ fn cmd_pack_llm(
                         logits.len()
                     )
                 })?;
+                if !lv.is_finite() {
+                    return Err(format!(
+                        "MMLU question {} produced non-finite logit ({lv}) for option token {tid}",
+                        q.id
+                    ));
+                }
                 choice_logits[ci] = lv;
                 if lv > best {
                     best = lv;
@@ -2521,9 +2708,11 @@ fn cmd_pack_llm(
             }
             items_out.push(serde_json::json!({
                 "id": q.id,
+                "mmlu_index": q.mmlu_index,
                 "subject": q.subject,
                 "category": q.category,
                 "prompt_tokens": ids.len(),
+                "option_token_ids": opt_ids,
                 "gold": q.answer,
                 "gold_letter": letters[q.answer],
                 "pred": pred,
@@ -2559,6 +2748,24 @@ fn cmd_pack_llm(
         let full_report = serde_json::json!({
             "pack": pack.display().to_string(),
             "mmlu_file": mmlu_path.display().to_string(),
+            "input_sha256": dataset.input_sha256,
+            "prompt_policy": manifest.prompt_policy,
+            "answer_cue": manifest.answer_cue,
+            "pinned_manifest": {
+                "subset_name": manifest.subset_name,
+                "dataset_repo": manifest.dataset_repo,
+                "dataset_config": manifest.dataset_config,
+                "dataset_split": manifest.dataset_split,
+                "dataset_revision": manifest.dataset_revision,
+                "seed": manifest.seed,
+                "stratification": manifest.stratification,
+                "num_questions": manifest.num_questions,
+                "num_subjects": manifest.num_subjects,
+                "expected_jsonl_sha256": manifest.expected_jsonl_sha256,
+                "sha256_match": sha256_match,
+                "ordered_indices_match": ordered_indices_match,
+                "verified": pinned_verified,
+            },
             "runtime_version": rt_ver,
             "runtime_commit": rt_sha,
             "pack_compiler": runner.pack_compiler(),
