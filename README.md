@@ -10,94 +10,86 @@
 
 <h1 align="center">aries-open-runtime</h1>
 
-<p align="center"><b>Run .mxq models on Mobilint ARIES (MLA100) NPUs in pure Rust</b></p>
+<p align="center"><b>Pure-Rust runtime for Mobilint ARIES (MLA100) NPUs</b></p>
 
-<p align="center">
-  <img alt="Mobilint ARIES MLA100" src="https://img.shields.io/badge/Mobilint-ARIES%20MLA100-0B4F9C">
-  <img alt="Rust 2024" src="https://img.shields.io/badge/Rust-2024-B7410E?logo=rust&amp;logoColor=white">
-  <img alt="MXQ v7 / v8" src="https://img.shields.io/badge/MXQ-v7%20%2F%20v8-41B9B9">
-  <img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-555555">
-</p>
+<p align="center"><a href="https://github.com/XylolabsInc/aries-open-runtime/blob/main/docs/README.md">Docs</a> · <a href="docs/profiler.md">Profiler</a> · <a href="https://github.com/XylolabsInc/aries-open-driver">Driver</a> · <a href="https://github.com/XylolabsInc/aries-open-compiler">Compiler</a></p>
 
-Pure-Rust runtime (Edition 2024) for Mobilint ARIES / MLA100 accelerators without vendor user-space libraries. Reads `.mxq` v7/v8 containers and Hugging Face `mobilint/*-aries-rb` LLM bundles, talks to Linux `/dev/aries*` through [aries-open-driver](https://github.com/XylolabsInc/aries-open-driver), and ships with an in-process mock device for host development. Pairs with [aries-open-compiler](https://github.com/XylolabsInc/aries-open-compiler).
+Runs `.mxq` v7/v8 models, `.mxqpack` bundles, and Hugging Face `mobilint/*-aries-rb` LLMs on Linux `/dev/aries*` through [aries-open-driver](https://github.com/XylolabsInc/aries-open-driver) with no vendor user-space libraries (Edition 2024). Ships with an in-process mock device for host development and pairs with [aries-open-compiler](https://github.com/XylolabsInc/aries-open-compiler).
 
 ## Workspace crates
 
 | Crate | Purpose |
 | --- | --- |
-| `crates/aries-mxq` | Zero-copy `.mxq` v7/v8 and Hugging Face bundle parser, MsgPack `@MMA` decoder, byte-sum checksum check, and `@IVG` variant selector. |
-| `crates/aries-ioctl` | Safe Rust ioctl/mmap bindings for `/dev/aries*` (`1.15` ioctl ABI plus `FAST_ABI v1` polled DMA and batched CQ) and a `MockDevice` simulator. |
-| `crates/aries-rt` | Multi-cluster (2 clusters x 4 local + 1 global cores) inference engine (`SingleCore`, `MultiCore`, `Global4`, `Global8`), DMA buffer pool, NPU DDR planner, telemetry reader, vision classifier, and autoregressive LLM runner (`#![forbid(unsafe_code)]`). |
-| `crates/aries-ext` | `@MMA` `xylo_ext` extractor, zero-copy `.mxqpack` (`MXQP` v1) archive reader, 64 MiB streaming chunk uploader, MoE LRU expert cache, BAR4 dynamic parameter writer, host ops and hybrid DAG executor, and multi-card mesh coordinator. |
-| `crates/aries-cli` | `aries-rt` CLI (`info`, `inspect`, `run`, `llm`, `bench`, `selftest`, `ext-inspect`, `bundle-inspect`, `bundle-run`). |
-| `crates/aries-ffi` | C ABI shared/static library (`libaries_open_rt`) and header (`include/aries_open_rt.h`). |
-| `crates/aries-prof` | Zero-cost-when-disabled Perfetto / Chrome Trace profiler, background power/clock/thermal telemetry poller, and per-subgraph roofline analyzer (`profile-report`, [docs/profiler.md](docs/profiler.md)). |
+| `crates/aries-mxq` | Zero-copy `.mxq` v7/v8 and HF bundle parser, MsgPack `@MMA` decoder, checksum verification, and `@IVG` selector. |
+| `crates/aries-ioctl` | Safe ioctl/mmap bindings for `/dev/aries*` (`1.15` ABI + `FAST_ABI v1` polled DMA and batched CQ) and `MockDevice`. |
+| `crates/aries-rt` | Multi-cluster engine (`SingleCore`, `MultiCore`, `Global4`, `Global8`), DMA pool, DDR planner, telemetry, vision, and LLM runner (`#![forbid(unsafe_code)]`). |
+| `crates/aries-ext` | `xylo_ext` extractor, zero-copy `.mxqpack` (`MXQP` v1) reader, 64 MiB streaming uploader, MoE LRU cache, BAR4 writer, host ops, and multi-card coordinator. |
+| `crates/aries-cli` | `aries-rt` CLI (`info`, `inspect`, `run`, `llm`, `vlm`, `asr`, `pack-llm`, `bench`, `selftest`, `ext-inspect`, `bundle-inspect`, `bundle-run`, `profile-report`). |
+| `crates/aries-ffi` | C ABI library (`libaries_open_rt`) and header (`include/aries_open_rt.h`). |
+| `crates/aries-prof` | Perfetto / Chrome Trace profiler, telemetry poller, and per-subgraph roofline analyzer ([docs/profiler.md](docs/profiler.md)). |
 
 ## Build and test
 
 ```sh
+cargo build --release -p aries-cli
+export PATH="$PWD/target/release:$PATH"
 cargo test --workspace --release
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
 ## CLI usage
 
+Commands below assume `target/release` is on `PATH` (or invoke `./target/release/aries-rt`):
+
 ```sh
-# Inspect a public .mxq model or Hugging Face bundle and check embedded checksums
+# Inspect models/bundles and verify checksums
 aries-rt inspect alexnet_IMAGENET1K_V1.mxq --verify-checksums
 aries-rt inspect Qwen2.5-0.5B-Instruct-aries-rb/ --verify-checksums
 
-# Read device identity and telemetry (pass --mock without hardware)
+# Device telemetry and mock self-test (drop --mock on /dev/aries0)
 aries-rt info --mock
-
-# Run end-to-end self-test on the simulated MLA100 backend
 aries-rt selftest --mock
 
-# Run a vision or generic .mxq model
+# Vision, LLM, multimodal sidecars, and compiled .mxqpack bundles
 aries-rt run alexnet_IMAGENET1K_V1.mxq --mock --mode global4 --iters 10
-
-# Run an autoregressive LLM bundle (with optional --vision-pack / --audio-pack multimodal sidecars)
 aries-rt llm Qwen2.5-0.5B-Instruct-aries-rb/ --mock --prompt "Hello" --max-tokens 16
 aries-rt llm Qwen3-VL-2B-Instruct-aries-rb/ --vision-pack vision.mxqpack --audio-pack audio.mxqpack --mock --max-new 16
+aries-rt pack-llm llama32_1b.mxqpack --chat --prompt "Hello" --max-tokens 32
 
-# Run multi-core throughput benchmark
+# Multi-core benchmark, xylo_ext, and generic .mxqpack inspection/run
 aries-rt bench alexnet_IMAGENET1K_V1.mxq --mock --mode multi --iters 50 --workers 4
-
-# Inspect @MMA xylo_ext metadata or verify and run a unified .mxqpack bundle
 aries-rt ext-inspect model_ext.mxq
 aries-rt bundle-inspect qwen3.mxqpack --verify
 aries-rt bundle-run qwen3.mxqpack --mock --mode global8 --iters 5
 
-# Export Perfetto trace JSON + roofline summary, or analyze a saved trace offline
+# Perfetto trace export and offline roofline report
 aries-rt run alexnet_IMAGENET1K_V1.mxq --mock --mode global4 --iters 10 --profile trace.json --profile-summary
 aries-rt profile-report trace.json --top 10
 ```
 
 ## DMA staging
 
-General Linux DMA reads and writes (including model weight uploads and cache readbacks) use a single page-aligned staging buffer per open device, capped at 64 MiB by default (`ARIES_DMA_CHUNK_BYTES` overrides the decimal byte cap before opening the device; values below one system page are rejected). The effective chunk rounds down to a page and honors the driver's limit from `FAST_INFO`, `/sys/module/aries_open/parameters/max_dma_bytes`, or a 256 MiB fallback. Equal-sized chunks reuse one pin, final short fragments register at their exact byte length without padding card memory, and `EAGAIN`/`ENOMEM` retry with bounded backoff while halving the staging chunk down to one page on repeated pin pressure. Pre-pinned inference I/O buffers remain zero-copy via `dma_pin`/`dma_write_pinned`/`dma_read_pinned`.
-
-For a 1 GiB card round-trip check:
+General Linux DMA reads and writes stage through a page-aligned buffer capped at up to 64 MiB by default (`ARIES_DMA_CHUNK_BYTES` overrides the decimal byte cap; effective chunk is clamped by the driver's `max_dma_bytes`, rounded down to whole system pages, and sized to `min(chunk, transfer_length)`). Pre-pinned inference I/O remains zero-copy. For a 1 GiB card check:
 
 ```sh
 ARIES_DMA_CHUNK_BYTES=67108864 cargo run --release -p aries-ioctl \
   --example dma_roundtrip -- /dev/aries0 1073741824
 ```
 
+Details: [docs/execution-model.md](https://github.com/XylolabsInc/aries-open-runtime/blob/main/docs/execution-model.md).
+
 ## Documentation
 
-- [docs/README.md](https://github.com/XylolabsInc/aries-open-runtime/blob/main/docs/README.md): runtime engineering documentation index and cross-links across the ARIES open stack.
-- [docs/execution-model.md](https://github.com/XylolabsInc/aries-open-runtime/blob/main/docs/execution-model.md): `single`, `multi`, `global4`, and `global8` core modes, latency vs throughput, `ImemTracker` multi-model sharing, chunked DMA staging, and legacy bootstrap/RMI handling.
-- [docs/container-and-io.md](https://github.com/XylolabsInc/aries-open-runtime/blob/main/docs/container-and-io.md): `.mxq` v7/v8 loading, multi-bank relocations, INT8 (`0x0007`) and IEEE-754 FP16 (`0x8003`) flat/tiled64 I/O, `xylo_ext`, `.mxqpack`, and the `libaries_open_rt` C ABI.
-- [docs/llm-vlm-asr.md](https://github.com/XylolabsInc/aries-open-runtime/blob/main/docs/llm-vlm-asr.md): MXQv8 prefill/decode split, `@CAD` KV cache, multi-bank 7B-8B LLMs, `mxcc` LLM bundles, VLM (`Qwen2-VL`, `Qwen3-VL`), and ASR (`Qwen3-ASR`) pipelines.
-- [docs/fast-runtime-and-multimodal.md](https://github.com/XylolabsInc/aries-open-runtime/blob/main/docs/fast-runtime-and-multimodal.md): host SIMD kernels (AVX-512F/AVX2/F16C/NEON), BAR4 WC batching, `DoubleBufferedPipeline`, and `--vision-pack`/`--audio-pack` multimodal sidecars.
-- [docs/profiler.md](docs/profiler.md): zero-overhead Perfetto / Chrome Trace timeline profiler (`--profile`), telemetry poller, and roofline analyzer (`profile-report`).
+- [docs/README.md](https://github.com/XylolabsInc/aries-open-runtime/blob/main/docs/README.md): documentation index and ARIES open-stack links.
+- [docs/execution-model.md](https://github.com/XylolabsInc/aries-open-runtime/blob/main/docs/execution-model.md): core modes, `ImemTracker`, bounded chunked DMA staging, and legacy bootstrap/RMI handling.
+- [docs/container-and-io.md](https://github.com/XylolabsInc/aries-open-runtime/blob/main/docs/container-and-io.md): `.mxq` v7/v8, relocations, INT8/FP16 flat/tiled64 I/O, `xylo_ext`, `.mxqpack`, and C ABI.
+- [docs/llm-vlm-asr.md](https://github.com/XylolabsInc/aries-open-runtime/blob/main/docs/llm-vlm-asr.md): MXQv8 prefill/decode, `@CAD` KV cache, 7B-8B multi-bank LLMs, `mxcc` bundles, VLM, and ASR.
+- [docs/fast-runtime-and-multimodal.md](https://github.com/XylolabsInc/aries-open-runtime/blob/main/docs/fast-runtime-and-multimodal.md): host SIMD kernels, BAR4 WC batching, `DoubleBufferedPipeline`, and multimodal sidecars.
+- [docs/profiler.md](docs/profiler.md): `--profile` Perfetto export, telemetry poller, and `profile-report`.
 
 ## License
 
-Licensed under `Apache-2.0`. See [LICENSE](LICENSE).
-
-Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+Apache-2.0 ([LICENSE](LICENSE)). Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
 ## Trademarks
 
