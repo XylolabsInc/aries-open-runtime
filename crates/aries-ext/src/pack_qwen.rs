@@ -15,14 +15,14 @@ use aries_ioctl::{AriesDevice, CoreSelection, LockCoreMode, MockDevice};
 use aries_rt::{AriesRuntime, SimpleTokenizer};
 use serde_json::Value;
 
-use crate::archive::MxqPackArchive;
+use crate::archive::{FEATURE_A16_S8S8_V1, MxqPackArchive};
 use crate::error::{ExtRuntimeError, Result};
 use crate::pack_llm::{
     BankAllocator, FlatKvCache, HostTable, MlpGateUp, PackBackend, PackGenReport, PackLlmOptions,
     ShardedProj, SharedIoArena, apply_prep_inplace, checked_dimension, extract_pack_compiler_info,
-    fwht_blocks_inplace, load_sharded_proj, parse_hadamard_max_block, prompt_logits_buffer,
-    read_host_f32, read_host_table, rms_norm_heads_inplace, rms_norm_into, run_sharded_argmax,
-    run_sharded_proj, runtime_build_info, validate_length, zeroed_f32,
+    fwht_blocks_inplace, has_proj_entry, load_sharded_proj, parse_hadamard_max_block,
+    prompt_logits_buffer, read_host_f32, read_host_table, rms_norm_heads_inplace, rms_norm_into,
+    run_sharded_argmax, run_sharded_proj, runtime_build_info, validate_length, zeroed_f32,
 };
 use crate::schema::{ArchFamily, XyloArch};
 
@@ -1031,17 +1031,6 @@ impl Drop for QwenLlamaPackRunner {
     }
 }
 
-fn has_proj_entry(reader: &MxqPackArchive, base_name: &str) -> bool {
-    reader
-        .manifest()
-        .find_entry(&format!("{base_name}.mxq"))
-        .is_some()
-        || reader
-            .manifest()
-            .find_entry(&format!("{base_name}_s0.mxq"))
-            .is_some()
-}
-
 impl QwenLlamaPackRunner {
     pub fn load(pack_path: &Path, opts: PackLlmOptions) -> Result<Self> {
         if opts.max_seq_len == 0 {
@@ -1134,8 +1123,19 @@ impl QwenLlamaPackRunner {
         let qkv_buf_len = cfg.qkv_proj_dim.max(gdn_dims.in_proj_dim);
 
         let mut alloc = BankAllocator::new(opts.num_banks);
-        let max_in = h.max(inter).max(q_dim).max(gdn_dims.val_dim);
-        let max_out = cfg.vocab_size.max(cfg.gate_up_dim).max(qkv_buf_len);
+        let a16_scale = if reader.has_required_feature(FEATURE_A16_S8S8_V1) {
+            2
+        } else {
+            1
+        };
+        let max_in = h.max(inter).max(q_dim).max(gdn_dims.val_dim).div_ceil(64) * 64 * a16_scale;
+        let max_out = cfg
+            .vocab_size
+            .max(cfg.gate_up_dim)
+            .max(qkv_buf_len)
+            .div_ceil(64)
+            * 64
+            * a16_scale;
 
         let io = if let Some(ref d) = dev {
             Some(SharedIoArena::new(

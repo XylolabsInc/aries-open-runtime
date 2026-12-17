@@ -114,7 +114,7 @@ impl<'a> MxqArchive<'a> {
         let mma_offset = c.pos;
         let mma_slice = c.read_slice(mma_len, "@MMA payload")?;
         let (mma_val, _consumed) = msgpack::decode(mma_slice)?;
-        let graph = extract_graph_metadata(&mma_val);
+        let graph = extract_graph_metadata(&mma_val)?;
         let mma_checksum = c.read_u32("@MMA checksum")?;
         c.expect_sentinel()?;
         c.expect_sentinel()?;
@@ -256,10 +256,12 @@ impl<'a> MxqArchive<'a> {
                 }
             }
             for t in b.inputs.iter().chain(b.outputs.iter()) {
-                let elem_bytes = t.elem_bytes() as u64;
-                let sz = (t.padded_elements() as u64)
-                    .max(t.logical_elements() as u64)
-                    .saturating_mul(elem_bytes)
+                let sz = t
+                    .checked_padded_elements()
+                    .zip(t.checked_logical_elements())
+                    .and_then(|(padded, logical)| padded.max(logical).checked_mul(t.elem_bytes()))
+                    .and_then(|size| u64::try_from(size).ok())
+                    .unwrap_or(u64::MAX)
                     .max(4096);
                 for addr in t.addrs_for_mode(mode) {
                     track(addr, sz);
@@ -626,7 +628,41 @@ fn parse_tensor_section(
         ];
         let quant_mode = c.read_u32("quant_mode")?;
 
+        let mut desc = TensorDesc {
+            name,
+            locations,
+            tensor_flags,
+            dtype_code,
+            layout_ver,
+            orig_shape,
+            logical_shape,
+            padded_shape,
+            dynamic_axes,
+            quant_mode,
+            scales: Vec::new(),
+            zero_point: 0,
+            sg_map: None,
+        };
+        let padded = desc.checked_padded_elements();
+        for (kind, product) in [
+            ("original element count", desc.checked_num_elements()),
+            ("logical element count", desc.checked_logical_elements()),
+            ("padded element count", padded),
+            (
+                "padded byte size",
+                padded.and_then(|n| n.checked_mul(desc.elem_bytes())),
+            ),
+        ] {
+            if product.is_none() {
+                return Err(MxqError::InvalidFormat(format!(
+                    "{label}({}): {kind} overflows",
+                    desc.name
+                )));
+            }
+        }
+
         // Deterministic parsing of scales + zero_point + optional scatter-gather map
+        let name = &desc.name;
         let channels = logical_shape[2] as usize;
         let per_channel = (tensor_flags & 0x01) != 0 && channels > 0;
         let scale_count = if per_channel { channels } else { 1 };
@@ -723,21 +759,10 @@ fn parse_tensor_section(
         // Per-tensor sentinel
         c.expect_sentinel()?;
 
-        out.push(TensorDesc {
-            name,
-            locations,
-            tensor_flags,
-            dtype_code,
-            layout_ver,
-            orig_shape,
-            logical_shape,
-            padded_shape,
-            dynamic_axes,
-            quant_mode,
-            scales,
-            zero_point,
-            sg_map,
-        });
+        desc.scales = scales;
+        desc.zero_point = zero_point;
+        desc.sg_map = sg_map;
+        out.push(desc);
     }
 
     // Section-closing sentinel (matches @IPT / @OPT trailing sentinel)
@@ -836,7 +861,26 @@ fn extract_string_list(v: Option<&MsgPackValue>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn extract_graph_metadata(root: &MsgPackValue) -> ModelGraphMetadata {
+fn extract_graph_metadata(root: &MsgPackValue) -> Result<ModelGraphMetadata> {
+    let sim = root.get("mxcc_sim");
+    if sim.is_some_and(|value| value.as_map().is_none()) {
+        return Err(MxqError::InvalidFormat(
+            "@MMA mxcc_sim must be a map".into(),
+        ));
+    }
+    let act_bits = |key| match sim.and_then(|sim| sim.get(key)) {
+        None => Ok(8),
+        Some(value) => match value.as_u64() {
+            Some(8) => Ok(8),
+            Some(16) => Ok(16),
+            _ => Err(MxqError::InvalidFormat(format!(
+                "@MMA mxcc_sim.{key} must be the integer 8 or 16"
+            ))),
+        },
+    };
+    let in_act_bits = act_bits("in_act_bits")?;
+    let out_act_bits = act_bits("out_act_bits")?;
+
     let info = root.get("info");
     let source_framework = info
         .and_then(|m| m.get("source"))
@@ -897,7 +941,7 @@ fn extract_graph_metadata(root: &MsgPackValue) -> ModelGraphMetadata {
         .map(MsgPackValue::to_json)
         .unwrap_or(serde_json::Value::Null);
 
-    ModelGraphMetadata {
+    Ok(ModelGraphMetadata {
         source_framework,
         opset,
         target_device,
@@ -907,7 +951,9 @@ fn extract_graph_metadata(root: &MsgPackValue) -> ModelGraphMetadata {
         subgraphs,
         tensor_shapes,
         raw_provenance,
-    }
+        in_act_bits,
+        out_act_bits,
+    })
 }
 
 struct Cursor<'a> {

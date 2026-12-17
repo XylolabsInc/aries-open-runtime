@@ -21,8 +21,14 @@ pub use parser::{MxqArchive, MxqFile, mxq_byte_sum};
 mod tests {
     use super::*;
 
+    const OUTPUT_SHAPES: [[u32; 3]; 3] = [[1, 1, 1000], [1, 1, 1000], [1, 1, 1024]];
+
     /// Build a minimal valid synthetic MXQv7 container for deterministic unit testing.
-    fn build_synthetic_mxq_v7() -> Vec<u8> {
+    fn build_synthetic_mxq_v7(
+        mxcc_sim: Option<&[u8]>,
+        output_shapes: [[u32; 3]; 3],
+        output_dtype: u16,
+    ) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(&MXQ_MAGIC);
         out.extend_from_slice(&0u16.to_le_bytes());
@@ -40,7 +46,7 @@ mod tests {
 
         // @MMA MsgPack: {"info": {"source": "onnx", "layerOrder": ["sg1"], "modelInputList": ["in0"], "modelOutputList": ["out0"]}}
         let mut mp = Vec::new();
-        mp.push(0x81); // fixmap(1)
+        mp.push(if mxcc_sim.is_some() { 0x82 } else { 0x81 });
         mp.push(0xa4);
         mp.extend_from_slice(b"info");
         mp.push(0x84); // fixmap(4)
@@ -63,6 +69,10 @@ mod tests {
         mp.push(0x91);
         mp.push(0xa4);
         mp.extend_from_slice(b"out0");
+        if let Some(sim) = mxcc_sim {
+            mp.extend_from_slice(b"\xa8mxcc_sim");
+            mp.extend_from_slice(sim);
+        }
 
         out.extend_from_slice(b"@MMA");
         out.extend_from_slice(&1u32.to_le_bytes());
@@ -146,9 +156,9 @@ mod tests {
         out.extend_from_slice(&0u32.to_le_bytes());
         out.extend_from_slice(&0u32.to_le_bytes());
         out.extend_from_slice(&0u32.to_le_bytes()); // per-tensor, no sg_map
-        out.extend_from_slice(&7u16.to_le_bytes());
+        out.extend_from_slice(&output_dtype.to_le_bytes());
         out.extend_from_slice(&1u16.to_le_bytes());
-        for d in [1u32, 1, 1000, 1, 1, 1000, 1, 1, 1024] {
+        for d in output_shapes.into_iter().flatten() {
             out.extend_from_slice(&d.to_le_bytes());
         }
         for d in [-1i32, -1, -1] {
@@ -231,7 +241,7 @@ mod tests {
 
     #[test]
     fn parse_and_verify_synthetic_mxq_v7() {
-        let raw = build_synthetic_mxq_v7();
+        let raw = build_synthetic_mxq_v7(None, OUTPUT_SHAPES, TensorDesc::DTYPE_INT8);
         let archive = MxqArchive::parse(&raw).expect("parse synthetic MXQv7");
         assert_eq!(archive.header.format_version, 7);
         assert_eq!(archive.header.compiler_version_string(), "1.4.0");
@@ -256,13 +266,77 @@ mod tests {
 
     #[test]
     fn detect_corrupted_blob_checksum() {
-        let mut raw = build_synthetic_mxq_v7();
+        let mut raw = build_synthetic_mxq_v7(None, OUTPUT_SHAPES, TensorDesc::DTYPE_INT8);
         let archive = MxqArchive::parse(&raw).expect("parse");
         let flip_off = archive.bundles[0].static_blobs[0].data_offset + 10;
         raw[flip_off] ^= 0xFF;
         let corrupted = MxqArchive::parse(&raw).expect("structure parses");
         let err = corrupted.verify_checksums().unwrap_err();
         assert!(matches!(err, MxqError::ChecksumMismatch { .. }));
+    }
+
+    #[test]
+    fn parse_rejects_overflowing_tensor_sizes() {
+        for (index, label) in [
+            (0, "original element count"),
+            (1, "logical element count"),
+            (2, "padded element count"),
+        ] {
+            let mut shapes = OUTPUT_SHAPES;
+            shapes[index] = [u32::MAX; 3];
+            let raw = build_synthetic_mxq_v7(None, shapes, TensorDesc::DTYPE_INT8);
+            assert!(matches!(
+                MxqArchive::parse(&raw),
+                Err(MxqError::InvalidFormat(message)) if message.contains(label)
+            ));
+        }
+
+        if usize::BITS == 64 {
+            let mut shapes = OUTPUT_SHAPES;
+            shapes[2] = [u32::MAX, 1 << 31, 2];
+            let raw = build_synthetic_mxq_v7(None, shapes, TensorDesc::DTYPE_FP16);
+            assert!(matches!(
+                MxqArchive::parse(&raw),
+                Err(MxqError::InvalidFormat(message)) if message.contains("padded byte size")
+            ));
+        }
+    }
+
+    #[test]
+    fn parse_reads_and_defaults_activation_widths() {
+        let cases = [
+            (None, (8, 8)),
+            (Some(b"\x80".as_slice()), (8, 8)),
+            (
+                Some(b"\x82\xabin_act_bits\x10\xacout_act_bits\x08"),
+                (16, 8),
+            ),
+            (Some(b"\x81\xabin_act_bits\x10"), (16, 8)),
+            (Some(b"\x81\xacout_act_bits\x10"), (8, 16)),
+        ];
+        for (metadata, expected) in cases {
+            let raw = build_synthetic_mxq_v7(metadata, OUTPUT_SHAPES, TensorDesc::DTYPE_INT8);
+            let archive = MxqArchive::parse(&raw).unwrap();
+            assert_eq!(
+                (archive.graph.in_act_bits, archive.graph.out_act_bits),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn parse_rejects_invalid_activation_widths() {
+        for (metadata, key) in [
+            (&b"\x81\xabin_act_bits\x0c"[..], "in_act_bits"),
+            (&b"\x81\xacout_act_bits\xa2\x31\x36"[..], "out_act_bits"),
+            (&b"\xc0"[..], "mxcc_sim"),
+        ] {
+            let raw = build_synthetic_mxq_v7(Some(metadata), OUTPUT_SHAPES, TensorDesc::DTYPE_INT8);
+            assert!(matches!(
+                MxqArchive::parse(&raw),
+                Err(MxqError::InvalidFormat(message)) if message.contains(key)
+            ));
+        }
     }
 
     #[test]
