@@ -378,7 +378,7 @@ pub const ARIES_IOC_DMA_ALLOC: u32 = iow::<AriesDmaMemory>(ARIES_IOC_MAGIC, 42);
 pub const ARIES_IOC_DMA_FREE: u32 = iow::<AriesDmaMemory>(ARIES_IOC_MAGIC, 43);
 pub const ARIES_IOC_DMA_TRANSACTION: u32 = iow::<AriesDmaJob>(ARIES_IOC_MAGIC, 44);
 
-// Clean-room FAST_ABI v1 ioctl command codes
+// Open FAST_ABI v1 ioctl command codes
 pub const ARIES_OPEN_IOC_FAST_INFO: u32 = ior::<FastInfo>(ARIES_IOC_MAGIC, 0x80);
 pub const ARIES_OPEN_IOC_DMA_POLL: u32 = iow::<DmaPollJob>(ARIES_IOC_MAGIC, 0x81);
 pub const ARIES_OPEN_IOC_SUBMIT_BATCH: u32 = iowr::<CqBatch>(ARIES_IOC_MAGIC, 0x82);

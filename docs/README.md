@@ -8,8 +8,9 @@ Engineering reference for `aries-open-runtime`, the pure-Rust (`Apache-2.0`) use
 | --- | --- |
 | [execution-model.md](execution-model.md) | Core modes (`single`, `multi`, `global4`, `global8`), cluster scheduling, latency vs throughput, `ImemTracker` multi-model sharing, pre-pinned polled DMA pools, 64 MiB chunked transfers, and legacy IMEM/RMI quirks |
 | [container-and-io.md](container-and-io.md) | Zero-copy `.mxq` v7/v8 loading, single-bank and multi-bank relocations, `0x0007` INT8 and `0x8003` IEEE-754 FP16 flat vs tiled64 tensor I/O, `xylo_ext`, `.mxqpack` (`MXQP` v1), and `libaries_open_rt` C ABI |
-| [llm-vlm-asr.md](llm-vlm-asr.md) | MXQv8 prefill/decode `@IVG` dispatch, `@CAD` KV cache, multi-bank 7B-8B LLMs, clean-room `mxcc` `.mxqpack` LLM path, VLM (`Qwen2-VL`, `Qwen3-VL`), and ASR (`Qwen3-ASR`) execution |
-| [../ORIGINS.md](../ORIGINS.md) | Crate-by-crate provenance and reference sources |
+| [llm-vlm-asr.md](llm-vlm-asr.md) | MXQv8 prefill/decode `@IVG` dispatch, `@CAD` KV cache, multi-bank 7B-8B LLMs, `mxcc` `.mxqpack` LLM path, VLM (`Qwen2-VL`, `Qwen3-VL`), and ASR (`Qwen3-ASR`) execution |
+| [fast-runtime-and-multimodal.md](fast-runtime-and-multimodal.md) | Host SIMD kernels (`avx512f`/`avx2`/`neon`), BAR4 WC batching, `DoubleBufferedPipeline`, and generalized multimodal sidecars (`--vision-pack`, `--audio-pack`) |
+| [profiler.md](profiler.md) | Zero-overhead Perfetto / Chrome Trace timeline profiler (`aries-prof`), background telemetry poller, and roofline bottleneck analyzer (`profile-report`) |
 
 ## Stack Cross-Links
 
