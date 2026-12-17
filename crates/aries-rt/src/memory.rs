@@ -294,6 +294,49 @@ impl DmaBufferPool {
     }
 }
 
+/// Runtime-scoped quiescence guard retaining any `CoreLease` whose hardware/DMA completion became
+/// uncertain, preventing core unlock or reuse even across `LoadedModel` drop and reload until the
+/// `AriesRuntime` is torn down or reset.
+#[derive(Default)]
+pub(crate) struct DeviceFaultGuard {
+    state: Mutex<Option<(String, Vec<CoreLease>)>>,
+}
+
+impl DeviceFaultGuard {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn check(&self, context: &str) -> Result<()> {
+        if let Some((ref reason, _)) = *self.state.lock().expect("device fault guard lock") {
+            return Err(RuntimeError::InvalidConfig(format!(
+                "device runtime poisoned after prior uncertain fault ({reason}); quiesce/reset device before {context}"
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn poison(&self, reason: String, lease: Option<CoreLease>) {
+        let mut guard = self.state.lock().expect("device fault guard lock");
+        match *guard {
+            Some((_, ref mut leases)) => {
+                if let Some(l) = lease {
+                    leases.push(l);
+                }
+            }
+            None => {
+                let mut leases = Vec::new();
+                if let Some(l) = lease {
+                    leases.push(l);
+                }
+                *guard = Some((reason, leases));
+            }
+        }
+    }
+}
+
 /// Reusable pre-pinned host DMA buffer (`ARIES_IOC_DMA_ALLOC` once, unpinned on drop).
 ///
 /// Backing storage is 4 KiB page-aligned in safe Rust. For mid-sized buffers exceeding the
@@ -308,6 +351,10 @@ pub struct PinnedHostBuffer {
     byte_len: usize,
     dir: DmaDirection,
     pinned_chunks: Vec<(usize, usize)>,
+    /// True when only a subset of planned chunks remain pinned (after partial pin rollback failure
+    /// or partial `try_unpin()` failure). Such buffers are cleanup-only: DMA reads/writes fail
+    /// closed until a subsequent `try_unpin()` releases every remaining registration cleanly.
+    incomplete_pin: bool,
 }
 
 impl PinnedHostBuffer {
@@ -347,6 +394,7 @@ impl PinnedHostBuffer {
                 byte_len: 0,
                 dir,
                 pinned_chunks: Vec::new(),
+                incomplete_pin: false,
             };
             return Err(Box::new((
                 empty,
@@ -405,8 +453,10 @@ impl PinnedHostBuffer {
             byte_len,
             dir,
             pinned_chunks,
+            incomplete_pin: false,
         };
         if !pin_ok && let Err(unpin_err) = buf.try_unpin() {
+            buf.incomplete_pin = !buf.pinned_chunks.is_empty();
             return Err(Box::new((buf, unpin_err)));
         }
         Ok(buf)
@@ -415,10 +465,11 @@ impl PinnedHostBuffer {
     /// Attempt to release every active DMA registration owned by this buffer.
     ///
     /// Chunks whose `dma_unpin` succeeds are removed; any chunk whose `dma_unpin` fails remains
-    /// tracked in `pinned_chunks` so backing storage stays pinned and callers can retry cleanup
-    /// before teardown.
+    /// tracked in `pinned_chunks` and marks the buffer cleanup-only (`incomplete_pin = true`) so
+    /// DMA transfers fail closed until cleanup completes.
     pub fn try_unpin(&mut self) -> Result<()> {
         if self.pinned_chunks.is_empty() {
+            self.incomplete_pin = false;
             return Ok(());
         }
         let base_ptr = self.as_slice().as_ptr() as u64;
@@ -440,14 +491,51 @@ impl PinnedHostBuffer {
         }
         self.pinned_chunks = remaining;
         if let Some(err) = first_err {
+            self.incomplete_pin = !self.pinned_chunks.is_empty();
             Err(err)
         } else {
+            self.incomplete_pin = false;
             Ok(())
         }
     }
 
     pub fn is_pinned(&self) -> bool {
-        !self.pinned_chunks.is_empty()
+        !self.incomplete_pin && !self.pinned_chunks.is_empty()
+    }
+
+    fn verify_dma_coverage(&self, req_len: usize) -> Result<usize> {
+        if self.incomplete_pin {
+            return Err(RuntimeError::InvalidConfig(
+                "DMA buffer is partially unpinned (cleanup-only); retry try_unpin() before reuse"
+                    .into(),
+            ));
+        }
+        if req_len > self.byte_len {
+            return Err(RuntimeError::InvalidConfig(format!(
+                "DMA transfer length {req_len} B exceeds buffer capacity {} B",
+                self.byte_len
+            )));
+        }
+        if !self.pinned_chunks.is_empty() {
+            let mut covered = 0usize;
+            for &(off, clen) in &self.pinned_chunks {
+                if off != covered {
+                    return Err(RuntimeError::InvalidConfig(format!(
+                        "pinned DMA chunks have gap at offset {covered} (next chunk at {off})"
+                    )));
+                }
+                covered = covered.saturating_add(clen);
+                if covered >= req_len {
+                    break;
+                }
+            }
+            if covered < req_len {
+                return Err(RuntimeError::InvalidConfig(format!(
+                    "pinned DMA chunks cover only {covered} B of requested {req_len} B"
+                )));
+            }
+        }
+        Ok(req_len)
     }
 
     pub fn pinned_chunk_count(&self) -> usize {
@@ -471,7 +559,7 @@ impl PinnedHostBuffer {
     }
 
     pub fn write_to_npu(&self, npu_phy_addr: u64, len: usize) -> Result<()> {
-        let n = len.min(self.byte_len);
+        let n = self.verify_dma_coverage(len)?;
         let slice = self.as_slice();
         if !self.pinned_chunks.is_empty() {
             let base_ptr = slice.as_ptr() as u64;
@@ -497,7 +585,7 @@ impl PinnedHostBuffer {
     }
 
     pub fn read_from_npu(&mut self, npu_phy_addr: u64, len: usize) -> Result<()> {
-        let n = len.min(self.byte_len);
+        let n = self.verify_dma_coverage(len)?;
         let base_ptr = self.as_slice().as_ptr() as u64;
         if !self.pinned_chunks.is_empty() {
             for idx in 0..self.pinned_chunks.len() {
@@ -957,6 +1045,7 @@ pub(crate) struct PingPongInner {
     profile: Arc<StageProfile>,
     profiler: Option<Arc<aries_prof::Profiler>>,
     model_name: String,
+    fault_guard: Arc<DeviceFaultGuard>,
 }
 
 fn write_bar4_regs_device(device: &dyn AriesDevice, writes: &[(u64, u32)]) -> Result<()> {
@@ -1311,6 +1400,7 @@ fn unit_worker_loop(
         };
 
         let prep_res: Result<(CoreSelection, CoreSelection, usize)> = (|| {
+            inner.fault_guard.check("ping-pong dispatch")?;
             if held_lease.is_none() {
                 held_lease = Some(scheduler.acquire_topology(mode, &unit.topology)?);
                 rmi_primed = false;
@@ -1384,7 +1474,13 @@ fn unit_worker_loop(
                         flags: ARIES_OPEN_OP_WAIT_DONE,
                         timeout_ms: 10_000,
                     };
-                    device.submit_batch(&[op]).map(|_| ()).map_err(Into::into)
+                    match device.submit_batch(&[op]) {
+                        Ok(1) => Ok(()),
+                        Ok(n) => Err(RuntimeError::InvalidConfig(format!(
+                            "ping-pong worker submit_batch returned {n}, expected 1"
+                        ))),
+                        Err(e) => Err(e.into()),
+                    }
                 };
                 imem_tracker.invalidate_cluster_locals_imem(dispatch);
                 if exec_res.is_err() {
@@ -1401,11 +1497,16 @@ fn unit_worker_loop(
             }
         };
 
-        if res.is_err() {
-            held_lease = None;
+        if let Err(err) = res {
+            let reason = err.to_string();
+            if let Some(lease) = held_lease.take() {
+                inner.fault_guard.poison(reason, Some(lease));
+            } else {
+                inner.fault_guard.poison(reason, None);
+            }
             rmi_primed = false;
             unit.pending_npu.fetch_sub(1, Ordering::AcqRel);
-            ticket.complete(res);
+            ticket.complete(Err(err));
         } else {
             prev_done = Some((ticket, Ok(())));
         }
@@ -1430,6 +1531,7 @@ impl PingPongPool {
         profile: Arc<StageProfile>,
         profiler: Option<Arc<aries_prof::Profiler>>,
         model_name: String,
+        fault_guard: Arc<DeviceFaultGuard>,
     ) -> Self {
         let num_units = num_units.max(1);
         let mut unit_topologies: Vec<Option<ScheduleTopology>> = vec![None; num_units];
@@ -1485,6 +1587,7 @@ impl PingPongPool {
                 profile,
                 profiler,
                 model_name,
+                fault_guard,
             }),
         }
     }
@@ -1586,12 +1689,14 @@ impl PingPongPool {
         model_uid: u64,
         mode: CoreMode,
     ) -> Result<()> {
+        self.inner.fault_guard.check("ping-pong execute_sync")?;
         let unit = &self.inner.units[lease.unit_idx];
         if !unit.worker_spawned.load(Ordering::Acquire)
             && unit.pending_npu.load(Ordering::Acquire) <= 1
         {
             let inline_guard = unit.inline_gate.lock().expect("unit inline gate");
             if !unit.worker_spawned.load(Ordering::Acquire) {
+                self.inner.fault_guard.check("ping-pong execute_sync")?;
                 let prof = stage_profiling_enabled();
                 let core_lease = scheduler.acquire_topology(mode, &unit.topology)?;
                 let leased_cores = core_lease.selection();
@@ -1639,10 +1744,20 @@ impl PingPongPool {
                         device.submit_batch(&[op])
                     };
                     imem_tracker.invalidate_cluster_locals_imem(dispatch);
-                    if submit_res.is_err() {
-                        imem_tracker.invalidate_rmi_for_selection(leased_cores);
-                    }
-                    submit_res?;
+                    let checked: Result<()> = match submit_res {
+                        Ok(1) => Ok(()),
+                        Ok(n) => {
+                            imem_tracker.invalidate_rmi_for_selection(leased_cores);
+                            Err(RuntimeError::InvalidConfig(format!(
+                                "ping-pong inline submit_batch returned {n}, expected 1"
+                            )))
+                        }
+                        Err(e) => {
+                            imem_tracker.invalidate_rmi_for_selection(leased_cores);
+                            Err(e.into())
+                        }
+                    };
+                    checked?;
                     if let Some(ts) = tn {
                         record_npu_timing(
                             &self.inner.profile,
@@ -1652,7 +1767,13 @@ impl PingPongPool {
                     }
                     Ok(())
                 })();
-                drop(core_lease);
+                if let Err(ref err) = res {
+                    self.inner
+                        .fault_guard
+                        .poison(err.to_string(), Some(core_lease));
+                } else {
+                    drop(core_lease);
+                }
                 drop(inline_guard);
                 lease.disarm_npu_pending();
                 return res;
@@ -1858,6 +1979,31 @@ impl MxqMemoryPlan {
         profile: Arc<StageProfile>,
         profiler: Option<Arc<aries_prof::Profiler>>,
         model_name: String,
+    ) -> Result<Self> {
+        Self::load_with_profiler_and_fault_guard(
+            device,
+            archive,
+            mode,
+            model_uid,
+            imem_tracker,
+            profile,
+            profiler,
+            model_name,
+            Arc::new(DeviceFaultGuard::new()),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn load_with_profiler_and_fault_guard(
+        device: Arc<dyn AriesDevice>,
+        archive: &MxqArchive<'_>,
+        mode: CoreMode,
+        model_uid: u64,
+        imem_tracker: &ImemTracker,
+        profile: Arc<StageProfile>,
+        profiler: Option<Arc<aries_prof::Profiler>>,
+        model_name: String,
+        fault_guard: Arc<DeviceFaultGuard>,
     ) -> Result<Self> {
         let bundle = archive.bundles.first().ok_or(RuntimeError::EmptyModel)?;
         let legacy_local_rmi =
@@ -2253,6 +2399,7 @@ impl MxqMemoryPlan {
                         profile,
                         profiler,
                         model_name,
+                        fault_guard,
                     )),
                 )
             } else {
@@ -2888,6 +3035,9 @@ pub fn imem_addr_to_core_seq(addr: u64) -> Option<usize> {
         return None;
     }
     let off = addr - ARIES_INTERNAL_START;
+    if (off & 0x00ff_ffff) != 0x0080_0000 {
+        return None;
+    }
     let cluster = (off >> 28) as usize;
     if cluster >= 2 {
         return None;

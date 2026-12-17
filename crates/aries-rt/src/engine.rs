@@ -5,9 +5,9 @@
 
 use crate::error::{Result, RuntimeError};
 use crate::memory::{
-    DmaBufferPool, ImemTracker, LoadedMemoryStats, MxqMemoryPlan, PingPongLease, PinnedBufferGuard,
-    PinnedBufferPool, StageProfile, StageProfileSnapshot, UnitTicket, collect_static_rmi_indices,
-    stage_profiling_enabled, static_rmi_writes_for_selection,
+    DeviceFaultGuard, DmaBufferPool, ImemTracker, LoadedMemoryStats, MxqMemoryPlan, PingPongLease,
+    PinnedBufferGuard, PinnedBufferPool, StageProfile, StageProfileSnapshot, UnitTicket,
+    collect_static_rmi_indices, stage_profiling_enabled, static_rmi_writes_for_selection,
 };
 use crate::quant::{
     argmax_i8_min_max, dequantize_i8_to_f32_into, dequantize_i8_to_f32_last_token_into,
@@ -93,6 +93,7 @@ pub struct AriesRuntime {
     dma_pool: Arc<DmaBufferPool>,
     imem_tracker: Arc<ImemTracker>,
     profiler: Option<Arc<Profiler>>,
+    fault_guard: Arc<DeviceFaultGuard>,
 }
 
 impl Drop for AriesRuntime {
@@ -128,6 +129,7 @@ impl AriesRuntime {
             dma_pool,
             imem_tracker,
             profiler: None,
+            fault_guard: Arc::new(DeviceFaultGuard::new()),
         }
     }
 
@@ -193,6 +195,7 @@ impl AriesRuntime {
         requested_mode: Option<CoreMode>,
         validate: impl FnOnce(&MxqArchive<'_>, CoreMode) -> Result<T>,
     ) -> Result<(Arc<LoadedModel>, T)> {
+        self.fault_guard.check("loading a model")?;
         let file = MxqFile::open(path)?;
         let archive = file.parse()?;
         let supported = archive.supported_modes();
@@ -212,6 +215,21 @@ impl AriesRuntime {
         let outputs = bundle.outputs.clone();
         let in_act_bits = archive.graph.in_act_bits;
         let out_act_bits = archive.graph.out_act_bits;
+        let standalone_batched_planar = {
+            let m_rows = archive
+                .graph
+                .raw_provenance
+                .get("batched_m")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let layout = archive
+                .graph
+                .raw_provenance
+                .get("act_layout")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            m_rows > 1 && !layout.is_empty() && layout != "RowMajor"
+        };
         let rmi_entries = bundle.rmi_entries.clone();
         let legacy_local_rmi =
             archive.header.compiler_major == 1 && archive.header.compiler_minor < 4;
@@ -228,7 +246,7 @@ impl AriesRuntime {
         }
         let model_uid = NEXT_MODEL_UID.fetch_add(1, Ordering::Relaxed);
         let stage_profile = Arc::new(StageProfile::default());
-        let memory_plan = MxqMemoryPlan::load_with_profiler(
+        let memory_plan = MxqMemoryPlan::load_with_profiler_and_fault_guard(
             self.device.clone(),
             &archive,
             mode,
@@ -237,6 +255,7 @@ impl AriesRuntime {
             Arc::clone(&stage_profile),
             self.profiler.clone(),
             model_name.clone(),
+            Arc::clone(&self.fault_guard),
         )?;
         let initial_slots = memory_plan
             .replica_count()
@@ -288,6 +307,7 @@ impl AriesRuntime {
                 outputs,
                 in_act_bits,
                 out_act_bits,
+                standalone_batched_planar,
                 rmi_entries,
                 static_rmi_indices,
                 always_write_rmi: legacy_local_rmi,
@@ -301,7 +321,7 @@ impl AriesRuntime {
                 imem_tracker: self.imem_tracker.clone(),
                 stage_profile,
                 profiler: self.profiler.clone(),
-                aborted_lease: std::sync::Mutex::new(None),
+                fault_guard: Arc::clone(&self.fault_guard),
             }),
             plan,
         ))
@@ -482,6 +502,7 @@ pub struct LoadedModel {
     outputs: Vec<TensorDesc>,
     in_act_bits: u8,
     out_act_bits: u8,
+    standalone_batched_planar: bool,
     rmi_entries: Vec<RmiEntry>,
     static_rmi_indices: Vec<u32>,
     always_write_rmi: bool,
@@ -495,9 +516,9 @@ pub struct LoadedModel {
     imem_tracker: Arc<ImemTracker>,
     stage_profile: Arc<StageProfile>,
     profiler: Option<Arc<Profiler>>,
-    /// Poison state + retained `CoreLease` when `post_infer`/`wait_done` fails with uncertain
-    /// hardware completion, preventing cores from being unlocked or reused before recovery.
-    aborted_lease: std::sync::Mutex<Option<(String, Option<crate::scheduler::CoreLease>)>>,
+    /// Runtime-scoped fault guard retaining quarantined `CoreLease` handles across model drop and
+    /// reload whenever hardware or DMA completion becomes uncertain.
+    fault_guard: Arc<DeviceFaultGuard>,
 }
 
 impl LoadedModel {
@@ -570,6 +591,7 @@ impl LoadedModel {
     /// Acquire a session-scoped `CoreLease` to amortize `LOCK_CORES` / `UNLOCK_CORES` across an
     /// autoregressive LLM/VLM decode loop. Automatically unlocks on drop.
     pub fn acquire_session_lease(&self) -> Result<CoreLease> {
+        self.fault_guard.check("acquire_session_lease")?;
         self.scheduler
             .acquire_topology(self.mode, &self.memory_plan.topology)
     }
@@ -778,6 +800,7 @@ impl LoadedModel {
     /// Dispatch `lease`, wait for completion, invalidate cluster local-core IMEM tags whenever a
     /// Global Core runs (`Global4`/`Global8`/`Multi`), and clear RMI cleanliness on failure.
     fn submit_lease_and_wait(&self, lease: &CoreLease, variant_name: Option<&str>) -> Result<()> {
+        self.fault_guard.check("submit_lease_and_wait")?;
         let dispatch = lease.dispatch_selection();
         let op = CqBatchOp {
             core_mask: dispatch.to_bitmask(),
@@ -798,16 +821,17 @@ impl LoadedModel {
         self.imem_tracker.invalidate_cluster_locals_imem(dispatch);
         match res {
             Ok(1) => Ok(()),
-            Ok(_) => {
+            Ok(n) => {
                 self.imem_tracker
                     .invalidate_rmi_for_selection(lease.selection());
-                Err(RuntimeError::InvalidConfig(
-                    "device did not submit the requested operation".into(),
-                ))
+                let msg = format!("device submitted {n} operations, expected 1");
+                self.fault_guard.poison(msg.clone(), None);
+                Err(RuntimeError::InvalidConfig(msg))
             }
             Err(e) => {
                 self.imem_tracker
                     .invalidate_rmi_for_selection(lease.selection());
+                self.fault_guard.poison(e.to_string(), None);
                 Err(e.into())
             }
         }
@@ -816,6 +840,7 @@ impl LoadedModel {
     /// Submit one input frame asynchronously into a ping-pong DDR arena (`quantize` + input DMA
     /// complete before returning, NPU compute overlaps with the caller's next frame).
     pub fn submit_f32_pipelined(self: &Arc<Self>, input: &[f32]) -> Result<PendingInfer> {
+        self.fault_guard.check("submit_f32_pipelined")?;
         self.validate_float_io()?;
         let pp = self.memory_plan.ping_pong_pool().ok_or_else(|| {
             RuntimeError::InvalidConfig("model does not have ping-pong arenas".into())
@@ -913,6 +938,7 @@ impl LoadedModel {
     /// Execute one synchronous inference pass writing output tensor 0 directly into `out_first`
     /// with zero intermediate `Vec<f32>` allocation (ideal for low-latency C FFI callers).
     pub fn infer_f32_into(&self, input: &[f32], out_first: &mut [f32]) -> Result<usize> {
+        self.fault_guard.check("infer_f32_into")?;
         self.validate_float_io()?;
         let in_desc = self
             .inputs
@@ -1030,58 +1056,65 @@ impl LoadedModel {
             let in_addr = self.resolve_tensor_addr(in_desc, core_seq);
             let out_addr = self.resolve_tensor_addr(out_desc, core_seq);
 
-            {
-                let _pg = TraceGuard::scheduler(self.prof(), &self.model_name, "imem_switch");
-                self.memory_plan.ensure_imem_active(
-                    self.device.as_ref(),
-                    None,
-                    core_seq,
-                    self.model_uid,
-                    &self.imem_tracker,
-                )?;
-            }
+            let device_res: Result<()> = (|| {
+                {
+                    let _pg = TraceGuard::scheduler(self.prof(), &self.model_name, "imem_switch");
+                    self.memory_plan.ensure_imem_active(
+                        self.device.as_ref(),
+                        None,
+                        core_seq,
+                        self.model_uid,
+                        &self.imem_tracker,
+                    )?;
+                }
 
-            let tw = if prof { Some(Instant::now()) } else { None };
-            let write_res = {
-                let _pg = TraceGuard::dma_h2d(
-                    self.prof(),
-                    &self.model_name,
-                    in_dma_len,
-                    in_buf.dma_kind(in_dma_len),
-                );
-                in_buf.write_to_npu(self.device.as_ref(), in_addr, in_dma_len)
-            };
-            if let Some(ts) = tw {
-                self.stage_profile
-                    .dma_w_ns
-                    .fetch_add(ts.elapsed().as_nanos() as u64, Ordering::Relaxed);
-            }
-            in_buf.release(&self.dma_pool);
-            write_res?;
+                let tw = if prof { Some(Instant::now()) } else { None };
+                let write_res = {
+                    let _pg = TraceGuard::dma_h2d(
+                        self.prof(),
+                        &self.model_name,
+                        in_dma_len,
+                        in_buf.dma_kind(in_dma_len),
+                    );
+                    in_buf.write_to_npu(self.device.as_ref(), in_addr, in_dma_len)
+                };
+                if let Some(ts) = tw {
+                    self.stage_profile
+                        .dma_w_ns
+                        .fetch_add(ts.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
+                in_buf.release(&self.dma_pool);
+                write_res?;
 
-            self.prepare_bar4_regs_for_lease(&lease, &[])?;
+                self.prepare_bar4_regs_for_lease(&lease, &[])?;
 
-            let tn = if prof { Some(Instant::now()) } else { None };
-            self.submit_lease_and_wait(&lease, None)?;
-            if let Some(ts) = tn {
-                self.stage_profile
-                    .npu_ns
-                    .fetch_add(ts.elapsed().as_nanos() as u64, Ordering::Relaxed);
-            }
-            let tr = if prof { Some(Instant::now()) } else { None };
-            {
-                let _pg = TraceGuard::dma_d2h(
-                    self.prof(),
-                    &self.model_name,
-                    out_dma_len,
-                    out_buf.dma_kind(out_dma_len),
-                );
-                out_buf.read_from_npu(self.device.as_ref(), out_addr, out_dma_len)?;
-            }
-            if let Some(ts) = tr {
-                self.stage_profile
-                    .dma_r_ns
-                    .fetch_add(ts.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                let tn = if prof { Some(Instant::now()) } else { None };
+                self.submit_lease_and_wait(&lease, None)?;
+                if let Some(ts) = tn {
+                    self.stage_profile
+                        .npu_ns
+                        .fetch_add(ts.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
+                let tr = if prof { Some(Instant::now()) } else { None };
+                {
+                    let _pg = TraceGuard::dma_d2h(
+                        self.prof(),
+                        &self.model_name,
+                        out_dma_len,
+                        out_buf.dma_kind(out_dma_len),
+                    );
+                    out_buf.read_from_npu(self.device.as_ref(), out_addr, out_dma_len)?;
+                }
+                if let Some(ts) = tr {
+                    self.stage_profile
+                        .dma_r_ns
+                        .fetch_add(ts.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
+                Ok(())
+            })();
+            if let Err(err) = device_res {
+                self.fault_guard.poison(err.to_string(), Some(lease));
+                return Err(err);
             }
             drop(lease);
         }
@@ -1120,11 +1153,21 @@ impl LoadedModel {
         reg_writes: &[(u64, u32)],
         out_first: &mut [f32],
     ) -> Result<u64> {
+        self.fault_guard.check("infer_f32_with_regs_into")?;
         self.validate_float_io()?;
         let lease = self
             .scheduler
             .acquire_topology(self.mode, &self.memory_plan.topology)?;
-        self.infer_f32_with_regs_leased_into(&lease, input, variant_id, reg_writes, out_first)
+        match self.infer_f32_with_regs_leased_into(&lease, input, variant_id, reg_writes, out_first)
+        {
+            Ok(us) => Ok(us),
+            Err(err) => {
+                if self.fault_guard.check("post-error").is_err() {
+                    self.fault_guard.poison(err.to_string(), Some(lease));
+                }
+                Err(err)
+            }
+        }
     }
 
     /// Same as `infer_f32_with_regs_into` reusing an already-held session `CoreLease`.
@@ -1136,6 +1179,7 @@ impl LoadedModel {
         reg_writes: &[(u64, u32)],
         out_first: &mut [f32],
     ) -> Result<u64> {
+        self.fault_guard.check("infer_f32_with_regs_leased_into")?;
         self.validate_float_io()?;
         let start = Instant::now();
         let in_desc = self
@@ -1237,6 +1281,7 @@ impl LoadedModel {
         variant_id: Option<u32>,
         reg_writes: &[(u64, u32)],
     ) -> Result<GreedyStepOutput> {
+        self.fault_guard.check("infer_greedy_i8_with_regs_leased")?;
         self.validate_float_io()?;
         let start = Instant::now();
         let in_desc = self
@@ -1325,6 +1370,8 @@ impl LoadedModel {
         variant_id: Option<u32>,
         reg_writes: &[(u64, u32)],
     ) -> Result<GreedyStepOutput> {
+        self.fault_guard
+            .check("infer_multi_greedy_i8_with_regs_leased")?;
         self.validate_float_io()?;
         let start = Instant::now();
         if inputs.len() != self.inputs.len() {
@@ -1422,6 +1469,8 @@ impl LoadedModel {
         reg_writes: &[(u64, u32)],
         out_first: &mut [f32],
     ) -> Result<u64> {
+        self.fault_guard
+            .check("infer_multi_f32_with_regs_leased_into")?;
         self.validate_float_io()?;
         let start = Instant::now();
         if inputs.len() != self.inputs.len() {
@@ -1522,6 +1571,7 @@ impl LoadedModel {
         variant_name: Option<String>,
         reg_writes: &[(u64, u32)],
     ) -> Result<InferenceResult> {
+        self.fault_guard.check("infer_f32_with_regs")?;
         self.validate_float_io()?;
         let start = Instant::now();
         let in_desc = self
@@ -1604,42 +1654,49 @@ impl LoadedModel {
             let core_seq = lease.primary_core();
             let in_addr = self.resolve_tensor_addr(in_desc, core_seq);
 
-            {
-                let _pg = TraceGuard::scheduler(self.prof(), &self.model_name, "imem_switch");
-                self.memory_plan.ensure_imem_active(
-                    self.device.as_ref(),
-                    variant_id,
-                    core_seq,
-                    self.model_uid,
-                    &self.imem_tracker,
-                )?;
-            }
+            let device_res: Result<()> = (|| {
+                {
+                    let _pg = TraceGuard::scheduler(self.prof(), &self.model_name, "imem_switch");
+                    self.memory_plan.ensure_imem_active(
+                        self.device.as_ref(),
+                        variant_id,
+                        core_seq,
+                        self.model_uid,
+                        &self.imem_tracker,
+                    )?;
+                }
 
-            let write_res = {
-                let _pg = TraceGuard::dma_h2d(
-                    self.prof(),
-                    &self.model_name,
-                    in_dma_len,
-                    in_buf.dma_kind(in_dma_len),
-                );
-                in_buf.write_to_npu(self.device.as_ref(), in_addr, in_dma_len)
-            };
-            in_buf.release(&self.dma_pool);
-            write_res?;
+                let write_res = {
+                    let _pg = TraceGuard::dma_h2d(
+                        self.prof(),
+                        &self.model_name,
+                        in_dma_len,
+                        in_buf.dma_kind(in_dma_len),
+                    );
+                    in_buf.write_to_npu(self.device.as_ref(), in_addr, in_dma_len)
+                };
+                in_buf.release(&self.dma_pool);
+                write_res?;
 
-            self.prepare_bar4_regs_for_lease(&lease, reg_writes)?;
-            self.submit_lease_and_wait(&lease, variant_name.as_deref())?;
+                self.prepare_bar4_regs_for_lease(&lease, reg_writes)?;
+                self.submit_lease_and_wait(&lease, variant_name.as_deref())?;
 
-            for (out_idx, out_desc) in self.outputs.iter().enumerate() {
-                let out_addr = self.resolve_tensor_addr(out_desc, core_seq);
-                let (ref mut buf, dma_len) = out_bufs[out_idx];
-                let _pg = TraceGuard::dma_d2h(
-                    self.prof(),
-                    &self.model_name,
-                    dma_len,
-                    buf.dma_kind(dma_len),
-                );
-                buf.read_from_npu(self.device.as_ref(), out_addr, dma_len)?;
+                for (out_idx, out_desc) in self.outputs.iter().enumerate() {
+                    let out_addr = self.resolve_tensor_addr(out_desc, core_seq);
+                    let (ref mut buf, dma_len) = out_bufs[out_idx];
+                    let _pg = TraceGuard::dma_d2h(
+                        self.prof(),
+                        &self.model_name,
+                        dma_len,
+                        buf.dma_kind(dma_len),
+                    );
+                    buf.read_from_npu(self.device.as_ref(), out_addr, dma_len)?;
+                }
+                Ok(())
+            })();
+            if let Err(err) = device_res {
+                self.fault_guard.poison(err.to_string(), Some(lease));
+                return Err(err);
             }
 
             // Release core/cluster lease BEFORE CPU dequantization
@@ -1688,6 +1745,7 @@ impl LoadedModel {
         reg_writes: &[(u64, u32)],
         all_output_seq_len: Option<usize>,
     ) -> Result<InferenceResult> {
+        self.fault_guard.check("infer_multi_f32_with_regs")?;
         self.validate_float_io()?;
         let start = Instant::now();
         if inputs.len() != self.inputs.len() {
@@ -1729,45 +1787,52 @@ impl LoadedModel {
             .acquire_topology(self.mode, &self.memory_plan.topology)?;
         let core_seq = lease.primary_core();
 
-        {
-            let _pg = TraceGuard::scheduler(self.prof(), &self.model_name, "imem_switch");
-            self.memory_plan.ensure_imem_active(
-                self.device.as_ref(),
-                variant_id,
-                core_seq,
-                self.model_uid,
-                &self.imem_tracker,
-            )?;
-        }
+        let device_res: Result<()> = (|| {
+            {
+                let _pg = TraceGuard::scheduler(self.prof(), &self.model_name, "imem_switch");
+                self.memory_plan.ensure_imem_active(
+                    self.device.as_ref(),
+                    variant_id,
+                    core_seq,
+                    self.model_uid,
+                    &self.imem_tracker,
+                )?;
+            }
 
-        for (in_desc, (in_buf, in_dma_len)) in self.inputs.iter().zip(prepared) {
-            let in_addr = self.resolve_tensor_addr(in_desc, core_seq);
-            let write_res = {
-                let _pg = TraceGuard::dma_h2d(
+            for (in_desc, (in_buf, in_dma_len)) in self.inputs.iter().zip(prepared) {
+                let in_addr = self.resolve_tensor_addr(in_desc, core_seq);
+                let write_res = {
+                    let _pg = TraceGuard::dma_h2d(
+                        self.prof(),
+                        &self.model_name,
+                        in_dma_len,
+                        in_buf.dma_kind(in_dma_len),
+                    );
+                    in_buf.write_to_npu(self.device.as_ref(), in_addr, in_dma_len)
+                };
+                in_buf.release(&self.dma_pool);
+                write_res?;
+            }
+
+            self.prepare_bar4_regs_for_lease(&lease, reg_writes)?;
+            self.submit_lease_and_wait(&lease, variant_name.as_deref())?;
+
+            for (out_idx, out_desc) in self.outputs.iter().enumerate() {
+                let out_addr = self.resolve_tensor_addr(out_desc, core_seq);
+                let (ref mut buf, dma_len) = out_bufs[out_idx];
+                let _pg = TraceGuard::dma_d2h(
                     self.prof(),
                     &self.model_name,
-                    in_dma_len,
-                    in_buf.dma_kind(in_dma_len),
+                    dma_len,
+                    buf.dma_kind(dma_len),
                 );
-                in_buf.write_to_npu(self.device.as_ref(), in_addr, in_dma_len)
-            };
-            in_buf.release(&self.dma_pool);
-            write_res?;
-        }
-
-        self.prepare_bar4_regs_for_lease(&lease, reg_writes)?;
-        self.submit_lease_and_wait(&lease, variant_name.as_deref())?;
-
-        for (out_idx, out_desc) in self.outputs.iter().enumerate() {
-            let out_addr = self.resolve_tensor_addr(out_desc, core_seq);
-            let (ref mut buf, dma_len) = out_bufs[out_idx];
-            let _pg = TraceGuard::dma_d2h(
-                self.prof(),
-                &self.model_name,
-                dma_len,
-                buf.dma_kind(dma_len),
-            );
-            buf.read_from_npu(self.device.as_ref(), out_addr, dma_len)?;
+                buf.read_from_npu(self.device.as_ref(), out_addr, dma_len)?;
+            }
+            Ok(())
+        })();
+        if let Err(err) = device_res {
+            self.fault_guard.poison(err.to_string(), Some(lease));
+            return Err(err);
         }
         drop(lease);
 
@@ -1837,16 +1902,12 @@ impl LoadedModel {
     /// Execute a raw byte buffer directly against the primary input/output DDR slots with a
     /// caller-specified `wait_done` timeout in milliseconds.
     ///
-    /// If `wait_done` fails after `post_infer` was issued, the model is poisoned and retains its
-    /// `CoreLease` locked so cores are not unlocked or reused while hardware completion is
-    /// unconfirmed; quiesce/reset the device and reload the model to recover.
+    /// If any device-touching step after acquiring a `CoreLease` fails (DMA timeout/error, BAR4
+    /// write error, ambiguous `post_infer` error, or `wait_done` timeout/error), the runtime-scoped
+    /// fault guard is poisoned and retains the `CoreLease` locked even across `LoadedModel` drop
+    /// and reload until the `AriesRuntime` is torn down or reset.
     pub fn infer_raw_with_timeout(&self, input_bytes: &[u8], timeout_ms: u64) -> Result<Vec<u8>> {
-        if let Some((ref reason, _)) = *self.aborted_lease.lock().expect("aborted_lease lock") {
-            return Err(RuntimeError::InvalidConfig(format!(
-                "model '{}' poisoned after prior raw inference fault ({reason}); quiesce/reset device and reload model",
-                self.model_name
-            )));
-        }
+        self.fault_guard.check("infer_raw_with_timeout")?;
         let in_desc = self
             .inputs
             .first()
@@ -1867,6 +1928,19 @@ impl LoadedModel {
                     input_bytes.len()
                 )));
             }
+        } else if self.standalone_batched_planar {
+            let expected = in_desc
+                .checked_padded_elements()
+                .and_then(|n| n.checked_mul(in_desc.elem_bytes()))
+                .ok_or_else(|| {
+                    RuntimeError::InvalidConfig("batched planar input byte length overflows".into())
+                })?;
+            if input_bytes.len() != expected {
+                return Err(RuntimeError::InvalidConfig(format!(
+                    "batched planar input requires {expected} bytes, got {}",
+                    input_bytes.len()
+                )));
+            }
         }
         let out_bytes = if self.out_act_bits == 16 {
             out_desc.checked_s8s8_bytes().ok_or_else(|| {
@@ -1874,6 +1948,15 @@ impl LoadedModel {
                     "output tensor layout does not match out_act_bits=16".into(),
                 )
             })?
+        } else if self.standalone_batched_planar {
+            out_desc
+                .checked_padded_elements()
+                .and_then(|n| n.checked_mul(out_desc.elem_bytes()))
+                .ok_or_else(|| {
+                    RuntimeError::InvalidConfig(
+                        "batched planar output byte length overflows".into(),
+                    )
+                })?
         } else {
             out_desc
                 .checked_logical_elements()
@@ -1885,67 +1968,69 @@ impl LoadedModel {
             .scheduler
             .acquire_topology(self.mode, &self.memory_plan.topology)?;
         let core_seq = lease.primary_core();
-        self.memory_plan.ensure_imem_active(
-            self.device.as_ref(),
-            None,
-            core_seq,
-            self.model_uid,
-            &self.imem_tracker,
-        )?;
         let in_addr = self.resolve_tensor_addr(in_desc, core_seq);
         let out_addr = self.resolve_tensor_addr(out_desc, core_seq);
-        {
-            let kind = if input_bytes.len() <= 65_536 {
-                DmaTransferKind::Polled
-            } else {
-                DmaTransferKind::PldaSg
-            };
-            let _pg = TraceGuard::dma_h2d(self.prof(), &self.model_name, input_bytes.len(), kind);
-            if input_bytes.len() <= 65_536 {
-                self.device.dma_write_fast(in_addr, input_bytes, 20_000)?;
-            } else {
-                self.device.dma_write(in_addr, input_bytes)?;
-            }
-        }
-        self.prepare_bar4_regs_for_lease(&lease, &[])?;
         let dispatch = lease.dispatch_selection();
-        let mut posted = false;
-        let exec_res = (|| -> Result<()> {
-            let _pg =
-                TraceGuard::npu_exec(self.prof(), &self.model_name, self.mode, core_seq, None);
-            self.device.post_infer(dispatch)?;
-            posted = true;
-            self.device.wait_done(dispatch, timeout_ms)?;
-            Ok(())
-        })();
-        self.imem_tracker.invalidate_cluster_locals_imem(dispatch);
-        if let Err(err) = exec_res {
-            self.imem_tracker
-                .invalidate_rmi_for_selection(lease.selection());
-            if posted {
-                let mut guard = self.aborted_lease.lock().expect("aborted_lease lock");
-                if guard.is_none() {
-                    *guard = Some((err.to_string(), Some(lease)));
+        let leased_cores = lease.selection();
+
+        let run_res = (|| -> Result<Vec<u8>> {
+            self.memory_plan.ensure_imem_active(
+                self.device.as_ref(),
+                None,
+                core_seq,
+                self.model_uid,
+                &self.imem_tracker,
+            )?;
+            {
+                let kind = if input_bytes.len() <= 65_536 {
+                    DmaTransferKind::Polled
+                } else {
+                    DmaTransferKind::PldaSg
+                };
+                let _pg =
+                    TraceGuard::dma_h2d(self.prof(), &self.model_name, input_bytes.len(), kind);
+                if input_bytes.len() <= 65_536 {
+                    self.device.dma_write_fast(in_addr, input_bytes, 20_000)?;
+                } else {
+                    self.device.dma_write(in_addr, input_bytes)?;
                 }
             }
-            return Err(err);
-        }
+            self.prepare_bar4_regs_for_lease(&lease, &[])?;
+            let exec_res = (|| -> Result<()> {
+                let _pg =
+                    TraceGuard::npu_exec(self.prof(), &self.model_name, self.mode, core_seq, None);
+                self.device.post_infer(dispatch)?;
+                self.device.wait_done(dispatch, timeout_ms)?;
+                Ok(())
+            })();
+            self.imem_tracker.invalidate_cluster_locals_imem(dispatch);
+            exec_res?;
 
-        let mut out = vec![0u8; out_bytes];
-        {
-            let kind = if out.len() <= 65_536 {
-                DmaTransferKind::Polled
-            } else {
-                DmaTransferKind::PldaSg
-            };
-            let _pg = TraceGuard::dma_d2h(self.prof(), &self.model_name, out.len(), kind);
-            if out.len() <= 65_536 {
-                self.device.dma_read_fast(out_addr, &mut out, 20_000)?;
-            } else {
-                self.device.dma_read(out_addr, &mut out)?;
+            let mut out = vec![0u8; out_bytes];
+            {
+                let kind = if out.len() <= 65_536 {
+                    DmaTransferKind::Polled
+                } else {
+                    DmaTransferKind::PldaSg
+                };
+                let _pg = TraceGuard::dma_d2h(self.prof(), &self.model_name, out.len(), kind);
+                if out.len() <= 65_536 {
+                    self.device.dma_read_fast(out_addr, &mut out, 20_000)?;
+                } else {
+                    self.device.dma_read(out_addr, &mut out)?;
+                }
+            }
+            Ok(out)
+        })();
+
+        match run_res {
+            Ok(out) => Ok(out),
+            Err(err) => {
+                self.imem_tracker.invalidate_rmi_for_selection(leased_cores);
+                self.fault_guard.poison(err.to_string(), Some(lease));
+                Err(err)
             }
         }
-        Ok(out)
     }
 }
 

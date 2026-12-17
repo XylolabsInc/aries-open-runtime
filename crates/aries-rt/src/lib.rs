@@ -1091,7 +1091,578 @@ mod tests {
             1,
             "poisoned model must not issue a second post_infer"
         );
+        // Dropping the model MUST NOT release the quarantined CoreLease, and reloading on the same
+        // runtime MUST remain blocked at device/runtime scope with zero new posts.
         drop(model);
+        assert_eq!(
+            dev.unlock_calls.load(Ordering::SeqCst),
+            0,
+            "dropping model after uncertain fault must not unlock quarantined core lease"
+        );
+        let reload_err = rt.load_mxq(&tmp, Some(CoreMode::Single)).err().unwrap();
+        assert!(
+            reload_err.to_string().contains("poisoned"),
+            "reload on poisoned runtime must fail closed, got: {reload_err}"
+        );
+        assert_eq!(dev.post_calls.load(Ordering::SeqCst), 1);
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn pinned_buffer_rejects_dma_after_partial_unpin_until_full_cleanup() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct PartialUnpinDevice {
+            inner: Arc<MockDevice>,
+            fail_first_unpin: AtomicBool,
+            unpin_attempts: AtomicUsize,
+            dma_write_calls: AtomicUsize,
+            dma_read_calls: AtomicUsize,
+        }
+
+        impl AriesDevice for PartialUnpinDevice {
+            fn backend_name(&self) -> &'static str {
+                "partial-unpin-mock"
+            }
+            fn driver_info(&self) -> aries_ioctl::Result<aries_ioctl::DriverInfo> {
+                self.inner.driver_info()
+            }
+            fn fast_info(&self) -> aries_ioctl::Result<Option<aries_ioctl::FastInfo>> {
+                let mut fi = self.inner.fast_info()?.unwrap();
+                fi.poll_dma_threshold = 65_536;
+                Ok(Some(fi))
+            }
+            fn telemetry(&self) -> aries_ioctl::Result<aries_ioctl::HardwareTelemetry> {
+                self.inner.telemetry()
+            }
+            fn alloc_ddr(
+                &self,
+                size: u64,
+                align_log2: u8,
+                fixed_addr: Option<u64>,
+            ) -> aries_ioctl::Result<u64> {
+                self.inner.alloc_ddr(size, align_log2, fixed_addr)
+            }
+            fn free_ddr(&self, addr: u64) -> aries_ioctl::Result<()> {
+                self.inner.free_ddr(addr)
+            }
+            fn lock_cores(
+                &self,
+                sel: aries_ioctl::CoreSelection,
+                mode: aries_ioctl::LockCoreMode,
+            ) -> aries_ioctl::Result<aries_ioctl::CoreLockGrant> {
+                self.inner.lock_cores(sel, mode)
+            }
+            fn unlock_cores(&self, sel: aries_ioctl::CoreSelection) -> aries_ioctl::Result<()> {
+                self.inner.unlock_cores(sel)
+            }
+            fn post_infer(&self, sel: aries_ioctl::CoreSelection) -> aries_ioctl::Result<()> {
+                self.inner.post_infer(sel)
+            }
+            fn post_infer_cq(
+                &self,
+                sel: aries_ioctl::CoreSelection,
+                cq: u32,
+            ) -> aries_ioctl::Result<()> {
+                self.inner.post_infer_cq(sel, cq)
+            }
+            fn wait_done(
+                &self,
+                sel: aries_ioctl::CoreSelection,
+                timeout_ms: u64,
+            ) -> aries_ioctl::Result<()> {
+                self.inner.wait_done(sel, timeout_ms)
+            }
+            fn process_snapshots(&self) -> aries_ioctl::Result<Vec<aries_ioctl::ProcessInfo>> {
+                self.inner.process_snapshots()
+            }
+            fn dma_write(&self, addr: u64, data: &[u8]) -> aries_ioctl::Result<()> {
+                self.dma_write_calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.dma_write(addr, data)
+            }
+            fn dma_read(&self, addr: u64, data: &mut [u8]) -> aries_ioctl::Result<()> {
+                self.dma_read_calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.dma_read(addr, data)
+            }
+            fn dma_pin(
+                &self,
+                vaddr: u64,
+                len: u64,
+                dir: aries_ioctl::DmaDirection,
+            ) -> aries_ioctl::Result<()> {
+                self.inner.dma_pin(vaddr, len, dir)
+            }
+            fn dma_unpin(
+                &self,
+                vaddr: u64,
+                len: u64,
+                dir: aries_ioctl::DmaDirection,
+            ) -> aries_ioctl::Result<()> {
+                let n = self.unpin_attempts.fetch_add(1, Ordering::SeqCst);
+                if n == 0 && self.fail_first_unpin.load(Ordering::SeqCst) {
+                    return Err(aries_ioctl::IoctlError::Timeout { timeout_ms: 1 });
+                }
+                self.inner.dma_unpin(vaddr, len, dir)
+            }
+            fn dma_write_pinned(
+                &self,
+                npu_addr: u64,
+                host_vaddr: u64,
+                off: u32,
+                data: &[u8],
+            ) -> aries_ioctl::Result<()> {
+                self.dma_write_calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.dma_write_pinned(npu_addr, host_vaddr, off, data)
+            }
+            fn dma_read_pinned(
+                &self,
+                npu_addr: u64,
+                host_vaddr: u64,
+                off: u32,
+                data: &mut [u8],
+            ) -> aries_ioctl::Result<()> {
+                self.dma_read_calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.dma_read_pinned(npu_addr, host_vaddr, off, data)
+            }
+        }
+
+        // Exact G2-R2 reproducer: 3x 65,536 B chunks (196,608 B), fail first unpin while 2nd & 3rd
+        // succeed -> BOTH write_to_npu and read_from_npu MUST fail with 0 DMA calls until cleanup.
+        for dir in [
+            aries_ioctl::DmaDirection::ToDevice,
+            aries_ioctl::DmaDirection::FromDevice,
+        ] {
+            let mock = Arc::new(MockDevice::new());
+            let dev = Arc::new(PartialUnpinDevice {
+                inner: mock.clone(),
+                fail_first_unpin: AtomicBool::new(true),
+                unpin_attempts: AtomicUsize::new(0),
+                dma_write_calls: AtomicUsize::new(0),
+                dma_read_calls: AtomicUsize::new(0),
+            });
+            let ddr = mock.alloc_ddr(256 * 1024, 12, None).unwrap();
+            let mut buf = PinnedHostBuffer::new(dev.clone(), 196_608, dir).unwrap();
+            assert_eq!(buf.pinned_chunk_count(), 3);
+            assert!(buf.is_pinned());
+
+            assert!(buf.try_unpin().is_err());
+            assert_eq!(buf.pinned_chunk_count(), 1);
+            assert!(!buf.is_pinned());
+
+            let w_err = buf.write_to_npu(ddr, 196_608).unwrap_err();
+            assert!(w_err.to_string().contains("cleanup-only"), "{w_err}");
+            let r_err = buf.read_from_npu(ddr, 196_608).unwrap_err();
+            assert!(r_err.to_string().contains("cleanup-only"), "{r_err}");
+            assert_eq!(dev.dma_write_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(dev.dma_read_calls.load(Ordering::SeqCst), 0);
+
+            // Retry cleanup -> releases final chunk cleanly.
+            dev.fail_first_unpin.store(false, Ordering::SeqCst);
+            buf.try_unpin().unwrap();
+            assert_eq!(buf.pinned_chunk_count(), 0);
+            assert_eq!(mock.stats().dma_pin_count, mock.stats().dma_unpin_count);
+        }
+    }
+
+    #[test]
+    fn raw_infer_quarantines_lease_across_ambiguous_post_and_dma_timeouts() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Clone, Copy)]
+        enum FaultMode {
+            PostErrorAfterAccept,
+            InputDmaTimeout,
+            OutputDmaTimeout,
+        }
+
+        struct RawFaultDevice {
+            inner: Arc<MockDevice>,
+            mode: FaultMode,
+            posts: AtomicUsize,
+            unlocks: AtomicUsize,
+        }
+
+        impl AriesDevice for RawFaultDevice {
+            fn backend_name(&self) -> &'static str {
+                "raw-fault-mock"
+            }
+            fn driver_info(&self) -> aries_ioctl::Result<aries_ioctl::DriverInfo> {
+                self.inner.driver_info()
+            }
+            fn fast_info(&self) -> aries_ioctl::Result<Option<aries_ioctl::FastInfo>> {
+                self.inner.fast_info()
+            }
+            fn telemetry(&self) -> aries_ioctl::Result<aries_ioctl::HardwareTelemetry> {
+                self.inner.telemetry()
+            }
+            fn alloc_ddr(
+                &self,
+                size: u64,
+                align_log2: u8,
+                fixed_addr: Option<u64>,
+            ) -> aries_ioctl::Result<u64> {
+                self.inner.alloc_ddr(size, align_log2, fixed_addr)
+            }
+            fn free_ddr(&self, addr: u64) -> aries_ioctl::Result<()> {
+                self.inner.free_ddr(addr)
+            }
+            fn lock_cores(
+                &self,
+                sel: aries_ioctl::CoreSelection,
+                mode: aries_ioctl::LockCoreMode,
+            ) -> aries_ioctl::Result<aries_ioctl::CoreLockGrant> {
+                self.inner.lock_cores(sel, mode)
+            }
+            fn unlock_cores(&self, sel: aries_ioctl::CoreSelection) -> aries_ioctl::Result<()> {
+                self.unlocks.fetch_add(1, Ordering::SeqCst);
+                self.inner.unlock_cores(sel)
+            }
+            fn post_infer(&self, sel: aries_ioctl::CoreSelection) -> aries_ioctl::Result<()> {
+                self.posts.fetch_add(1, Ordering::SeqCst);
+                self.inner.post_infer(sel)?;
+                if matches!(self.mode, FaultMode::PostErrorAfterAccept) {
+                    return Err(aries_ioctl::IoctlError::Timeout { timeout_ms: 50 });
+                }
+                Ok(())
+            }
+            fn post_infer_cq(
+                &self,
+                sel: aries_ioctl::CoreSelection,
+                cq: u32,
+            ) -> aries_ioctl::Result<()> {
+                self.inner.post_infer_cq(sel, cq)
+            }
+            fn wait_done(
+                &self,
+                sel: aries_ioctl::CoreSelection,
+                timeout_ms: u64,
+            ) -> aries_ioctl::Result<()> {
+                self.inner.wait_done(sel, timeout_ms)
+            }
+            fn process_snapshots(&self) -> aries_ioctl::Result<Vec<aries_ioctl::ProcessInfo>> {
+                self.inner.process_snapshots()
+            }
+            fn dma_write(&self, addr: u64, data: &[u8]) -> aries_ioctl::Result<()> {
+                if matches!(self.mode, FaultMode::InputDmaTimeout) && data.len() == 8 * 8 * 3 {
+                    return Err(aries_ioctl::IoctlError::Timeout { timeout_ms: 50 });
+                }
+                self.inner.dma_write(addr, data)
+            }
+            fn dma_write_fast(
+                &self,
+                addr: u64,
+                data: &[u8],
+                timeout_us: u32,
+            ) -> aries_ioctl::Result<()> {
+                if matches!(self.mode, FaultMode::InputDmaTimeout) && data.len() == 8 * 8 * 3 {
+                    return Err(aries_ioctl::IoctlError::Timeout { timeout_ms: 50 });
+                }
+                self.inner.dma_write_fast(addr, data, timeout_us)
+            }
+            fn dma_read(&self, addr: u64, data: &mut [u8]) -> aries_ioctl::Result<()> {
+                if matches!(self.mode, FaultMode::OutputDmaTimeout) {
+                    return Err(aries_ioctl::IoctlError::Timeout { timeout_ms: 50 });
+                }
+                self.inner.dma_read(addr, data)
+            }
+            fn dma_read_fast(
+                &self,
+                addr: u64,
+                data: &mut [u8],
+                timeout_us: u32,
+            ) -> aries_ioctl::Result<()> {
+                if matches!(self.mode, FaultMode::OutputDmaTimeout) {
+                    return Err(aries_ioctl::IoctlError::Timeout { timeout_ms: 50 });
+                }
+                self.inner.dma_read_fast(addr, data, timeout_us)
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "aries_rt_test_raw_faults_{}.mxq",
+            std::process::id()
+        ));
+        write_test_mxq(&tmp, 256);
+        let input = vec![1u8; 8 * 8 * 3];
+
+        for mode in [
+            FaultMode::PostErrorAfterAccept,
+            FaultMode::InputDmaTimeout,
+            FaultMode::OutputDmaTimeout,
+        ] {
+            let dev = Arc::new(RawFaultDevice {
+                inner: Arc::new(MockDevice::new()),
+                mode,
+                posts: AtomicUsize::new(0),
+                unlocks: AtomicUsize::new(0),
+            });
+            let rt = AriesRuntime::from_device(dev.clone());
+            let model = rt.load_mxq(&tmp, Some(CoreMode::Single)).unwrap();
+            assert!(model.infer_raw_with_timeout(&input, 50).is_err());
+            assert_eq!(dev.unlocks.load(Ordering::SeqCst), 0);
+            let posts_after_first = dev.posts.load(Ordering::SeqCst);
+            assert!(model.infer_raw_with_timeout(&input, 50).is_err());
+            assert_eq!(dev.posts.load(Ordering::SeqCst), posts_after_first);
+            drop(model);
+            assert_eq!(dev.unlocks.load(Ordering::SeqCst), 0);
+            assert!(rt.load_mxq(&tmp, Some(CoreMode::Single)).is_err());
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn standalone_batched_o8_partial_tile_raw_infer_reads_full_padded_planar_bytes() {
+        // Reproduces G2-R2 standalone O8 partial-tile raw readback:
+        // Single W8, M=4, K=64, N=65, O8 -> DDR has 512 B with [1,2,3,4] at offsets 256,320,384,448.
+        let tmp = std::env::temp_dir().join(format!(
+            "aries_rt_test_o8_partial_{}.mxq",
+            std::process::id()
+        ));
+        let mut out = Vec::new();
+        out.extend_from_slice(&MXQ_MAGIC);
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&7u16.to_le_bytes());
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.push(4);
+        out.push(1);
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0x0808_0065u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+
+        // @MMA MsgPack with provenance: {batched_m: 4, act_layout: "PlanarTileMajor"}
+        let mp_str = |b: &mut Vec<u8>, s: &str| {
+            b.push(0xa0 | (s.len() as u8));
+            b.extend_from_slice(s.as_bytes());
+        };
+        let mut mp = Vec::new();
+        mp.push(0x82); // map(2): info, provenance
+        mp_str(&mut mp, "info");
+        mp.push(0x80);
+        mp_str(&mut mp, "provenance");
+        mp.push(0x82);
+        mp_str(&mut mp, "batched_m");
+        mp.push(4);
+        mp_str(&mut mp, "act_layout");
+        mp_str(&mut mp, "PlanarTileMajor");
+
+        out.extend_from_slice(b"@MMA");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&0x1fe0u32.to_le_bytes());
+        out.extend_from_slice(&(mp.len() as u32).to_le_bytes());
+        out.extend_from_slice(&mp);
+        out.extend_from_slice(&mxq_byte_sum(&mp).to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(&MXQ_SENTINEL);
+
+        out.extend_from_slice(b"@BDY");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(b"@MTA");
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+
+        out.extend_from_slice(b"@CRE");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&1i16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&0x20u32.to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(&MXQ_SENTINEL);
+
+        let in_orig = ARIES_DRAM_BASE_ADDR;
+        let out_orig = ARIES_DRAM_BASE_ADDR + 0x1000;
+        let write_tensor =
+            |buf: &mut Vec<u8>, tag: &[u8; 4], name: &[u8], addr: u64, lch: u32, pch: u32| {
+                buf.extend_from_slice(tag);
+                buf.extend_from_slice(&1u32.to_le_bytes());
+                buf.extend_from_slice(&(name.len() as u32).to_le_bytes());
+                buf.extend_from_slice(name);
+                buf.extend_from_slice(&1u32.to_le_bytes());
+                buf.extend_from_slice(&1i16.to_le_bytes());
+                buf.extend_from_slice(&1u16.to_le_bytes());
+                buf.extend_from_slice(&0x20u32.to_le_bytes());
+                buf.extend_from_slice(&0x3fu32.to_le_bytes());
+                buf.extend_from_slice(&0u32.to_le_bytes());
+                buf.extend_from_slice(&addr.to_le_bytes());
+                buf.extend_from_slice(&0u64.to_le_bytes());
+                buf.extend_from_slice(&0u32.to_le_bytes());
+                buf.extend_from_slice(&7u16.to_le_bytes());
+                buf.extend_from_slice(&1u16.to_le_bytes());
+                for d in [4u32, 1, lch, 4, 1, lch, 4, 1, pch] {
+                    buf.extend_from_slice(&d.to_le_bytes());
+                }
+                for d in [-1i32, -1, -1] {
+                    buf.extend_from_slice(&d.to_le_bytes());
+                }
+                buf.extend_from_slice(&0u32.to_le_bytes());
+                let sc = 1.0f32.to_le_bytes();
+                buf.extend_from_slice(&sc);
+                buf.extend_from_slice(&mxq_byte_sum(&sc).to_le_bytes());
+                buf.extend_from_slice(&0u32.to_le_bytes());
+                buf.extend_from_slice(&MXQ_SENTINEL);
+                buf.extend_from_slice(&MXQ_SENTINEL);
+            };
+        write_tensor(&mut out, b"@IPT", b"in", in_orig, 64, 64);
+        write_tensor(&mut out, b"@OPT", b"out", out_orig, 65, 128);
+
+        for tag in [b"@SQL", b"@BIN", b"@RMI", b"@CAD", b"@RLC"] {
+            out.extend_from_slice(tag);
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&MXQ_SENTINEL);
+        }
+        out.extend_from_slice(&MXQ_SENTINEL);
+        let csum = mxq_byte_sum(&out);
+        out.extend_from_slice(&csum.to_le_bytes());
+        std::fs::write(&tmp, &out).unwrap();
+
+        let mock = Arc::new(MockDevice::new());
+        let rt = AriesRuntime::from_device(mock.clone());
+        let model = rt.load_mxq(&tmp, Some(CoreMode::Single)).unwrap();
+        let out_phy = model.translate_addr(out_orig);
+        mock.set_compute_hook(Arc::new(move |_sel, _req, mem| {
+            let mut tile_out = vec![0u8; 512];
+            tile_out[256] = 1;
+            tile_out[320] = 2;
+            tile_out[384] = 3;
+            tile_out[448] = 4;
+            mem.write(out_phy, &tile_out);
+        }));
+
+        let got = model.infer_raw_with_timeout(&vec![0u8; 256], 1000).unwrap();
+        assert_eq!(
+            got.len(),
+            512,
+            "must return full padded 512 B planar output"
+        );
+        assert_eq!([got[256], got[320], got[384], got[448]], [1, 2, 3, 4]);
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn ping_pong_rejects_incomplete_submit_counts_and_blocks_reuse() {
+        use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+
+        struct BadSubmitCountDevice {
+            inner: Arc<MockDevice>,
+            ret_count: AtomicU32,
+            submits: AtomicUsize,
+        }
+
+        impl AriesDevice for BadSubmitCountDevice {
+            fn backend_name(&self) -> &'static str {
+                "bad-submit-count-mock"
+            }
+            fn driver_info(&self) -> aries_ioctl::Result<aries_ioctl::DriverInfo> {
+                self.inner.driver_info()
+            }
+            fn fast_info(&self) -> aries_ioctl::Result<Option<aries_ioctl::FastInfo>> {
+                self.inner.fast_info()
+            }
+            fn telemetry(&self) -> aries_ioctl::Result<aries_ioctl::HardwareTelemetry> {
+                self.inner.telemetry()
+            }
+            fn alloc_ddr(
+                &self,
+                size: u64,
+                align_log2: u8,
+                fixed_addr: Option<u64>,
+            ) -> aries_ioctl::Result<u64> {
+                self.inner.alloc_ddr(size, align_log2, fixed_addr)
+            }
+            fn free_ddr(&self, addr: u64) -> aries_ioctl::Result<()> {
+                self.inner.free_ddr(addr)
+            }
+            fn lock_cores(
+                &self,
+                sel: aries_ioctl::CoreSelection,
+                mode: aries_ioctl::LockCoreMode,
+            ) -> aries_ioctl::Result<aries_ioctl::CoreLockGrant> {
+                self.inner.lock_cores(sel, mode)
+            }
+            fn unlock_cores(&self, sel: aries_ioctl::CoreSelection) -> aries_ioctl::Result<()> {
+                self.inner.unlock_cores(sel)
+            }
+            fn post_infer(&self, sel: aries_ioctl::CoreSelection) -> aries_ioctl::Result<()> {
+                self.inner.post_infer(sel)
+            }
+            fn post_infer_cq(
+                &self,
+                sel: aries_ioctl::CoreSelection,
+                cq: u32,
+            ) -> aries_ioctl::Result<()> {
+                self.inner.post_infer_cq(sel, cq)
+            }
+            fn wait_done(
+                &self,
+                sel: aries_ioctl::CoreSelection,
+                timeout_ms: u64,
+            ) -> aries_ioctl::Result<()> {
+                self.inner.wait_done(sel, timeout_ms)
+            }
+            fn process_snapshots(&self) -> aries_ioctl::Result<Vec<aries_ioctl::ProcessInfo>> {
+                self.inner.process_snapshots()
+            }
+            fn submit_batch(&self, _ops: &[aries_ioctl::CqBatchOp]) -> aries_ioctl::Result<u32> {
+                self.submits.fetch_add(1, Ordering::SeqCst);
+                Ok(self.ret_count.load(Ordering::SeqCst))
+            }
+            fn dma_write(&self, addr: u64, data: &[u8]) -> aries_ioctl::Result<()> {
+                self.inner.dma_write(addr, data)
+            }
+            fn dma_read(&self, addr: u64, data: &mut [u8]) -> aries_ioctl::Result<()> {
+                self.inner.dma_read(addr, data)
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "aries_rt_test_pp_bad_submit_{}.mxq",
+            std::process::id()
+        ));
+        write_relocatable_test_mxq(&tmp);
+
+        for bad_count in [0u32, 2u32] {
+            // 1. Synchronous ping-pong `infer_f32_into`
+            let dev_sync = Arc::new(BadSubmitCountDevice {
+                inner: Arc::new(MockDevice::new()),
+                ret_count: AtomicU32::new(bad_count),
+                submits: AtomicUsize::new(0),
+            });
+            let rt_sync = AriesRuntime::from_device(dev_sync.clone());
+            let model_sync = rt_sync.load_mxq(&tmp, Some(CoreMode::Single)).unwrap();
+            assert!(model_sync.supports_pipelined());
+            let input = vec![0.1f32; model_sync.input_descs()[0].logical_elements()];
+            let mut out = vec![0.0f32; model_sync.output_descs()[0].logical_elements()];
+            assert!(
+                model_sync.infer_f32_into(&input, &mut out).is_err(),
+                "infer_f32_into must fail closed on submit_batch Ok({bad_count})"
+            );
+            assert_eq!(dev_sync.submits.load(Ordering::SeqCst), 1);
+            assert!(
+                model_sync.infer_f32_into(&input, &mut out).is_err(),
+                "poisoned runtime must block reuse after Ok({bad_count})"
+            );
+            assert_eq!(dev_sync.submits.load(Ordering::SeqCst), 1);
+
+            // 2. Async pipelined `submit_f32_pipelined(...).wait_into(...)`
+            let dev_async = Arc::new(BadSubmitCountDevice {
+                inner: Arc::new(MockDevice::new()),
+                ret_count: AtomicU32::new(bad_count),
+                submits: AtomicUsize::new(0),
+            });
+            let rt_async = AriesRuntime::from_device(dev_async.clone());
+            let model_async = rt_async.load_mxq(&tmp, Some(CoreMode::Single)).unwrap();
+            let pending = model_async.submit_f32_pipelined(&input).unwrap();
+            assert!(
+                pending.wait_into(&mut out).is_err(),
+                "submit_f32_pipelined.wait_into must fail closed on submit_batch Ok({bad_count})"
+            );
+            assert_eq!(dev_async.submits.load(Ordering::SeqCst), 1);
+            assert!(
+                model_async.submit_f32_pipelined(&input).is_err(),
+                "poisoned runtime must block subsequent submit_f32_pipelined"
+            );
+            assert_eq!(dev_async.submits.load(Ordering::SeqCst), 1);
+        }
         let _ = std::fs::remove_file(&tmp);
     }
 
