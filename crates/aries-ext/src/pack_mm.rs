@@ -1517,11 +1517,11 @@ impl Gemma4MmEncoder {
                     }
                     let mut sum = 0.0f64;
                     for s in &mut scores {
-                        let e = f64::from(*s - max_s).exp();
+                        let e = crate::portable_math::portable_exp_f64(f64::from(*s - max_s));
                         *s = e as f32;
                         sum += e;
                     }
-                    let inv = (1.0 / sum.max(1e-30)) as f32;
+                    let inv = (1.0f64 / sum.max(1e-30)) as f32;
                     let dst = &mut attn[i][head * hd..(head + 1) * hd];
                     for j in 0..n_patch {
                         let w = scores[j] * inv;
@@ -1848,11 +1848,11 @@ impl Gemma4MmEncoder {
                         }
                         let mut sum = 0.0f64;
                         for s in &mut scores {
-                            let e = f64::from(*s - max_s).exp();
+                            let e = crate::portable_math::portable_exp_f64(f64::from(*s - max_s));
                             *s = e as f32;
                             sum += e;
                         }
-                        let inv = (1.0 / sum.max(1e-30)) as f32;
+                        let inv = (1.0f64 / sum.max(1e-30)) as f32;
                         for (ci, &sc) in scores.iter().enumerate() {
                             let tk = (b0 as isize) - (max_past as isize) + (ci as isize);
                             if tk >= 0 && (tk as usize) < t2 {

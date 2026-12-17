@@ -1,18 +1,21 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Portable IEEE-754 single-precision transcendentals (`expf`, `lnf`, `tanhf`).
+//! Portable IEEE-754 transcendentals (`expf`, `exp`, `lnf`, `tanhf`).
 //!
-//! Standard `f32::exp`, `f32::ln`, and `f32::tanh` delegate to the platform C `libm`, which
-//! differs by 1 ULP between `glibc` (Linux x86-64) and Apple `libSystem` (macOS arm64) on
-//! ~0.6–1.0% of inputs and between `glibc` 2.39 and 2.43 on `tanhf`. Because A16 (`PL_HL_S8S8`)
-//! activations and recurrent Gated DeltaNet (`softplus`) states amplify a 1-ULP boundary flip
-//! into a quantization step across deep layers or long prompts, both live MLA100 host ops and
-//! `PackBackend::CpuSim` use these deterministic implementations so tested Linux x86-64 and
+//! Standard `f32::exp`, `f64::exp`, `f32::ln`, and `f32::tanh` delegate to the platform C `libm`,
+//! which differs by 1 ULP between `glibc` (Linux x86-64) and Apple `libSystem` (macOS arm64) on
+//! ~0.6–1.0% of binary32 inputs, between `glibc` 2.39 and 2.43 on `tanhf`, and on binary64
+//! `exp` in attention softmax normalizers. Because A16 (`PL_HL_S8S8`) activations and recurrent
+//! Gated DeltaNet (`softplus`) states amplify a 1-ULP boundary flip into a quantization step
+//! across deep layers or long prompts, both live MLA100 host ops and `PackBackend::CpuSim` use
+//! these deterministic IEEE-754 binary64 implementations (`portable_exp_f32`, `portable_exp_f64`,
+//! `portable_ln_f32`, `portable_tanh_f32`) with fixed summation order so tested Linux x86-64 and
 //! macOS arm64 configurations (Llama 3, Qwen2.5/3/3.5, and Gemma 4 packs) produce identical
 //! logits at 0 ULP. `portable_exp_f32` and `portable_ln_f32` are correctly rounded to nearest-even
-//! binary32 across all finite inputs; `portable_tanh_f32` is deterministic across hosts and
-//! stays within 1 ULP of exact `tanh(x)` (differing by 1 ULP on 22 inputs near zero).
+//! binary32 across all finite inputs; `portable_exp_f64` stays within 1 binary64 ULP across the
+//! full finite binary64 domain without FMA contraction; `portable_tanh_f32` is deterministic across
+//! hosts and stays within 1 ULP of exact `tanh(x)` (differing by 1 ULP on 22 inputs near zero).
 
 #![forbid(unsafe_code)]
 
@@ -91,6 +94,74 @@ const EXP2_TAB: [u64; 64] = [
     0x3fff_a7c1_819e_90d8,
 ];
 
+/// Residual low bits `2^(j / 64) - EXP2_TAB[j]` in binary64 (>105-bit combined table accuracy).
+const EXP2_TAB_LO: [u64; 64] = [
+    0x0000_0000_0000_0000,
+    0xbc71_9083_535b_085d,
+    0x3c8d_73e2_a475_b465,
+    0x3c61_86be_4bb2_84ff,
+    0x3c98_a62e_4adc_610b,
+    0x3c40_3a17_27c5_7b53,
+    0xbc96_c510_3944_9b3a,
+    0xbc93_2fbf_9af1_369e,
+    0xbc81_9041_b9d7_8a76,
+    0x3c8e_5b4c_7b49_68e4,
+    0x3c9e_016e_00a2_643c,
+    0x3c8d_c775_814a_8495,
+    0x3c99_b07e_b6c7_0573,
+    0x3c82_bd33_9940_e9d9,
+    0x3c86_12e8_afad_1255,
+    0x3c90_0247_54db_41d5,
+    0x3c86_f46a_d231_82e4,
+    0x3c93_2721_8436_59a6,
+    0xbc96_3aea_bf42_eae2,
+    0xbc75_e436_d661_f5e3,
+    0x3c8a_da09_11f0_9ebc,
+    0xbc5e_f369_1c30_9278,
+    0x3c48_9b7a_04ef_80d0,
+    0x3c73_c1a3_b690_62f0,
+    0x3c7d_4397_afec_42e2,
+    0xbc94_b309_d259_57e3,
+    0xbc80_7abe_1db1_3cad,
+    0x3c99_bb2c_011d_93ad,
+    0x3c96_324c_0546_47ad,
+    0x3c9b_a6f9_3080_e65e,
+    0xbc93_83c1_7e40_b497,
+    0xbc9b_b609_8759_1c34,
+    0xbc9b_dd34_13b2_6456,
+    0xbc6b_be3a_683c_88ab,
+    0xbc81_6e47_8688_7a99,
+    0xbc90_2459_5731_6dd3,
+    0xbc84_1577_ee04_992f,
+    0x3c70_5d02_ba15_797e,
+    0xbc9d_4c1d_d415_32d8,
+    0xbc9f_c6f8_9bd4_f6ba,
+    0x3c96_e9f1_5686_4b27,
+    0x3c85_cc13_a2e3_976c,
+    0xbc67_5fc7_81b5_7ebc,
+    0xbc9d_185b_7c1b_85d1,
+    0x3c7c_7c46_b071_f2be,
+    0xbc93_5949_5d1c_d533,
+    0xbc9d_2f6e_db8d_41e1,
+    0x3c90_fac9_0ef7_fd31,
+    0x3c97_a1cd_345d_cc81,
+    0xbc62_805e_3084_d708,
+    0xbc75_584f_7e54_ac3b,
+    0x3c82_3dd0_7a2d_9e84,
+    0x3c81_1065_8950_48dd,
+    0x3c92_884d_ff48_3cad,
+    0x3c75_03cb_d1e9_49db,
+    0xbc9c_bc37_4379_7a9c,
+    0x3c82_ed02_d75b_3707,
+    0x3c9c_2300_696d_b532,
+    0xbc91_a5cd_4f18_4b5c,
+    0x3c83_9e89_80a9_cc8f,
+    0xbc9e_9c23_179c_2893,
+    0x3c9d_c7f4_86a4_b6b0,
+    0x3c99_d3e1_2dd8_a18b,
+    0x3c87_4853_f3a5_931e,
+];
+
 /// Binary64 `exp(x)` core valid for `-104.0 <= x <= 88.73`, accurate to ~1 binary64 ULP
 /// (more than 28 extra bits beyond binary32) using only IEEE-754 `+`, `-`, `*`, and bit shifts.
 #[inline]
@@ -123,6 +194,53 @@ pub(crate) fn portable_exp_f32(x: f32) -> f32 {
         return 0.0;
     }
     exp_f64_core(f64::from(x)) as f32
+}
+
+/// Deterministic, cross-platform binary64 `exp(x)` returning identical binary64 bits on every
+/// IEEE-754 target without calling platform `libm` or FMA contraction. Used in shared host
+/// attention softmax normalizers (`FlatKvCache::attend_into`, vision/audio attention).
+#[inline]
+pub(crate) fn portable_exp_f64(x: f64) -> f64 {
+    if x.is_nan() {
+        return f64::NAN;
+    }
+    if x == 0.0 {
+        return 1.0;
+    }
+    if x >= 709.782_712_893_384_f64 {
+        return f64::INFINITY;
+    }
+    if x <= -745.133_219_101_941_2_f64 {
+        return 0.0;
+    }
+    let kf = (x * INV_LN2_64).round_ties_even();
+    let k = kf as i32;
+    let r = (x - kf * LN2_64_HI) - kf * LN2_64_LO;
+    let p = r
+        * (1.0
+            + r * (0.5
+                + r * ((1.0 / 6.0)
+                    + r * ((1.0 / 24.0)
+                        + r * ((1.0 / 120.0) + r * ((1.0 / 720.0) + r * (1.0 / 5040.0)))))));
+    let exp2 = k >> 6;
+    let idx = (k & 63) as usize;
+    let th = f64::from_bits(EXP2_TAB[idx]);
+    let tl = f64::from_bits(EXP2_TAB_LO[idx]);
+    let base = th + (tl + th * p);
+    if exp2 < -1022 {
+        // Subnormal output: split power-of-two scale so `base * s2` stays normal (0 rounding)
+        // and `* s1` performs a single subnormal rounding.
+        let s1 = f64::from_bits(((-512 + 1023) as u64) << 52);
+        let s2 = f64::from_bits(((exp2 + 512 + 1023) as u64) << 52);
+        (base * s2) * s1
+    } else if exp2 > 1023 {
+        let s1 = f64::from_bits(((512 + 1023) as u64) << 52);
+        let s2 = f64::from_bits(((exp2 - 512 + 1023) as u64) << 52);
+        (base * s2) * s1
+    } else {
+        let scale = f64::from_bits(((exp2 + 1023) as u64) << 52);
+        base * scale
+    }
 }
 
 /// High 26 mantissa bits of `ln(2)` in binary64 (exact multiplication with `|exp| <= 149`).
@@ -479,6 +597,59 @@ mod tests {
                 "mismatch at x={x}: got={:#010x} ref={:#010x}",
                 got.to_bits(),
                 ref_f32.to_bits()
+            );
+            assert!(got >= prev, "non-monotonic at x={x}: {got} < {prev}");
+            prev = got;
+        }
+    }
+
+    #[test]
+    fn portable_exp_f64_edge_cases_subnormals_and_witness() {
+        assert!(portable_exp_f64(f64::NAN).is_nan());
+        assert_eq!(portable_exp_f64(0.0).to_bits(), 1.0f64.to_bits());
+        assert_eq!(portable_exp_f64(-0.0).to_bits(), 1.0f64.to_bits());
+        assert_eq!(portable_exp_f64(f64::INFINITY), f64::INFINITY);
+        assert_eq!(portable_exp_f64(f64::NEG_INFINITY), 0.0);
+        assert_eq!(portable_exp_f64(-1.0e9), 0.0);
+        assert_eq!(portable_exp_f64(710.0), f64::INFINITY);
+        assert_eq!(portable_exp_f64(-746.0), 0.0);
+
+        // Subnormal and near-overflow finite bounds.
+        let sub = portable_exp_f64(-740.0);
+        assert!(sub > 0.0 && sub.is_subnormal());
+        let big = portable_exp_f64(709.78);
+        assert!(big.is_finite() && big > 1.0e308);
+
+        // Pin exact 80-digit binary64 bits (0 ULP) on the 4-key attention witness where Apple
+        // libSystem and Linux glibc diverge by 1 ULP (`0xb7ba8000`).
+        let witness: &[(u32, u64)] = &[
+            (0xb7ba_8000, 0x3fef_ffd1_6021_f780),
+            (0xc178_9751, 0x3e87_ffdc_b5ae_8085),
+            (0xc1f4_cb90, 0x3d2c_ed9c_fe73_299a),
+            (0x0000_0000, 0x3ff0_0000_0000_0000),
+        ];
+        for &(in_f32_bits, expected_f64_bits) in witness {
+            let got = portable_exp_f64(f64::from(f32::from_bits(in_f32_bits)));
+            assert_eq!(
+                got.to_bits(),
+                expected_f64_bits,
+                "portable_exp_f64(f32 0x{in_f32_bits:08x}) got {:#018x}, expected {expected_f64_bits:#018x}",
+                got.to_bits()
+            );
+        }
+
+        // Monotonicity and <= 1 ULP agreement across softmax range [-100, 0].
+        let mut prev = 0.0f64;
+        for i in 0..=10_000 {
+            let x = -100.0 + (i as f64) * 0.01;
+            let got = portable_exp_f64(x);
+            let libm = x.exp();
+            let ulp_diff = got.to_bits().abs_diff(libm.to_bits());
+            assert!(
+                ulp_diff <= 1,
+                "portable_exp_f64({x}) differs by {ulp_diff} ULP (got={:#018x} libm={:#018x})",
+                got.to_bits(),
+                libm.to_bits()
             );
             assert!(got >= prev, "non-monotonic at x={x}: {got} < {prev}");
             prev = got;
