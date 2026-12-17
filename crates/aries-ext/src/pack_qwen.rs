@@ -33,12 +33,12 @@ use crate::schema::{ArchFamily, XyloArch};
 
 #[inline]
 fn silu_f32(x: f32) -> f32 {
-    x / (1.0 + (-x).exp())
+    x / (1.0 + crate::portable_math::portable_exp_f32(-x))
 }
 
 #[inline]
 fn sigmoid_f32(x: f32) -> f32 {
-    1.0 / (1.0 + (-x).exp())
+    1.0 / (1.0 + crate::portable_math::portable_exp_f32(-x))
 }
 
 #[inline]
@@ -46,9 +46,9 @@ fn softplus_f32(x: f32) -> f32 {
     if x > 20.0 {
         x
     } else if x < -20.0 {
-        x.exp()
+        crate::portable_math::portable_exp_f32(x)
     } else {
-        (1.0 + x.exp()).ln()
+        (1.0 + crate::portable_math::portable_exp_f32(x)).ln()
     }
 }
 
@@ -921,8 +921,9 @@ impl GdnBlock {
             }
 
             let beta = sigmoid_f32(b_val);
-            let g = -self.a_log[head].exp() * softplus_f32(a_val + self.dt_bias[head]);
-            let decay = g.exp();
+            let g = -crate::portable_math::portable_exp_f32(self.a_log[head])
+                * softplus_f32(a_val + self.dt_bias[head]);
+            let decay = crate::portable_math::portable_exp_f32(g);
 
             let s_off = head * dk * dv;
             let state = &mut self.state[s_off..s_off + dk * dv];

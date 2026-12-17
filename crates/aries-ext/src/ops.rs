@@ -313,7 +313,7 @@ impl PrePostProcessor {
             .iter()
             .zip(up.iter())
             .map(|(&g, &u)| {
-                let sig = 1.0 / (1.0 + (-g).exp());
+                let sig = 1.0 / (1.0 + crate::portable_math::portable_exp_f32(-g));
                 (g * sig) * u
             })
             .collect())
@@ -334,7 +334,7 @@ impl PrePostProcessor {
             .zip(up.iter())
             .map(|(&g, &u)| {
                 let inner = c * (g + 0.044_715 * g * g * g);
-                let gelu = 0.5 * g * (1.0 + inner.tanh());
+                let gelu = 0.5 * g * (1.0 + crate::portable_math::portable_tanh_f32(inner));
                 gelu * u
             })
             .collect())

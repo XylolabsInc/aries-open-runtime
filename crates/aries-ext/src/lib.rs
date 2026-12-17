@@ -23,6 +23,7 @@ pub mod ops;
 pub mod pack_llm;
 pub mod pack_mm;
 pub mod pack_qwen;
+pub mod portable_math;
 pub mod schema;
 pub mod streaming;
 
