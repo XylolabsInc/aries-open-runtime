@@ -21,6 +21,7 @@ use aries_ioctl::{
     MockDevice,
 };
 use aries_mxq::{ARIES_DRAM_BASE, BlobKind, CoreMode, MxqArchive, RelocGroup};
+use aries_rt::quant::unpack_f16_to_f32_into;
 use aries_rt::{
     AriesRuntime, DdrAllocation, PinnedHostBuffer, SimpleTokenizer, core_seq_to_imem_addr,
 };
@@ -324,7 +325,12 @@ impl CpuSimLinear {
 
         let oc_blocks = oc.div_ceil(ARIES_TILE_OC);
         let ic_blocks = ic.div_ceil(ARIES_TILE_IC);
-        let unit = oc_blocks * ic_blocks * 512;
+        let unit = checked_dimension(
+            oc_blocks
+                .checked_mul(ic_blocks)
+                .and_then(|n| n.checked_mul(512)),
+            "@WEG tile size",
+        )?;
         if unit == 0 || !weg.len().is_multiple_of(unit) {
             return Err(ExtRuntimeError::Validation(format!(
                 "unexpected @WEG size {} for oc={oc}, ic={ic}",
@@ -343,12 +349,20 @@ impl CpuSimLinear {
                 )));
             }
         };
-        let params = decode_post_mac_params(prm, oc);
-        if params.len() < oc {
+        if prm.len() / 512 < oc_blocks {
             return Err(ExtRuntimeError::Validation(format!(
-                "@PRM decoded {} channels < oc={oc}",
-                params.len()
+                "@PRM length {} is too small for {oc} output channels",
+                prm.len(),
             )));
+        }
+        let params = decode_post_mac_params(prm, oc);
+        if params.iter().any(|p| {
+            16 + i32::from(p.base_shift_hw) - ARIES_POST_MAC_SHIFT_OFFSET + i32::from(p.shift_lo)
+                >= 127
+        }) {
+            return Err(ExtRuntimeError::Validation(
+                "@PRM shift out of range".into(),
+            ));
         }
         Ok(Self {
             w_q,
@@ -431,8 +445,15 @@ impl BankAllocator {
         }
     }
 
+    fn aligned_span(span: u64) -> Result<u64> {
+        span.max(65_536)
+            .checked_next_multiple_of(65_536)
+            .filter(|&aligned| aligned <= BANK_STRIDE)
+            .ok_or_else(|| ExtRuntimeError::Validation(format!("DDR span {span} exceeds one bank")))
+    }
+
     fn alloc_bank0(&mut self, dev: &Arc<dyn AriesDevice>, span: u64) -> Result<DdrAllocation> {
-        let aligned = (span.max(65_536) + 0xFFFF) & !0xFFFF;
+        let aligned = Self::aligned_span(span)?;
         let cur = self.cursors[0];
         if cur + aligned <= BANK_STRIDE - (64 * 1024 * 1024) {
             let fixed = ARIES_DRAM_BASE + cur;
@@ -446,7 +467,7 @@ impl BankAllocator {
     }
 
     fn alloc(&mut self, dev: &Arc<dyn AriesDevice>, span: u64) -> Result<DdrAllocation> {
-        let aligned = (span.max(65_536) + 0xFFFF) & !0xFFFF;
+        let aligned = Self::aligned_span(span)?;
         if self.num_banks > 1 {
             for attempt in 0..self.num_banks {
                 let bank = (self.rr + attempt) % self.num_banks;
@@ -464,7 +485,9 @@ impl BankAllocator {
         }
         let a = DdrAllocation::alloc(dev.clone(), aligned, 16, None)?;
         let base = a.phy_addr();
-        let end = base + aligned - 1;
+        let end = base.checked_add(aligned - 1).ok_or_else(|| {
+            ExtRuntimeError::Validation(format!("DDR span at 0x{base:010x} overflows"))
+        })?;
         if (base >> 32) != (end >> 32) {
             return Err(ExtRuntimeError::Validation(format!(
                 "DDR alloc 0x{base:010x}..0x{end:010x} crosses 4 GiB bank boundary"
@@ -674,6 +697,25 @@ impl ShardedProj {
         self.shards.first().map(|s| &s.mxq_header)
     }
 
+    pub(crate) fn validate_dims(&self, k: usize, n: usize, name: &str) -> Result<()> {
+        let mut outputs = 0usize;
+        for shard in &self.shards {
+            if shard.k != k {
+                return Err(ExtRuntimeError::Validation(format!(
+                    "{}: input dimension {}, expected {k}",
+                    shard.name, shard.k,
+                )));
+            }
+            outputs = checked_dimension(outputs.checked_add(shard.n), name)?;
+        }
+        if outputs != n {
+            return Err(ExtRuntimeError::Validation(format!(
+                "{name}: output dimension {outputs}, expected {n}",
+            )));
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(crate) fn empty_for_test() -> Self {
         Self { shards: Vec::new() }
@@ -701,8 +743,18 @@ fn load_subgraph(
         .outputs
         .first()
         .ok_or_else(|| ExtRuntimeError::Validation(format!("{name}: no outputs")))?;
-    let k = in_desc.logical_elements();
-    let n = out_desc.logical_elements();
+    let elements = |shape: [u32; 3]| {
+        shape
+            .into_iter()
+            .try_fold(1usize, |len, dim| len.checked_mul(dim as usize))
+    };
+    let logical_elements = |shape, io| {
+        elements(shape).filter(|&len| len > 0).ok_or_else(|| {
+            ExtRuntimeError::Validation(format!("{name}: invalid {io} dimensions {shape:?}"))
+        })
+    };
+    let k = logical_elements(in_desc.logical_shape, "input")?;
+    let n = logical_elements(out_desc.logical_shape, "output")?;
     let in_scale = in_desc.scales.first().copied().unwrap_or(1.0);
     let out_scales = if out_desc.scales.is_empty() {
         vec![1.0]
@@ -727,6 +779,18 @@ fn load_subgraph(
         });
     }
 
+    for tensor in archive
+        .bundles
+        .iter()
+        .flat_map(|b| b.inputs.iter().chain(&b.outputs))
+    {
+        if elements(tensor.padded_shape).is_none() || elements(tensor.logical_shape).is_none() {
+            return Err(ExtRuntimeError::Validation(format!(
+                "{name}: dimensions overflow for {}",
+                tensor.name
+            )));
+        }
+    }
     let dev = dev.expect("device required for Device/Mock");
     let in_compiled = in_desc
         .addr_for_mode(CoreMode::Single)
@@ -1264,79 +1328,87 @@ pub(crate) fn run_sharded_argmax(
 }
 
 // ============================================================================
-// Host Table Helpers (Q8 / BF16 / FP32) + Math Ops (Hadamard, RMSNorm, RoPE, GeGLU)
+// Host Tables + Math Ops (Hadamard, RMSNorm, RoPE, GeGLU)
 // ============================================================================
 
-pub(crate) enum HostTable {
-    Q8 {
-        data: Vec<u8>,
-        scales: Vec<f32>,
-        row_cols: usize,
-        group_cols: usize,
-        n_rows: usize,
-    },
-    Bf16 {
-        data: Vec<u8>,
-        row_cols: usize,
-        n_rows: usize,
-    },
-    Fp32 {
-        data: Vec<f32>,
-        row_cols: usize,
-        n_rows: usize,
-    },
+pub(crate) fn checked_dimension(value: Option<usize>, name: &str) -> Result<usize> {
+    value.ok_or_else(|| ExtRuntimeError::Validation(format!("{name}: dimension overflow")))
+}
+
+pub(crate) fn zeroed_f32(len: usize, name: &str) -> Result<Vec<f32>> {
+    let mut data = Vec::new();
+    data.try_reserve_exact(len)
+        .map_err(|e| ExtRuntimeError::Validation(format!("{name}: {e}")))?;
+    data.resize(len, 0.0);
+    Ok(data)
+}
+
+pub(crate) fn prompt_logits_buffer(
+    prompt_len: usize,
+    vocab_size: usize,
+    max_seq_len: usize,
+) -> Result<Vec<f32>> {
+    if prompt_len == 0 || prompt_len > max_seq_len {
+        return Err(ExtRuntimeError::Validation(format!(
+            "prompt length {prompt_len} outside 1..={max_seq_len}"
+        )));
+    }
+    let len = checked_dimension(prompt_len.checked_mul(vocab_size), "prompt logits")?;
+    let mut logits = Vec::new();
+    logits
+        .try_reserve_exact(len)
+        .map_err(|e| ExtRuntimeError::Validation(format!("prompt logits: {e}")))?;
+    Ok(logits)
+}
+
+pub(crate) struct HostTable {
+    row_cols: usize,
+    n_rows: usize,
+    data: HostTableData,
+}
+
+enum HostTableData {
+    Q8(Vec<u8>, Vec<f32>),
+    Q4(Vec<u8>, Vec<f32>),
+    Bf16(Vec<u8>),
+    Fp16(Vec<u8>),
+    Fp32(Vec<f32>),
 }
 
 impl HostTable {
     pub(crate) fn decode_row_scaled(&self, row_idx: usize, scale_mul: f32, dst: &mut [f32]) {
-        match self {
-            HostTable::Q8 {
-                data,
-                scales,
-                row_cols,
-                group_cols,
-                n_rows,
-            } => {
-                let r = row_idx % *n_rows;
-                let gpr = *row_cols / *group_cols;
-                let q_row = &data[r * *row_cols..(r + 1) * *row_cols];
-                let s_row = &scales[r * gpr..(r + 1) * gpr];
-                for ((qc, dc), &s) in q_row
-                    .chunks_exact(*group_cols)
-                    .zip(dst[..*row_cols].chunks_exact_mut(*group_cols))
-                    .zip(s_row.iter())
-                {
-                    let eff = s * scale_mul;
-                    for (&qb, d) in qc.iter().zip(dc.iter_mut()) {
-                        *d = f32::from(qb as i8) * eff;
-                    }
+        let row_idx = row_idx % self.n_rows;
+        let start = row_idx * self.row_cols;
+        let end = start + self.row_cols;
+        let dst = &mut dst[..self.row_cols];
+        match &self.data {
+            HostTableData::Q8(data, scales) => {
+                let scale = scales[row_idx] * scale_mul;
+                for (&b, d) in data[start..end].iter().zip(dst) {
+                    *d = f32::from(b as i8) * scale;
                 }
             }
-            HostTable::Bf16 {
-                data,
-                row_cols,
-                n_rows,
-            } => {
-                let r = row_idx % *n_rows;
-                let raw = &data[r * *row_cols * 2..(r + 1) * *row_cols * 2];
-                for (b, d) in raw
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .zip(dst[..*row_cols].iter_mut())
-                {
-                    let bits = u16::from_le_bytes([b[0], b[1]]);
+            HostTableData::Q4(data, scales) => {
+                let scale = scales[row_idx] * scale_mul;
+                for (i, d) in (start..end).zip(dst) {
+                    let nibble = data[i / 2] >> (4 * (i % 2));
+                    *d = f32::from(((nibble << 4) as i8) >> 4) * scale;
+                }
+            }
+            HostTableData::Bf16(data) => {
+                for (b, d) in data[2 * start..2 * end].as_chunks::<2>().0.iter().zip(dst) {
+                    let bits = u16::from_le_bytes(*b);
                     *d = f32::from_bits(u32::from(bits) << 16) * scale_mul;
                 }
             }
-            HostTable::Fp32 {
-                data,
-                row_cols,
-                n_rows,
-            } => {
-                let r = row_idx % *n_rows;
-                let src = &data[r * *row_cols..(r + 1) * *row_cols];
-                for (&v, d) in src.iter().zip(dst[..*row_cols].iter_mut()) {
+            HostTableData::Fp16(data) => {
+                unpack_f16_to_f32_into(&data[2 * start..2 * end], dst);
+                for d in dst {
+                    *d *= scale_mul;
+                }
+            }
+            HostTableData::Fp32(data) => {
+                for (&v, d) in data[start..end].iter().zip(dst) {
                     *d = v * scale_mul;
                 }
             }
@@ -1349,14 +1421,35 @@ pub(crate) fn read_host_f32(reader: &MxqPackArchive, name: &str) -> Result<Vec<f
         .manifest()
         .find_entry(name)
         .ok_or_else(|| ExtRuntimeError::EntryNotFound(name.to_string()))?;
+    let dtype = meta.dtype.unwrap_or(HostTensorDtype::Fp32);
+    let elem_bytes = match dtype {
+        HostTensorDtype::Fp32 => 4,
+        HostTensorDtype::Fp16 | HostTensorDtype::Bf16 => 2,
+        _ => {
+            return Err(ExtRuntimeError::Validation(format!(
+                "{name}: expected floating-point tensor, got {dtype:?}"
+            )));
+        }
+    };
     let raw = reader.read_entry(name)?;
-    Ok(match meta.dtype {
-        Some(HostTensorDtype::Bf16) => raw
+    if !raw.len().is_multiple_of(elem_bytes) {
+        return Err(ExtRuntimeError::Validation(format!(
+            "{name}: byte length {} is not a multiple of {elem_bytes}",
+            raw.len(),
+        )));
+    }
+    Ok(match dtype {
+        HostTensorDtype::Bf16 => raw
             .as_chunks::<2>()
             .0
             .iter()
             .map(|b| f32::from_bits(u32::from(u16::from_le_bytes(*b)) << 16))
             .collect(),
+        HostTensorDtype::Fp16 => {
+            let mut data = zeroed_f32(raw.len() / 2, name)?;
+            unpack_f16_to_f32_into(&raw, &mut data);
+            data
+        }
         _ => raw
             .as_chunks::<4>()
             .0
@@ -1378,44 +1471,75 @@ pub(crate) fn read_host_table(
     name: &str,
     scales_name: &str,
     row_cols: usize,
-    group_cols: usize,
     n_rows: usize,
 ) -> Result<HostTable> {
     let meta = reader
         .manifest()
         .find_entry(name)
         .ok_or_else(|| ExtRuntimeError::EntryNotFound(name.to_string()))?;
-    let raw = reader.read_entry(name)?;
-    match meta.dtype {
-        Some(HostTensorDtype::Q8) => {
-            let scales = read_host_f32(reader, scales_name)?;
-            Ok(HostTable::Q8 {
-                data: raw,
-                scales,
-                row_cols,
-                group_cols,
-                n_rows,
-            })
+    let elements = checked_dimension(n_rows.checked_mul(row_cols), name)?;
+    if elements == 0 {
+        return Err(ExtRuntimeError::Validation(format!(
+            "{name}: empty host table ({n_rows} rows, {row_cols} columns)"
+        )));
+    }
+    let dtype = meta.dtype.unwrap_or(HostTensorDtype::Fp32);
+    let expected_bytes = match dtype {
+        HostTensorDtype::Fp32 => checked_dimension(elements.checked_mul(4), name)?,
+        HostTensorDtype::Fp16 | HostTensorDtype::Bf16 => {
+            checked_dimension(elements.checked_mul(2), name)?
         }
-        Some(HostTensorDtype::Bf16) => Ok(HostTable::Bf16 {
-            data: raw,
-            row_cols,
-            n_rows,
-        }),
-        _ => {
-            let data: Vec<f32> = raw
-                .as_chunks::<4>()
+        HostTensorDtype::Q8 => elements,
+        HostTensorDtype::Q4 => elements.div_ceil(2),
+        HostTensorDtype::RawBytes => {
+            return Err(ExtRuntimeError::Validation(format!(
+                "{name}: unsupported host table dtype {dtype:?}"
+            )));
+        }
+    };
+    let raw = reader.read_entry(name)?;
+    validate_length(name, "byte", raw.len(), expected_bytes)?;
+    let data = match dtype {
+        HostTensorDtype::Q8 | HostTensorDtype::Q4 => {
+            let scales = read_host_f32_opt(reader, scales_name)?.ok_or_else(|| {
+                ExtRuntimeError::Validation(format!("{name}: missing companion {scales_name}"))
+            })?;
+            validate_length(scales_name, "element", scales.len(), n_rows)?;
+            if dtype == HostTensorDtype::Q8 {
+                HostTableData::Q8(raw, scales)
+            } else {
+                HostTableData::Q4(raw, scales)
+            }
+        }
+        HostTensorDtype::Bf16 => HostTableData::Bf16(raw),
+        HostTensorDtype::Fp16 => HostTableData::Fp16(raw),
+        _ => HostTableData::Fp32(
+            raw.as_chunks::<4>()
                 .0
                 .iter()
                 .map(|b| f32::from_le_bytes(*b))
-                .collect();
-            Ok(HostTable::Fp32 {
-                data,
-                row_cols,
-                n_rows,
-            })
-        }
+                .collect(),
+        ),
+    };
+    Ok(HostTable {
+        row_cols,
+        n_rows,
+        data,
+    })
+}
+
+pub(crate) fn validate_length(
+    name: &str,
+    unit: &str,
+    actual: usize,
+    expected: usize,
+) -> Result<()> {
+    if actual != expected {
+        return Err(ExtRuntimeError::Validation(format!(
+            "{name}: {unit} length {actual}, expected {expected}",
+        )));
     }
+    Ok(())
 }
 
 #[inline]
@@ -1601,15 +1725,20 @@ pub(crate) struct FlatKvCache {
 }
 
 impl FlatKvCache {
-    pub(crate) fn new(max_seq: usize, n_kv_heads: usize, head_dim: usize) -> Self {
-        let len = max_seq * n_kv_heads * head_dim;
-        Self {
+    pub(crate) fn new(max_seq: usize, n_kv_heads: usize, head_dim: usize) -> Result<Self> {
+        let len = checked_dimension(
+            max_seq
+                .checked_mul(n_kv_heads)
+                .and_then(|n| n.checked_mul(head_dim)),
+            "KV cache",
+        )?;
+        Ok(Self {
             max_seq,
             n_kv_heads,
             head_dim,
-            k: vec![0.0f32; len],
-            v: vec![0.0f32; len],
-        }
+            k: zeroed_f32(len, "key cache")?,
+            v: zeroed_f32(len, "value cache")?,
+        })
     }
 
     #[inline]
@@ -1775,6 +1904,13 @@ impl Gemma4PackConfig {
     }
     fn has_ple(&self) -> bool {
         self.hidden_size_per_layer_input > 0
+    }
+    fn ple_vocab_size(&self) -> usize {
+        if self.vocab_size_per_layer_input > 0 {
+            self.vocab_size_per_layer_input
+        } else {
+            self.vocab_size
+        }
     }
 }
 
@@ -1965,7 +2101,6 @@ impl Gemma4PackRunner {
             "embed_tokens",
             "embed_tokens_scales",
             h,
-            h,
             cfg.vocab_size,
         )?;
         let hadamard_blk = read_host_f32_opt(&reader, "hadamard_max_block")?
@@ -1984,18 +2119,17 @@ impl Gemma4PackRunner {
         let (embed_ple, ple_proj_norm, ple_model_proj, ple_model_proj_smooth_inv) = if cfg.has_ple()
         {
             let ple_dim = cfg.hidden_size_per_layer_input;
-            let ple_vocab = if cfg.vocab_size_per_layer_input > 0 {
-                cfg.vocab_size_per_layer_input
-            } else {
-                cfg.vocab_size
-            };
+            // Each token has one row (and one quantization scale) per layer.
+            let ple_rows = checked_dimension(
+                cfg.ple_vocab_size().checked_mul(cfg.num_hidden_layers),
+                "per-layer embeddings",
+            )?;
             let ep = read_host_table(
                 &reader,
                 "embed_tokens_per_layer",
                 "embed_tokens_per_layer_scales",
-                cfg.num_hidden_layers * ple_dim,
                 ple_dim,
-                ple_vocab,
+                ple_rows,
             )?;
             let pn = read_host_f32(&reader, "per_layer_projection_norm")?;
             let pm = load_sharded_proj(
@@ -2203,7 +2337,7 @@ impl Gemma4PackRunner {
             if !is_shared {
                 kv_caches.insert(
                     l,
-                    FlatKvCache::new(opts.max_seq_len, cfg.kv_heads(l), head_dim),
+                    FlatKvCache::new(opts.max_seq_len, cfg.kv_heads(l), head_dim)?,
                 );
             }
 
@@ -2410,6 +2544,12 @@ impl Gemma4PackRunner {
                 self.opts.max_seq_len
             )));
         }
+        if token_id >= self.cfg.vocab_size {
+            return Err(ExtRuntimeError::Validation(format!(
+                "token_id {token_id} >= vocab_size {}",
+                self.cfg.vocab_size
+            )));
+        }
         let h = self.cfg.hidden_size;
         let eps = self.cfg.rms_norm_eps;
         let emb_scale = (h as f32).sqrt();
@@ -2437,10 +2577,11 @@ impl Gemma4PackRunner {
             let inv_sqrt_h = 1.0 / emb_scale;
             let inv_sqrt_2 = std::f32::consts::FRAC_1_SQRT_2;
 
-            self.embed_ple
-                .as_ref()
-                .expect("embed_ple")
-                .decode_row_scaled(token_id, ple_scale, &mut sc.tok_ple);
+            let ple = self.embed_ple.as_ref().expect("embed_ple");
+            let first_row = (token_id % self.cfg.ple_vocab_size()) * n_l;
+            for (layer, dst) in sc.tok_ple.chunks_exact_mut(ple_dim).enumerate() {
+                ple.decode_row_scaled(first_row + layer, ple_scale, dst);
+            }
 
             sc.xn.copy_from_slice(&sc.hidden);
             apply_prep_inplace(&mut sc.xn, hblk, self.ple_model_proj_smooth_inv.as_deref());
@@ -2818,6 +2959,11 @@ impl Gemma4PackRunner {
         if !compute_logits {
             return Ok(None);
         }
+        self.compute_logits(npu_ns)?;
+        Ok(Some(self.scratch.logits.clone()))
+    }
+
+    fn compute_logits(&mut self, npu_ns: &mut u64) -> Result<()> {
         run_sharded_proj(
             &self.lm_head,
             &self.scratch.xn,
@@ -2829,7 +2975,20 @@ impl Gemma4PackRunner {
             npu_ns,
         )?;
         softcap_inplace(&mut self.scratch.logits, self.cfg.final_logit_softcapping);
-        Ok(Some(self.scratch.logits.clone()))
+        Ok(())
+    }
+
+    /// Evaluate one logit row per prompt token in sequence order.
+    pub fn eval_prompt_logits(&mut self, prompt_ids: &[u32]) -> Result<Vec<f32>> {
+        let mut logits =
+            prompt_logits_buffer(prompt_ids.len(), self.cfg.vocab_size, self.opts.max_seq_len)?;
+        let mut npu_ns = 0;
+        for (pos, &id) in prompt_ids.iter().enumerate() {
+            self.forward_to_final_xn(id as usize, pos, &mut npu_ns)?;
+            self.compute_logits(&mut npu_ns)?;
+            logits.extend_from_slice(&self.scratch.logits);
+        }
+        Ok(logits)
     }
 
     /// Fast zero-alloc greedy decode step using direct `i8` `lm_head` argmax (monotone under softcap).
@@ -3227,17 +3386,7 @@ impl Gemma4PackRunner {
             }
 
             if need_logits {
-                run_sharded_proj(
-                    &self.lm_head,
-                    &self.scratch.xn,
-                    &self.opts.backend,
-                    self.dev.as_ref(),
-                    self.io.as_mut(),
-                    self.opts.timeout_ms,
-                    &mut self.scratch.logits,
-                    &mut prefill_npu_ns,
-                )?;
-                softcap_inplace(&mut self.scratch.logits, self.cfg.final_logit_softcapping);
+                self.compute_logits(&mut prefill_npu_ns)?;
                 last_logits = self.scratch.logits.clone();
             }
             pos += 1;
@@ -3393,6 +3542,14 @@ impl PackLlmRunner {
         match self {
             Self::Gemma4(r) => r.format_chat_prompt(user_prompt, empty_thought),
             Self::QwenLlama(r) => r.format_chat_prompt(user_prompt, empty_thought),
+        }
+    }
+
+    /// Evaluate one logit row per prompt token in sequence order.
+    pub fn eval_prompt_logits(&mut self, prompt_ids: &[u32]) -> Result<Vec<f32>> {
+        match self {
+            Self::Gemma4(r) => r.eval_prompt_logits(prompt_ids),
+            Self::QwenLlama(r) => r.eval_prompt_logits(prompt_ids),
         }
     }
 
