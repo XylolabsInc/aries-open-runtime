@@ -854,6 +854,43 @@ mod tests {
     }
 
     #[test]
+    fn chunked_polled_pinned_buffer_handles_lm_head_sized_transfers() {
+        let mock = Arc::new(MockDevice::new());
+        let len = 524_288usize; // 512 KiB (e.g. 262,144 vocab x 2 B O16 lm_head)
+        let ddr = mock.alloc_ddr(len as u64, 16, None).expect("alloc ddr");
+
+        let mut wbuf =
+            PinnedHostBuffer::new(mock.clone(), len, aries_ioctl::DmaDirection::ToDevice)
+                .expect("pinned write buf");
+        assert!(wbuf.is_pinned());
+        assert_eq!(wbuf.pinned_chunk_count(), 8);
+        for (i, b) in wbuf.as_mut_slice().iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(131) ^ (i >> 9)) & 0xFF) as u8;
+        }
+        wbuf.write_to_npu(ddr, len).expect("chunked write");
+        let st_after_write = mock.stats();
+        assert_eq!(st_after_write.dma_polled_ops, 8);
+        assert_eq!(st_after_write.dma_irq_ops, 0);
+
+        let mut rbuf =
+            PinnedHostBuffer::new(mock.clone(), len, aries_ioctl::DmaDirection::FromDevice)
+                .expect("pinned read buf");
+        assert_eq!(rbuf.pinned_chunk_count(), 8);
+        rbuf.read_from_npu(ddr, len).expect("chunked read");
+        assert_eq!(rbuf.as_slice(), wbuf.as_slice());
+
+        let st_after_read = mock.stats();
+        assert_eq!(st_after_read.dma_polled_ops, 16);
+        assert_eq!(st_after_read.dma_irq_ops, 0);
+
+        drop(wbuf);
+        drop(rbuf);
+        let st_final = mock.stats();
+        assert_eq!(st_final.dma_pin_count, st_final.dma_unpin_count);
+        mock.free_ddr(ddr).expect("free ddr");
+    }
+
+    #[test]
     fn per_region_axi4_alignment_relocation() {
         let tmp = std::env::temp_dir().join(format!(
             "aries_rt_test_region_align_{}.mxq",
