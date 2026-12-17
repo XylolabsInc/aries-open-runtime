@@ -60,6 +60,8 @@ struct AddedToken {
     rstrip: bool,
     #[serde(default)]
     normalized: bool,
+    #[serde(default)]
+    special: bool,
 }
 
 #[derive(Deserialize)]
@@ -187,6 +189,7 @@ pub struct SimpleTokenizer {
     nfc: bool,
     ignore_merges: bool,
     bos: Option<u32>,
+    declared_bos: Option<u32>,
     bpe_mode: BpeMode,
     byte_fallback_ids: Option<[u32; 256]>,
 }
@@ -234,6 +237,7 @@ impl SimpleTokenizer {
                             "lstrip": entry.get("lstrip").and_then(Value::as_bool).unwrap_or(false),
                             "rstrip": entry.get("rstrip").and_then(Value::as_bool).unwrap_or(false),
                             "normalized": entry.get("normalized").and_then(Value::as_bool).unwrap_or(false),
+                            "special": entry.get("special").and_then(Value::as_bool).unwrap_or(false),
                         }));
                     }
                 }
@@ -375,6 +379,7 @@ impl SimpleTokenizer {
             ranks.insert((id(a)?, id(b)?), (rank, id(&format!("{a}{b}"))?));
         }
         let mut added = Vec::new();
+        let mut special_bos: [Option<u32>; 3] = [None; 3];
         for t in raw.added_tokens {
             if t.single_word || t.lstrip || t.rstrip || t.content.is_empty() {
                 return Err(unsupported("unsupported added-token settings"));
@@ -386,11 +391,20 @@ impl SimpleTokenizer {
                 return Err(RuntimeError::Tokenizer("conflicting added token".into()));
             }
             pieces.insert(t.id, t.content.as_bytes().to_vec());
+            if t.special {
+                match t.content.as_str() {
+                    "<bos>" => special_bos[0] = Some(t.id),
+                    "<s>" => special_bos[1] = Some(t.id),
+                    "<|begin_of_text|>" => special_bos[2] = Some(t.id),
+                    _ => {}
+                }
+            }
             if !t.normalized {
                 added.push((t.content, t.id));
             }
         }
         let bos = bos_prefix(&raw.post_processor, &vocab)?;
+        let declared_bos = bos.or_else(|| special_bos.into_iter().flatten().next());
         Ok(Self {
             vocab,
             pieces,
@@ -401,6 +415,7 @@ impl SimpleTokenizer {
             nfc,
             ignore_merges: model.ignore_merges.unwrap_or(false),
             bos,
+            declared_bos,
             bpe_mode,
             byte_fallback_ids,
         })
@@ -580,6 +595,12 @@ impl SimpleTokenizer {
             .find(|(s, _)| s == token)
             .map(|&(_, id)| id)
             .or_else(|| self.vocab.get(token).copied())
+    }
+
+    /// Return the begin-of-sequence token ID explicitly declared by the tokenizer's
+    /// post-processor template or special `added_tokens` entries, if any.
+    pub fn declared_bos_token_id(&self) -> Option<u32> {
+        self.declared_bos
     }
 }
 

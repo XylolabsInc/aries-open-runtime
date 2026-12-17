@@ -876,6 +876,78 @@ fn pack_llm_mmlu_continuation_scoring_and_pinned_manifest_provenance() {
         "mixed row with duplicate leading <bos> token must be rejected"
     );
 
+    // 2d. ByteLevel BPE tokenizer where ordinary BPE merges form "<bos>" at ID 259 with
+    //     bos_token_id=None, no added tokens, and no begin-of-sequence post-processor:
+    //     prepending ID 259 to a mixed row MUST be rejected, as must a non-special added "<bos>".
+    let mut merged_vocab = serde_json::Map::new();
+    for b in 33u8..=126u8 {
+        merged_vocab.insert((b as char).to_string(), serde_json::json!(b as u32));
+    }
+    merged_vocab.insert("\u{0120}".into(), serde_json::json!(32u32));
+    merged_vocab.insert("\u{010a}".into(), serde_json::json!(10u32));
+    merged_vocab.insert("<b".into(), serde_json::json!(256u32));
+    merged_vocab.insert("<bo".into(), serde_json::json!(257u32));
+    merged_vocab.insert("<bos".into(), serde_json::json!(258u32));
+    merged_vocab.insert("<bos>".into(), serde_json::json!(259u32));
+    let merged_tok_json = serde_json::json!({
+        "normalizer": serde_json::Value::Null,
+        "pre_tokenizer": {
+            "type": "ByteLevel",
+            "add_prefix_space": false,
+            "use_regex": false
+        },
+        "post_processor": { "type": "ByteLevel" },
+        "decoder": { "type": "ByteLevel" },
+        "model": {
+            "type": "BPE",
+            "vocab": merged_vocab,
+            "merges": ["< b", "<b o", "<bo s", "<bos >"],
+            "ignore_merges": false,
+            "byte_fallback": false
+        },
+        "added_tokens": []
+    });
+    let merged_tok = aries_rt::SimpleTokenizer::from_hf_bytes(
+        serde_json::to_vec(&merged_tok_json).unwrap().as_slice(),
+    )
+    .expect("build merged-bos ByteLevel BPE tokenizer");
+    assert_eq!(merged_tok.encode("<bos>").unwrap(), vec![259]);
+    assert_eq!(merged_tok.declared_bos_token_id(), None);
+    let (merged_prefix, merged_opts) =
+        resolve_mmlu_prompt_and_options(&q_byte, Some(&merged_tok), None, &manifest).unwrap();
+    assert_eq!(merged_opts, [65, 66, 67, 68]);
+    let mut merged_with_259 = Vec::with_capacity(merged_prefix.len() + 1);
+    merged_with_259.push(259u32);
+    merged_with_259.extend_from_slice(&merged_prefix);
+    let q_merged_bad = MmluQuestion {
+        id: "merged_ordinary_bos".into(),
+        mmlu_index: Some(1),
+        subject: "math".into(),
+        category: "STEM".into(),
+        input_ids: Some(merged_with_259.clone()),
+        prompt: q_byte.prompt.clone(),
+        option_token_ids: Some(merged_opts),
+        answer: 1,
+    };
+    assert!(
+        resolve_mmlu_prompt_and_options(&q_merged_bad, Some(&merged_tok), None, &manifest).is_err(),
+        "ordinary BPE-merged <bos> token ID 259 must not be accepted as a leading begin-of-sequence token"
+    );
+    let mut nonspecial_tok_json = merged_tok_json;
+    nonspecial_tok_json["added_tokens"] = serde_json::json!([
+        { "id": 259, "content": "<bos>", "special": false, "normalized": false }
+    ]);
+    let nonspecial_tok = aries_rt::SimpleTokenizer::from_hf_bytes(
+        serde_json::to_vec(&nonspecial_tok_json).unwrap().as_slice(),
+    )
+    .expect("build non-special added-token tokenizer");
+    assert_eq!(nonspecial_tok.declared_bos_token_id(), None);
+    assert!(
+        resolve_mmlu_prompt_and_options(&q_merged_bad, Some(&nonspecial_tok), None, &manifest)
+            .is_err(),
+        "non-special added <bos> token must not be accepted as a leading begin-of-sequence token"
+    );
+
     // 3. Reject text prompt missing pinned "Answer:" cue.
     let q_bad_cue = MmluQuestion {
         id: "badcue".into(),
