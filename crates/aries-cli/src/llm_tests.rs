@@ -540,3 +540,64 @@ fn cli_llm_mock_profile_captures_tokens_telemetry_and_host_ops() {
     assert!(summary.telemetry.is_some());
     assert!(summary_path.exists());
 }
+
+#[test]
+fn pack_llm_mmlu_eval_jsonl_schema_and_cli_flags() {
+    let dir = Fixture::new();
+    let jsonl = dir.0.join("mmlu_sample.jsonl");
+    let out_json = dir.0.join("mmlu_out.json");
+    fs::write(
+        &jsonl,
+        concat!(
+            r#"{"id": 0, "subject": "abstract_algebra", "category": "STEM", "input_ids": [2, 818, 2269], "option_token_ids": [562, 603, 565, 622], "answer": 2, "answer_letter": "C"}"#,
+            "\n",
+            r#"{"id": "q1", "subject": "philosophy", "category": "Humanities", "prompt": "Q?", "choice_token_ids": [1, 2, 3, 4], "answer": "B"}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+    let qs = load_mmlu_jsonl(&jsonl).expect("parse frozen MMLU schema");
+    assert_eq!(qs.len(), 2);
+    assert_eq!(qs[0].id, "0");
+    assert_eq!(qs[0].subject, "abstract_algebra");
+    assert_eq!(qs[0].category, "STEM");
+    assert_eq!(qs[0].input_ids.as_deref(), Some(&[2u32, 818, 2269][..]));
+    assert_eq!(qs[0].option_token_ids, Some([562, 603, 565, 622]));
+    assert_eq!(qs[0].answer, 2);
+    assert_eq!(qs[1].id, "q1");
+    assert_eq!(qs[1].answer, 1);
+
+    let cli = Cli::try_parse_from([
+        "aries-rt",
+        "pack-llm",
+        "model.mxqpack",
+        "--cpu-sim",
+        "--mmlu-eval",
+        jsonl.to_str().unwrap(),
+        "--mmlu-out",
+        out_json.to_str().unwrap(),
+        "--json",
+    ])
+    .expect("parse pack-llm --mmlu-eval");
+    let Command::PackLlm {
+        mmlu_eval,
+        mmlu_out,
+        json,
+        ..
+    } = cli.cmd
+    else {
+        unreachable!()
+    };
+    assert_eq!(mmlu_eval.as_deref(), Some(jsonl.as_path()));
+    assert_eq!(mmlu_out.as_deref(), Some(out_json.as_path()));
+    assert!(json);
+
+    // Reject out-of-range answer index.
+    let bad = dir.0.join("bad.jsonl");
+    fs::write(
+        &bad,
+        r#"{"id": 0, "input_ids": [2], "option_token_ids": [1,2,3,4], "answer": 5}"#,
+    )
+    .unwrap();
+    assert!(load_mmlu_jsonl(&bad).is_err());
+}
