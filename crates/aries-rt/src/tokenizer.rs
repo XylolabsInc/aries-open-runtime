@@ -11,13 +11,15 @@ use std::collections::{BinaryHeap, HashMap};
 use std::path::Path;
 
 const QWEN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+const QWEN35: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const LLAMA: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SplitMode {
     None,
-    /// Qwen2.5/Qwen3/Qwen2-VL (`digits = 1`) and Llama-3 (`digits = 3`) Split regexes.
-    Tiktoken(usize),
+    /// Qwen2.5/Qwen3/Qwen2-VL (`digits = 1, include_marks = false`), Qwen3.5 (`digits = 1,
+    /// include_marks = true`), and Llama-3 (`digits = 3, include_marks = false`) Split regexes.
+    Tiktoken(usize, bool),
     /// Standard GPT-2 `ByteLevel { use_regex: true }`.
     Gpt2,
 }
@@ -114,9 +116,10 @@ fn split_profile(pre: &Value) -> Result<SplitMode> {
             {
                 return Err(unsupported("unsupported Split settings"));
             }
-            let digits = match split["pattern"]["Regex"].as_str() {
-                Some(QWEN) => 1,
-                Some(LLAMA) => 3,
+            let (digits, include_marks) = match split["pattern"]["Regex"].as_str() {
+                Some(QWEN) => (1, false),
+                Some(QWEN35) => (1, true),
+                Some(LLAMA) => (3, false),
                 _ => return Err(unsupported("unsupported Split expression")),
             };
             if bytes["type"] != "ByteLevel"
@@ -125,7 +128,7 @@ fn split_profile(pre: &Value) -> Result<SplitMode> {
             {
                 return Err(unsupported("unsupported ByteLevel settings"));
             }
-            (SplitMode::Tiktoken(digits), bytes)
+            (SplitMode::Tiktoken(digits, include_marks), bytes)
         }
         Some("ByteLevel") => {
             if pre["add_prefix_space"] != false {
@@ -431,7 +434,9 @@ impl SimpleTokenizer {
             while !plain.is_empty() {
                 let len = match self.split_mode {
                     SplitMode::None => plain.len(),
-                    SplitMode::Tiktoken(digits) => split_len_tiktoken(plain, digits),
+                    SplitMode::Tiktoken(digits, include_marks) => {
+                        split_len_tiktoken(plain, digits, include_marks)
+                    }
                     SplitMode::Gpt2 => split_len_gpt2(plain),
                 };
                 self.encode_piece(&plain[..len], &mut tokens)?;
@@ -558,19 +563,31 @@ impl SimpleTokenizer {
         }
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
+
+    /// Look up the token ID for an exact special/added token or vocabulary piece.
+    pub fn token_id(&self, token: &str) -> Option<u32> {
+        self.added
+            .iter()
+            .find(|(s, _)| s == token)
+            .map(|&(_, id)| id)
+            .or_else(|| self.vocab.get(token).copied())
+    }
+}
+
+#[inline]
+fn is_combining_mark(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x0300..=0x036F
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x20D0..=0x20FF
+            | 0xFE20..=0xFE2F
+    )
 }
 
 fn has_combining_marks(s: &str) -> bool {
-    s.chars().any(|c| {
-        matches!(
-            c as u32,
-            0x0300..=0x036F
-                | 0x1AB0..=0x1AFF
-                | 0x1DC0..=0x1DFF
-                | 0x20D0..=0x20FF
-                | 0xFE20..=0xFE2F
-        )
-    })
+    s.chars().any(is_combining_mark)
 }
 
 #[inline]
@@ -578,9 +595,11 @@ fn is_nl(c: char) -> bool {
     matches!(c, '\r' | '\n')
 }
 
-/// Match Qwen (`digits=1`) and Llama (`digits=3`) Unicode Split expressions in order,
-/// using Rust `std` Unicode letter/number/whitespace categories (`\p{L}`, `\p{N}`, `\s`).
-fn split_len_tiktoken(s: &str, digits: usize) -> usize {
+/// Match Qwen (`digits=1`), Qwen3.5 (`digits=1, include_marks=true`), and Llama (`digits=3`)
+/// Unicode Split expressions in order, using Rust `std` Unicode categories (`\p{L}`, `\p{N}`,
+/// `\s`) and optional combining marks (`\p{M}`).
+fn split_len_tiktoken(s: &str, digits: usize, include_marks: bool) -> usize {
+    let is_word = |c: char| c.is_alphabetic() || (include_marks && is_combining_mark(c));
     let bytes = s.as_bytes();
     for suffix in ["'s", "'t", "'re", "'ve", "'m", "'ll", "'d"] {
         if bytes
@@ -597,11 +616,11 @@ fn split_len_tiktoken(s: &str, digits: usize) -> usize {
     };
     let first_len = first.len_utf8();
 
-    // [^\r\n\p{L}\p{N}]?\p{L}+
-    if first.is_alphabetic() {
+    // [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+  (or \p{L}+ when !include_marks)
+    if is_word(first) {
         let mut end = first_len;
         for (idx, c) in chars {
-            if c.is_alphabetic() {
+            if is_word(c) {
                 end = idx + c.len_utf8();
             } else {
                 break;
@@ -612,11 +631,11 @@ fn split_len_tiktoken(s: &str, digits: usize) -> usize {
     if !is_nl(first) && !first.is_numeric() {
         let mut rest = s[first_len..].char_indices();
         if let Some((_, c2)) = rest.next()
-            && c2.is_alphabetic()
+            && is_word(c2)
         {
             let mut end = first_len + c2.len_utf8();
             for (idx, c) in rest {
-                if c.is_alphabetic() {
+                if is_word(c) {
                     end = first_len + idx + c.len_utf8();
                 } else {
                     break;
@@ -641,11 +660,11 @@ fn split_len_tiktoken(s: &str, digits: usize) -> usize {
         return end;
     }
 
-    // ` ?[^\s\p{L}\p{N}]+[\r\n]*`
+    // ` ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*`
     let start = if first == ' ' { 1 } else { 0 };
     let mut end = start;
     for (idx, c) in s[start..].char_indices() {
-        if !c.is_whitespace() && !c.is_alphabetic() && !c.is_numeric() {
+        if !c.is_whitespace() && !is_word(c) && !c.is_numeric() {
             end = start + idx + c.len_utf8();
         } else {
             break;
@@ -815,9 +834,9 @@ mod tests {
 
         // Unicode Hangul word stays grouped as a single alphabetic piece
         let kr = "안녕 세계!";
-        let len1 = split_len_tiktoken(kr, 1);
+        let len1 = split_len_tiktoken(kr, 1, false);
         assert_eq!(&kr[..len1], "안녕");
-        let len2 = split_len_tiktoken(&kr[len1..], 1);
+        let len2 = split_len_tiktoken(&kr[len1..], 1, false);
         assert_eq!(&kr[len1..len1 + len2], " 세계");
     }
 
@@ -827,11 +846,46 @@ mod tests {
         for expected in [
             "I", "'M", " ", " a", " ", " !\r\n", "  \n", "b", "123", "4", " ",
         ] {
-            let (piece, rest) = s.split_at(split_len_tiktoken(s, 3));
+            let (piece, rest) = s.split_at(split_len_tiktoken(s, 3, false));
             assert_eq!(piece, expected);
             s = rest;
         }
         assert!(s.is_empty());
+    }
+
+    #[test]
+    fn qwen35_split_regex_and_token_id_lookup() {
+        let file = json!({
+            "model": {
+                "type": "BPE",
+                "vocab": {
+                    "h": 0, "i": 1, "hi": 2, "Ġ": 3, "Ġhi": 4, "!": 5
+                },
+                "merges": [["h", "i"], ["Ġ", "hi"]]
+            },
+            "added_tokens": [
+                {"id": 248044, "content": "<|endoftext|>", "normalized": false},
+                {"id": 248045, "content": "<|im_start|>", "normalized": false},
+                {"id": 248046, "content": "<|im_end|>", "normalized": false}
+            ],
+            "normalizer": {"type": "NFC"},
+            "pre_tokenizer": {
+                "type": "Sequence",
+                "pretokenizers": [
+                    {"type": "Split", "pattern": {"Regex": QWEN35}, "behavior": "Isolated", "invert": false},
+                    {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false}
+                ]
+            },
+            "post_processor": null,
+            "decoder": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": false}
+        });
+        let tok = tokenizer(file);
+        assert_eq!(tok.token_id("<|endoftext|>"), Some(248_044));
+        assert_eq!(tok.token_id("<|im_end|>"), Some(248_046));
+        assert_eq!(tok.token_id("hi"), Some(2));
+        let ids = tok.encode("<|im_start|>hi hi!<|im_end|>").unwrap();
+        assert_eq!(ids, vec![248_045, 2, 4, 5, 248_046]);
+        assert_eq!(tok.decode(&ids).unwrap(), "<|im_start|>hi hi!<|im_end|>");
     }
 
     #[test]
