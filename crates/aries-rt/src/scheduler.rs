@@ -13,13 +13,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// Local compute core indices across both ARIES clusters (excluding global indices 0 and 5).
 pub const LOCAL_CORE_INDICES: [usize; 8] = [1, 2, 3, 4, 6, 7, 8, 9];
 
-/// RAII lease for locked ARIES compute cores; unlocks automatically on drop.
+/// RAII lease for locked ARIES compute cores; unlocks automatically on drop unless explicitly
+/// released or disarmed by a fault quarantine.
 pub struct CoreLease {
     device: Arc<dyn AriesDevice>,
     grant: CoreLockGrant,
     mode: CoreMode,
     dispatch: CoreSelection,
     primary_core: usize,
+    released: bool,
 }
 
 impl CoreLease {
@@ -48,11 +50,34 @@ impl CoreLease {
     pub fn current_lock_count(&self) -> u64 {
         self.grant.current_lock_count
     }
+
+    /// Wait for hardware completion on this lease's dispatch cores.
+    pub(crate) fn wait_done(&self, timeout_ms: u64) -> aries_ioctl::Result<()> {
+        self.device.wait_done(self.dispatch, timeout_ms)
+    }
+
+    /// Attempt to unlock the leased cores, propagating any backend error instead of discarding it.
+    pub(crate) fn try_unlock(&mut self) -> aries_ioctl::Result<()> {
+        if self.released {
+            return Ok(());
+        }
+        self.device.unlock_cores(self.grant.selection)?;
+        self.released = true;
+        Ok(())
+    }
+
+    /// Disarm automatic `unlock_cores` on Drop, intentionally keeping the cores locked in the
+    /// backend until explicit reset or fd teardown.
+    pub(crate) fn disarm_keep_locked(&mut self) {
+        self.released = true;
+    }
 }
 
 impl Drop for CoreLease {
     fn drop(&mut self) {
-        let _ = self.device.unlock_cores(self.grant.selection);
+        if !self.released {
+            let _ = self.device.unlock_cores(self.grant.selection);
+        }
     }
 }
 
@@ -93,6 +118,7 @@ impl CoreScheduler {
                     mode,
                     dispatch,
                     primary_core: 0,
+                    released: false,
                 })
             }
             ScheduleTopology::ClusterPool(globals) => {
@@ -118,6 +144,7 @@ impl CoreScheduler {
                     mode,
                     dispatch: CoreSelection::single_core(primary_core),
                     primary_core,
+                    released: false,
                 })
             }
             ScheduleTopology::SingleCorePool(cores) => {
@@ -140,6 +167,7 @@ impl CoreScheduler {
                     mode,
                     dispatch: CoreSelection::single_core(primary_core),
                     primary_core,
+                    released: false,
                 })
             }
         }
@@ -190,6 +218,7 @@ impl CoreScheduler {
                         mode,
                         dispatch: grant.selection,
                         primary_core: seq,
+                        released: false,
                     });
                 }
                 let grant = self
@@ -202,6 +231,7 @@ impl CoreScheduler {
                     mode,
                     dispatch: grant.selection,
                     primary_core: picked,
+                    released: false,
                 });
             }
             // Global4 compiled MXQ IMEM targets Cluster 0 (seq 0..5)
@@ -229,6 +259,7 @@ impl CoreScheduler {
             mode,
             dispatch,
             primary_core,
+            released: false,
         })
     }
 }
