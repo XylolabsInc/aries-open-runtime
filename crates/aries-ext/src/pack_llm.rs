@@ -558,11 +558,11 @@ impl CpuSimLinear {
                 for k in 0..ic {
                     acc += i64::from(x_q[k]) * i64::from(w_row[k]);
                 }
-                let sc = (if per_ch { out_scales[o] } else { fallback }) * inv_ratio;
+                let os = if per_ch { out_scales[o] } else { fallback };
                 dst[o] = if out_is_16 {
-                    (requant_fixed_o16(acc, params[o]) as f32) * sc
+                    (requant_fixed_o16(acc, params[o]) as f32) * (os * inv_ratio)
                 } else {
-                    f32::from(requant_fixed(acc, params[o])) * sc
+                    (f32::from(requant_fixed(acc, params[o])) * os) * inv_ratio
                 };
             }
         } else {
@@ -578,11 +578,11 @@ impl CpuSimLinear {
                             for k in 0..ic {
                                 acc += i64::from(x_q[k]) * i64::from(w_row[k]);
                             }
-                            let sc = (if per_ch { out_scales[o] } else { fallback }) * inv_ratio;
+                            let os = if per_ch { out_scales[o] } else { fallback };
                             *d_val = if out_is_16 {
-                                (requant_fixed_o16(acc, params[o]) as f32) * sc
+                                (requant_fixed_o16(acc, params[o]) as f32) * (os * inv_ratio)
                             } else {
-                                f32::from(requant_fixed(acc, params[o])) * sc
+                                (f32::from(requant_fixed(acc, params[o])) * os) * inv_ratio
                             };
                         }
                     });
@@ -4053,6 +4053,92 @@ mod tests {
     use super::*;
     use crate::pack_qwen::tests::{SynthEntry, build_synthetic_i8_mxq, write_synthetic_pack};
     use serde_json::json;
+
+    #[test]
+    fn run_i8_into_a8_o8_matches_main_mul_order_bit_exact() {
+        let q = 37i8;
+        let scale = 0.31f32;
+        let inv_ratio = 0.7f32;
+        assert_ne!(
+            ((f32::from(q) * scale) * inv_ratio).to_bits(),
+            (f32::from(q) * (scale * inv_ratio)).to_bits(),
+        );
+
+        let oc = ARIES_TILE_OC;
+        let scales = [scale, 0.3].repeat(oc / 2);
+        let params = PostMacParam {
+            bias_i24: i32::from(q),
+            mult_pos: 1,
+            mult_neg: 1,
+            shift_lo: 0,
+            shift_hi: 0,
+            base_shift_hw: 7, // Unity requantization yields q from the bias.
+        };
+        // 64 * 8192 MACs reaches the threshold for parallel execution.
+        for ic in [1, 8_192] {
+            let sim = CpuSimLinear {
+                w_q: vec![0; oc * ic],
+                params: vec![params; oc],
+                oc,
+                ic,
+                out_is_16: false,
+            };
+            let x_q = vec![0; ic];
+            for out_scales in [scales.as_slice(), &scales[..1]] {
+                let mut output = [f32::NAN; ARIES_TILE_OC];
+                sim.run_i8_into(&x_q, out_scales, inv_ratio, &mut output);
+                for (o, value) in output.into_iter().enumerate() {
+                    let os = out_scales.get(o).copied().unwrap_or(scale);
+                    let expected = (f32::from(q) * os) * inv_ratio;
+                    assert_eq!(value.to_bits(), expected.to_bits(), "ic={ic}, output={o}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn synthetic_a8_pack_cpu_sim_logits_match_main_bits() {
+        let input = [0.3, -0.13, 0.25, -0.08];
+        let scales = [0.31, 0.23, 0.17, 0.13];
+        let channels = input.len();
+        let mut weights = [0; ARIES_TILE_IC * ARIES_TILE_OC];
+        for c in 0..channels {
+            weights[c * ARIES_TILE_OC + c] = 1;
+        }
+        let mut params = [0; 512];
+        params[192..192 + channels].fill(1);
+        params[320..320 + channels].fill(1);
+        params[496] = 7;
+        let mxq = build_synthetic_i8_mxq(channels, channels, &weights, &params, &scales);
+        let pack = build_synthetic_mxqpack_entries(&[("lm_head.mxq", mxq)], false);
+        let backend = PackBackend::CpuSim;
+        let proj = load_sharded_proj(
+            &pack,
+            "lm_head",
+            &backend,
+            None,
+            &mut BankAllocator::new(1),
+            None,
+        )
+        .unwrap();
+        let mut output = [f32::NAN; 4];
+        run_sharded_proj(
+            &proj,
+            &input,
+            &backend,
+            None,
+            None,
+            1000,
+            &mut output,
+            &mut 0,
+        )
+        .unwrap();
+        // Captured from the same projection on origin/main at ab0af09.
+        assert_eq!(
+            output.map(f32::to_bits),
+            [0x413c_f9db, 0xc072_e149, 0x40ac_fdf4, 0xbfa9_ba5f],
+        );
+    }
 
     #[test]
     fn fwht_involution_and_gemma4_primitives() {
