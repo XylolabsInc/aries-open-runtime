@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! `.mxq` (v7/v8) and Hugging Face `.mxqpkg` container parser for Mobilint ARIES.
+//! Zero-copy `.mxq` (v7/v8) and Hugging Face `.mxqpkg` container parser for Mobilint ARIES.
 
 pub mod error;
 pub mod model;
