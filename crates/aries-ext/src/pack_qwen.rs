@@ -48,7 +48,7 @@ fn softplus_f32(x: f32) -> f32 {
     } else if x < -20.0 {
         crate::portable_math::portable_exp_f32(x)
     } else {
-        (1.0 + crate::portable_math::portable_exp_f32(x)).ln()
+        crate::portable_math::portable_ln_f32(1.0 + crate::portable_math::portable_exp_f32(x))
     }
 }
 
@@ -3379,5 +3379,160 @@ pub(crate) mod tests {
             assert_eq!(rep.generated_ids.len(), 3);
             assert!(rep.last_logits_top5.iter().all(|&(_, v)| v.is_finite()));
         }
+    }
+
+    #[test]
+    fn qwen35_gdn_1024_token_prompt_cross_host_bit_exact() {
+        // Pure integer-seeded 2-layer Qwen3.5 (GDN + gated full attention) with non-trivial
+        // softplus inputs across a 1,024-token sequence; exercises portable expf + lnf in GDN
+        // decay and pins the exact bit-level FNV-64 checksum across macOS arm64 and Linux x86-64.
+        let h = 64usize;
+        let inter = 64usize;
+        let vocab = 64usize;
+        let n_heads = 2usize;
+        let n_kv_heads = 2usize;
+        let hd = 32usize;
+        let hk = 2usize;
+        let hv = 2usize;
+        let dk = 32usize;
+        let dv = 32usize;
+        let conv_k = 4usize;
+        let conv_dim = 2 * hk * dk + hv * dv;
+        let val_dim = hv * dv;
+        let q_proj_dim = n_heads * hd * 2;
+        let kv_dim = n_kv_heads * hd;
+
+        let det_f32 = |len: usize, seed: u64, scale: f32| -> Vec<f32> {
+            let mut s = seed;
+            (0..len)
+                .map(|_| {
+                    s = s
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1_442_695_040_888_963_407);
+                    let signed = ((s >> 40) as i32 & 0x1ff) - 256;
+                    (signed as f32 / 256.0) * scale
+                })
+                .collect()
+        };
+
+        let cfg = serde_json::json!({
+            "model_type": "qwen3_5_text",
+            "hidden_size": h,
+            "intermediate_size": inter,
+            "num_hidden_layers": 2,
+            "num_attention_heads": n_heads,
+            "num_key_value_heads": n_kv_heads,
+            "head_dim": hd,
+            "vocab_size": vocab,
+            "rope_parameters": {"rope_type": "default", "rope_theta": 10000000.0, "partial_rotary_factor": 0.5},
+            "rms_norm_eps": 1e-6,
+            "attn_output_gate": true,
+            "layer_types": ["linear_attention", "full_attention"],
+            "linear_num_key_heads": hk,
+            "linear_num_value_heads": hv,
+            "linear_key_head_dim": dk,
+            "linear_value_head_dim": dv,
+            "linear_conv_kernel_dim": conv_k,
+            "eos_token_id": [63]
+        });
+
+        let embed = det_f32(vocab * h, 0x1111, 0.75);
+        let in_proj_a = det_f32(hv * h, 0x2222, 0.35);
+        let in_proj_b = det_f32(hv * h, 0x3333, 0.35);
+        let conv1d = det_f32(conv_dim * conv_k, 0x4444, 0.25);
+        let a_log = vec![-0.75f32, -1.25f32];
+        let dt_bias = vec![0.375f32, -0.625f32];
+        let ones_h = vec![1.0f32; h];
+        let ones_hd = vec![1.0f32; hd];
+        let ones_dv = vec![1.0f32; dv];
+
+        let entries = vec![
+            SynthEntry::tensor("embed_tokens", vec![vocab as u64, h as u64], &embed),
+            SynthEntry::tensor("layer_00_input_layernorm", vec![h as u64], &ones_h),
+            SynthEntry::mxq(
+                "layer_00_gdn_in_proj.mxq",
+                build_synthetic_single_i8_mxq(h, conv_dim + val_dim, 1),
+            ),
+            SynthEntry::tensor(
+                "layer_00_gdn_in_proj_a",
+                vec![hv as u64, h as u64],
+                &in_proj_a,
+            ),
+            SynthEntry::tensor(
+                "layer_00_gdn_in_proj_b",
+                vec![hv as u64, h as u64],
+                &in_proj_b,
+            ),
+            SynthEntry::tensor(
+                "layer_00_gdn_conv1d",
+                vec![conv_dim as u64, conv_k as u64],
+                &conv1d,
+            ),
+            SynthEntry::tensor("layer_00_gdn_a_log", vec![hv as u64], &a_log),
+            SynthEntry::tensor("layer_00_gdn_dt_bias", vec![hv as u64], &dt_bias),
+            SynthEntry::tensor("layer_00_gdn_norm", vec![dv as u64], &ones_dv),
+            SynthEntry::mxq(
+                "layer_00_gdn_out_proj.mxq",
+                build_synthetic_single_i8_mxq(val_dim, h, 1),
+            ),
+            SynthEntry::tensor("layer_00_post_attention_layernorm", vec![h as u64], &ones_h),
+            SynthEntry::mxq(
+                "layer_00_gate_up_proj.mxq",
+                build_synthetic_single_i8_mxq(h, 2 * inter, 1),
+            ),
+            SynthEntry::mxq(
+                "layer_00_down_proj.mxq",
+                build_synthetic_single_i8_mxq(inter, h, 1),
+            ),
+            SynthEntry::tensor("layer_01_input_layernorm", vec![h as u64], &ones_h),
+            SynthEntry::mxq(
+                "layer_01_qkv_proj.mxq",
+                build_synthetic_single_i8_mxq(h, q_proj_dim + 2 * kv_dim, 1),
+            ),
+            SynthEntry::tensor("layer_01_q_norm", vec![hd as u64], &ones_hd),
+            SynthEntry::tensor("layer_01_k_norm", vec![hd as u64], &ones_hd),
+            SynthEntry::mxq(
+                "layer_01_o_proj.mxq",
+                build_synthetic_single_i8_mxq(n_heads * hd, h, 1),
+            ),
+            SynthEntry::tensor("layer_01_post_attention_layernorm", vec![h as u64], &ones_h),
+            SynthEntry::mxq(
+                "layer_01_gate_up_proj.mxq",
+                build_synthetic_single_i8_mxq(h, 2 * inter, 1),
+            ),
+            SynthEntry::mxq(
+                "layer_01_down_proj.mxq",
+                build_synthetic_single_i8_mxq(inter, h, 1),
+            ),
+            SynthEntry::tensor("final_norm", vec![h as u64], &ones_h),
+            SynthEntry::mxq("lm_head.mxq", build_synthetic_single_i8_mxq(h, vocab, 1)),
+        ];
+
+        let pack = write_synthetic_pack(ArchFamily::Qwen3_5, cfg, 64, &entries);
+        let mut runner = PackLlmRunner::load(
+            &pack.0,
+            PackLlmOptions {
+                backend: PackBackend::CpuSim,
+                max_seq_len: 1024,
+                ..PackLlmOptions::default()
+            },
+        )
+        .expect("load Qwen3.5 1024-tok regression pack");
+        let prompt_ids: Vec<u32> = (0..1024u32)
+            .map(|i| (i.wrapping_mul(37).wrapping_add(13)) % (vocab as u32))
+            .collect();
+        let logits = runner
+            .eval_prompt_logits(&prompt_ids)
+            .expect("eval 1024-tok Qwen3.5 logits");
+        assert_eq!(logits.len(), 1024 * vocab);
+        assert!(logits.iter().all(|v| v.is_finite()));
+        let mut fnv = 0xcbf2_9ce4_8422_2325u64;
+        for &v in &logits {
+            fnv = (fnv ^ u64::from(v.to_bits())).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        assert_eq!(
+            fnv, 0xeb05_052e_a5b6_2325,
+            "1024-token Qwen3.5 GDN logits drifted from cross-host bit-exact golden"
+        );
     }
 }
