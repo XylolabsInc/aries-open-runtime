@@ -7,8 +7,8 @@
 
 use crate::profile::{ProfileArgs, ProfileSession, cmd_profile_report};
 use aries_ext::{
-    AriesSubgraphRunner, DynParamValues, DynParamWriter, Gemma4MmEncoder, Gemma4PackRunner,
-    HybridGraphExecutor, MxqPackArchive, PackBackend, PackLlmOptions, extract_xylo_ext_from_file,
+    AriesSubgraphRunner, DynParamValues, DynParamWriter, Gemma4MmEncoder, HybridGraphExecutor,
+    MxqPackArchive, PackBackend, PackLlmOptions, extract_xylo_ext_from_file,
 };
 use aries_ioctl::{
     ARIES_DRAM_BASE_ADDR, ARIES_OPEN_OP_USE_CQ, ARIES_OPEN_OP_WAIT_DONE, CoreSelection, CqBatchOp,
@@ -181,7 +181,7 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Run a compiled .mxqpack LLM (Gemma 4 E2B/E4B/12B) on MLA100 silicon, --mock, or --cpu-sim
+    /// Run a compiled .mxqpack LLM (Gemma 4, Qwen2.5, Qwen3, Qwen3.5, Llama 3) on MLA100 silicon, --mock, or --cpu-sim
     PackLlm {
         /// Path to the .mxqpack bundle
         pack: PathBuf,
@@ -212,10 +212,10 @@ enum Command {
         /// Optional vision soft-token budget override (e.g. 70, 140, 280)
         #[arg(long)]
         max_soft_tokens: Option<usize>,
-        /// Wrap --prompt in the Gemma 4 IT chat template
+        /// Wrap --prompt in the model family's chat template (Gemma 4 IT or ChatML)
         #[arg(long)]
         chat: bool,
-        /// Override thought-channel stub (`true`/`false`); default auto-selects per model (E2B/E4B=false, 12B=true)
+        /// Override thought-channel stub (`true`/`false`); default auto-selects per model (Gemma4 E2B/E4B=false, 12B=true; Qwen3/3.5=true; Qwen2.5/Llama3=false)
         #[arg(long)]
         thought_stub: Option<bool>,
         /// Maximum new tokens to generate
@@ -2243,7 +2243,8 @@ fn cmd_pack_llm(
         }
     }
 
-    let mut runner = Gemma4PackRunner::load(pack, opts).map_err(|e| e.to_string())?;
+    let has_mm = image_embeds.is_some() || audio_embeds.is_some();
+    let mut runner = aries_ext::PackLlmRunner::load(pack, opts).map_err(|e| e.to_string())?;
     if let Some(pf) = prompts_file {
         let items = load_batch_prompts(pf)?;
         let mut results = Vec::with_capacity(items.len());
@@ -2310,7 +2311,6 @@ fn cmd_pack_llm(
         }
         return Ok(());
     }
-    let has_mm = image_embeds.is_some() || audio_embeds.is_some();
     let ids: Vec<u32> = if let Some(raw) = prompt_ids {
         raw.split(|c: char| c == ',' || c.is_ascii_whitespace())
             .filter(|s| !s.is_empty())
@@ -2320,14 +2320,16 @@ fn cmd_pack_llm(
             })
             .collect::<Result<Vec<_>, _>>()?
     } else if has_mm {
-        runner
-            .build_multimodal_prompt_ids(
-                prompt,
-                image_embeds.as_ref().map_or(0, Vec::len),
-                audio_embeds.as_ref().map_or(0, Vec::len),
-                thought_stub,
-            )
-            .map_err(|e| e.to_string())?
+        let aries_ext::PackLlmRunner::Gemma4(ref g4) = runner else {
+            return Err("multimodal --vision-pack / --audio-pack requires a Gemma4 bundle".into());
+        };
+        g4.build_multimodal_prompt_ids(
+            prompt,
+            image_embeds.as_ref().map_or(0, Vec::len),
+            audio_embeds.as_ref().map_or(0, Vec::len),
+            thought_stub,
+        )
+        .map_err(|e| e.to_string())?
     } else {
         let tok = runner
             .tokenizer()
@@ -2340,15 +2342,23 @@ fn cmd_pack_llm(
         tok.encode(&text).map_err(|e| e.to_string())?
     };
 
-    let rep = runner
-        .generate_multimodal(
+    let rep = if has_mm {
+        let aries_ext::PackLlmRunner::Gemma4(ref mut g4) = runner else {
+            return Err("multimodal --vision-pack / --audio-pack requires a Gemma4 bundle".into());
+        };
+        g4.generate_multimodal(
             &ids,
             image_embeds.as_deref(),
             audio_embeds.as_deref(),
             max_tokens,
             true,
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())?
+    } else {
+        runner
+            .generate_ids(&ids, max_tokens, true)
+            .map_err(|e| e.to_string())?
+    };
     if json {
         let mut val = serde_json::to_value(&rep).map_err(|e| e.to_string())?;
         if let Some(obj) = val.as_object_mut() {

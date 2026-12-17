@@ -1,8 +1,9 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Unified `.mxqpack` (`MXQP` v1) multi-core LLM runtime for Mobilint ARIES (MLA100), supporting
-//! `Gemma4` (`E2B`, `E4B`, `12B`), `Llama3` (`A.X-3.1-Light`), and `Qwen3` across three backends:
+//! Unified `.mxqpack` (`MXQP` v1/v2) multi-core LLM runtime for Mobilint ARIES (MLA100), supporting
+//! `Gemma4` (`E2B`, `E4B`, `12B`), `Llama3` (`A.X-3.1-Light`), `Qwen2_5`, `Qwen3`, and `Qwen3_5`
+//! (hybrid Gated DeltaNet) across three backends:
 //! - `Device`: live `/dev/aries0` silicon with 4-bank LPDDR4X striping, BAR4 write-combining IMEM
 //!   uploads, shared input / contiguous output Bank-0 DDR arenas, and multi-core gang dispatch.
 //! - `Mock`: in-memory `MockDevice` validating all relocations, DDR bank layout, and DMA paths.
@@ -672,6 +673,11 @@ impl ShardedProj {
     pub(crate) fn first_header(&self) -> Option<&aries_mxq::MxqHeader> {
         self.shards.first().map(|s| &s.mxq_header)
     }
+
+    #[cfg(test)]
+    pub(crate) fn empty_for_test() -> Self {
+        Self { shards: Vec::new() }
+    }
 }
 
 fn load_subgraph(
@@ -1099,7 +1105,7 @@ fn argmax_raw_bytes(raw: &[u8], out_scales: &[f32], inv_ratio: f32) -> (usize, f
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_sharded_argmax(
+pub(crate) fn run_sharded_argmax(
     proj: &ShardedProj,
     x_f32: &[f32],
     backend: &PackBackend,
@@ -1519,7 +1525,7 @@ fn softcap_inplace(logits: &mut [f32], cap: f32) {
 }
 
 #[inline]
-fn apply_prep_inplace(x: &mut [f32], hadamard_blk: usize, smooth_inv: Option<&[f32]>) {
+pub(crate) fn apply_prep_inplace(x: &mut [f32], hadamard_blk: usize, smooth_inv: Option<&[f32]>) {
     if hadamard_blk > 1 {
         fwht_blocks_inplace(x, hadamard_blk);
     }
@@ -1585,7 +1591,7 @@ impl RopeTable {
     }
 }
 
-struct FlatKvCache {
+pub(crate) struct FlatKvCache {
     max_seq: usize,
     n_kv_heads: usize,
     head_dim: usize,
@@ -1595,7 +1601,7 @@ struct FlatKvCache {
 }
 
 impl FlatKvCache {
-    fn new(max_seq: usize, n_kv_heads: usize, head_dim: usize) -> Self {
+    pub(crate) fn new(max_seq: usize, n_kv_heads: usize, head_dim: usize) -> Self {
         let len = max_seq * n_kv_heads * head_dim;
         Self {
             max_seq,
@@ -1607,7 +1613,7 @@ impl FlatKvCache {
     }
 
     #[inline]
-    fn write_pos(&mut self, pos: usize, k_vec: &[f32], v_vec: &[f32]) {
+    pub(crate) fn write_pos(&mut self, pos: usize, k_vec: &[f32], v_vec: &[f32]) {
         let hd = self.head_dim;
         for kv_h in 0..self.n_kv_heads {
             let dst_off = (kv_h * self.max_seq + pos) * hd;
@@ -1619,7 +1625,7 @@ impl FlatKvCache {
 
     #[inline]
     #[allow(clippy::too_many_arguments)]
-    fn attend_into(
+    pub(crate) fn attend_into(
         &self,
         q: &[f32],
         seq_len: usize,
@@ -1787,7 +1793,7 @@ enum AttnProj {
     },
 }
 
-enum MlpGateUp {
+pub(crate) enum MlpGateUp {
     Fused(ShardedProj),
     Separate { gate: ShardedProj, up: ShardedProj },
 }
@@ -3308,6 +3314,98 @@ impl Gemma4PackRunner {
             ddr_allocated_mib: self.ddr_allocated_bytes as f64 / (1024.0 * 1024.0),
             last_logits_top5,
         })
+    }
+}
+
+/// Unified `.mxqpack` text-LLM runner auto-dispatching `Gemma4`, `Qwen2_5`, `Qwen3`, `Qwen3_5`,
+/// and `Llama3` bundles on MLA100 silicon, `MockDevice`, or `CpuSim`.
+pub enum PackLlmRunner {
+    Gemma4(Box<Gemma4PackRunner>),
+    QwenLlama(Box<crate::pack_qwen::QwenLlamaPackRunner>),
+}
+
+impl PackLlmRunner {
+    /// Inspect `xylo_arch.family` in `pack_path` and load the matching architecture runner.
+    pub fn load(pack_path: &Path, opts: PackLlmOptions) -> Result<Self> {
+        let family = {
+            let reader = MxqPackArchive::open(pack_path)?;
+            reader.xylo_ext().xylo_arch.as_ref().map(|a| a.family)
+        };
+        match family {
+            Some(ArchFamily::Gemma4) => Ok(Self::Gemma4(Box::new(Gemma4PackRunner::load(
+                pack_path, opts,
+            )?))),
+            Some(
+                ArchFamily::Qwen2_5 | ArchFamily::Qwen3 | ArchFamily::Qwen3_5 | ArchFamily::Llama3,
+            ) => Ok(Self::QwenLlama(Box::new(
+                crate::pack_qwen::QwenLlamaPackRunner::load(pack_path, opts)?,
+            ))),
+            other => Err(ExtRuntimeError::Validation(format!(
+                "unsupported pack-llm ArchFamily {other:?} in {} (expected Gemma4, Qwen2_5, Qwen3, Qwen3_5, or Llama3)",
+                pack_path.display()
+            ))),
+        }
+    }
+
+    pub fn arch_family(&self) -> ArchFamily {
+        match self {
+            Self::Gemma4(_) => ArchFamily::Gemma4,
+            Self::QwenLlama(r) => r.arch_family(),
+        }
+    }
+
+    pub fn pack_compiler(&self) -> &str {
+        match self {
+            Self::Gemma4(r) => r.pack_compiler(),
+            Self::QwenLlama(r) => r.pack_compiler(),
+        }
+    }
+
+    pub fn tokenizer(&self) -> Option<&SimpleTokenizer> {
+        match self {
+            Self::Gemma4(r) => r.tokenizer(),
+            Self::QwenLlama(r) => r.tokenizer(),
+        }
+    }
+
+    pub fn eos_token_ids(&self) -> &[u32] {
+        match self {
+            Self::Gemma4(r) => r.eos_token_ids(),
+            Self::QwenLlama(r) => r.eos_token_ids(),
+        }
+    }
+
+    pub fn load_ms(&self) -> f64 {
+        match self {
+            Self::Gemma4(r) => r.load_ms(),
+            Self::QwenLlama(r) => r.load_ms(),
+        }
+    }
+
+    pub fn ddr_allocated_bytes(&self) -> u64 {
+        match self {
+            Self::Gemma4(r) => r.ddr_allocated_bytes(),
+            Self::QwenLlama(r) => r.ddr_allocated_bytes(),
+        }
+    }
+
+    pub fn format_chat_prompt(&self, user_prompt: &str, empty_thought: Option<bool>) -> String {
+        match self {
+            Self::Gemma4(r) => r.format_chat_prompt(user_prompt, empty_thought),
+            Self::QwenLlama(r) => r.format_chat_prompt(user_prompt, empty_thought),
+        }
+    }
+
+    pub fn generate_ids(
+        &mut self,
+        prompt_ids: &[u32],
+        max_new_tokens: usize,
+        stop_on_eos: bool,
+    ) -> Result<PackGenReport> {
+        match self {
+            Self::Gemma4(r) => r.generate_ids(prompt_ids, max_new_tokens, stop_on_eos),
+            Self::QwenLlama(r) => r.generate_ids(prompt_ids, max_new_tokens, stop_on_eos),
+        }
     }
 }
 
