@@ -162,11 +162,24 @@ const EXP2_TAB_LO: [u64; 64] = [
     0x3c87_4853_f3a5_931e,
 ];
 
+/// IEEE-754 binary64 round-to-nearest-even bias (`1.5 * 2^52 = 0x4338_0000_0000_0000`).
+/// For any bounded finite `|z| <= 2^50`, adding this bias lands inside `[2^52, 2^53)` where ULP
+/// spacing is `1.0`, and subtracting it back is exact without calling platform `libm` (`rint`).
+const ROUND_TIES_EVEN_BIAS_F64: f64 = f64::from_bits(0x4338_0000_0000_0000);
+
+/// Largest binary64 input whose `exp(x)` rounds to a finite binary64 value (`0x7fefffffffffff2a`).
+const EXP_F64_MAX_FINITE: f64 = f64::from_bits(0x4086_2e42_fefa_39ef);
+
+#[inline]
+fn round_ties_even_bounded_f64(z: f64) -> f64 {
+    (z + ROUND_TIES_EVEN_BIAS_F64) - ROUND_TIES_EVEN_BIAS_F64
+}
+
 /// Binary64 `exp(x)` core valid for `-104.0 <= x <= 88.73`, accurate to ~1 binary64 ULP
 /// (more than 28 extra bits beyond binary32) using only IEEE-754 `+`, `-`, `*`, and bit shifts.
 #[inline]
 fn exp_f64_core(x: f64) -> f64 {
-    let kf = (x * INV_LN2_64).round_ties_even();
+    let kf = round_ties_even_bounded_f64(x * INV_LN2_64);
     let k = kf as i32;
     let r = (x - kf * LN2_64_HI) - kf * LN2_64_LO;
     let poly = 1.0
@@ -207,13 +220,13 @@ pub(crate) fn portable_exp_f64(x: f64) -> f64 {
     if x == 0.0 {
         return 1.0;
     }
-    if x >= 709.782_712_893_384_f64 {
+    if x > EXP_F64_MAX_FINITE {
         return f64::INFINITY;
     }
     if x <= -745.133_219_101_941_2_f64 {
         return 0.0;
     }
-    let kf = (x * INV_LN2_64).round_ties_even();
+    let kf = round_ties_even_bounded_f64(x * INV_LN2_64);
     let k = kf as i32;
     let r = (x - kf * LN2_64_HI) - kf * LN2_64_LO;
     let p = r
@@ -614,11 +627,32 @@ mod tests {
         assert_eq!(portable_exp_f64(710.0), f64::INFINITY);
         assert_eq!(portable_exp_f64(-746.0), 0.0);
 
-        // Subnormal and near-overflow finite bounds.
+        // Subnormal and exact overflow boundary transition.
         let sub = portable_exp_f64(-740.0);
         assert!(sub > 0.0 && sub.is_subnormal());
-        let big = portable_exp_f64(709.78);
-        assert!(big.is_finite() && big > 1.0e308);
+        assert_eq!(
+            portable_exp_f64(f64::from_bits(0x4086_2e42_fefa_39ef)).to_bits(),
+            0x7fef_ffff_ffff_ff2a,
+            "largest finite binary64 exp input must round to 0x7fefffffffffff2a"
+        );
+        assert_eq!(
+            portable_exp_f64(f64::from_bits(0x4086_2e42_fefa_39f0)),
+            f64::INFINITY,
+            "adjacent binary64 overflow input must return +inf"
+        );
+        // Verify call-free round-to-nearest-even ties across positive and negative half-integers.
+        for &(x, exp) in &[
+            (-70_000.5, -70_000.0),
+            (-2.5, -2.0),
+            (-1.5, -2.0),
+            (-0.5, 0.0),
+            (0.5, 0.0),
+            (1.5, 2.0),
+            (2.5, 2.0),
+            (70_000.5, 70_000.0),
+        ] {
+            assert_eq!(round_ties_even_bounded_f64(x), exp);
+        }
 
         // Pin exact 80-digit binary64 bits (0 ULP) on the 4-key attention witness where Apple
         // libSystem and Linux glibc diverge by 1 ULP (`0xb7ba8000`).
