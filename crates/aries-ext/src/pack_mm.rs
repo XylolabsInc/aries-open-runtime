@@ -1726,7 +1726,7 @@ impl Gemma4MmEncoder {
                 )
             }
         };
-        let q_scale = (a.cfg.head_dim as f32).powf(-0.5) / std::f32::consts::LN_2;
+        let q_scale = audio_query_scale(a.cfg.head_dim);
         let k_scale = crate::portable_math::portable_ln_f32(1.0f32 + std::f32::consts::E)
             / std::f32::consts::LN_2;
 
@@ -2074,6 +2074,13 @@ impl MmExec<'_> {
     }
 }
 
+/// Deterministic Gemma 4 audio attention query scale `head_dim^(-0.5) / ln(2)` using only
+/// IEEE-754 mandatory correctly-rounded binary64 `sqrt` and division (no platform `powf`).
+#[inline]
+pub(crate) fn audio_query_scale(head_dim: usize) -> f32 {
+    ((1.0f64 / (head_dim as f64).sqrt()) / std::f64::consts::LN_2) as f32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2214,5 +2221,17 @@ mod tests {
             &mut dst,
         );
         assert!(dst.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn audio_query_scale_deterministic_across_head_dims() {
+        assert_eq!(audio_query_scale(627).to_bits(), 0x3d6b_fe6e);
+        let mut fnv = 0xcbf2_9ce4_8422_2325u64;
+        for hd in 1..=4096usize {
+            let s = audio_query_scale(hd);
+            assert!(s.is_finite() && s > 0.0);
+            fnv = (fnv ^ u64::from(s.to_bits())).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        assert_eq!(fnv, 0xca18_05de_45c2_9776);
     }
 }

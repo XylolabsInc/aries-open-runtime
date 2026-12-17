@@ -8,8 +8,11 @@
 //! ~0.6–1.0% of inputs and between `glibc` 2.39 and 2.43 on `tanhf`. Because A16 (`PL_HL_S8S8`)
 //! activations and recurrent Gated DeltaNet (`softplus`) states amplify a 1-ULP boundary flip
 //! into a quantization step across deep layers or long prompts, both live MLA100 host ops and
-//! `PackBackend::CpuSim` use these deterministic bit-identical implementations so Linux x86-64
-//! and macOS arm64 produce identical logits at 0 ULP.
+//! `PackBackend::CpuSim` use these deterministic implementations so tested Linux x86-64 and
+//! macOS arm64 configurations (Llama 3, Qwen2.5/3/3.5, and Gemma 4 packs) produce identical
+//! logits at 0 ULP. `portable_exp_f32` and `portable_ln_f32` are correctly rounded to nearest-even
+//! binary32 across all finite inputs; `portable_tanh_f32` is deterministic across hosts and
+//! stays within 1 ULP of exact `tanh(x)` (differing by 1 ULP on 22 inputs near zero).
 
 #![forbid(unsafe_code)]
 
@@ -126,6 +129,8 @@ pub(crate) fn portable_exp_f32(x: f32) -> f32 {
 const LN2_HI: f64 = f64::from_bits(0x3fe6_2e42_fc00_0000);
 /// Residual low bits `ln(2) - LN2_HI` (accurate to >78 bits combined).
 const LN2_LO: f64 = f64::from_bits(0x3e37_d1cf_79ab_c9e4);
+/// Third-order residual `ln(2) - LN2_HI - LN2_LO` for >128-bit double-double midpoint tie-breaks.
+const LN2_LO2: f64 = f64::from_bits(0xbad3_19ff_0342_5430);
 
 /// Exact binary64 encodings of `ln(1 + u / 64)` for `u in 0..64`.
 const LN_TAB: [u64; 64] = [
@@ -195,8 +200,166 @@ const LN_TAB: [u64; 64] = [
     0x3fe5_ee02_a924_1675,
 ];
 
-/// Deterministic, cross-platform `logf(x)` returning identical binary32 bits on every IEEE-754
-/// target (Linux x86-64, macOS arm64, etc.) without calling platform `libm`.
+/// Binary64 low-order residuals `ln(1 + u / 64) - LN_TAB[u]` (106-bit total precision) used only
+/// on the cold exact-midpoint tie-breaking path.
+const LN_TAB_LO: [u64; 64] = [
+    0x0000_0000_0000_0000,
+    0xbc18_3092_c596_42a1,
+    0x3c33_3e3f_04f1_ef23,
+    0x3c41_8d3c_a87b_9296,
+    0x3c48_5f32_5c5b_bacd,
+    0xbc5b_599f_227b_ecbb,
+    0xbc59_06d9_9184_b992,
+    0x3c59_42f4_8aa7_0ea9,
+    0xbc36_1578_001e_0162,
+    0x3c69_a5dc_5e90_30ac,
+    0x3c63_0177_1c40_7dbf,
+    0x3c69_f4f6_543e_1f88,
+    0xbc5b_c60e_fafc_6f6e,
+    0x3c4b_e36b_2d6a_0608,
+    0x3c6d_904c_1d4e_2e26,
+    0xbc53_98cf_f364_1985,
+    0xbc64_f689_f843_4012,
+    0xbc46_1578_001e_0162,
+    0xbc6c_aaae_64f2_1acb,
+    0x3c77_dcfd_e806_1c03,
+    0x3c2c_e63e_ab88_3717,
+    0xbc77_6f5e_b096_28af,
+    0xbc78_f4cd_b95e_bdf9,
+    0xbc6c_6865_1945_f97c,
+    0x3c7f_42de_cdec_cf1d,
+    0x3c43_927a_c19f_55e3,
+    0x3c74_2363_83dc_7fe1,
+    0xbc6d_dea0_f7f5_8e3d,
+    0xbc78_c76c_eb01_4b04,
+    0x3c79_2ce9_79ed_2950,
+    0xbc72_9639_dfbb_f0fb,
+    0xbc71_6cc8_bae0_bbe4,
+    0xbc4a_92e5_1321_7f5c,
+    0xbc7c_adec_02b4_36af,
+    0xbc7c_d044_9545_9c78,
+    0xbc40_f3c5_90a8_87ca,
+    0xbc74_f689_f843_4012,
+    0x3c78_77b2_32fa_fa37,
+    0xbc70_4676_56d8_b892,
+    0xbc5c_825c_90c3_44b9,
+    0xbc73_28df_13bb_38c3,
+    0xbc63_2826_0d8a_bca0,
+    0xbc7c_b1cb_5140_8c00,
+    0x3c83_95e5_8e24_45bb,
+    0xbc82_59da_1133_0801,
+    0xbc30_e09b_27a4_373a,
+    0xbc85_9c33_171a_6876,
+    0xbc79_d1a1_1443_f10c,
+    0x3c7e_f62c_d2f9_f1e3,
+    0xbc8f_4872_5e37_4d6e,
+    0xbc64_87c0_c246_978e,
+    0xbc81_a158_f391_7586,
+    0x3c6f_b590_a1f5_66da,
+    0x3c66_eb92_d885_ce4f,
+    0xbc85_8eef_67f2_483a,
+    0xbc86_fef6_70bd_4b62,
+    0x3c89_192f_30bd_1806,
+    0x3c8f_42de_cdec_cf1d,
+    0x3c31_3dfa_3d37_61b6,
+    0xbc88_d3d9_ea6e_9ea9,
+    0xbc61_8837_50ea_4d0a,
+    0x3c80_4718_85cd_8ff3,
+    0xbc43_5955_683f_7196,
+    0x3c8c_3582_57f4_9082,
+];
+
+#[inline]
+fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let s = a + b;
+    let bb = s - a;
+    let e = (a - (s - bb)) + (b - bb);
+    (s, e)
+}
+
+#[inline]
+fn quick_two_sum(a: f64, b: f64) -> (f64, f64) {
+    let s = a + b;
+    let e = b - (s - a);
+    (s, e)
+}
+
+/// Pure IEEE-754 Dekker split product (no FMA dependency, identical on every target).
+#[inline]
+fn two_prod(a: f64, b: f64) -> (f64, f64) {
+    const SPLIT: f64 = 134_217_729.0; // 2^27 + 1
+    let p = a * b;
+    let ta = SPLIT * a;
+    let a_hi = ta - (ta - a);
+    let a_lo = a - a_hi;
+    let tb = SPLIT * b;
+    let b_hi = tb - (tb - b);
+    let b_lo = b - b_hi;
+    let e = ((a_hi * b_hi - p) + a_hi * b_lo + a_lo * b_hi) + a_lo * b_lo;
+    (p, e)
+}
+
+#[inline]
+fn dd_add(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    let (s, e) = two_sum(a.0, b.0);
+    quick_two_sum(s, e + a.1 + b.1)
+}
+
+#[inline]
+fn dd_mul(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    let (p, e) = two_prod(a.0, b.0);
+    quick_two_sum(p, e + a.0 * b.1 + a.1 * b.0)
+}
+
+/// Exact double-double (~100-bit) tie-breaker invoked only when the fast `f64` sum lands within
+/// 1 binary64 ULP of an exact binary32 halfway point, preventing double-rounding errors.
+#[cold]
+#[inline(never)]
+fn portable_ln_f32_exact_tie(exp_f: f64, u: usize, m_adj: f64, c: f64) -> f32 {
+    let dm = m_adj - c;
+    let r_hi = dm / c;
+    let (rc_hi, rc_lo) = two_prod(r_hi, c);
+    let r_lo = ((dm - rc_hi) - rc_lo) / c;
+    let r = quick_two_sum(r_hi, r_lo);
+
+    // Evaluate ln(1 + r) = sum_{k=1..12} (-1)^(k-1) * r^k / k in double-double.
+    // |r| <= 1/128 = 2^-7, so |r^13 / 13| < 2^-94.
+    let mut sum = r;
+    let mut r_pow = r;
+    for k in 2..=12i32 {
+        r_pow = dd_mul(r_pow, r);
+        let kf = f64::from(k);
+        let q_hi = r_pow.0 / kf;
+        let (qk_hi, qk_lo) = two_prod(q_hi, kf);
+        let q_lo = ((r_pow.0 - qk_hi) - qk_lo + r_pow.1) / kf;
+        let term = if k % 2 == 0 {
+            (-q_hi, -q_lo)
+        } else {
+            (q_hi, q_lo)
+        };
+        sum = dd_add(sum, term);
+    }
+
+    let tab = (f64::from_bits(LN_TAB[u]), f64::from_bits(LN_TAB_LO[u]));
+    let exp_hi = (exp_f * LN2_HI, 0.0);
+    let exp_lo = dd_add(two_prod(exp_f, LN2_LO), (exp_f * LN2_LO2, 0.0));
+    let total = dd_add(dd_add(exp_hi, tab), dd_add(exp_lo, sum));
+    let (mut s_hi, s_lo) = quick_two_sum(total.0, total.1);
+
+    // If `s_hi` is an exact binary32 halfway point (bit 28 set, bits 0..28 clear), nudge by 1
+    // binary64 ULP in the sign of `s_lo` so `s_hi as f32` rounds without double-rounding.
+    const F32_HALF_BIT: u64 = 1u64 << 28;
+    const F32_LOW29_MASK: u64 = (1u64 << 29) - 1;
+    if (s_hi.to_bits() & F32_LOW29_MASK) == F32_HALF_BIT && s_lo != 0.0 {
+        let up = (s_lo > 0.0) == (s_hi > 0.0);
+        let bits = s_hi.to_bits();
+        s_hi = f64::from_bits(if up { bits + 1 } else { bits - 1 });
+    }
+    s_hi as f32
+}
+
+/// Deterministic, cross-platform `logf(x)` returning correctly rounded binary32 bits on every
+/// IEEE-754 target (Linux x86-64, macOS arm64, etc.) without calling platform `libm`.
 #[inline]
 pub(crate) fn portable_ln_f32(x: f32) -> f32 {
     if x.is_nan() || x < 0.0 {
@@ -235,7 +398,13 @@ pub(crate) fn portable_ln_f32(x: f32) -> f32 {
     let exp_f = f64::from(exp);
     let hi = exp_f * LN2_HI;
     let lo = f64::from_bits(LN_TAB[u]) + (exp_f * LN2_LO + poly);
-    (hi + lo) as f32
+    let s = hi + lo;
+    const F32_LOW29_MASK: u64 = (1u64 << 29) - 1;
+    const F32_NEAR_HALF_LO: u64 = (1u64 << 28) - 1;
+    if (s.to_bits() & F32_LOW29_MASK).wrapping_sub(F32_NEAR_HALF_LO) <= 2 {
+        return portable_ln_f32_exact_tie(exp_f, u, m_adj, c);
+    }
+    s as f32
 }
 
 /// Deterministic, cross-platform `tanhf(x)` returning identical binary32 bits on every IEEE-754
@@ -326,15 +495,20 @@ mod tests {
         assert_eq!(portable_ln_f32(f32::INFINITY), f32::INFINITY);
         assert_eq!(portable_ln_f32(1.0).to_bits(), 0.0f32.to_bits());
 
-        // Pin exact golden binary32 bits, including subnormals, bounds, and hard-to-round points.
+        // Pin exact MPFR nearest-even binary32 bits, including subnormals, bounds, and all 5
+        // binary64-to-binary32 double-rounding halfway witnesses across all positive finite f32s.
         let golden: &[(u32, u32)] = &[
             (0x0000_0001, 0xc2ce_8ed0), // min subnormal 2^-149
             (0x0080_0000, 0xc2ae_ac50), // min normal 2^-126
-            (0x3c41_3d3a, 0xc08e_1590), // hard-to-round halfway point
+            (0x3c41_3d3a, 0xc08e_158f), // double-rounding witness #1
             (0x3f7f_ffff, 0xb380_0000), // 1 - 2^-24
             (0x3f80_0001, 0x33ff_ffff), // 1 + 2^-23
             (0x4000_0000, 0x3f31_7218), // ln(2)
+            (0x4117_8feb, 0x400f_e5e7), // double-rounding witness #2
             (0x4665_a9a6, 0x4119_8725), // hard-to-round halfway point
+            (0x4c5d_65a5, 0x418f_034b), // double-rounding witness #3
+            (0x65d8_90d3, 0x4254_d1f9), // double-rounding witness #4
+            (0x6f31_a8ec, 0x4284_5a89), // double-rounding witness #5
             (0x7f7f_ffff, 0x42b1_7218), // f32::MAX
         ];
         for &(in_bits, expected_bits) in golden {
