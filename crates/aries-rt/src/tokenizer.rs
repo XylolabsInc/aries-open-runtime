@@ -430,7 +430,7 @@ impl SimpleTokenizer {
                 .min();
             let end = next.map_or(text.len(), |x| x.0);
             let mut plain = &text[..end];
-            // A leading explicit BOS already supplies the post-processor prefix.
+            // A leading explicit beginning-of-sequence token already supplies the post-processor prefix.
             if let Some(bos) = bos_prefix.take()
                 && !next.is_some_and(|(_, _, id)| id == bos && plain.trim().is_empty())
             {
