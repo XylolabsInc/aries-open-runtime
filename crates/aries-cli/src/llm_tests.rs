@@ -546,19 +546,18 @@ fn pack_llm_mmlu_eval_jsonl_schema_and_cli_flags() {
     let dir = Fixture::new();
     let jsonl = dir.0.join("mmlu_sample.jsonl");
     let out_json = dir.0.join("mmlu_out.json");
-    fs::write(
-        &jsonl,
-        concat!(
-            r#"{"id": 0, "subject": "abstract_algebra", "category": "STEM", "input_ids": [2, 818, 2269], "option_token_ids": [562, 603, 565, 622], "answer": 2, "answer_letter": "C"}"#,
-            "\n",
-            r#"{"id": "q1", "subject": "philosophy", "category": "Humanities", "prompt": "Q?", "choice_token_ids": [1, 2, 3, 4], "answer": "B"}"#,
-            "\n",
-        ),
-    )
-    .unwrap();
-    let qs = load_mmlu_jsonl(&jsonl).expect("parse frozen MMLU schema");
+    let content = concat!(
+        r#"{"id": 0, "mmlu_index": 1, "subject": "abstract_algebra", "category": "STEM", "prompt": "Q0\nA. 1\nB. 2\nC. 3\nD. 4\nAnswer:", "input_ids": [2, 818, 2269], "option_token_ids": [562, 603, 565, 622], "answer": 2, "answer_letter": "C"}"#,
+        "\n",
+        r#"{"id": "q1", "subject": "philosophy", "category": "Humanities", "prompt": "Q?\nAnswer:", "choice_token_ids": [1, 2, 3, 4], "answer": "B"}"#,
+        "\n",
+    );
+    fs::write(&jsonl, content).unwrap();
+    let dataset = load_mmlu_jsonl(&jsonl).expect("parse frozen MMLU schema");
+    let qs = &dataset.questions;
     assert_eq!(qs.len(), 2);
     assert_eq!(qs[0].id, "0");
+    assert_eq!(qs[0].mmlu_index, Some(1));
     assert_eq!(qs[0].subject, "abstract_algebra");
     assert_eq!(qs[0].category, "STEM");
     assert_eq!(qs[0].input_ids.as_deref(), Some(&[2u32, 818, 2269][..]));
@@ -566,6 +565,10 @@ fn pack_llm_mmlu_eval_jsonl_schema_and_cli_flags() {
     assert_eq!(qs[0].answer, 2);
     assert_eq!(qs[1].id, "q1");
     assert_eq!(qs[1].answer, 1);
+    assert_eq!(
+        dataset.input_sha256,
+        aries_ext::hex_encode(&aries_ext::sha256_bytes(content.as_bytes()))
+    );
 
     let cli = Cli::try_parse_from([
         "aries-rt",
@@ -576,12 +579,14 @@ fn pack_llm_mmlu_eval_jsonl_schema_and_cli_flags() {
         jsonl.to_str().unwrap(),
         "--mmlu-out",
         out_json.to_str().unwrap(),
+        "--mmlu-require-pinned",
         "--json",
     ])
     .expect("parse pack-llm --mmlu-eval");
     let Command::PackLlm {
         mmlu_eval,
         mmlu_out,
+        mmlu_require_pinned,
         json,
         ..
     } = cli.cmd
@@ -590,7 +595,22 @@ fn pack_llm_mmlu_eval_jsonl_schema_and_cli_flags() {
     };
     assert_eq!(mmlu_eval.as_deref(), Some(jsonl.as_path()));
     assert_eq!(mmlu_out.as_deref(), Some(out_json.as_path()));
+    assert!(mmlu_require_pinned);
     assert!(json);
+
+    // Reject --chat combined with --mmlu-eval (pins Hendrycks plain-completion prompt policy).
+    assert!(
+        Cli::try_parse_from([
+            "aries-rt",
+            "pack-llm",
+            "model.mxqpack",
+            "--cpu-sim",
+            "--chat",
+            "--mmlu-eval",
+            jsonl.to_str().unwrap(),
+        ])
+        .is_err()
+    );
 
     // Reject out-of-range answer index.
     let bad = dir.0.join("bad.jsonl");
@@ -600,4 +620,128 @@ fn pack_llm_mmlu_eval_jsonl_schema_and_cli_flags() {
     )
     .unwrap();
     assert!(load_mmlu_jsonl(&bad).is_err());
+
+    // Reject duplicate explicit option_token_ids.
+    let dup = dir.0.join("dup.jsonl");
+    fs::write(
+        &dup,
+        r#"{"id": 0, "input_ids": [2], "option_token_ids": [10,10,11,12], "answer": 0}"#,
+    )
+    .unwrap();
+    assert!(load_mmlu_jsonl(&dup).is_err());
+}
+
+#[test]
+fn pack_llm_mmlu_continuation_scoring_and_pinned_manifest_provenance() {
+    // 1. Embedded pinned 1,000-question manifest invariants.
+    let manifest = load_pinned_mmlu_manifest();
+    assert_eq!(manifest.num_questions, 1000);
+    assert_eq!(manifest.ordered_mmlu_indices.len(), 1000);
+    assert_eq!(manifest.num_subjects, 57);
+    assert_eq!(
+        manifest.prompt_policy,
+        "zero_shot_plain_completion_hendrycks"
+    );
+    assert_eq!(manifest.answer_cue, "Answer:");
+    assert_eq!(manifest.expected_jsonl_sha256.len(), 64);
+    assert!(
+        manifest
+            .ordered_mmlu_indices
+            .windows(2)
+            .all(|w| w[0] < w[1]),
+        "ordered_mmlu_indices must be strictly increasing"
+    );
+
+    // 2. Byte-level tokenizer counterexample where " A" encodes to [32, 65]:
+    //    continuation scoring MUST advance the prefix past the shared space token (32)
+    //    and score [65, 66, 67, 68] on the post-space row.
+    let mut vocab = serde_json::Map::new();
+    for b in 33u8..=126u8 {
+        let ch = (b as char).to_string();
+        vocab.insert(ch, serde_json::json!(b as u32));
+    }
+    vocab.insert("\u{0120}".into(), serde_json::json!(32u32));
+    vocab.insert("\u{010a}".into(), serde_json::json!(10u32));
+    let tok_json = serde_json::json!({
+        "normalizer": serde_json::Value::Null,
+        "pre_tokenizer": {
+            "type": "ByteLevel",
+            "add_prefix_space": false,
+            "use_regex": false
+        },
+        "post_processor": { "type": "ByteLevel" },
+        "decoder": { "type": "ByteLevel" },
+        "model": {
+            "type": "BPE",
+            "vocab": vocab,
+            "merges": [],
+            "ignore_merges": false,
+            "byte_fallback": false
+        },
+        "added_tokens": []
+    });
+    let tok =
+        aries_rt::SimpleTokenizer::from_hf_bytes(serde_json::to_vec(&tok_json).unwrap().as_slice())
+            .expect("build byte-level tokenizer");
+    assert_eq!(tok.encode(" A").unwrap(), vec![32, 65]);
+
+    let q_byte = MmluQuestion {
+        id: "byte0".into(),
+        mmlu_index: Some(1),
+        subject: "math".into(),
+        category: "STEM".into(),
+        input_ids: None,
+        prompt: Some("2+2?\nA. 3\nB. 4\nC. 5\nD. 6\nAnswer:".into()),
+        option_token_ids: None,
+        answer: 1,
+    };
+    let base_ids = tok.encode(q_byte.prompt.as_deref().unwrap()).unwrap();
+    let (prefix, opt_ids) =
+        resolve_mmlu_prompt_and_options(&q_byte, Some(&tok), &manifest).unwrap();
+    assert_eq!(
+        prefix.len(),
+        base_ids.len() + 1,
+        "byte-level tokenizer must include shared leading space token in evaluated prefix"
+    );
+    assert_eq!(*prefix.last().unwrap(), 32u32);
+    assert_eq!(opt_ids, [65, 66, 67, 68]);
+
+    // 3. Reject text prompt missing pinned "Answer:" cue.
+    let q_bad_cue = MmluQuestion {
+        id: "badcue".into(),
+        mmlu_index: None,
+        subject: "math".into(),
+        category: "STEM".into(),
+        input_ids: None,
+        prompt: Some("2+2?".into()),
+        option_token_ids: None,
+        answer: 1,
+    };
+    assert!(resolve_mmlu_prompt_and_options(&q_bad_cue, Some(&tok), &manifest).is_err());
+
+    // 4. Reject pre-tokenized input_ids without explicit option_token_ids.
+    let q_missing_opts = MmluQuestion {
+        id: "noopt".into(),
+        mmlu_index: None,
+        subject: "math".into(),
+        category: "STEM".into(),
+        input_ids: Some(vec![2, 65, 66]),
+        prompt: None,
+        option_token_ids: None,
+        answer: 0,
+    };
+    assert!(resolve_mmlu_prompt_and_options(&q_missing_opts, Some(&tok), &manifest).is_err());
+
+    // 5. Reject explicit option_token_ids that do not match prompt continuations.
+    let q_mismatch_opts = MmluQuestion {
+        id: "mismatch".into(),
+        mmlu_index: None,
+        subject: "math".into(),
+        category: "STEM".into(),
+        input_ids: None,
+        prompt: Some("2+2?\nAnswer:".into()),
+        option_token_ids: Some([48, 49, 50, 51]),
+        answer: 0,
+    };
+    assert!(resolve_mmlu_prompt_and_options(&q_mismatch_opts, Some(&tok), &manifest).is_err());
 }
