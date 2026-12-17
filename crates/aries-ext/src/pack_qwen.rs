@@ -14,14 +14,14 @@ use aries_ioctl::{AriesDevice, CoreSelection, LockCoreMode, MockDevice};
 use aries_rt::{AriesRuntime, SimpleTokenizer};
 use serde_json::Value;
 
-use crate::archive::{FEATURE_HADAMARD_BLOCK_V1, MxqPackArchive};
+use crate::archive::MxqPackArchive;
 use crate::error::{ExtRuntimeError, Result};
 use crate::pack_llm::{
     BankAllocator, FlatKvCache, HostTable, MlpGateUp, PackBackend, PackGenReport, PackLlmOptions,
     ShardedProj, SharedIoArena, apply_prep_inplace, checked_dimension, extract_pack_compiler_info,
-    fwht_blocks_inplace, load_sharded_proj, prompt_logits_buffer, read_host_f32, read_host_table,
-    rms_norm_heads_inplace, rms_norm_into, run_sharded_argmax, run_sharded_proj,
-    runtime_build_info, validate_length, zeroed_f32,
+    fwht_blocks_inplace, load_sharded_proj, parse_hadamard_max_block, prompt_logits_buffer,
+    read_host_f32, read_host_table, rms_norm_heads_inplace, rms_norm_into, run_sharded_argmax,
+    run_sharded_proj, runtime_build_info, validate_length, zeroed_f32,
 };
 use crate::schema::{ArchFamily, XyloArch};
 
@@ -75,13 +75,27 @@ impl RopeScaling {
         let Some(params) = params else {
             return Ok(Self::None);
         };
-        let Some(rope_type) = params.get("rope_type").or_else(|| params.get("type")) else {
-            return Ok(Self::None);
-        };
-        let rope_type = rope_type
-            .as_str()
-            .ok_or_else(|| ExtRuntimeError::Validation("rope_type must be a string".into()))?;
-        if rope_type != "llama3" {
+        let mut rope_type = None;
+        for key in ["rope_type", "type"] {
+            let Some(value) = params.get(key) else {
+                continue;
+            };
+            let kind = value
+                .as_str()
+                .ok_or_else(|| ExtRuntimeError::Validation(format!("{key} must be a string")))?;
+            if !matches!(kind, "default" | "llama3") {
+                return Err(ExtRuntimeError::Validation(format!(
+                    "unsupported rope_type '{kind}'"
+                )));
+            }
+            if rope_type.is_some_and(|previous| previous != kind) {
+                return Err(ExtRuntimeError::Validation(
+                    "conflicting rope_type and type".into(),
+                ));
+            }
+            rope_type = Some(kind);
+        }
+        if rope_type != Some("llama3") {
             return Ok(Self::None);
         }
         let number = |key, default| -> Result<f64> {
@@ -380,10 +394,21 @@ impl QwenLlamaPackConfig {
                 "config.json must be an object".into(),
             ));
         }
-        let v = top
-            .get("text_config")
-            .filter(|x| x.is_object())
-            .unwrap_or(&top);
+        let text_config = top.get("text_config").filter(|x| x.is_object());
+        let v = text_config.unwrap_or(&top);
+        let configs = [Some(&top), text_config];
+        for config in configs.into_iter().flatten() {
+            for (key, value) in config.as_object().into_iter().flatten() {
+                if !value.is_null()
+                    && (key.contains("rope_scaling") || key.contains("rope_parameters"))
+                    && !matches!(key.as_str(), "rope_scaling" | "rope_parameters")
+                {
+                    return Err(ExtRuntimeError::Validation(format!(
+                        "unsupported RoPE scaling key '{key}'"
+                    )));
+                }
+            }
+        }
 
         let get_usize = |key: &str, fallback: Option<u32>| -> Result<usize> {
             config_usize(v, key)?
@@ -427,26 +452,34 @@ impl QwenLlamaPackConfig {
             ));
         }
 
-        let rope_object = |key: &str| -> Result<Option<&Value>> {
-            let value = v.get(key).or_else(|| top.get(key));
-            match value {
-                Some(value) if value.is_object() => Ok(Some(value)),
-                None | Some(Value::Null) => Ok(None),
-                _ => Err(ExtRuntimeError::Validation(format!(
-                    "{key} must be an object"
-                ))),
+        let rope_object = |key: &str| -> Result<Option<(&Value, RopeScaling)>> {
+            let mut params = None;
+            // Validate outer declarations before applying text_config overrides.
+            for value in configs.into_iter().flatten().filter_map(|c| c.get(key)) {
+                params = match value {
+                    Value::Null => None,
+                    Value::Object(_) => Some((value, RopeScaling::from_config(Some(value))?)),
+                    _ => {
+                        return Err(ExtRuntimeError::Validation(format!(
+                            "{key} must be an object"
+                        )));
+                    }
+                };
             }
+            Ok(params)
         };
         let rope_params = rope_object("rope_parameters")?;
         let scaling_params = rope_object("rope_scaling")?;
         let rope_field = |key: &str| {
             rope_params
-                .and_then(|p| p.get(key))
-                .or_else(|| scaling_params.and_then(|p| p.get(key)))
+                .and_then(|(params, _)| params.get(key))
+                .or_else(|| scaling_params.and_then(|(params, _)| params.get(key)))
                 .or_else(|| v.get(key))
                 .or_else(|| top.get(key))
         };
-        let rope_scaling = RopeScaling::from_config(scaling_params.or(rope_params))?;
+        let rope_scaling = scaling_params
+            .or(rope_params)
+            .map_or(RopeScaling::None, |(_, scaling)| scaling);
         let rope_theta = config_f64(rope_field("rope_theta"), "rope_theta")?
             .or(arch.rope_theta)
             .unwrap_or(500_000.0);
@@ -607,8 +640,12 @@ pub fn format_qwen_chat_prompt(user_prompt: &str, empty_thought: bool) -> String
 
 /// Format a Llama 3 Instruct user turn and open the assistant turn.
 pub fn format_llama3_chat_prompt(user_prompt: &str) -> String {
+    let user_prompt = user_prompt.trim();
     format!(
-        "<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\n{user_prompt}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
+        "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n\
+         Cutting Knowledge Date: December 2023\nToday Date: 26 Jul 2024\n\n\
+         <|eot_id|><|start_header_id|>user<|end_header_id|>\n\n{user_prompt}\
+         <|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
     )
 }
 
@@ -911,6 +948,7 @@ impl QwenLlamaPackRunner {
                 cfg.num_hidden_layers
             )));
         }
+        let hadamard_blk = parse_hadamard_max_block(&reader)?;
         let h = cfg.hidden_size;
         let inter = cfg.intermediate_size;
         let embed_tokens = read_host_table(
@@ -933,15 +971,6 @@ impl QwenLlamaPackRunner {
             }
         };
         let final_norm = tensor("final_norm", h)?;
-        let hadamard_blk = optional_tensor("hadamard_max_block", 1)?
-            .map(|v| v[0].round() as usize)
-            .unwrap_or(0);
-        if reader.has_required_feature(FEATURE_HADAMARD_BLOCK_V1) && hadamard_blk <= 1 {
-            return Err(ExtRuntimeError::Validation(
-                "MXQP v2 bundle declares hadamard_block_v1 without valid hadamard_max_block > 1"
-                    .into(),
-            ));
-        }
 
         let dev: Option<Arc<dyn AriesDevice>> = match &opts.backend {
             PackBackend::Device(path) => {
@@ -1652,9 +1681,10 @@ mod hf_tests;
 mod tests {
     use super::*;
     use crate::archive::{
-        BundleEntryMeta, CompressionKind, EntryKind, FLAG_HAS_HADAMARD_ROTATION, FLAG_HAS_XYLO_EXT,
-        HostTensorDtype, MXQP_HEADER_SIZE, MXQP_MAGIC, MXQP_VERSION, MXQP_VERSION_EXTENDED,
-        MxqPackManifest, PAYLOAD_ALIGN, crc32_hash, sha256_bytes,
+        BundleEntryMeta, CompressionKind, EntryKind, FEATURE_HADAMARD_BLOCK_V1,
+        FLAG_HAS_HADAMARD_ROTATION, FLAG_HAS_XYLO_EXT, HostTensorDtype, MXQP_HEADER_SIZE,
+        MXQP_MAGIC, MXQP_VERSION, MXQP_VERSION_EXTENDED, MxqPackManifest, PAYLOAD_ALIGN,
+        crc32_hash, sha256_bytes,
     };
     use crate::pack_llm::PackLlmRunner;
     use crate::schema::XyloExt;
@@ -1937,6 +1967,25 @@ mod tests {
         hadamard_blk: usize,
         entries: &[SynthEntry],
     ) -> TempPack {
+        let require_hadamard = hadamard_blk > 1;
+        let hadamard_entry = require_hadamard
+            .then(|| SynthEntry::tensor("hadamard_max_block", vec![1], &[hadamard_blk as f32]));
+        write_synthetic_pack_with_hadamard_entry(
+            family,
+            config,
+            require_hadamard,
+            hadamard_entry.as_ref(),
+            entries,
+        )
+    }
+
+    pub(super) fn write_synthetic_pack_with_hadamard_entry(
+        family: ArchFamily,
+        config: Value,
+        require_hadamard: bool,
+        hadamard_entry: Option<&SynthEntry>,
+        entries: &[SynthEntry],
+    ) -> TempPack {
         let mut arch = XyloArch::new(family);
         arch.model_name = Some(format!("synth-{family:?}"));
         let xylo_ext = XyloExt {
@@ -1946,7 +1995,7 @@ mod tests {
         };
         let mut required_features = Vec::new();
         let mut flags = FLAG_HAS_XYLO_EXT;
-        let version = if hadamard_blk > 1 {
+        let version = if require_hadamard {
             required_features.push(FEATURE_HADAMARD_BLOCK_V1.to_string());
             flags |= FLAG_HAS_HADAMARD_ROTATION;
             MXQP_VERSION_EXTENDED
@@ -1965,10 +2014,8 @@ mod tests {
             meta: None,
             data: serde_json::to_vec(&config).unwrap(),
         };
-        let hadamard_entry = (hadamard_blk > 1)
-            .then(|| SynthEntry::tensor("hadamard_max_block", vec![1], &[hadamard_blk as f32]));
         let all_entries = std::iter::once(&config_entry)
-            .chain(hadamard_entry.iter())
+            .chain(hadamard_entry)
             .chain(entries);
 
         let mut manifest_entries = Vec::new();
@@ -2236,6 +2283,79 @@ mod tests {
     }
 
     #[test]
+    fn unknown_rope_scaling_keys_and_types_are_rejected() {
+        for (key, value, expected) in [
+            (
+                "llama3_rope_scaling",
+                json!({"rope_type": "llama3"}),
+                "llama3_rope_scaling",
+            ),
+            ("rope_scaling_type", json!("llama3"), "rope_scaling_type"),
+            (
+                "custom_rope_parameters",
+                json!({"rope_type": "default"}),
+                "custom_rope_parameters",
+            ),
+            (
+                "rope_parameters",
+                json!({"rope_type": "yarn"}),
+                "unsupported rope_type 'yarn'",
+            ),
+            (
+                "rope_scaling",
+                json!({"type": "linear"}),
+                "unsupported rope_type 'linear'",
+            ),
+            (
+                "rope_scaling",
+                json!({"rope_type": "default", "type": "dynamic"}),
+                "unsupported rope_type 'dynamic'",
+            ),
+        ] {
+            let mut text_config = tiny_config();
+            text_config[key] = value.clone();
+            for config in [
+                json!({"text_config": text_config}),
+                json!({"text_config": tiny_config(), (key): value}),
+            ] {
+                let pack = write_synthetic_pack(ArchFamily::Llama3, config, 0, &[]);
+                assert_validation(PackLlmRunner::load(&pack.0, cpu_opts()), expected);
+            }
+        }
+        let config = json!({
+            "text_config": tiny_config(),
+            "rope_scaling": {"type": "default"},
+            "rope_parameters": {"rope_type": "longrope"},
+        });
+        let pack = write_synthetic_pack(ArchFamily::Llama3, config, 0, &[]);
+        assert_validation(
+            PackLlmRunner::load(&pack.0, cpu_opts()),
+            "unsupported rope_type 'longrope'",
+        );
+    }
+
+    #[test]
+    fn qwen35_default_rope_parameters_are_unscaled() {
+        let mut text_config = tiny_config();
+        text_config["rope_parameters"] = json!({
+            "rope_type": "default", "rope_theta": 10_000_000.0, "partial_rotary_factor": 0.25,
+            "mrope_interleaved": true, "mrope_section": [11, 11, 10],
+        });
+        let config = json!({
+            "text_config": text_config, "llama3_rope_scaling": null,
+            "rope_scaling": null, "rope_local_base_freq": 10_000.0,
+        });
+        let pack = write_synthetic_pack(ArchFamily::Qwen3_5, config, 0, &[]);
+        let reader = MxqPackArchive::open(&pack.0).unwrap();
+        let cfg =
+            QwenLlamaPackConfig::from_pack(&reader, &XyloArch::new(ArchFamily::Qwen3_5), None)
+                .unwrap();
+        assert_eq!(cfg.rope_scaling, RopeScaling::None);
+        assert_eq!(cfg.rope_theta, 10_000_000.0);
+        assert_eq!(cfg.rotary_dim(), 8);
+    }
+
+    #[test]
     fn malformed_qwen_tensors_and_projections_are_rejected_at_load() {
         let valid = tiny_weights();
         for (name, bytes_to_remove) in [
@@ -2355,12 +2475,23 @@ mod tests {
         let qwen_thought =
             "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
         let qwen25 = "<|im_start|>system\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n";
-        let llama3 = "<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\nHi<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n";
-        for (family, default, without_thought, with_thought) in [
-            (ArchFamily::Llama3, llama3, llama3, llama3),
-            (ArchFamily::Qwen2_5, qwen25, qwen25, qwen25),
-            (ArchFamily::Qwen3, qwen_thought, chatml, qwen_thought),
-            (ArchFamily::Qwen3_5, qwen_thought, chatml, qwen_thought),
+        let llama3 = concat!(
+            "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n",
+            "Cutting Knowledge Date: December 2023\nToday Date: 26 Jul 2024\n\n",
+            "<|eot_id|><|start_header_id|>user<|end_header_id|>\n\nhello<|eot_id|>",
+            "<|start_header_id|>assistant<|end_header_id|>\n\n",
+        );
+        for (family, prompt, default, without_thought, with_thought) in [
+            (ArchFamily::Llama3, "  hello  ", llama3, llama3, llama3),
+            (ArchFamily::Qwen2_5, "Hi", qwen25, qwen25, qwen25),
+            (ArchFamily::Qwen3, "Hi", qwen_thought, chatml, qwen_thought),
+            (
+                ArchFamily::Qwen3_5,
+                "Hi",
+                qwen_thought,
+                chatml,
+                qwen_thought,
+            ),
         ] {
             let mut config = tiny_config();
             config["num_hidden_layers"] = json!(0);
@@ -2370,12 +2501,12 @@ mod tests {
                 .collect();
             let pack = write_synthetic_pack(family, config, 0, &entries);
             let runner = PackLlmRunner::load(&pack.0, cpu_opts()).unwrap();
-            assert_eq!(runner.format_chat_prompt("Hi", None), default);
+            assert_eq!(runner.format_chat_prompt(prompt, None), default);
             assert_eq!(
-                runner.format_chat_prompt("Hi", Some(false)),
+                runner.format_chat_prompt(prompt, Some(false)),
                 without_thought
             );
-            assert_eq!(runner.format_chat_prompt("Hi", Some(true)), with_thought);
+            assert_eq!(runner.format_chat_prompt(prompt, Some(true)), with_thought);
         }
     }
 

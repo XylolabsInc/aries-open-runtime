@@ -10,6 +10,8 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::path::Path;
 
+mod nfc;
+
 const QWEN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const QWEN35: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const LLAMA: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
@@ -412,8 +414,10 @@ impl SimpleTokenizer {
         self.pieces.keys().copied().max().unwrap_or(0)
     }
 
+    /// Encode text. Tokenizers with an NFC normalizer require NFC input.
     pub fn encode(&self, mut text: &str) -> Result<Vec<u32>> {
-        let mut tokens: Vec<u32> = self.bos.into_iter().collect();
+        let mut tokens = Vec::new();
+        let mut bos_prefix = self.bos;
         while !text.is_empty() {
             // Extract unnormalized added tokens before normalization and pre-tokenization.
             let next = self
@@ -426,10 +430,14 @@ impl SimpleTokenizer {
                 .min();
             let end = next.map_or(text.len(), |x| x.0);
             let mut plain = &text[..end];
-            if self.nfc && has_combining_marks(plain) {
-                return Err(unsupported(
-                    "decomposed Unicode combining marks require NFC normalization",
-                ));
+            // A leading explicit BOS already supplies the post-processor prefix.
+            if let Some(bos) = bos_prefix.take()
+                && !next.is_some_and(|(_, _, id)| id == bos && plain.trim().is_empty())
+            {
+                tokens.push(bos);
+            }
+            if self.nfc && !nfc::is_nfc(plain) {
+                return Err(unsupported("input text requires NFC normalization"));
             }
             while !plain.is_empty() {
                 let len = match self.split_mode {
@@ -449,10 +457,7 @@ impl SimpleTokenizer {
                 break;
             }
         }
-        // A formatted prompt can already include the token supplied by the post-processor.
-        if self.bos.is_some_and(|bos| tokens.get(1) == Some(&bos)) {
-            tokens.remove(0);
-        }
+        tokens.extend(bos_prefix);
         Ok(tokens)
     }
 
@@ -908,10 +913,6 @@ fn is_combining_mark(c: char) -> bool {
         .is_ok()
 }
 
-fn has_combining_marks(s: &str) -> bool {
-    s.chars().any(is_combining_mark)
-}
-
 #[inline]
 fn is_nl(c: char) -> bool {
     matches!(c, '\r' | '\n')
@@ -1126,7 +1127,6 @@ mod tests {
             [0, 4, 6, 10, 10, 7, 12]
         );
         assert_eq!(tok.decode(&[0, 4, 6, 8, 9, 7, 12]).unwrap(), "abc é\n<end>");
-        assert!(tok.encode("e\u{301}").is_err());
         assert!(tok.encode("z").is_err());
         assert!(tok.decode(&[13]).is_err());
         assert!(SimpleTokenizer::parse(br#"{"model":{"type":"WordPiece","vocab":{}}}"#).is_err());
@@ -1163,9 +1163,17 @@ mod tests {
                 }
             ]
         });
-        let tok = tokenizer(file);
+        let tok = tokenizer(file.clone());
+        assert_eq!(tok.encode("").unwrap(), [12]);
         assert_eq!(tok.encode("a").unwrap(), [12, 0]);
+        assert_eq!(tok.encode(" a ").unwrap(), [12, 6, 0, 6]);
         assert_eq!(tok.encode("<|begin_of_text|>a").unwrap(), [12, 0]);
+        assert_eq!(tok.encode(" <|begin_of_text|>a ").unwrap(), [6, 12, 0, 6]);
+        assert_eq!(tok.encode("a<|begin_of_text|>").unwrap(), [12, 0, 12]);
+        let two_markers = "<|begin_of_text|><|begin_of_text|>a";
+        assert_eq!(tok.encode(two_markers).unwrap(), [12, 12, 0]);
+        file["post_processor"] = Value::Null;
+        assert_eq!(tokenizer(file).encode(two_markers).unwrap(), [12, 12, 0]);
     }
 
     #[test]
@@ -1255,6 +1263,41 @@ mod tests {
         let ids = tok.encode("<|im_start|>hi hi!<|im_end|>").unwrap();
         assert_eq!(ids, vec![248_045, 2, 4, 5, 248_046]);
         assert_eq!(tok.decode(&ids).unwrap(), "<|im_start|>hi hi!<|im_end|>");
+    }
+
+    #[test]
+    fn qwen35_nfc_accepts_normalized_combining_marks() {
+        let mut file = fixture();
+        let vocab: serde_json::Map<_, _> = byte_alphabet()
+            .into_iter()
+            .enumerate()
+            .map(|(byte, symbol)| (symbol.to_string(), json!(byte)))
+            .collect();
+        file["model"] = json!({"type": "BPE", "vocab": vocab, "merges": []});
+        file["added_tokens"] = json!([]);
+        file["pre_tokenizer"]["pretokenizers"][0]["pattern"]["Regex"] = json!(QWEN35);
+        let tok = tokenizer(file);
+
+        for word in ["कि", "ก่", "بَ", "q\u{0301}", "e\u{030b}\u{0301}", "é", "각"] {
+            let text = format!("{word} 1");
+            assert_eq!(&text[..split_len_tiktoken(&text, 1, true)], word);
+            let ids = tok.encode(word).unwrap();
+            assert_eq!(tok.decode(&ids).unwrap(), word);
+        }
+        for text in [
+            "e\u{0301}",
+            "\u{212b}",
+            "é\u{0323}",
+            "ก\u{0e48}\u{0e38}",
+            "\u{1100}\u{1161}",
+            "가\u{11a8}",
+        ] {
+            assert!(
+                matches!(tok.encode(text), Err(RuntimeError::Tokenizer(message))
+                    if message.contains("requires NFC normalization")),
+                "expected an NFC error for {text:?}"
+            );
+        }
     }
 
     #[test]

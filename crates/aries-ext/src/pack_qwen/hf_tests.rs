@@ -1,7 +1,10 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use super::tests::{SynthEntry, build_synthetic_i8_mxq, write_synthetic_pack};
+use super::tests::{
+    SynthEntry, build_synthetic_i8_mxq, write_synthetic_pack,
+    write_synthetic_pack_with_hadamard_entry,
+};
 use super::{ArchFamily, PackBackend, PackLlmOptions, PartialRopeTable, RopeScaling};
 use crate::PackLlmRunner;
 use crate::error::ExtRuntimeError;
@@ -307,6 +310,63 @@ fn llama32_logits_match_hf_fp32() {
     assert_fp32_parity(ArchFamily::Llama3, &LLAMA32_LOGITS);
 }
 
+fn gemma_config() -> Value {
+    json!({
+        "model_name": "tiny-gemma4",
+        "hidden_size": WIDTH, "vocab_size": WIDTH, "intermediate_size": WIDTH,
+        "num_hidden_layers": 0, "layer_types": [],
+        "num_attention_heads": 2, "num_key_value_heads": 1, "num_global_key_value_heads": 1,
+        "head_dim": 32, "global_head_dim": 32, "sliding_window": 16, "sliding_rope_theta": 10_000.0,
+        "full_rope_theta": 1_000_000.0, "full_partial_rotary_factor": 0.5,
+        "rms_norm_eps": 1e-6, "final_logit_softcapping": 30.0,
+    })
+}
+
+#[test]
+fn malformed_hadamard_caps_are_rejected_at_load() {
+    let cases: &[(bool, Option<&[f32]>, &str)] = &[
+        (false, Some(&[f32::MAX]), "integer"),
+        (false, Some(&[f32::INFINITY]), "integer"),
+        (false, Some(&[f32::NAN]), "integer"),
+        (false, Some(&[-4.0]), "integer"),
+        (false, Some(&[(1u64 << 63) as f32]), "integer"),
+        (false, Some(&[(1u64 << 31) as f32]), "integer"),
+        (false, Some(&[1e20]), "integer"),
+        (false, Some(&[2.5]), "integer"),
+        (false, Some(&[]), "length"),
+        (false, Some(&[2.0, 4.0]), "length"),
+        (true, None, "requires"),
+        (true, Some(&[1.0]), "requires"),
+    ];
+    for (family, config) in [
+        (ArchFamily::Llama3, pack_config(ArchFamily::Llama3)),
+        (ArchFamily::Gemma4, gemma_config()),
+    ] {
+        for &(required, values, detail) in cases {
+            let entry =
+                values.map(|v| SynthEntry::tensor("hadamard_max_block", vec![v.len() as u64], v));
+            let pack = write_synthetic_pack_with_hadamard_entry(
+                family,
+                config.clone(),
+                required,
+                entry.as_ref(),
+                &[],
+            );
+            let opts = PackLlmOptions {
+                backend: PackBackend::CpuSim,
+                ..PackLlmOptions::default()
+            };
+            let result = PackLlmRunner::load(&pack.0, opts);
+            assert!(
+                matches!(result, Err(ExtRuntimeError::Validation(ref message))
+                    if message.contains("hadamard_max_block") && message.contains(detail)),
+                "{family:?} required={required}, tensor={values:?}: {:?}",
+                result.err(),
+            );
+        }
+    }
+}
+
 #[test]
 fn prompt_logits_match_first_generated_token() {
     let qwen = ArchFamily::Qwen3_5;
@@ -315,16 +375,7 @@ fn prompt_logits_match_first_generated_token() {
         .into_iter()
         .take(3)
         .collect();
-    let gemma_config = json!({
-        "model_name": "tiny-gemma4",
-        "hidden_size": WIDTH, "vocab_size": WIDTH, "intermediate_size": WIDTH,
-        "num_hidden_layers": 0, "layer_types": [],
-        "num_attention_heads": 2, "num_key_value_heads": 1, "num_global_key_value_heads": 1,
-        "head_dim": 32, "global_head_dim": 32, "sliding_window": 16, "sliding_rope_theta": 10_000.0,
-        "full_rope_theta": 1_000_000.0, "full_partial_rotary_factor": 0.5,
-        "rms_norm_eps": 1e-6, "final_logit_softcapping": 30.0,
-    });
-    let gemma_pack = write_synthetic_pack(ArchFamily::Gemma4, gemma_config, 0, &gemma_weights);
+    let gemma_pack = write_synthetic_pack(ArchFamily::Gemma4, gemma_config(), 0, &gemma_weights);
     for pack in [qwen_pack, gemma_pack] {
         let opts = PackLlmOptions {
             backend: PackBackend::CpuSim,
@@ -399,6 +450,34 @@ fn llama3_scaled_rope_matches_hf_fp32() {
     };
     assert_rope(64, 500_000.0, scaling, &LLAMA3_HD64);
     assert_rope(32, 500_000.0, scaling, &LLAMA3_HD32);
+}
+
+#[test]
+fn llama3_custom_inverse_frequencies_match_hf_fp32_bits() {
+    // Transformers 5.27.1 CPU reference for the custom Llama 3 scaling config.
+    const HEAD_DIM: usize = 128;
+    #[rustfmt::skip]
+    const EXPECTED: [u32; HEAD_DIM / 2] = [
+        0x3f800000, 0x3f508ac1, 0x3f29e1c6, 0x3f0a6384, 0x3ee177bc, 0x3eb7ab7d, 0x3e959ee3, 0x3e73c461,
+        0x3e4693b0, 0x3e21c3a0, 0x3e03c6a0, 0x3dd6b19c, 0x3daee4ad, 0x3d8e7898, 0x3d681e67, 0x3d3d1684,
+        0x3d1a08c8, 0x3cfaf53f, 0x3ccc6f49, 0x3ca68939, 0x3c87a9c3, 0x3c5d06ec, 0x3c340d6d, 0x3c12ac7f,
+        0x3beef74f, 0x3bc2aa76, 0x3b9e9402, 0x3b812e35, 0x3b527720, 0x3b2b72dc, 0x3af8e67e, 0x3a99ebf4,
+        0x3a39f548, 0x39d8f1ea, 0x396f4852, 0x38ee5174, 0x38ae23ca, 0x388ddb76, 0x38671e67, 0x383c45f9,
+        0x38195ee6, 0x37f9e076, 0x37cb8dd1, 0x37a5d18e, 0x37871424, 0x375c1327, 0x373346d9, 0x37120abb,
+        0x36edefc0, 0x36c1d3c3, 0x369de51d, 0x36809fbc, 0x36518f00, 0x362ab5c5, 0x360b1037, 0x35e2911a,
+        0x35b890b2, 0x3596599a, 0x3574f496, 0x35478b7f, 0x35228d7f, 0x35046b12, 0x34d7bd89, 0x34afbeee,
+    ];
+    let scaling = RopeScaling::Llama3 {
+        factor: 7.5,
+        low_freq_factor: 1.2,
+        high_freq_factor: 3.8,
+        original_max_position_embeddings: 10_240.0,
+    };
+    for (lane, expected) in EXPECTED.into_iter().enumerate() {
+        let exponent = 2.0 * lane as f64 / HEAD_DIM as f64;
+        let actual = scaling.llama3_inv_freq(500_000.0, exponent).unwrap();
+        assert_eq!(actual.to_bits(), expected, "lane {lane}");
+    }
 }
 
 // RoPE reference values from Transformers 5.27.1. The full and partial cases

@@ -27,7 +27,7 @@ use aries_rt::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::archive::{HostTensorDtype, MxqPackArchive};
+use crate::archive::{FEATURE_HADAMARD_BLOCK_V1, HostTensorDtype, MxqPackArchive};
 use crate::error::{ExtRuntimeError, Result};
 use crate::schema::ArchFamily;
 
@@ -1466,6 +1466,28 @@ pub(crate) fn read_host_f32_opt(reader: &MxqPackArchive, name: &str) -> Result<O
     read_host_f32(reader, name).map(Some)
 }
 
+pub(crate) fn parse_hadamard_max_block(reader: &MxqPackArchive) -> Result<usize> {
+    const NAME: &str = "hadamard_max_block";
+    const MAX_BLOCK: u64 = 1 << 30;
+    let mut block = 0;
+    if let Some(data) = read_host_f32_opt(reader, NAME)? {
+        validate_length(NAME, "element", data.len(), 1)?;
+        let value = data[0];
+        if !value.is_finite() || value < 0.0 || value.fract() != 0.0 || value as u64 > MAX_BLOCK {
+            return Err(ExtRuntimeError::Validation(format!(
+                "{NAME} must be an integer in [0, {MAX_BLOCK}], got {value}"
+            )));
+        }
+        block = value as usize;
+    }
+    if reader.has_required_feature(FEATURE_HADAMARD_BLOCK_V1) && block <= 1 {
+        return Err(ExtRuntimeError::Validation(format!(
+            "MXQP v2 declares {FEATURE_HADAMARD_BLOCK_V1} and requires {NAME} > 1"
+        )));
+    }
+    Ok(block)
+}
+
 pub(crate) fn read_host_table(
     reader: &MxqPackArchive,
     name: &str,
@@ -1549,7 +1571,9 @@ fn hadamard_block_for_dim(dim: usize, max_block: usize) -> usize {
     }
     let tz = dim.trailing_zeros();
     let max_pow = 1usize << tz.min(30);
-    let cap = max_block.next_power_of_two();
+    let Some(cap) = max_block.checked_next_power_of_two() else {
+        return max_pow;
+    };
     let cap_le = if cap > max_block { cap >> 1 } else { cap };
     max_pow.min(cap_le).max(1)
 }
@@ -2043,6 +2067,7 @@ impl Gemma4PackRunner {
         let g4_raw = reader.read_entry("gemma4_config.json")?;
         let cfg: Gemma4PackConfig = serde_json::from_slice(&g4_raw)
             .map_err(|e| ExtRuntimeError::Validation(format!("gemma4_config.json: {e}")))?;
+        let hadamard_blk = parse_hadamard_max_block(&reader)?;
 
         let tokenizer = if reader.manifest().find_entry("tokenizer.json").is_some() {
             let tok_raw = reader.read_entry("tokenizer.json")?;
@@ -2103,19 +2128,6 @@ impl Gemma4PackRunner {
             h,
             cfg.vocab_size,
         )?;
-        let hadamard_blk = read_host_f32_opt(&reader, "hadamard_max_block")?
-            .and_then(|v| v.first().copied())
-            .map(|v| v.round() as usize)
-            .unwrap_or(0);
-        if reader.has_required_feature(crate::archive::FEATURE_HADAMARD_BLOCK_V1)
-            && hadamard_blk <= 1
-        {
-            return Err(ExtRuntimeError::Validation(
-                "MXQP v2 bundle declares hadamard_block_v1 without valid hadamard_max_block > 1"
-                    .into(),
-            ));
-        }
-
         let (embed_ple, ple_proj_norm, ple_model_proj, ple_model_proj_smooth_inv) = if cfg.has_ple()
         {
             let ple_dim = cfg.hidden_size_per_layer_input;
@@ -3572,6 +3584,8 @@ mod tests {
 
     #[test]
     fn fwht_involution_and_gemma4_primitives() {
+        assert_eq!(hadamard_block_for_dim(256, 192), 128);
+        assert_eq!(hadamard_block_for_dim(256, usize::MAX), 256);
         let mut v: Vec<f32> = (0..256).map(|i| (i as f32 * 0.17).sin()).collect();
         let orig = v.clone();
         fwht_blocks_inplace(&mut v, 2048);
