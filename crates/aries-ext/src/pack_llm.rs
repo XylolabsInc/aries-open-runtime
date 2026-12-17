@@ -3550,10 +3550,27 @@ impl PackLlmRunner {
         }
     }
 
-    pub fn format_chat_prompt(&self, user_prompt: &str, empty_thought: Option<bool>) -> String {
+    pub fn format_chat_prompt(&self, user_prompt: &str, thought_stub: Option<bool>) -> String {
+        self.format_chat_prompt_with_date(user_prompt, thought_stub, None)
+    }
+
+    /// Return whether this pack uses the Llama 3 Instruct template with a date.
+    pub fn uses_llama3_chat_template(&self) -> bool {
+        matches!(self, Self::QwenLlama(runner) if runner.uses_llama3_chat_template())
+    }
+
+    /// Use the model's chat template with an optional date for Llama 3 Instruct.
+    pub fn format_chat_prompt_with_date(
+        &self,
+        user_prompt: &str,
+        thought_stub: Option<bool>,
+        chat_date: Option<&str>,
+    ) -> String {
         match self {
-            Self::Gemma4(r) => r.format_chat_prompt(user_prompt, empty_thought),
-            Self::QwenLlama(r) => r.format_chat_prompt(user_prompt, empty_thought),
+            Self::Gemma4(r) => r.format_chat_prompt(user_prompt, thought_stub),
+            Self::QwenLlama(r) => {
+                r.format_chat_prompt_with_date(user_prompt, thought_stub, chat_date)
+            }
         }
     }
 
@@ -3581,6 +3598,8 @@ impl PackLlmRunner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pack_qwen::tests::{SynthEntry, build_synthetic_i8_mxq, write_synthetic_pack};
+    use serde_json::json;
 
     #[test]
     fn fwht_involution_and_gemma4_primitives() {
@@ -3611,6 +3630,345 @@ mod tests {
         assert_eq!(x[16], 1.0);
         assert_eq!(x[64 + 16], 1.0);
         assert!((x[0] - 1.0).abs() > 1e-3);
+    }
+
+    fn assert_f32_bits(actual: &[f32], expected: &[f32]) {
+        assert_eq!(actual.len(), expected.len());
+        for (i, (&actual, &expected)) in actual.iter().zip(expected).enumerate() {
+            assert_eq!(actual.to_bits(), expected.to_bits(), "lane {i}");
+        }
+    }
+
+    // Decode one token row using the grouped Q8 layout from main at 2f87b3b1.
+    fn grouped_q8_row(
+        data: &[u8],
+        scales: &[f32],
+        row_cols: usize,
+        group_cols: usize,
+        token_id: usize,
+        scale_mul: f32,
+    ) -> Vec<f32> {
+        let n_rows = data.len() / row_cols;
+        let r = token_id % n_rows;
+        let gpr = row_cols / group_cols;
+        let q_row = &data[r * row_cols..(r + 1) * row_cols];
+        let s_row = &scales[r * gpr..(r + 1) * gpr];
+        q_row
+            .iter()
+            .enumerate()
+            .map(|(i, &q)| f32::from(q as i8) * (s_row[i / group_cols] * scale_mul))
+            .collect()
+    }
+
+    fn gemma4_test_projection(name: &str, input: usize, output: usize) -> SynthEntry {
+        let input_tiles = input.div_ceil(ARIES_TILE_IC);
+        let output_tiles = output.div_ceil(ARIES_TILE_OC);
+        let mut weights = vec![0; input_tiles * output_tiles * ARIES_TILE_IC * ARIES_TILE_OC];
+        let mut params = vec![0; output_tiles * 512];
+        let seed: usize = name.bytes().map(usize::from).sum();
+        let mut scales = Vec::with_capacity(output);
+        for row in 0..output {
+            let tile = row / ARIES_TILE_OC;
+            let lane = row % ARIES_TILE_OC;
+            let first = (5 * row + row / input + seed) % input;
+            let second = (first + 3 + row % 11) % input;
+            for (col, weight) in [(first, 1u8), (second, 0xff)] {
+                let block = tile * input_tiles + col / ARIES_TILE_IC;
+                let offset = (block * ARIES_TILE_IC + col % ARIES_TILE_IC) * ARIES_TILE_OC + lane;
+                weights[offset] = weight;
+            }
+            // Requantize the difference of two int8 values with a factor of 1/2.
+            params[tile * 512 + 256 + lane] = 0x80;
+            params[tile * 512 + 384 + lane] = 0x80;
+            params[tile * 512 + 496] = 23;
+            scales.push(0.03125 + row as f32 * 0.00025);
+        }
+        SynthEntry::mxq(
+            format!("{name}.mxq"),
+            build_synthetic_i8_mxq(input, output, &weights, &params, &scales),
+        )
+    }
+
+    #[test]
+    fn gemma4_ple_embedding_and_prompt_logits_match_bit_for_bit() {
+        const HIDDEN: usize = 64;
+        const PLE_DIM: usize = 32;
+        const LAYERS: usize = 4;
+        const VOCAB: usize = 64;
+        const PLE_VOCAB: usize = 19;
+        const HEADS: usize = 2;
+        const INTER: usize = 64;
+        const SLIDING_HEAD_DIM: usize = 32;
+        const FULL_HEAD_DIM: usize = 64;
+        const HADAMARD_BLOCK: usize = 16;
+        const SLIDING_WINDOW: usize = 3;
+
+        let config = json!({
+            "model_name": "synthetic-gemma4-e2b",
+            "hidden_size": HIDDEN, "intermediate_size": INTER, "vocab_size": VOCAB,
+            "num_hidden_layers": LAYERS, "use_double_wide_mlp": true,
+            "layer_types": ["sliding_attention", "full_attention", "sliding_attention", "full_attention"],
+            "num_attention_heads": HEADS, "num_key_value_heads": 1, "num_global_key_value_heads": 1,
+            "head_dim": SLIDING_HEAD_DIM, "global_head_dim": FULL_HEAD_DIM, "num_kv_shared_layers": 2,
+            "sliding_window": SLIDING_WINDOW, "sliding_rope_theta": 10_000.0,
+            "full_rope_theta": 1_000_000.0, "full_partial_rotary_factor": 0.25,
+            "hidden_size_per_layer_input": PLE_DIM, "vocab_size_per_layer_input": PLE_VOCAB,
+            "rms_norm_eps": 1e-6, "final_logit_softcapping": 30.0, "eos_token_ids": [1],
+        });
+        let quantized_bytes = |rows, cols| -> Vec<u8> {
+            (0..rows * cols)
+                .map(|i| (37 * i + 17 * (i / cols)) as u8)
+                .collect()
+        };
+        let row_scales =
+            |rows| -> Vec<f32> { (0..rows).map(|i| 0.002 + i as f32 * 0.00013).collect() };
+        let token_data = quantized_bytes(VOCAB, HIDDEN);
+        let token_scales = row_scales(VOCAB);
+        let ple_rows = PLE_VOCAB * LAYERS;
+        let ple_data = quantized_bytes(ple_rows, PLE_DIM);
+        let ple_scales = row_scales(ple_rows);
+        let norm =
+            |name: &str, dim: usize| SynthEntry::tensor(name, vec![dim as u64], &vec![1.0; dim]);
+        let mut entries = vec![
+            SynthEntry::raw_tensor(
+                "embed_tokens",
+                HostTensorDtype::Q8,
+                vec![VOCAB as u64, HIDDEN as u64],
+                token_data.clone(),
+            ),
+            SynthEntry::tensor("embed_tokens_scales", vec![VOCAB as u64], &token_scales),
+            SynthEntry::raw_tensor(
+                "embed_tokens_per_layer",
+                HostTensorDtype::Q8,
+                vec![ple_rows as u64, PLE_DIM as u64],
+                ple_data.clone(),
+            ),
+            SynthEntry::tensor(
+                "embed_tokens_per_layer_scales",
+                vec![ple_rows as u64],
+                &ple_scales,
+            ),
+            norm("per_layer_projection_norm", PLE_DIM),
+            gemma4_test_projection("ple_model_proj", HIDDEN, LAYERS * PLE_DIM),
+            norm("final_norm", HIDDEN),
+            gemma4_test_projection("lm_head", HIDDEN, VOCAB),
+        ];
+        for (layer, head_dim) in [SLIDING_HEAD_DIM, FULL_HEAD_DIM]
+            .into_iter()
+            .cycle()
+            .take(LAYERS)
+            .enumerate()
+        {
+            let name = |suffix: &str| format!("layer_{layer:02}_{suffix}");
+            let norm = |suffix, dim| norm(&name(suffix), dim);
+            let proj = |suffix, input, output| gemma4_test_projection(&name(suffix), input, output);
+            let q_dim = HEADS * head_dim;
+            let inter = if layer < 2 {
+                entries.extend([
+                    norm("k_norm", head_dim),
+                    proj("qkv_proj", HIDDEN, q_dim + 2 * head_dim),
+                ]);
+                INTER
+            } else {
+                entries.push(proj("q_proj", HIDDEN, q_dim));
+                2 * INTER
+            };
+            entries.extend([
+                norm("input_layernorm", HIDDEN),
+                norm("q_norm", head_dim),
+                proj("o_proj", q_dim, HIDDEN),
+                norm("post_attention_layernorm", HIDDEN),
+                norm("pre_feedforward_layernorm", HIDDEN),
+                proj("gate_up_proj", HIDDEN, 2 * inter),
+                proj("down_proj", inter, HIDDEN),
+                norm("post_feedforward_layernorm", HIDDEN),
+                proj("ple_gate", HIDDEN, PLE_DIM),
+                proj("ple_proj", PLE_DIM, HIDDEN),
+                norm("post_per_layer_input_norm", HIDDEN),
+                SynthEntry::tensor(name("layer_scalar"), vec![1], &[1.0 - layer as f32 / 32.0]),
+            ]);
+        }
+
+        let pack = write_synthetic_pack(ArchFamily::Gemma4, config, HADAMARD_BLOCK, &entries);
+        let archive = MxqPackArchive::open(&pack.0).unwrap();
+        assert_eq!(
+            archive.header().version,
+            crate::archive::MXQP_VERSION_EXTENDED
+        );
+        assert!(archive.has_required_feature(FEATURE_HADAMARD_BLOCK_V1));
+        let opts = PackLlmOptions {
+            backend: PackBackend::CpuSim,
+            max_seq_len: 16,
+            ..PackLlmOptions::default()
+        };
+        let mut eval_runner = Gemma4PackRunner::load(&pack.0, opts.clone()).unwrap();
+        assert_eq!(eval_runner.hadamard_blk, HADAMARD_BLOCK);
+        assert_eq!(eval_runner.kv_caches.len(), 2);
+        assert_eq!(
+            eval_runner
+                .layers
+                .iter()
+                .map(|layer| (layer.is_full, layer.is_shared, layer.kv_source))
+                .collect::<Vec<_>>(),
+            [
+                (false, false, 0),
+                (true, false, 1),
+                (false, true, 0),
+                (true, true, 1)
+            ]
+        );
+
+        let embed_scale = (HIDDEN as f32).sqrt();
+        let ple_scale = (PLE_DIM as f32).sqrt();
+        let mut token_row = [f32::NAN; HIDDEN];
+        for token_id in 0..=VOCAB {
+            let expected = grouped_q8_row(
+                &token_data,
+                &token_scales,
+                HIDDEN,
+                HIDDEN,
+                token_id,
+                embed_scale,
+            );
+            eval_runner
+                .embed_tokens
+                .decode_row_scaled(token_id, embed_scale, &mut token_row);
+            assert_f32_bits(&token_row, &expected);
+        }
+        let ple_table = eval_runner.embed_ple.as_ref().unwrap();
+        let legacy_ple_row = |token_id| {
+            grouped_q8_row(
+                &ple_data,
+                &ple_scales,
+                LAYERS * PLE_DIM,
+                PLE_DIM,
+                token_id,
+                ple_scale,
+            )
+        };
+        let mut layer_row = [f32::NAN; PLE_DIM];
+        for token_id in 0..=PLE_VOCAB {
+            let expected = legacy_ple_row(token_id);
+            for (layer, expected) in expected.as_chunks::<PLE_DIM>().0.iter().enumerate() {
+                ple_table.decode_row_scaled(
+                    (token_id % PLE_VOCAB) * LAYERS + layer,
+                    ple_scale,
+                    &mut layer_row,
+                );
+                assert_f32_bits(&layer_row, expected);
+            }
+        }
+
+        // The prompt exceeds the sliding window and its final token wraps the PLE vocabulary.
+        let prompt_ids = [2, 19, 5, 7, 41, 62];
+        let logits = eval_runner.eval_prompt_logits(&prompt_ids).unwrap();
+        assert_eq!(logits.len(), prompt_ids.len() * VOCAB);
+        assert!(logits.iter().all(|value| value.is_finite()));
+        let final_logits = &logits[logits.len() - VOCAB..];
+        assert_ne!(final_logits, &logits[..VOCAB]);
+
+        let mut expected_ple = legacy_ple_row(prompt_ids[prompt_ids.len() - 1] as usize);
+        let projected_layers = eval_runner.scratch.ctx_all.as_chunks::<PLE_DIM>().0;
+        for (expected, projected) in expected_ple
+            .as_chunks_mut::<PLE_DIM>()
+            .0
+            .iter_mut()
+            .zip(projected_layers)
+        {
+            let projected = projected.map(|value| value * embed_scale.recip());
+            let mut context = [0.0; PLE_DIM];
+            rms_norm_into(
+                &projected,
+                &[1.0; PLE_DIM],
+                eval_runner.cfg.rms_norm_eps,
+                &mut context,
+            );
+            for (embedding, context) in expected.iter_mut().zip(context) {
+                *embedding = (context + *embedding) * std::f32::consts::FRAC_1_SQRT_2;
+            }
+        }
+        assert_f32_bits(&eval_runner.scratch.tok_ple, &expected_ple);
+
+        let mut generate_runner = Gemma4PackRunner::load(&pack.0, opts).unwrap();
+        let report = generate_runner.generate_ids(&prompt_ids, 1, true).unwrap();
+        // With one generated token, the scratch logits still hold the final prefill row.
+        assert_f32_bits(&generate_runner.scratch.logits, final_logits);
+        let (argmax, top_logit) = final_logits
+            .iter()
+            .copied()
+            .enumerate()
+            .max_by(|(left_id, left), (right_id, right)| {
+                left.total_cmp(right).then_with(|| right_id.cmp(left_id))
+            })
+            .unwrap();
+        assert_eq!(report.generated_ids, [argmax as u32]);
+        assert_eq!(
+            (
+                report.last_logits_top5[0].0,
+                report.last_logits_top5[0].1.to_bits()
+            ),
+            (argmax, top_logit.to_bits())
+        );
+    }
+
+    #[test]
+    fn host_table_q4_and_fp16_rows_match_reference_bits() {
+        let fp16_bits: [u16; 16] = [
+            0x3c00, 0xc000, 0x3800, 0x8000, 0x0001, 0x7bff, 0x0400, 0xbc00, 0x4200, 0xb400, 0x0000,
+            0x8001, 0xc400, 0x4000, 0x3a00, 0x4c00,
+        ];
+        let entries = [
+            SynthEntry::raw_tensor(
+                "q4",
+                HostTensorDtype::Q4,
+                vec![3, 3],
+                vec![0x78, 0x0f, 0xd3, 0x5e, 0xa1],
+            ),
+            SynthEntry::tensor("q4_scales", vec![3], &[0.25, 1.5, 2.0]),
+            SynthEntry::raw_tensor(
+                "fp16",
+                HostTensorDtype::Fp16,
+                vec![2, 8],
+                fp16_bits.into_iter().flat_map(u16::to_le_bytes).collect(),
+            ),
+        ];
+        let pack = write_synthetic_pack(ArchFamily::Gemma4, json!({}), 0, &entries);
+        let reader = MxqPackArchive::open(&pack.0).unwrap();
+        let q4_expected: &[&[f32]] = &[
+            &[-1.0, 0.875, -0.125],
+            &[0.0, 2.25, -2.25],
+            &[-2.0, 5.0, 1.0],
+        ];
+        let half_subnormal = f32::from_bits(0x3300_0000);
+        let fp16_expected: &[&[f32]] = &[
+            &[
+                0.5,
+                -1.0,
+                0.25,
+                -0.0,
+                half_subnormal,
+                32752.0,
+                f32::from_bits(0x3800_0000),
+                -0.5,
+            ],
+            &[1.5, -0.125, 0.0, -half_subnormal, -2.0, 1.0, 0.375, 8.0],
+        ];
+        for (name, expected) in [("q4", q4_expected), ("fp16", fp16_expected)] {
+            let table = read_host_table(
+                &reader,
+                name,
+                &format!("{name}_scales"),
+                expected[0].len(),
+                expected.len(),
+            )
+            .unwrap();
+            let mut actual = vec![f32::NAN; expected[0].len()];
+            for (row, &expected_row) in expected.iter().cycle().take(expected.len() + 1).enumerate()
+            {
+                table.decode_row_scaled(row, 0.5, &mut actual);
+                assert_f32_bits(&actual, expected_row);
+            }
+        }
     }
 
     /// Build a minimal valid Single-mode MXQv7 shard for `load_sharded_proj` / `shared_io` tests.
