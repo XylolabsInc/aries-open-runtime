@@ -215,20 +215,29 @@ impl AriesRuntime {
         let outputs = bundle.outputs.clone();
         let in_act_bits = archive.graph.in_act_bits;
         let out_act_bits = archive.graph.out_act_bits;
-        let standalone_batched_planar = {
+        let (standalone_batched_planar_in, standalone_batched_planar_out) = {
             let m_rows = archive
                 .graph
                 .raw_provenance
                 .get("batched_m")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0);
-            let layout = archive
+            let in_layout = archive
                 .graph
                 .raw_provenance
                 .get("act_layout")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            m_rows > 1 && !layout.is_empty() && layout != "RowMajor"
+            let out_layout = archive
+                .graph
+                .raw_provenance
+                .get("out_layout")
+                .and_then(|v| v.as_str());
+            let planar_in = m_rows > 1 && !in_layout.is_empty() && in_layout != "RowMajor";
+            // Standalone batched GEMM stores outputs per OC tile whenever M > 1, regardless of
+            // input layout (`RowMajor` or `PlanarTileMajor`).
+            let planar_out = m_rows > 1 && out_layout != Some("RowMajor");
+            (planar_in, planar_out)
         };
         let rmi_entries = bundle.rmi_entries.clone();
         let legacy_local_rmi =
@@ -307,7 +316,8 @@ impl AriesRuntime {
                 outputs,
                 in_act_bits,
                 out_act_bits,
-                standalone_batched_planar,
+                standalone_batched_planar_in,
+                standalone_batched_planar_out,
                 rmi_entries,
                 static_rmi_indices,
                 always_write_rmi: legacy_local_rmi,
@@ -502,7 +512,8 @@ pub struct LoadedModel {
     outputs: Vec<TensorDesc>,
     in_act_bits: u8,
     out_act_bits: u8,
-    standalone_batched_planar: bool,
+    standalone_batched_planar_in: bool,
+    standalone_batched_planar_out: bool,
     rmi_entries: Vec<RmiEntry>,
     static_rmi_indices: Vec<u32>,
     always_write_rmi: bool,
@@ -1928,7 +1939,7 @@ impl LoadedModel {
                     input_bytes.len()
                 )));
             }
-        } else if self.standalone_batched_planar {
+        } else if self.standalone_batched_planar_in {
             let expected = in_desc
                 .checked_padded_elements()
                 .and_then(|n| n.checked_mul(in_desc.elem_bytes()))
@@ -1948,7 +1959,7 @@ impl LoadedModel {
                     "output tensor layout does not match out_act_bits=16".into(),
                 )
             })?
-        } else if self.standalone_batched_planar {
+        } else if self.standalone_batched_planar_out {
             out_desc
                 .checked_padded_elements()
                 .and_then(|n| n.checked_mul(out_desc.elem_bytes()))

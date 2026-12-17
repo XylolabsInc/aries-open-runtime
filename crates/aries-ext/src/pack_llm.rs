@@ -1953,7 +1953,20 @@ fn validate_imem_boots_for_mode(
 
 const MIN_IMEM_BOOT_BYTES: usize = 64;
 
-fn decode_dma_2d_word(hi: u32, lo: u32) -> Option<(u8, u8, u8, u8, u8, u8, u8)> {
+#[derive(Debug, Clone, Copy)]
+struct Dma2dWord {
+    unit: u8,
+    src_reg: u8,
+    src_stride_reg: u8,
+    chunk_len_reg: u8,
+    num_lines_reg: u8,
+    dst_reg: u8,
+    dst_stride_reg: u8,
+    bank_src: u8,
+    bank_dst: u8,
+}
+
+fn decode_dma_2d_word(hi: u32, lo: u32) -> Option<Dma2dWord> {
     if (hi >> 24) != 0x0c || (lo & 0x0001_0000) != 0 {
         return None;
     }
@@ -1964,18 +1977,59 @@ fn decode_dma_2d_word(hi: u32, lo: u32) -> Option<(u8, u8, u8, u8, u8, u8, u8)> 
     }
     let unit = ((hi >> 21) & 0x7) as u8;
     let src_reg = ((hi >> 15) & 0x3f) as u8;
+    let src_stride_reg = ((hi >> 9) & 0x3f) as u8;
     let chunk_len_reg = ((hi >> 3) & 0x3f) as u8;
     let num_lines_reg = (((hi & 0x7) << 3) | (lo >> 29)) as u8;
     let dst_reg = ((lo >> 23) & 0x3f) as u8;
-    Some((
+    let dst_stride_reg = ((lo >> 17) & 0x3f) as u8;
+    Some(Dma2dWord {
         unit,
         src_reg,
+        src_stride_reg,
         chunk_len_reg,
         num_lines_reg,
         dst_reg,
+        dst_stride_reg,
         bank_src,
         bank_dst,
-    ))
+    })
+}
+
+fn validate_strided_ddr_bounds(
+    base: u32,
+    stride: u32,
+    chunk_len: u32,
+    num_lines: u32,
+    win_start: u64,
+    win_limit: u64,
+    label: &str,
+) -> Result<u64> {
+    if chunk_len == 0 || num_lines == 0 {
+        return Err(ExtRuntimeError::Validation(format!(
+            "{label}: zero transfer length (chunk_len={chunk_len}, num_lines={num_lines})"
+        )));
+    }
+    let last_step = u64::from(num_lines - 1)
+        .checked_mul(u64::from(stride))
+        .ok_or_else(|| ExtRuntimeError::Validation(format!("{label}: stride*lines overflows")))?;
+    let last_start = u64::from(base).checked_add(last_step).ok_or_else(|| {
+        ExtRuntimeError::Validation(format!("{label}: strided address overflows"))
+    })?;
+    let last_end = last_start
+        .checked_add(u64::from(chunk_len))
+        .ok_or_else(|| ExtRuntimeError::Validation(format!("{label}: strided end overflows")))?;
+    if last_end > u64::from(u32::MAX) + 1 {
+        return Err(ExtRuntimeError::Validation(format!(
+            "{label}: strided extent [0x{base:x}..0x{last_end:x}) wraps 32-bit DDR offset"
+        )));
+    }
+    let win_end = win_start.saturating_add(win_limit);
+    if u64::from(base) < win_start || last_end > win_end {
+        return Err(ExtRuntimeError::Validation(format!(
+            "{label}: strided extent [0x{base:x}..0x{last_end:x}) (stride=0x{stride:x}, len={chunk_len}, lines={num_lines}) exceeds window [0x{win_start:x}..0x{win_end:x})"
+        )));
+    }
+    Ok(last_end)
 }
 
 fn extract_bootstrap_target_isa(data: &[u8]) -> Option<(u64, u64)> {
@@ -2005,16 +2059,22 @@ fn extract_bootstrap_target_isa(data: &[u8]) -> Option<(u64, u64)> {
                 }
             }
             0x0c => {
-                if let Some((_, src_r, len_r, lines_r, dst_r, b_src, b_dst)) =
-                    decode_dma_2d_word(hi, lo)
-                    && b_src == 8
-                    && (b_dst == 0 || b_dst == 1)
+                if let Some(d) = decode_dma_2d_word(hi, lo)
+                    && d.bank_src == 8
+                    && (d.bank_dst == 0 || d.bank_dst == 1)
                 {
-                    let dst = r[dst_r as usize];
-                    if dst == 0x0880_0000 || dst == 0x0080_0000 {
-                        let ddr_addr = ARIES_DRAM_BASE + u64::from(r[src_r as usize]);
-                        let load_bytes =
-                            u64::from(r[len_r as usize]) * u64::from(r[lines_r as usize]);
+                    let dst = r[d.dst_reg as usize];
+                    let chunk_len = r[d.chunk_len_reg as usize];
+                    let num_lines = r[d.num_lines_reg as usize];
+                    let src_stride = r[d.src_stride_reg as usize];
+                    let dst_stride = r[d.dst_stride_reg as usize];
+                    if (dst == 0x0880_0000 || dst == 0x0080_0000)
+                        && chunk_len > 0
+                        && num_lines > 0
+                        && (num_lines == 1 || (src_stride == chunk_len && dst_stride == chunk_len))
+                    {
+                        let ddr_addr = ARIES_DRAM_BASE + u64::from(r[d.src_reg as usize]);
+                        let load_bytes = u64::from(chunk_len) * u64::from(num_lines);
                         return Some((ddr_addr, load_bytes));
                     }
                 }
@@ -2053,14 +2113,25 @@ fn extract_controller_local_loads_isa(data: &[u8]) -> Option<[(u64, u64); 4]> {
                 }
             }
             0x0c => {
-                if let Some((0, src_r, len_r, lines_r, dst_r, 8, 1)) = decode_dma_2d_word(hi, lo) {
-                    let dst = r[dst_r as usize];
-                    if (dst & 0x00ff_ffff) == 0x0080_0000 {
+                if let Some(d) = decode_dma_2d_word(hi, lo)
+                    && d.unit == 0
+                    && d.bank_src == 8
+                    && d.bank_dst == 1
+                {
+                    let dst = r[d.dst_reg as usize];
+                    let chunk_len = r[d.chunk_len_reg as usize];
+                    let num_lines = r[d.num_lines_reg as usize];
+                    let src_stride = r[d.src_stride_reg as usize];
+                    let dst_stride = r[d.dst_stride_reg as usize];
+                    if (dst & 0x00ff_ffff) == 0x0080_0000
+                        && chunk_len > 0
+                        && num_lines > 0
+                        && (num_lines == 1 || (src_stride == chunk_len && dst_stride == chunk_len))
+                    {
                         let core = (dst >> 24) as usize;
                         if core < 4 {
-                            let ddr_addr = ARIES_DRAM_BASE + u64::from(r[src_r as usize]);
-                            let load_bytes =
-                                u64::from(r[len_r as usize]) * u64::from(r[lines_r as usize]);
+                            let ddr_addr = ARIES_DRAM_BASE + u64::from(r[d.src_reg as usize]);
+                            let load_bytes = u64::from(chunk_len) * u64::from(num_lines);
                             slots[core] = Some((ddr_addr, load_bytes));
                         }
                     }
@@ -2083,7 +2154,7 @@ fn verify_local_gemm_stream_geometry(
     in_limit: u64,
     out_ddr_off: u64,
     out_limit: u64,
-) -> Result<u64> {
+) -> Result<Vec<(u64, u64)>> {
     if data.len() <= 64 || (data.len() & 7) != 0 {
         return Err(ExtRuntimeError::Validation(format!(
             "{name}: variant id={variant_id} local stream 0x{laddr:010x} invalid length {} B",
@@ -2103,7 +2174,7 @@ fn verify_local_gemm_stream_geometry(
     let mut mac_count = 0usize;
     let mut in_loads = 0usize;
     let mut out_stores = 0usize;
-    let mut out_stored_bytes = 0u64;
+    let mut out_intervals: Vec<(u64, u64)> = Vec::new();
     let mut halted = false;
 
     const MAX_STEPS: usize = 200_000;
@@ -2204,29 +2275,52 @@ fn verify_local_gemm_stream_geometry(
                 break;
             }
             0x0c => {
-                if let Some((unit, src_r, len_r, lines_r, dst_r, b_src, b_dst)) =
-                    decode_dma_2d_word(hi, lo)
-                {
-                    let bytes = u64::from(r[len_r as usize]) * u64::from(r[lines_r as usize]);
-                    if unit == 0 && b_src == 8 && b_dst == 0 {
-                        let src = u64::from(r[src_r as usize]);
-                        let end = src.saturating_add(bytes);
-                        if src < in_ddr_off || end > in_ddr_off.saturating_add(in_limit) {
+                if let Some(d) = decode_dma_2d_word(hi, lo) {
+                    let chunk_len = r[d.chunk_len_reg as usize];
+                    let num_lines = r[d.num_lines_reg as usize];
+                    if d.unit == 0 && d.bank_src == 8 && d.bank_dst == 0 {
+                        let src = r[d.src_reg as usize];
+                        let src_stride = r[d.src_stride_reg as usize];
+                        let label = format!(
+                            "{name}: variant id={variant_id} local stream 0x{laddr:010x} input DMA_LOAD (rows={expected_rows})"
+                        );
+                        validate_strided_ddr_bounds(
+                            src, src_stride, chunk_len, num_lines, in_ddr_off, in_limit, &label,
+                        )?;
+                        in_loads += 1;
+                    } else if d.unit == 5 && d.bank_src == 0 && d.bank_dst == 8 {
+                        let dst = r[d.dst_reg as usize];
+                        let dst_stride = r[d.dst_stride_reg as usize];
+                        let label = format!(
+                            "{name}: variant id={variant_id} local stream 0x{laddr:010x} output DMA_STORE (rows={expected_rows})"
+                        );
+                        let last_end = validate_strided_ddr_bounds(
+                            dst,
+                            dst_stride,
+                            chunk_len,
+                            num_lines,
+                            out_ddr_off,
+                            out_limit,
+                            &label,
+                        )?;
+                        if num_lines > 1 && dst_stride < chunk_len {
                             return Err(ExtRuntimeError::Validation(format!(
-                                "{name}: variant id={variant_id} local stream 0x{laddr:010x} input DMA_LOAD [0x{src:x}..0x{end:x}) exceeds rows={expected_rows} window ({in_limit} B)"
+                                "{label}: overlapping lines (dst_stride=0x{dst_stride:x} < chunk_len=0x{chunk_len:x}, lines={num_lines})"
                             )));
                         }
-                        in_loads += 1;
-                    } else if unit == 5 && b_src == 0 && b_dst == 8 {
-                        let dst = u64::from(r[dst_r as usize]);
-                        let end = dst.saturating_add(bytes);
-                        if dst < out_ddr_off || end > out_ddr_off.saturating_add(out_limit) {
+                        if num_lines == 1 || dst_stride == chunk_len {
+                            out_intervals.push((u64::from(dst), last_end));
+                        } else if num_lines > 65_536 {
                             return Err(ExtRuntimeError::Validation(format!(
-                                "{name}: variant id={variant_id} local stream 0x{laddr:010x} output DMA_STORE [0x{dst:x}..0x{end:x}) exceeds rows={expected_rows} window ({out_limit} B)"
+                                "{label}: non-contiguous line count {num_lines} exceeds verification cap"
                             )));
+                        } else {
+                            for line in 0..num_lines {
+                                let s = u64::from(dst) + u64::from(line) * u64::from(dst_stride);
+                                out_intervals.push((s, s + u64::from(chunk_len)));
+                            }
                         }
                         out_stores += 1;
-                        out_stored_bytes = out_stored_bytes.saturating_add(bytes);
                     }
                 }
                 pc += 1;
@@ -2241,7 +2335,7 @@ fn verify_local_gemm_stream_geometry(
             "{name}: variant id={variant_id} local stream 0x{laddr:010x} incomplete execution (halted={halted}, mac={mac_count}, in_dma={in_loads}, out_dma={out_stores})"
         )));
     }
-    Ok(out_stored_bytes)
+    Ok(out_intervals)
 }
 
 /// Pre-load verification for MXQv8 `gemm_variants_v1` archives before allocating or writing DDR:
@@ -2616,10 +2710,10 @@ fn validate_v8_variants_before_load(
             }
             let in_ddr_off = in_compiled - ARIES_DRAM_BASE;
             let out_ddr_off = out_compiled - ARIES_DRAM_BASE;
-            let mut total_out_stored = 0u64;
+            let mut all_out_intervals: Vec<(u64, u64)> = Vec::new();
             for (laddr, lblob) in &local_blobs {
                 let ldata = archive.blob_bytes(lblob);
-                let stored = verify_local_gemm_stream_geometry(
+                let intervals = verify_local_gemm_stream_geometry(
                     name,
                     v.id,
                     v.rows as u64,
@@ -2630,11 +2724,29 @@ fn validate_v8_variants_before_load(
                     out_ddr_off,
                     req_out,
                 )?;
-                total_out_stored = total_out_stored.saturating_add(stored);
+                all_out_intervals.extend(intervals);
             }
-            if total_out_stored != req_out {
+            all_out_intervals.sort_by_key(|&(s, e)| (s, e));
+            let expected_end = out_ddr_off.saturating_add(req_out);
+            let mut cursor = out_ddr_off;
+            for &(s, e) in &all_out_intervals {
+                if s < cursor {
+                    return Err(ExtRuntimeError::Validation(format!(
+                        "{name}: variant id={} (rows={}) output DMA_STORE overlap [0x{s:x}..0x{e:x}) with prior write up to 0x{cursor:x}",
+                        v.id, v.rows
+                    )));
+                }
+                if s > cursor {
+                    return Err(ExtRuntimeError::Validation(format!(
+                        "{name}: variant id={} (rows={}) output DMA_STORE uncovered gap [0x{cursor:x}..0x{s:x})",
+                        v.id, v.rows
+                    )));
+                }
+                cursor = e;
+            }
+            if cursor != expected_end {
                 return Err(ExtRuntimeError::Validation(format!(
-                    "{name}: variant id={} (rows={}) executable output DMA_STORE total {total_out_stored} B != expected {req_out} B",
+                    "{name}: variant id={} (rows={}) output DMA_STORE coverage ended at 0x{cursor:x}, expected 0x{expected_end:x} ({req_out} B)",
                     v.id, v.rows
                 )));
             }
@@ -10637,14 +10749,18 @@ mod tests {
                     for _ in 1..8 {
                         push_inst(&mut lbytes, 0, 0);
                     }
-                    // Cold entry word 8: MOVI r8=rows, input DMA u=0, MAC_EXEC(r8), output DMA u=5, HALT
+                    // Cold entry word 8: MOVI r8=rows, multi-line 2D input DMA u=0 (lines=rows,
+                    // chunk_len=in_row_bytes, stride=in_row_bytes), MAC_EXEC(r8), multi-line 2D
+                    // output DMA u=5 (lines=rows, chunk_len=out_tile_bytes, stride=out_tile_bytes), HALT.
                     let (hi, lo) = enc_movi(8, rows);
                     push_inst(&mut lbytes, hi, lo);
                     let (hi, lo) = enc_movi(17, (in_addr - ARIES_DRAM_BASE) as u32);
                     push_inst(&mut lbytes, hi, lo);
-                    let (hi, lo) = enc_movi(18, rows * in_row_bytes);
+                    let (hi, lo) = enc_movi(18, in_row_bytes);
                     push_inst(&mut lbytes, hi, lo);
-                    let (hi, lo) = enc_movi(19, 1);
+                    let (hi, lo) = enc_movi(19, rows);
+                    push_inst(&mut lbytes, hi, lo);
+                    let (hi, lo) = enc_movi(21, 4096); // scratch large register for stride mutation tests
                     push_inst(&mut lbytes, hi, lo);
                     let (hi, lo) = enc_dma2d(0, 17, 18, 18, 19, 16, 18, 8, 0);
                     push_inst(&mut lbytes, hi, lo);
@@ -10654,9 +10770,9 @@ mod tests {
                         + (gcore as u32) * rows * out_tile_bytes;
                     let (hi, lo) = enc_movi(41, out_off);
                     push_inst(&mut lbytes, hi, lo);
-                    let (hi, lo) = enc_movi(42, rows * out_tile_bytes);
+                    let (hi, lo) = enc_movi(42, out_tile_bytes);
                     push_inst(&mut lbytes, hi, lo);
-                    let (hi, lo) = enc_movi(43, 1);
+                    let (hi, lo) = enc_movi(43, rows);
                     push_inst(&mut lbytes, hi, lo);
                     let (hi, lo) = enc_dma2d(5, 40, 42, 42, 43, 41, 42, 0, 8);
                     push_inst(&mut lbytes, hi, lo);
@@ -12097,7 +12213,9 @@ mod tests {
         .expect("swapped @INB variant IDs must fail row-geometry check");
         let err_swap_msg = err_swap.to_string();
         assert!(
-            err_swap_msg.contains("exceeds rows=1 window") || err_swap_msg.contains("MAC_EXEC M="),
+            err_swap_msg.contains("strided extent")
+                || err_swap_msg.contains("exceeds window")
+                || err_swap_msg.contains("MAC_EXEC M="),
             "expected row-geometry mismatch (input DMA window or MAC_EXEC M), got: {err_swap_msg}"
         );
 
@@ -12151,6 +12269,111 @@ mod tests {
         assert!(
             err_short.to_string().contains("invalid IMEM bootstrap"),
             "{err_short}"
+        );
+
+        // Helper for mutating raw instruction bytes inside a checksummed @INB blob and reparsing.
+        let load_mutated_blob =
+            |mutate: &dyn Fn(&mut Vec<u8>, &MxqArchive)| -> Result<ResidentSubgraph> {
+                let mut raw = base_bytes.clone();
+                let parsed_base = MxqArchive::parse(&base_bytes).unwrap();
+                mutate(&mut raw, &parsed_base);
+                let archive = MxqArchive::parse(&raw).unwrap();
+                let mock = Arc::new(MockDevice::new());
+                let dev: Arc<dyn AriesDevice> = mock.clone();
+                let mut alloc = BankAllocator::new(4);
+                let res = load_subgraph_archive(
+                    "mutated_blob",
+                    &archive,
+                    false,
+                    true,
+                    &PackBackend::Mock,
+                    Some(&dev),
+                    &mut alloc,
+                    Some((ARIES_DRAM_BASE, ARIES_DRAM_BASE + 0x10000)),
+                );
+                if res.is_err() {
+                    assert_eq!(
+                        mock.active_ddr_allocations(),
+                        0,
+                        "failed DMA stride/coverage check must not allocate DDR"
+                    );
+                }
+                res
+            };
+        let patch_blob_word =
+            |raw: &mut [u8], blob: &aries_mxq::BlobDesc, word_idx: usize, hi: u32, lo: u32| {
+                let off = blob.data_offset + word_idx * 8;
+                raw[off..off + 4].copy_from_slice(&lo.to_le_bytes());
+                raw[off + 4..off + 8].copy_from_slice(&hi.to_le_bytes());
+                let csum = aries_mxq::mxq_byte_sum(
+                    &raw[blob.data_offset..blob.data_offset + blob.data_len],
+                );
+                let csum_off = blob.data_offset + blob.data_len;
+                raw[csum_off..csum_off + 4].copy_from_slice(&csum.to_le_bytes());
+            };
+        let find_v1_locals = |a: &MxqArchive| -> Vec<aries_mxq::BlobDesc> {
+            a.bundles[0]
+                .instruction_blobs
+                .iter()
+                .filter(|b| {
+                    b.variant_id == Some(1) && b.kind == BlobKind::Instruction && b.data_len == 4096
+                })
+                .cloned()
+                .collect()
+        };
+
+        // 11. Inflated u=0 DMA_LOAD src_stride (point src_stride_reg to r21=4096): chunk_len*lines
+        // stays 256 B, but strided extent reaches 3*4096+64 = 12,352 B > 256 B input window!
+        let err_in_stride = load_mutated_blob(&|raw, a| {
+            let locals = find_v1_locals(a);
+            assert_eq!(locals.len(), 8);
+            // Word 13 is the u=0 DMA_2D instruction (after 8 warm + 5 MOVIs).
+            let off = locals[0].data_offset + 13 * 8;
+            let lo = u32::from_le_bytes(raw[off..off + 4].try_into().unwrap());
+            let mut hi = u32::from_le_bytes(raw[off + 4..off + 8].try_into().unwrap());
+            hi = (hi & !(0x3f << 9)) | (21u32 << 9);
+            patch_blob_word(raw, &locals[0], 13, hi, lo);
+        })
+        .err()
+        .expect("inflated u=0 src_stride must fail pre-load validation");
+        assert!(
+            err_in_stride.to_string().contains("strided extent"),
+            "{err_in_stride}"
+        );
+
+        // 12. Inflated u=5 DMA_STORE dst_stride (point dst_stride_reg to r21=4096): chunk_len*lines
+        // stays 256 B, but strided extent exceeds the 2,048 B output window!
+        let err_out_stride = load_mutated_blob(&|raw, a| {
+            let locals = find_v1_locals(a);
+            // Word 18 is the u=5 DMA_2D instruction (13=in_dma, 14=mac, 15..17=out MOVIs, 18=out_dma).
+            let off = locals[7].data_offset + 18 * 8;
+            let mut lo = u32::from_le_bytes(raw[off..off + 4].try_into().unwrap());
+            let hi = u32::from_le_bytes(raw[off + 4..off + 8].try_into().unwrap());
+            lo = (lo & !(0x3f << 17)) | (21u32 << 17);
+            patch_blob_word(raw, &locals[7], 18, hi, lo);
+        })
+        .err()
+        .expect("inflated u=5 dst_stride must fail pre-load validation");
+        assert!(
+            err_out_stride.to_string().contains("strided extent"),
+            "{err_out_stride}"
+        );
+
+        // 13. Overlapping output DMA_STORE across cores: copy core 0's MOVI r41 (word 15) into
+        // core 1 so total stored bytes across all 8 cores STILL equals 2,048 B, while core 0's
+        // region is written twice and core 1's region is uncovered!
+        let err_overlap = load_mutated_blob(&|raw, a| {
+            let locals = find_v1_locals(a);
+            let off0 = locals[0].data_offset + 15 * 8;
+            let lo0 = u32::from_le_bytes(raw[off0..off0 + 4].try_into().unwrap());
+            let hi0 = u32::from_le_bytes(raw[off0 + 4..off0 + 8].try_into().unwrap());
+            patch_blob_word(raw, &locals[1], 15, hi0, lo0);
+        })
+        .err()
+        .expect("overlapping output stores across cores must fail pre-load validation");
+        assert!(
+            err_overlap.to_string().contains("DMA_STORE overlap"),
+            "{err_overlap}"
         );
     }
 
