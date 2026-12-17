@@ -949,6 +949,7 @@ impl Gemma4MmEncoder {
                     dev.as_ref(),
                     &mut alloc,
                     io.as_ref(),
+                    opts.shared_io,
                 )?;
                 let pos_embed = read_host_table(
                     &reader,
@@ -983,6 +984,7 @@ impl Gemma4MmEncoder {
                             dev.as_ref(),
                             &mut alloc,
                             io.as_ref(),
+                            opts.shared_io,
                         )?,
                         k_proj: load_sharded_proj(
                             &reader,
@@ -991,6 +993,7 @@ impl Gemma4MmEncoder {
                             dev.as_ref(),
                             &mut alloc,
                             io.as_ref(),
+                            opts.shared_io,
                         )?,
                         v_proj: load_sharded_proj(
                             &reader,
@@ -999,6 +1002,7 @@ impl Gemma4MmEncoder {
                             dev.as_ref(),
                             &mut alloc,
                             io.as_ref(),
+                            opts.shared_io,
                         )?,
                         o_proj: load_sharded_proj(
                             &reader,
@@ -1007,6 +1011,7 @@ impl Gemma4MmEncoder {
                             dev.as_ref(),
                             &mut alloc,
                             io.as_ref(),
+                            opts.shared_io,
                         )?,
                         gate_proj: load_sharded_proj(
                             &reader,
@@ -1015,6 +1020,7 @@ impl Gemma4MmEncoder {
                             dev.as_ref(),
                             &mut alloc,
                             io.as_ref(),
+                            opts.shared_io,
                         )?,
                         up_proj: load_sharded_proj(
                             &reader,
@@ -1023,6 +1029,7 @@ impl Gemma4MmEncoder {
                             dev.as_ref(),
                             &mut alloc,
                             io.as_ref(),
+                            opts.shared_io,
                         )?,
                         down_proj: load_sharded_proj(
                             &reader,
@@ -1031,6 +1038,7 @@ impl Gemma4MmEncoder {
                             dev.as_ref(),
                             &mut alloc,
                             io.as_ref(),
+                            opts.shared_io,
                         )?,
                     });
                 }
@@ -1043,6 +1051,7 @@ impl Gemma4MmEncoder {
                     dev.as_ref(),
                     &mut alloc,
                     io.as_ref(),
+                    opts.shared_io,
                 )?;
                 MmModelRt::Vision(Box::new(VisionEncoderRt {
                     cfg,
@@ -1068,6 +1077,7 @@ impl Gemma4MmEncoder {
                     dev.as_ref(),
                     &mut alloc,
                     io.as_ref(),
+                    opts.shared_io,
                 )?;
                 if cfg.hidden_size == 0 {
                     return Err(ExtRuntimeError::Validation(
@@ -1111,6 +1121,7 @@ impl Gemma4MmEncoder {
                             dev.as_ref(),
                             &mut alloc,
                             io.as_ref(),
+                            opts.shared_io,
                         )?,
                         f1_2: load_sharded_proj(
                             &reader,
@@ -1119,6 +1130,7 @@ impl Gemma4MmEncoder {
                             dev.as_ref(),
                             &mut alloc,
                             io.as_ref(),
+                            opts.shared_io,
                         )?,
                         q_proj: load_sharded_proj(
                             &reader,
@@ -1127,6 +1139,7 @@ impl Gemma4MmEncoder {
                             dev.as_ref(),
                             &mut alloc,
                             io.as_ref(),
+                            opts.shared_io,
                         )?,
                         k_proj: load_sharded_proj(
                             &reader,
@@ -1135,6 +1148,7 @@ impl Gemma4MmEncoder {
                             dev.as_ref(),
                             &mut alloc,
                             io.as_ref(),
+                            opts.shared_io,
                         )?,
                         v_proj: load_sharded_proj(
                             &reader,
@@ -1143,6 +1157,7 @@ impl Gemma4MmEncoder {
                             dev.as_ref(),
                             &mut alloc,
                             io.as_ref(),
+                            opts.shared_io,
                         )?,
                         attn_post: load_sharded_proj(
                             &reader,
@@ -1151,6 +1166,7 @@ impl Gemma4MmEncoder {
                             dev.as_ref(),
                             &mut alloc,
                             io.as_ref(),
+                            opts.shared_io,
                         )?,
                         lc_start: load_sharded_proj(
                             &reader,
@@ -1159,6 +1175,7 @@ impl Gemma4MmEncoder {
                             dev.as_ref(),
                             &mut alloc,
                             io.as_ref(),
+                            opts.shared_io,
                         )?,
                         lc_end: load_sharded_proj(
                             &reader,
@@ -1167,6 +1184,7 @@ impl Gemma4MmEncoder {
                             dev.as_ref(),
                             &mut alloc,
                             io.as_ref(),
+                            opts.shared_io,
                         )?,
                         f2_1: load_sharded_proj(
                             &reader,
@@ -1175,6 +1193,7 @@ impl Gemma4MmEncoder {
                             dev.as_ref(),
                             &mut alloc,
                             io.as_ref(),
+                            opts.shared_io,
                         )?,
                         f2_2: load_sharded_proj(
                             &reader,
@@ -1183,6 +1202,7 @@ impl Gemma4MmEncoder {
                             dev.as_ref(),
                             &mut alloc,
                             io.as_ref(),
+                            opts.shared_io,
                         )?,
                     });
                 }
@@ -1193,6 +1213,7 @@ impl Gemma4MmEncoder {
                     dev.as_ref(),
                     &mut alloc,
                     io.as_ref(),
+                    opts.shared_io,
                 )?;
                 let output_proj_bias = read_host_f32(&reader, "aud_output_proj_bias")?;
                 let embed_proj = load_sharded_proj(
@@ -1202,6 +1223,7 @@ impl Gemma4MmEncoder {
                     dev.as_ref(),
                     &mut alloc,
                     io.as_ref(),
+                    opts.shared_io,
                 )?;
                 MmModelRt::Audio(Box::new(AudioEncoderRt {
                     cfg,
@@ -1228,6 +1250,7 @@ impl Gemma4MmEncoder {
                     dev.as_ref(),
                     &mut alloc,
                     io.as_ref(),
+                    opts.shared_io,
                 )?;
                 let patch_dense_b = read_host_f32(&reader, "uni_patch_dense_b")?;
                 let ln2_w = read_host_f32(&reader, "uni_patch_ln2_w")?;
@@ -1248,6 +1271,7 @@ impl Gemma4MmEncoder {
                     dev.as_ref(),
                     &mut alloc,
                     io.as_ref(),
+                    opts.shared_io,
                 )?;
                 let embed_audio_proj = if reader
                     .manifest()
@@ -1265,6 +1289,7 @@ impl Gemma4MmEncoder {
                         dev.as_ref(),
                         &mut alloc,
                         io.as_ref(),
+                        opts.shared_io,
                     )?)
                 } else {
                     None
