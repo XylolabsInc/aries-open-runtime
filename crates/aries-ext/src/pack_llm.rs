@@ -11,6 +11,7 @@
 //!   `0xFF44` post-MAC requantization stripes for offline debugging (MLA100 silicon execution
 //!   uses the `Device` backend; zero compiler crate dependencies).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -20,10 +21,13 @@ use aries_ioctl::{
     ARIES_OPEN_OP_WAIT_DONE, AriesDevice, CoreSelection, CqBatchOp, DmaDirection, LockCoreMode,
     MockDevice,
 };
-use aries_mxq::{ARIES_DRAM_BASE, BlobKind, CoreMode, MxqArchive, RelocGroup, TensorDesc};
+use aries_mxq::{
+    ARIES_DRAM_BASE, ARIES_MAX_DDR_BANKS, BlobKind, CoreMode, MxqArchive, RelocGroup, TensorDesc,
+};
 use aries_rt::quant::unpack_f16_to_f32_into;
 use aries_rt::{
     AriesRuntime, DdrAllocation, PinnedHostBuffer, SimpleTokenizer, core_seq_to_imem_addr,
+    core_seq_to_rmi_base, imem_addr_to_core_seq,
 };
 use serde::{Deserialize, Serialize};
 
@@ -160,6 +164,10 @@ pub struct PackGenReport {
     pub generated_text: String,
     pub load_ms: f64,
     pub prefill_ms: f64,
+    #[serde(default)]
+    pub prefill_npu_ms: f64,
+    #[serde(default)]
+    pub prefill_host_ms: f64,
     pub decode_ms: f64,
     pub decode_tok_s: f64,
     pub host_ms_per_tok: f64,
@@ -282,19 +290,68 @@ fn requant_fixed_o16(acc: i64, p: PostMacParam) -> i32 {
     q.clamp(i128::from(ARIES_A16_MIN), i128::from(ARIES_A16_MAX)) as i32
 }
 
-/// Compute `max_o ||W_q[o, :]||_2` directly from a packed `@WEG` blob in one sequential pass
-/// (row L2 norm is invariant under IC tile bank interleaving; padding channels are zero).
-fn max_weight_row_l2_from_archive(archive: &MxqArchive, oc: usize, ic: usize) -> Result<f32> {
+/// Select the highest-parallelism core mode declared by an `.mxq` archive (`Global8` > `Global4` > `Single`).
+fn select_pack_exec_mode(archive: &MxqArchive) -> CoreMode {
+    let modes = archive.supported_modes();
+    if modes.contains(&CoreMode::Global8) {
+        CoreMode::Global8
+    } else if modes.contains(&CoreMode::Global4) {
+        CoreMode::Global4
+    } else {
+        CoreMode::Single
+    }
+}
+
+/// Gather packed `@WEG` bytes for `mode`, borrowing directly for single-blob containers and
+/// concatenating multi-bank striped `Global4`/`Global8` weight blobs in ascending bank-address order.
+fn collect_weight_bytes_for_mode<'a>(
+    archive: &'a MxqArchive,
+    mode: CoreMode,
+) -> Result<Cow<'a, [u8]>> {
     let bundle = archive
         .bundles
         .first()
         .ok_or_else(|| ExtRuntimeError::Validation("empty MXQ bundle".into()))?;
-    let weg_blob = bundle
+    let mut matched: Vec<(u64, &_)> = bundle
         .static_blobs
         .iter()
-        .find(|b| b.kind == BlobKind::Weights)
-        .ok_or_else(|| ExtRuntimeError::Validation("MXQ missing Weight blob".into()))?;
-    let weg = archive.blob_bytes(weg_blob);
+        .filter(|b| b.kind == BlobKind::Weights)
+        .filter_map(|b| b.addr_for_mode(mode).map(|addr| (addr, b)))
+        .collect();
+    if matched.is_empty() {
+        matched = bundle
+            .static_blobs
+            .iter()
+            .filter(|b| b.kind == BlobKind::Weights)
+            .map(|b| (b.locations.first().map_or(0, |l| l.npu_addr), b))
+            .collect();
+    }
+    if matched.is_empty() {
+        return Err(ExtRuntimeError::Validation(
+            "MXQ missing Weight blob".into(),
+        ));
+    }
+    if matched.len() == 1 {
+        return Ok(Cow::Borrowed(archive.blob_bytes(matched[0].1)));
+    }
+    matched.sort_by_key(|&(addr, _)| addr);
+    let total: usize = matched.iter().map(|(_, b)| b.data_len).sum();
+    let mut merged = Vec::with_capacity(total);
+    for (_, blob) in matched {
+        merged.extend_from_slice(archive.blob_bytes(blob));
+    }
+    Ok(Cow::Owned(merged))
+}
+
+/// Compute `max_o ||W_q[o, :]||_2` directly from packed `@WEG` blob(s) in one sequential pass
+/// (row L2 norm is invariant under IC tile bank interleaving; padding channels are zero).
+fn max_weight_row_l2_from_archive(
+    archive: &MxqArchive,
+    mode: CoreMode,
+    oc: usize,
+    ic: usize,
+) -> Result<f32> {
+    let weg = collect_weight_bytes_for_mode(archive, mode)?;
     let oc_blocks = oc.div_ceil(ARIES_TILE_OC);
     let ic_blocks = ic.div_ceil(ARIES_TILE_IC);
     let unit = checked_dimension(
@@ -467,22 +524,29 @@ struct CpuSimLinear {
 }
 
 impl CpuSimLinear {
-    fn from_archive(archive: &MxqArchive, oc: usize, ic: usize, out_is_16: bool) -> Result<Self> {
+    fn from_archive(
+        archive: &MxqArchive,
+        mode: CoreMode,
+        oc: usize,
+        ic: usize,
+        out_is_16: bool,
+    ) -> Result<Self> {
         let bundle = archive
             .bundles
             .first()
             .ok_or_else(|| ExtRuntimeError::Validation("empty MXQ bundle".into()))?;
-        let weg_blob = bundle
-            .static_blobs
-            .iter()
-            .find(|b| b.kind == BlobKind::Weights)
-            .ok_or_else(|| ExtRuntimeError::Validation("MXQ missing Weight blob".into()))?;
+        let weg = collect_weight_bytes_for_mode(archive, mode)?;
         let prm_blob = bundle
             .static_blobs
             .iter()
-            .find(|b| b.kind == BlobKind::Descriptor)
+            .find(|b| b.kind == BlobKind::Descriptor && b.addr_for_mode(mode).is_some())
+            .or_else(|| {
+                bundle
+                    .static_blobs
+                    .iter()
+                    .find(|b| b.kind == BlobKind::Descriptor)
+            })
             .ok_or_else(|| ExtRuntimeError::Validation("MXQ missing Param blob".into()))?;
-        let weg = archive.blob_bytes(weg_blob);
         let prm = archive.blob_bytes(prm_blob);
 
         let oc_blocks = oc.div_ceil(ARIES_TILE_OC);
@@ -502,9 +566,9 @@ impl CpuSimLinear {
         let bits = weg.len() / unit;
         let bank_interleave = ic_blocks * ARIES_TILE_IC >= 128;
         let w_q = match bits {
-            8 => unpack_aries_i8_fc(weg, oc, ic, bank_interleave),
-            4 => unpack_aries_w4_fc(weg, oc, ic, bank_interleave),
-            2 => unpack_aries_w2_fc(weg, oc, ic, bank_interleave),
+            8 => unpack_aries_i8_fc(&weg, oc, ic, bank_interleave),
+            4 => unpack_aries_w4_fc(&weg, oc, ic, bank_interleave),
+            2 => unpack_aries_w2_fc(&weg, oc, ic, bank_interleave),
             other => {
                 return Err(ExtRuntimeError::Validation(format!(
                     "unsupported ARIES weight bits={other}"
@@ -688,18 +752,31 @@ impl BankAllocator {
             .ok_or_else(|| ExtRuntimeError::Validation(format!("DDR span {span} exceeds one bank")))
     }
 
-    fn alloc_bank0(&mut self, dev: &Arc<dyn AriesDevice>, span: u64) -> Result<DdrAllocation> {
+    fn alloc_in_bank(
+        &mut self,
+        dev: &Arc<dyn AriesDevice>,
+        preferred_bank: usize,
+        span: u64,
+    ) -> Result<DdrAllocation> {
         let aligned = Self::aligned_span(span)?;
-        let cur = self.cursors[0];
-        if cur + aligned <= BANK_STRIDE - (64 * 1024 * 1024) {
-            let fixed = ARIES_DRAM_BASE + cur;
+        let bank = preferred_bank % self.num_banks;
+        let cur = self.cursors[bank];
+        if cur
+            .checked_add(aligned)
+            .is_some_and(|end| end <= BANK_STRIDE - (64 * 1024 * 1024))
+        {
+            let fixed = ARIES_DRAM_BASE + (bank as u64) * BANK_STRIDE + cur;
             if let Ok(a) = DdrAllocation::alloc(dev.clone(), aligned, 16, Some(fixed)) {
-                self.cursors[0] = cur + aligned;
+                self.cursors[bank] = cur + aligned;
                 self.total_allocated += aligned;
                 return Ok(a);
             }
         }
         self.alloc(dev, aligned)
+    }
+
+    fn alloc_bank0(&mut self, dev: &Arc<dyn AriesDevice>, span: u64) -> Result<DdrAllocation> {
+        self.alloc_in_bank(dev, 0, span)
     }
 
     fn alloc(&mut self, dev: &Arc<dyn AriesDevice>, span: u64) -> Result<DdrAllocation> {
@@ -708,7 +785,10 @@ impl BankAllocator {
             for attempt in 0..self.num_banks {
                 let bank = (self.rr + attempt) % self.num_banks;
                 let cur = self.cursors[bank];
-                if cur + aligned <= BANK_STRIDE - (64 * 1024 * 1024) {
+                if cur
+                    .checked_add(aligned)
+                    .is_some_and(|end| end <= BANK_STRIDE - (64 * 1024 * 1024))
+                {
                     let fixed = ARIES_DRAM_BASE + (bank as u64) * BANK_STRIDE + cur;
                     if let Ok(a) = DdrAllocation::alloc(dev.clone(), aligned, 16, Some(fixed)) {
                         self.cursors[bank] = cur + aligned;
@@ -734,14 +814,41 @@ impl BankAllocator {
     }
 }
 
-fn apply_reloc_regions(
+fn translate_multibank_addr(
+    compiled: u64,
+    bank_bases: &[Option<u64>; ARIES_MAX_DDR_BANKS],
+) -> Result<u64> {
+    if compiled < ARIES_DRAM_BASE {
+        return Ok(compiled);
+    }
+    let rel = compiled - ARIES_DRAM_BASE;
+    let src_bank = (rel / BANK_STRIDE) as usize;
+    let in_bank_off = rel % BANK_STRIDE;
+    let new_base = bank_bases.get(src_bank).copied().flatten().ok_or_else(|| {
+        ExtRuntimeError::Validation(format!(
+            "missing DDR allocation for compiled bank {src_bank} (addr 0x{compiled:010x})"
+        ))
+    })?;
+    let dst = new_base.checked_add(in_bank_off).ok_or_else(|| {
+        ExtRuntimeError::Validation(format!(
+            "relocated DDR address overflow for 0x{compiled:010x}"
+        ))
+    })?;
+    if (dst >> 32) != (new_base >> 32) {
+        return Err(ExtRuntimeError::Validation(format!(
+            "relocated DDR address 0x{dst:010x} crosses bank boundary from 0x{new_base:010x}"
+        )));
+    }
+    Ok(dst)
+}
+
+fn apply_reloc_regions_multibank(
     blob: &mut [u8],
     rg: &RelocGroup,
-    flat_delta_lo: u32,
-    flat_bank_delta: u32,
+    bank_bases: &[Option<u64>; ARIES_MAX_DDR_BANKS],
     in_redirect: Option<(u64, u64)>,
     out_redirect: Option<(u64, u64)>,
-) {
+) -> Result<()> {
     for patch in &rg.patches {
         let (delta_lo, bank_delta) = if let Some((src, dst)) = in_redirect
             && patch.base_addr == src
@@ -757,8 +864,14 @@ fn apply_reloc_regions(
                 (dst & 0xFFFF_FFFF).wrapping_sub(src & 0xFFFF_FFFF) as u32,
                 ((dst >> 32).wrapping_sub(src >> 32) & 0xF) as u32,
             )
+        } else if patch.base_addr >= ARIES_DRAM_BASE {
+            let dst = translate_multibank_addr(patch.base_addr, bank_bases)?;
+            (
+                (dst & 0xFFFF_FFFF).wrapping_sub(patch.base_addr & 0xFFFF_FFFF) as u32,
+                ((dst >> 32).wrapping_sub(patch.base_addr >> 32) & 0xF) as u32,
+            )
         } else {
-            (flat_delta_lo, flat_bank_delta)
+            continue;
         };
         if delta_lo != 0 {
             for &word_idx in &patch.offset_lists[0] {
@@ -784,6 +897,27 @@ fn apply_reloc_regions(
             }
         }
     }
+    Ok(())
+}
+
+/// Zero the first 16 BAR4 RMI dwords across all 10 ARIES cores (`0..10`) once at runner startup so
+/// stale dynamic-RMI offsets left by earlier jobs cannot shift Single, Global4, or Global8 I/O.
+fn clear_all_cores_static_rmi(dev: &dyn AriesDevice) -> Result<()> {
+    let mut writes = Vec::with_capacity(10 * 16);
+    for seq in 0..10 {
+        if let Some(base) = core_seq_to_rmi_base(seq) {
+            for word in 0..16u64 {
+                writes.push((base + word * 4, 0u32));
+            }
+        }
+    }
+    if dev.bar4_write_regs_batch(&writes).unwrap_or(false) {
+        return Ok(());
+    }
+    for &(addr, val) in &writes {
+        let _ = dev.reg_write32(addr, val);
+    }
+    Ok(())
 }
 
 fn upload_ddr_init(dev: &dyn AriesDevice, addr: u64, data: &[u8]) -> Result<()> {
@@ -860,6 +994,7 @@ impl SharedIoArena {
         let in_pin = PinnedHostBuffer::new(dev.clone(), in_cap, DmaDirection::ToDevice)?;
         let out_pin = PinnedHostBuffer::new(dev.clone(), out_cap, DmaDirection::FromDevice)?;
         let imem_pin = PinnedHostBuffer::new(dev.clone(), 4096, DmaDirection::ToDevice)?;
+        clear_all_cores_static_rmi(dev.as_ref())?;
         Ok(Self {
             _in_ddr: in_ddr,
             _out_ddr: out_ddr,
@@ -955,10 +1090,20 @@ impl SharedIoArena {
                 self.in_pin.write_to_npu(addr, shard.in_bytes)?;
                 inv_ratio
             };
-            let seq = LOCAL_CORES[idx];
-            let imem_addr = core_seq_to_imem_addr(seq).expect("local core IMEM");
-            self.upload_imem(dev, imem_addr, &shard.imem_boot)?;
-            core_mask |= 1u32 << seq;
+            if matches!(shard.exec_mode, CoreMode::Global4 | CoreMode::Global8) {
+                for &(seq, ref boot) in &shard.imem_boots {
+                    let imem_addr = core_seq_to_imem_addr(seq).expect("global core IMEM");
+                    self.upload_imem(dev, imem_addr, boot)?;
+                    if seq == 0 || seq == 5 {
+                        core_mask |= 1u32 << seq;
+                    }
+                }
+            } else {
+                let seq = LOCAL_CORES[idx];
+                let imem_addr = core_seq_to_imem_addr(seq).expect("local core IMEM");
+                self.upload_imem(dev, imem_addr, &shard.imem_boots[0].1)?;
+                core_mask |= 1u32 << seq;
+            }
         }
         Ok((core_mask, inv_ratios))
     }
@@ -1018,6 +1163,7 @@ impl SharedIoArena {
 
 struct ResidentSubgraph {
     name: String,
+    exec_mode: CoreMode,
     k: usize,
     n: usize,
     in_is_16: bool,
@@ -1027,10 +1173,10 @@ struct ResidentSubgraph {
     max_w_l2: f32,
     in_scale: f32,
     out_scales: Vec<f32>,
-    _ddr: Option<DdrAllocation>,
+    _ddr: Vec<DdrAllocation>,
     in_ddr_addr: u64,
     out_ddr_addr: u64,
-    imem_boot: Vec<u8>,
+    imem_boots: Vec<(usize, Vec<u8>)>,
     cpu_sim: Option<CpuSimLinear>,
     mxq_header: aries_mxq::MxqHeader,
 }
@@ -1103,9 +1249,21 @@ impl ShardedProj {
         Ok(())
     }
 
+    fn wave_size(&self) -> usize {
+        if self
+            .shards
+            .iter()
+            .any(|s| matches!(s.exec_mode, CoreMode::Global4 | CoreMode::Global8))
+        {
+            1
+        } else {
+            LOCAL_CORES.len()
+        }
+    }
+
     fn validate_buffers(&self, input_len: usize, output_len: usize) -> Result<usize> {
         self.validate_input_dimensions()?;
-        for wave in self.shards.chunks(LOCAL_CORES.len()) {
+        for wave in self.shards.chunks(self.wave_size()) {
             validate_shared_inputs(wave)?;
         }
         let total_n = checked_dimension(
@@ -1139,17 +1297,17 @@ impl ShardedProj {
     }
 }
 
-fn load_subgraph(
+fn load_subgraph_archive(
     name: &str,
-    mxq_bytes: &[u8],
+    archive: &MxqArchive,
     allow_a16: bool,
     backend: &PackBackend,
     dev: Option<&Arc<dyn AriesDevice>>,
     alloc: &mut BankAllocator,
     shared_io: Option<(u64, u64)>,
 ) -> Result<ResidentSubgraph> {
-    let archive = MxqArchive::parse(mxq_bytes)?;
-    validate_subgraph_activations(name, &archive, allow_a16)?;
+    validate_subgraph_activations(name, archive, allow_a16)?;
+    let exec_mode = select_pack_exec_mode(archive);
     let bundle = archive
         .bundles
         .first()
@@ -1188,7 +1346,7 @@ fn load_subgraph(
     let (k, in_bytes) = activation_size(in_desc, in_is_16, "input")?;
     let (n, out_bytes) = activation_size(out_desc, out_is_16, "output")?;
     let max_w_l2 = if in_is_16 {
-        max_weight_row_l2_from_archive(&archive, n, k)?
+        max_weight_row_l2_from_archive(archive, exec_mode, n, k)?
     } else {
         0.0
     };
@@ -1200,9 +1358,10 @@ fn load_subgraph(
     };
 
     if matches!(backend, PackBackend::CpuSim) {
-        let sim = CpuSimLinear::from_archive(&archive, n, k, out_is_16)?;
+        let sim = CpuSimLinear::from_archive(archive, exec_mode, n, k, out_is_16)?;
         return Ok(ResidentSubgraph {
             name: name.to_string(),
+            exec_mode,
             k,
             n,
             in_is_16,
@@ -1212,57 +1371,68 @@ fn load_subgraph(
             max_w_l2,
             in_scale,
             out_scales,
-            _ddr: None,
+            _ddr: Vec::new(),
             in_ddr_addr: 0,
             out_ddr_addr: 0,
-            imem_boot: Vec::new(),
+            imem_boots: Vec::new(),
             cpu_sim: Some(sim),
             mxq_header: archive.header.clone(),
         });
     }
 
     let dev = dev.expect("device required for Device/Mock");
-    let in_compiled = in_desc
-        .addr_for_mode(CoreMode::Single)
-        .unwrap_or(ARIES_DRAM_BASE);
-    let out_compiled = out_desc
-        .addr_for_mode(CoreMode::Single)
-        .unwrap_or(ARIES_DRAM_BASE);
+    let in_compiled = in_desc.addr_for_mode(exec_mode).unwrap_or(ARIES_DRAM_BASE);
+    let out_compiled = out_desc.addr_for_mode(exec_mode).unwrap_or(ARIES_DRAM_BASE);
     let in_redirect = shared_io.map(|(in_phy, _)| (in_compiled, in_phy));
     let out_redirect = shared_io.map(|(_, out_phy)| (out_compiled, out_phy));
 
-    let span = archive.ddr_required_bytes(CoreMode::Single).max(65_536);
-    let ddr = alloc.alloc(dev, span)?;
-    let base_phy = ddr.phy_addr();
-    let delta: i64 = (base_phy as i128 - ARIES_DRAM_BASE as i128) as i64;
-    let delta_lo = (base_phy & 0xFFFF_FFFF).wrapping_sub(ARIES_DRAM_BASE & 0xFFFF_FFFF) as u32;
-    let bank_delta = ((base_phy >> 32).wrapping_sub(ARIES_DRAM_BASE >> 32) & 0xF) as u32;
-    let translate = |compiled: u64| -> u64 { (compiled as i128 + delta as i128) as u64 };
-    let needs_inst_reloc =
-        delta_lo != 0 || bank_delta != 0 || in_redirect.is_some() || out_redirect.is_some();
+    let spans = archive.ddr_bank_spans(exec_mode);
+    let active_banks: Vec<(usize, u64)> = spans
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|&(_, s)| s > 0)
+        .collect();
+    let mut ddr_allocs = Vec::with_capacity(active_banks.len().max(1));
+    let mut bank_bases = [None; ARIES_MAX_DDR_BANKS];
+    if active_banks.len() <= 1 {
+        let (b0, sp0) = active_banks.first().copied().unwrap_or((0, 65_536));
+        let ddr = alloc.alloc(dev, sp0.max(65_536))?;
+        bank_bases[b0] = Some(ddr.phy_addr());
+        ddr_allocs.push(ddr);
+    } else {
+        for (b, sp) in active_banks {
+            let ddr = alloc.alloc_in_bank(dev, b, sp.max(65_536))?;
+            bank_bases[b] = Some(ddr.phy_addr());
+            ddr_allocs.push(ddr);
+        }
+    }
+    let any_bank_shifted = bank_bases.iter().enumerate().any(|(b, base)| {
+        base.is_some_and(|addr| addr != ARIES_DRAM_BASE + (b as u64) * BANK_STRIDE)
+    });
+    let needs_inst_reloc = any_bank_shifted || in_redirect.is_some() || out_redirect.is_some();
 
-    let mut imem_boot = Vec::new();
+    let mut imem_boots: Vec<(usize, Vec<u8>)> = Vec::new();
     for blob in &bundle.static_blobs {
-        let addrs = blob.addrs_for_mode(CoreMode::Single);
+        let addrs = blob.addrs_for_mode(exec_mode);
         if addrs.is_empty() {
             continue;
         }
         let raw = archive.blob_bytes(blob);
         for target_addr in addrs {
             if target_addr >= ARIES_DRAM_BASE {
-                let dst = translate(target_addr);
+                let dst = translate_multibank_addr(target_addr, &bank_bases)?;
                 if blob.kind == BlobKind::Instruction && needs_inst_reloc {
                     let mut patched = raw.to_vec();
                     for rg in &bundle.reloc_groups {
                         if rg.target_blobs.iter().any(|tb| tb.blob_addr == target_addr) {
-                            apply_reloc_regions(
+                            apply_reloc_regions_multibank(
                                 &mut patched,
                                 rg,
-                                delta_lo,
-                                bank_delta,
+                                &bank_bases,
                                 in_redirect,
                                 out_redirect,
-                            );
+                            )?;
                             break;
                         }
                     }
@@ -1272,10 +1442,16 @@ fn load_subgraph(
                 }
             } else if blob.kind == BlobKind::ImemBootstrap {
                 let mut patched = raw.to_vec();
-                if delta_lo != 0 || bank_delta != 0 {
+                if any_bank_shifted {
                     for rg in &bundle.reloc_groups {
                         if rg.target_blobs.iter().any(|tb| tb.blob_addr == target_addr) {
-                            apply_reloc_regions(&mut patched, rg, delta_lo, bank_delta, None, None);
+                            apply_reloc_regions_multibank(
+                                &mut patched,
+                                rg,
+                                &bank_bases,
+                                None,
+                                None,
+                            )?;
                             break;
                         }
                     }
@@ -1283,20 +1459,53 @@ fn load_subgraph(
                 if patched.len() == 128 && patched[72..].iter().all(|&b| b == 0) {
                     patched.truncate(72);
                 }
-                imem_boot = patched;
+                let core_seq = imem_addr_to_core_seq(target_addr).ok_or_else(|| {
+                    ExtRuntimeError::Validation(format!(
+                        "{name}: unrecognized IMEM bootstrap address 0x{target_addr:010x}"
+                    ))
+                })?;
+                if let Some(existing) = imem_boots.iter_mut().find(|(seq, _)| *seq == core_seq) {
+                    existing.1 = patched;
+                } else {
+                    imem_boots.push((core_seq, patched));
+                }
             }
         }
     }
-    if imem_boot.is_empty() {
-        return Err(ExtRuntimeError::Validation(format!(
-            "{name}: missing 0xFF14 IMEM bootstrap blob"
-        )));
+    imem_boots.sort_by_key(|(seq, _)| *seq);
+    match exec_mode {
+        CoreMode::Single if imem_boots.is_empty() => {
+            return Err(ExtRuntimeError::Validation(format!(
+                "{name}: missing 0xFF14 IMEM bootstrap blob"
+            )));
+        }
+        CoreMode::Global4 if !imem_boots.iter().any(|(seq, _)| *seq == 0) => {
+            return Err(ExtRuntimeError::Validation(format!(
+                "{name}: Global4 subgraph missing Cluster-0 Global 0xFF14 bootstrap (seq 0)"
+            )));
+        }
+        CoreMode::Global8
+            if !(imem_boots.iter().any(|(seq, _)| *seq == 0)
+                && imem_boots.iter().any(|(seq, _)| *seq == 5)) =>
+        {
+            return Err(ExtRuntimeError::Validation(format!(
+                "{name}: Global8 subgraph missing Cluster-0/Cluster-1 Global 0xFF14 bootstraps (seq 0 & 5)"
+            )));
+        }
+        _ => {}
     }
-    let in_ddr_addr = shared_io.map_or_else(|| translate(in_compiled), |(in_phy, _)| in_phy);
-    let out_ddr_addr = shared_io.map_or_else(|| translate(out_compiled), |(_, out_phy)| out_phy);
+    let in_ddr_addr = match shared_io {
+        Some((in_phy, _)) => in_phy,
+        None => translate_multibank_addr(in_compiled, &bank_bases)?,
+    };
+    let out_ddr_addr = match shared_io {
+        Some((_, out_phy)) => out_phy,
+        None => translate_multibank_addr(out_compiled, &bank_bases)?,
+    };
 
     Ok(ResidentSubgraph {
         name: name.to_string(),
+        exec_mode,
         k,
         n,
         in_is_16,
@@ -1306,13 +1515,27 @@ fn load_subgraph(
         max_w_l2,
         in_scale,
         out_scales,
-        _ddr: Some(ddr),
+        _ddr: ddr_allocs,
         in_ddr_addr,
         out_ddr_addr,
-        imem_boot,
+        imem_boots,
         cpu_sim: None,
         mxq_header: archive.header.clone(),
     })
+}
+
+#[cfg(test)]
+fn load_subgraph(
+    name: &str,
+    mxq_bytes: &[u8],
+    allow_a16: bool,
+    backend: &PackBackend,
+    dev: Option<&Arc<dyn AriesDevice>>,
+    alloc: &mut BankAllocator,
+    shared_io: Option<(u64, u64)>,
+) -> Result<ResidentSubgraph> {
+    let archive = MxqArchive::parse(mxq_bytes)?;
+    load_subgraph_archive(name, &archive, allow_a16, backend, dev, alloc, shared_io)
 }
 
 pub(crate) fn has_proj_entry(reader: &MxqPackArchive, base_name: &str) -> bool {
@@ -1340,7 +1563,16 @@ pub(crate) fn load_sharded_proj(
     let single = format!("{base_name}.mxq");
     if reader.manifest().find_entry(&single).is_some() {
         let raw = reader.read_entry(&single)?;
-        let sg = load_subgraph(&single, &raw, allow_a16, backend, dev, alloc, shared_base)?;
+        let archive = MxqArchive::parse(&raw)?;
+        let sg = load_subgraph_archive(
+            &single,
+            &archive,
+            allow_a16,
+            backend,
+            dev,
+            alloc,
+            shared_base,
+        )?;
         if let Some(arena) = active_arena {
             if sg.in_bytes > arena.in_ddr_size {
                 return Err(ExtRuntimeError::Validation(format!(
@@ -1367,11 +1599,17 @@ pub(crate) fn load_sharded_proj(
         if reader.manifest().find_entry(&name).is_none() {
             break;
         }
-        // Reset 4 KiB-aligned shared output offset at each 8-core wave boundary
-        if si % LOCAL_CORES.len() == 0 {
+        let raw = reader.read_entry(&name)?;
+        let archive = MxqArchive::parse(&raw)?;
+        let is_global = matches!(
+            select_pack_exec_mode(&archive),
+            CoreMode::Global4 | CoreMode::Global8
+        );
+        // Reset 4 KiB-aligned shared output offset at each wave boundary (every shard for
+        // Global4/Global8, or every 8 local shards for Single).
+        if is_global || si % LOCAL_CORES.len() == 0 {
             wave_out_off = 0;
         }
-        let raw = reader.read_entry(&name)?;
         // Enforce 4 KiB alignment and separation per shard (matching compiler Single MXQv7
         // kind 1/2 I/O region alignment).
         let sio = if let Some((in_p, out_p)) = shared_base {
@@ -1382,7 +1620,7 @@ pub(crate) fn load_sharded_proj(
         } else {
             None
         };
-        let sg = load_subgraph(&name, &raw, allow_a16, backend, dev, alloc, sio)?;
+        let sg = load_subgraph_archive(&name, &archive, allow_a16, backend, dev, alloc, sio)?;
         let stride = align_up_4k(sg.out_bytes)?;
         let next_off = wave_out_off.checked_add(stride).ok_or_else(|| {
             ExtRuntimeError::Validation(format!("{name}: shared_io wave offset overflow"))
@@ -1401,7 +1639,7 @@ pub(crate) fn load_sharded_proj(
                 )));
             }
         }
-        wave_out_off = next_off;
+        wave_out_off = if is_global { 0 } else { next_off };
         shards.push(sg);
     }
     if shards.is_empty() {
@@ -1562,7 +1800,7 @@ pub(crate) fn run_sharded_proj(
         };
         let mut x_q16 = Vec::new();
         let mut off = 0usize;
-        for chunk in proj.shards.chunks(LOCAL_CORES.len()) {
+        for chunk in proj.shards.chunks(proj.wave_size()) {
             for sh in chunk {
                 let sim = sh.cpu_sim.as_ref().expect("cpu_sim");
                 if sh.in_is_16 {
@@ -1603,7 +1841,7 @@ pub(crate) fn run_sharded_proj(
     io.validate_pin_capacity(&proj.shards)?;
     let mut global_off = 0usize;
 
-    for chunk in proj.shards.chunks(LOCAL_CORES.len()) {
+    for chunk in proj.shards.chunks(proj.wave_size()) {
         let (core_mask, inv_ratios) = io.stage_wave(dev.as_ref(), chunk, x_f32)?;
 
         let op = CqBatchOp {
@@ -1733,7 +1971,7 @@ pub(crate) fn run_sharded_argmax(
     let mut global_off = 0usize;
     let mut best = (0usize, f32::NEG_INFINITY);
 
-    for chunk in proj.shards.chunks(LOCAL_CORES.len()) {
+    for chunk in proj.shards.chunks(proj.wave_size()) {
         let (core_mask, inv_ratios) = io.stage_wave(dev.as_ref(), chunk, x_f32)?;
 
         let op = CqBatchOp {
@@ -3503,6 +3741,30 @@ impl Gemma4PackRunner {
         Ok(logits)
     }
 
+    /// Prefill `prompt_ids` and compute logits only at the final token position, returning
+    /// `(last_logits, prefill_ms, prefill_npu_ms)`.
+    pub fn eval_last_logits(&mut self, prompt_ids: &[u32]) -> Result<(Vec<f32>, f64, f64)> {
+        if prompt_ids.is_empty() {
+            return Err(ExtRuntimeError::Validation("empty prompt_ids".into()));
+        }
+        if prompt_ids.len() > self.opts.max_seq_len {
+            return Err(ExtRuntimeError::Validation(format!(
+                "prompt length {} exceeds max_seq_len {}",
+                prompt_ids.len(),
+                self.opts.max_seq_len
+            )));
+        }
+        let mut npu_ns = 0u64;
+        let t0 = Instant::now();
+        for (pos, &id) in prompt_ids.iter().enumerate() {
+            self.forward_to_final_xn(id as usize, pos, &mut npu_ns)?;
+        }
+        self.compute_logits(&mut npu_ns)?;
+        let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let prefill_npu_ms = npu_ns as f64 / 1e6;
+        Ok((self.scratch.logits.clone(), prefill_ms, prefill_npu_ms))
+    }
+
     /// Fast zero-alloc greedy decode step using direct `i8` `lm_head` argmax (monotone under softcap).
     pub fn step_token_argmax(
         &mut self,
@@ -3904,6 +4166,8 @@ impl Gemma4PackRunner {
             pos += 1;
         }
         let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
+        let prefill_npu_ms = prefill_npu_ns as f64 / 1e6;
+        let prefill_host_ms = (prefill_ms - prefill_npu_ms).max(0.0);
 
         let mut ranked: Vec<(usize, f32)> = last_logits.iter().copied().enumerate().collect();
         ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
@@ -3968,6 +4232,8 @@ impl Gemma4PackRunner {
             generated_text,
             load_ms: self.load_ms,
             prefill_ms,
+            prefill_npu_ms,
+            prefill_host_ms,
             decode_ms,
             decode_tok_s,
             host_ms_per_tok,
@@ -4087,6 +4353,15 @@ impl PackLlmRunner {
         match self {
             Self::Gemma4(r) => r.eval_prompt_logits(prompt_ids),
             Self::QwenLlama(r) => r.eval_prompt_logits(prompt_ids),
+        }
+    }
+
+    /// Prefill `prompt_ids` and compute logits only at the final token position, returning
+    /// `(last_logits, prefill_ms, prefill_npu_ms)`.
+    pub fn eval_last_logits(&mut self, prompt_ids: &[u32]) -> Result<(Vec<f32>, f64, f64)> {
+        match self {
+            Self::Gemma4(r) => r.eval_last_logits(prompt_ids),
+            Self::QwenLlama(r) => r.eval_last_logits(prompt_ids),
         }
     }
 
@@ -5991,5 +6266,608 @@ mod tests {
             out[0]
         );
         assert!(out[1..].iter().all(|&x| x.to_bits() == 0));
+    }
+
+    /// Build a synthetic 4-bank striped Global8 MXQv7 container (`K=64, N=512`, 8 OC tiles split
+    /// across DDR banks `0x8_`, `0x9_`, `0xA_`, `0xB_`, with C0/C1 global bootstraps and `@RLC`).
+    fn build_synthetic_global8_4bank_mxq(
+        weights_full: &[u8],
+        params: &[u8],
+        out_scales: &[f32],
+        a16: bool,
+    ) -> Vec<u8> {
+        use aries_mxq::{MXQ_MAGIC, MXQ_SENTINEL, mxq_byte_sum};
+        let k = 64u32;
+        let n = 512u32;
+        assert_eq!(weights_full.len(), 8 * 4096);
+        assert_eq!(params.len(), 8 * 512);
+        let bank_w = weights_full.len() / 4; // 2 OC tiles = 8192 B per bank
+        let in_pad = if a16 { 128u32 } else { k };
+        let out_pad = if a16 { 1024u32 } else { n };
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&MXQ_MAGIC);
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&7u16.to_le_bytes());
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.push(4);
+        out.push(1);
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0x0102_0308u32.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(b"mxcc");
+        out.extend_from_slice(b"ba74607e");
+
+        // @MMA MsgPack: {"info": {"source": "mxcc-llm", "layerOrder": ["sg0"], "modelInputList": ["in0"], "modelOutputList": ["out0"]}, "mxcc_sim": {"in_act_bits": 8|16, "out_act_bits": 8|16}}
+        let mut mp = Vec::new();
+        mp.push(0x82); // map(2)
+        mp.push(0xa4);
+        mp.extend_from_slice(b"info");
+        mp.push(0x84);
+        mp.push(0xa6);
+        mp.extend_from_slice(b"source");
+        mp.push(0xa8);
+        mp.extend_from_slice(b"mxcc-llm");
+        mp.push(0xaa);
+        mp.extend_from_slice(b"layerOrder");
+        mp.push(0x91);
+        mp.push(0xa3);
+        mp.extend_from_slice(b"sg0");
+        mp.push(0xae);
+        mp.extend_from_slice(b"modelInputList");
+        mp.push(0x91);
+        mp.push(0xa3);
+        mp.extend_from_slice(b"in0");
+        mp.push(0xaf);
+        mp.extend_from_slice(b"modelOutputList");
+        mp.push(0x91);
+        mp.push(0xa4);
+        mp.extend_from_slice(b"out0");
+        mp.push(0xa8);
+        mp.extend_from_slice(b"mxcc_sim");
+        mp.push(0x82);
+        mp.push(0xab);
+        mp.extend_from_slice(b"in_act_bits");
+        mp.push(if a16 { 16 } else { 8 });
+        mp.push(0xac);
+        mp.extend_from_slice(b"out_act_bits");
+        mp.push(if a16 { 16 } else { 8 });
+
+        out.extend_from_slice(b"@MMA");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&0x1fe0u32.to_le_bytes());
+        out.extend_from_slice(&(mp.len() as u32).to_le_bytes());
+        out.extend_from_slice(&mp);
+        out.extend_from_slice(&mxq_byte_sum(&mp).to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(&MXQ_SENTINEL);
+
+        out.extend_from_slice(b"@BDY");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(b"@MTA");
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+
+        // @CRE (Global8: 10 entries across clusters 1 and 2, mode nibble 0x04)
+        out.extend_from_slice(b"@CRE");
+        out.extend_from_slice(&10u32.to_le_bytes());
+        for cl in 1u16..=2 {
+            for (cid, mm) in [
+                (1i16, 0x24u32),
+                (2, 0x44),
+                (3, 0x84),
+                (4, 0x104),
+                (-2, 0x04),
+            ] {
+                out.extend_from_slice(&cid.to_le_bytes());
+                out.extend_from_slice(&cl.to_le_bytes());
+                out.extend_from_slice(&mm.to_le_bytes());
+                out.extend_from_slice(&MXQ_SENTINEL);
+            }
+        }
+        out.extend_from_slice(&MXQ_SENTINEL);
+
+        let in_addr = ARIES_DRAM_BASE;
+        let out_addr = ARIES_DRAM_BASE + 0x1000;
+        let w_addrs = [
+            ARIES_DRAM_BASE + 0x2000,
+            ARIES_DRAM_BASE + BANK_STRIDE,
+            ARIES_DRAM_BASE + 2 * BANK_STRIDE,
+            ARIES_DRAM_BASE + 3 * BANK_STRIDE,
+        ];
+        let p_addr = ARIES_DRAM_BASE + 0x5000;
+        let isa_addr = ARIES_DRAM_BASE + 0x7000;
+        let c0_imem = core_seq_to_imem_addr(0).unwrap();
+        let c1_imem = core_seq_to_imem_addr(5).unwrap();
+
+        let write_loc = |buf: &mut Vec<u8>, addr: u64| {
+            buf.extend_from_slice(&1u32.to_le_bytes());
+            buf.extend_from_slice(&(-2i16).to_le_bytes());
+            buf.extend_from_slice(&1u16.to_le_bytes());
+            buf.extend_from_slice(&0x04u32.to_le_bytes());
+            buf.extend_from_slice(&0x3fu32.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&addr.to_le_bytes());
+        };
+
+        // @IPT
+        out.extend_from_slice(b"@IPT");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(b"in0");
+        write_loc(&mut out, in_addr);
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&7u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        for d in [1u32, 1, k, 1, 1, k, 1, 1, in_pad] {
+            out.extend_from_slice(&d.to_le_bytes());
+        }
+        for d in [-1i32, -1, -1] {
+            out.extend_from_slice(&d.to_le_bytes());
+        }
+        out.extend_from_slice(&0u32.to_le_bytes());
+        let in_scale = if a16 {
+            1.0f32 / 32_639.0
+        } else {
+            1.0f32 / 127.0
+        }
+        .to_le_bytes();
+        out.extend_from_slice(&in_scale);
+        out.extend_from_slice(&mxq_byte_sum(&in_scale).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(&MXQ_SENTINEL);
+
+        // @OPT
+        out.extend_from_slice(b"@OPT");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(b"out0");
+        write_loc(&mut out, out_addr);
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&u32::from(out_scales.len() > 1).to_le_bytes());
+        out.extend_from_slice(&7u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        for d in [1u32, 1, n, 1, 1, n, 1, 1, out_pad] {
+            out.extend_from_slice(&d.to_le_bytes());
+        }
+        for d in [-1i32, -1, -1] {
+            out.extend_from_slice(&d.to_le_bytes());
+        }
+        out.extend_from_slice(&0u32.to_le_bytes());
+        let mut sc_bytes = Vec::with_capacity(out_scales.len() * 4);
+        for &s in out_scales {
+            sc_bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        out.extend_from_slice(&sc_bytes);
+        out.extend_from_slice(&mxq_byte_sum(&sc_bytes).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(&MXQ_SENTINEL);
+
+        // @SQL (0)
+        out.extend_from_slice(b"@SQL");
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+
+        // 8 @BIN blobs: 4 Weights (banks 0..3), 1 Params (bank 0), 1 Instruction (bank 0), 2 Bootstraps (seq 0 & 5)
+        // Instruction stream encodes 4 pairs of (MOVI_lo, DMA_LOAD with bank_src = 8+b) for banks 0..3.
+        let mut isa_bytes = Vec::with_capacity(64);
+        for (b, &wa) in w_addrs.iter().enumerate() {
+            let lo_movi = (wa & 0xFFFF_FFFF) as u32;
+            let hi_movi = 0x2000_0022u32;
+            isa_bytes.extend_from_slice(&lo_movi.to_le_bytes());
+            isa_bytes.extend_from_slice(&hi_movi.to_le_bytes());
+            let bs = (8 + b as u32) << 8;
+            let hi_dma = 0x0c20_0000u32;
+            isa_bytes.extend_from_slice(&bs.to_le_bytes());
+            isa_bytes.extend_from_slice(&hi_dma.to_le_bytes());
+        }
+        let mut boot_c0 = vec![0u8; 72];
+        boot_c0[0..8].copy_from_slice(&[0x40, 0, 0, 0, 0x00, 0, 0, 0x68]);
+        boot_c0[8..12].copy_from_slice(&0x7000u32.to_le_bytes());
+        boot_c0[12..16].copy_from_slice(&0x2000_0004u32.to_le_bytes());
+        boot_c0[48..52].copy_from_slice(&0x6284_0801u32.to_le_bytes());
+        boot_c0[52..56].copy_from_slice(&0x0c02_0410u32.to_le_bytes());
+        let mut boot_c1 = boot_c0.clone();
+        boot_c1[64] = 0xC1;
+
+        out.extend_from_slice(b"@BIN");
+        out.extend_from_slice(&8u32.to_le_bytes());
+        let write_bin = |buf: &mut Vec<u8>, kind: u32, addr: u64, data: &[u8]| {
+            buf.extend_from_slice(&kind.to_le_bytes());
+            write_loc(buf, addr);
+            buf.extend_from_slice(&(data.len() as u64).to_le_bytes());
+            buf.extend_from_slice(data);
+            buf.extend_from_slice(&mxq_byte_sum(data).to_le_bytes());
+            buf.extend_from_slice(&MXQ_SENTINEL);
+        };
+        for (b, &wa) in w_addrs.iter().enumerate() {
+            write_bin(
+                &mut out,
+                0xFF4C,
+                wa,
+                &weights_full[b * bank_w..(b + 1) * bank_w],
+            );
+        }
+        write_bin(&mut out, 0xFF44, p_addr, params);
+        write_bin(&mut out, 0xFF40, isa_addr, &isa_bytes);
+        write_bin(&mut out, 0xFF14, c0_imem, &boot_c0);
+        write_bin(&mut out, 0xFF14, c1_imem, &boot_c1);
+        out.extend_from_slice(&MXQ_SENTINEL);
+
+        // @RMI (0) + @CAD (0)
+        out.extend_from_slice(b"@RMI");
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(b"@CAD");
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+
+        // @RLC (3 groups: ISA stream patching all 4 weight banks, C0 bootstrap, C1 bootstrap)
+        out.extend_from_slice(b"@RLC");
+        out.extend_from_slice(&3u32.to_le_bytes());
+        let write_regions = |buf: &mut Vec<u8>| {
+            buf.extend_from_slice(&7u32.to_le_bytes());
+            for (addr, sz, kind) in [
+                (in_addr, 4096u64, 1u32),
+                (out_addr, 4096, 2),
+                (w_addrs[0], bank_w as u64, 5),
+                (w_addrs[1], bank_w as u64, 5),
+                (w_addrs[2], bank_w as u64, 5),
+                (w_addrs[3], bank_w as u64, 5),
+                (p_addr, 4096, 6),
+            ] {
+                buf.extend_from_slice(&addr.to_le_bytes());
+                buf.extend_from_slice(&sz.to_le_bytes());
+                buf.extend_from_slice(&kind.to_le_bytes());
+                buf.extend_from_slice(&MXQ_SENTINEL);
+            }
+        };
+        // Group 0: ISA stream
+        write_regions(&mut out);
+        out.extend_from_slice(&4u32.to_le_bytes());
+        for (b, &wa) in w_addrs.iter().enumerate() {
+            out.extend_from_slice(&wa.to_le_bytes());
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&((2 * b) as u32).to_le_bytes()); // L0 MOVI
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&((2 * b + 1) as u32).to_le_bytes()); // L1 DMA_LOAD
+            out.extend_from_slice(&0u32.to_le_bytes()); // L2
+            out.extend_from_slice(&MXQ_SENTINEL);
+        }
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&isa_addr.to_le_bytes());
+        out.extend_from_slice(&0x04u32.to_le_bytes());
+        // Groups 1 & 2: C0 & C1 bootstraps patching isa_addr
+        for boot_addr in [c0_imem, c1_imem] {
+            write_regions(&mut out);
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&isa_addr.to_le_bytes());
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&6u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&MXQ_SENTINEL);
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&boot_addr.to_le_bytes());
+            out.extend_from_slice(&0x14u32.to_le_bytes());
+        }
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out
+    }
+
+    #[test]
+    fn global8_four_bank_pack_clears_rmi_relocates_four_banks_dispatches_0x21_and_matches_single_cpu_sim()
+     {
+        let k = 64usize;
+        let n = 512usize;
+        let mut weights = vec![0u8; 8 * 4096];
+        for ob in 0..8 {
+            for ii in 0..64 {
+                for oi in 0..64 {
+                    let v = (((ob * 17 + ii * 7 + oi * 13) % 31) as i32 - 15) as i8;
+                    weights[ob * 4096 + ii * 64 + oi] = v as u8;
+                }
+            }
+        }
+        let mut params = vec![0u8; 8 * 512];
+        for ob in 0..8 {
+            let base = ob * 512;
+            params[base + 192..base + 256].fill(1);
+            params[base + 320..base + 384].fill(1);
+            params[base + 496] = 15; // unity O16 (7+8)
+        }
+        let scales = vec![0.02f32; n];
+
+        for a16 in [false, true] {
+            let mut p_use = params.clone();
+            if !a16 {
+                for ob in 0..8 {
+                    p_use[ob * 512 + 496] = 7;
+                }
+            }
+            let g8_mxq = build_synthetic_global8_4bank_mxq(&weights, &p_use, &scales, a16);
+            let single_mxq = build_synthetic_i8_mxq(k, n, &weights, &p_use, &scales);
+
+            // 1. CpuSim 4-bank reassembly matches single-blob Single bit-for-bit (and handles A16).
+            let pack_g8 = build_synthetic_mxqpack_entries(&[("proj.mxq", g8_mxq.clone())], a16);
+            let proj_g8_sim = load_sharded_proj(
+                &pack_g8,
+                "proj",
+                &PackBackend::CpuSim,
+                None,
+                &mut BankAllocator::new(4),
+                None,
+                true,
+            )
+            .unwrap();
+            assert_eq!(proj_g8_sim.wave_size(), 1);
+            assert_eq!(proj_g8_sim.shards[0].exec_mode, CoreMode::Global8);
+            let input: Vec<f32> = (0..k).map(|i| ((i as f32) - 32.0) * 0.05).collect();
+            let mut out_g8 = vec![0.0f32; n];
+            let mut ns = 0u64;
+            run_sharded_proj(
+                &proj_g8_sim,
+                &input,
+                &PackBackend::CpuSim,
+                None,
+                None,
+                1000,
+                &mut out_g8,
+                &mut ns,
+            )
+            .unwrap();
+            assert!(out_g8.iter().all(|v| v.is_finite()));
+            if !a16 {
+                let pack_s = build_synthetic_mxqpack_entries(&[("proj.mxq", single_mxq)], false);
+                let proj_s_sim = load_sharded_proj(
+                    &pack_s,
+                    "proj",
+                    &PackBackend::CpuSim,
+                    None,
+                    &mut BankAllocator::new(4),
+                    None,
+                    true,
+                )
+                .unwrap();
+                let mut out_s = vec![0.0f32; n];
+                run_sharded_proj(
+                    &proj_s_sim,
+                    &input,
+                    &PackBackend::CpuSim,
+                    None,
+                    None,
+                    1000,
+                    &mut out_s,
+                    &mut ns,
+                )
+                .unwrap();
+                assert_f32_bits(&out_g8, &out_s);
+            } else {
+                assert!(proj_g8_sim.shards[0].max_w_l2 > 0.0);
+            }
+
+            // 2. MockDevice 4-bank allocation, BAR4 RMI clearing across all 10 cores, dual-doorbell
+            //    0x21 dispatch, and C0/C1 global IMEM bootstrap writes.
+            let mock = Arc::new(MockDevice::new());
+            // Pre-poison Global and Local RMI registers to simulate stale vendor dynamic-RMI state.
+            for seq in [0usize, 1, 5, 6] {
+                let rmi = core_seq_to_rmi_base(seq).unwrap();
+                mock.reg_write32(rmi, 0xdead_beef).unwrap();
+                mock.reg_write32(rmi + 4, 0x1234_5678).unwrap();
+            }
+            let dev: Arc<dyn AriesDevice> = mock.clone();
+            dev.lock_cores(CoreSelection::all(), LockCoreMode::All)
+                .unwrap();
+            let mut alloc = BankAllocator::new(4);
+            let mut io = SharedIoArena::new(&dev, &mut alloc, 4096, 8192, false, true).unwrap();
+            for seq in 0..10 {
+                let rmi = core_seq_to_rmi_base(seq).unwrap();
+                assert_eq!(
+                    mock.reg_read32(rmi).unwrap(),
+                    0,
+                    "core {seq} RMI[0] not zeroed"
+                );
+                assert_eq!(
+                    mock.reg_read32(rmi + 4).unwrap(),
+                    0,
+                    "core {seq} RMI[1] not zeroed"
+                );
+            }
+            let proj_mock = load_sharded_proj(
+                &pack_g8,
+                "proj",
+                &PackBackend::Mock,
+                Some(&dev),
+                &mut alloc,
+                Some(&io),
+                true,
+            )
+            .unwrap();
+            assert_eq!(proj_mock.shards[0]._ddr.len(), 4);
+            let mut banks_used = Vec::new();
+            for d in &proj_mock.shards[0]._ddr {
+                banks_used.push(((d.phy_addr() - ARIES_DRAM_BASE) >> 32) as usize);
+            }
+            assert_eq!(banks_used, vec![0, 1, 2, 3]);
+
+            // Verify relocated ISA DMA_LOAD bank nibbles stay 8, 9, 10, 11 across the 4 banks.
+            let isa_phy = proj_mock.shards[0]._ddr[0].phy_addr() + 0x7000;
+            let mut isa_readback = vec![0u8; 64];
+            dev.dma_read(isa_phy, &mut isa_readback).unwrap();
+            for b in 0..4usize {
+                let dma_lo = u32::from_le_bytes(
+                    isa_readback[(2 * b + 1) * 8..(2 * b + 1) * 8 + 4]
+                        .try_into()
+                        .unwrap(),
+                );
+                assert_eq!(((dma_lo >> 8) & 0xf) as usize, 8 + b);
+            }
+
+            let seen_masks = Arc::new(std::sync::Mutex::new(Vec::<u32>::new()));
+            let seen_masks_cb = seen_masks.clone();
+            mock.set_compute_hook(Arc::new(move |sel, _req, _mem| {
+                let mut mask = 0u32;
+                for (i, &on) in sel.cores.iter().enumerate() {
+                    if on {
+                        mask |= 1u32 << i;
+                    }
+                }
+                seen_masks_cb.lock().unwrap().push(mask);
+            }));
+            let mut out_mock = vec![0.0f32; n];
+            run_sharded_proj(
+                &proj_mock,
+                &input,
+                &PackBackend::Mock,
+                Some(&dev),
+                Some(&mut io),
+                1000,
+                &mut out_mock,
+                &mut ns,
+            )
+            .unwrap();
+            assert_eq!(*seen_masks.lock().unwrap(), vec![(1u32 << 0) | (1u32 << 5)]);
+
+            // Verify both C0_GLOBAL and C1_GLOBAL IMEM received their respective bootstraps.
+            let mut imem0 = vec![0u8; 72];
+            let mut imem5 = vec![0u8; 72];
+            dev.dma_read(core_seq_to_imem_addr(0).unwrap(), &mut imem0)
+                .unwrap();
+            dev.dma_read(core_seq_to_imem_addr(5).unwrap(), &mut imem5)
+                .unwrap();
+            assert_eq!(imem0[64], 0x00);
+            assert_eq!(imem5[64], 0xC1);
+
+            // 3. Single-bank fallback (`--banks 1`) remaps banks 1..3 into bank 0 and updates
+            //    DMA_LOAD bank_src nibbles to 8.
+            let mock1 = Arc::new(MockDevice::new());
+            let dev1: Arc<dyn AriesDevice> = mock1.clone();
+            dev1.lock_cores(CoreSelection::all(), LockCoreMode::All)
+                .unwrap();
+            let mut alloc1 = BankAllocator::new(1);
+            let io1 = SharedIoArena::new(&dev1, &mut alloc1, 4096, 8192, false, true).unwrap();
+            let proj_1b = load_sharded_proj(
+                &pack_g8,
+                "proj",
+                &PackBackend::Mock,
+                Some(&dev1),
+                &mut alloc1,
+                Some(&io1),
+                true,
+            )
+            .unwrap();
+            let isa_phy1 = proj_1b.shards[0]._ddr[0].phy_addr() + 0x7000;
+            let mut isa_rb1 = vec![0u8; 64];
+            dev1.dma_read(isa_phy1, &mut isa_rb1).unwrap();
+            for b in 0..4usize {
+                let dma_lo = u32::from_le_bytes(
+                    isa_rb1[(2 * b + 1) * 8..(2 * b + 1) * 8 + 4]
+                        .try_into()
+                        .unwrap(),
+                );
+                assert_eq!(
+                    ((dma_lo >> 8) & 0xf) as usize,
+                    8,
+                    "bank {b} must remap to bank 8"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn eval_last_logits_and_prefill_npu_ms_match_eval_prompt_logits() {
+        let h = 64usize;
+        let vocab = 64usize;
+        let cfg = json!({
+            "model_type": "qwen3",
+            "hidden_size": h,
+            "intermediate_size": h,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "head_dim": 32,
+            "vocab_size": vocab,
+            "rope_theta": 1000000.0,
+            "rms_norm_eps": 1e-6,
+            "eos_token_id": [63]
+        });
+        let embed: Vec<f32> = (0..vocab * h)
+            .map(|i| ((i % 19) as f32 - 9.0) * 0.05)
+            .collect();
+        let ones = vec![1.0f32; h];
+        let ones_hd = vec![1.0f32; 32];
+        let w_id = {
+            let mut w = vec![0u8; 4096];
+            for i in 0..64 {
+                w[i * 64 + i] = 1;
+            }
+            w
+        };
+        let mut prm = vec![0u8; 512];
+        prm[192..256].fill(1);
+        prm[320..384].fill(1);
+        prm[496] = 7;
+        let sc64 = vec![0.1f32; 64];
+        let w_2x = [w_id.clone(), w_id.clone()].concat();
+        let prm_2x = [prm.clone(), prm.clone()].concat();
+        let sc128 = vec![0.1f32; 128];
+        let w_3x = [w_id.clone(), w_id.clone(), w_id.clone()].concat();
+        let prm_3x = [prm.clone(), prm.clone(), prm.clone()].concat();
+        let sc192 = vec![0.1f32; 192];
+        let entries = vec![
+            SynthEntry::tensor("embed_tokens", vec![vocab as u64, h as u64], &embed),
+            SynthEntry::tensor("layer_00_input_layernorm", vec![h as u64], &ones),
+            SynthEntry::mxq(
+                "layer_00_qkv_proj.mxq",
+                build_synthetic_i8_mxq(h, 192, &w_3x, &prm_3x, &sc192),
+            ),
+            SynthEntry::tensor("layer_00_q_norm", vec![32], &ones_hd),
+            SynthEntry::tensor("layer_00_k_norm", vec![32], &ones_hd),
+            SynthEntry::mxq(
+                "layer_00_o_proj.mxq",
+                build_synthetic_i8_mxq(h, h, &w_id, &prm, &sc64),
+            ),
+            SynthEntry::tensor("layer_00_post_attention_layernorm", vec![h as u64], &ones),
+            SynthEntry::mxq(
+                "layer_00_gate_up_proj.mxq",
+                build_synthetic_i8_mxq(h, 128, &w_2x, &prm_2x, &sc128),
+            ),
+            SynthEntry::mxq(
+                "layer_00_down_proj.mxq",
+                build_synthetic_i8_mxq(h, h, &w_id, &prm, &sc64),
+            ),
+            SynthEntry::tensor("final_norm", vec![h as u64], &ones),
+            SynthEntry::mxq(
+                "lm_head.mxq",
+                build_synthetic_i8_mxq(h, vocab, &w_id, &prm, &sc64),
+            ),
+        ];
+        let pack = write_synthetic_pack(ArchFamily::Qwen3, cfg, 0, &entries);
+        let mut runner = PackLlmRunner::load(
+            &pack.0,
+            PackLlmOptions {
+                backend: PackBackend::CpuSim,
+                max_seq_len: 32,
+                ..PackLlmOptions::default()
+            },
+        )
+        .unwrap();
+        let prompt = [2u32, 7, 13, 21];
+        let all_logits = runner.eval_prompt_logits(&prompt).unwrap();
+        let (last_logits, prefill_ms, prefill_npu_ms) = runner.eval_last_logits(&prompt).unwrap();
+        assert_f32_bits(&last_logits, &all_logits[all_logits.len() - vocab..]);
+        assert!(prefill_ms >= 0.0 && prefill_npu_ms >= 0.0);
+        let rep = runner.generate_ids(&prompt, 2, false).unwrap();
+        assert!(rep.prefill_ms >= 0.0 && rep.prefill_npu_ms >= 0.0 && rep.prefill_host_ms >= 0.0);
     }
 }

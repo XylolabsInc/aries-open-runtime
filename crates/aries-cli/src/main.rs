@@ -201,6 +201,12 @@ enum Command {
         /// Optional JSON/text file of prompts for single-load batch evaluation
         #[arg(long)]
         prompts_file: Option<PathBuf>,
+        /// Optional JSONL file for single-load logit-based MMLU evaluation (A/B/C/D option token argmax)
+        #[arg(long, value_name = "PATH", conflicts_with_all = ["prompts_file", "eval_logits_out", "image", "audio"])]
+        mmlu_eval: Option<PathBuf>,
+        /// Optional path to write full JSON MMLU evaluation results (summary + per-question items)
+        #[arg(long, value_name = "PATH", requires = "mmlu_eval")]
+        mmlu_out: Option<PathBuf>,
         /// Optional Gemma 4 vision/unified multimodal sidecar .mxqpack
         #[arg(long)]
         vision_pack: Option<PathBuf>,
@@ -1468,6 +1474,8 @@ fn main() -> ExitCode {
             prompt_ids,
             eval_logits_out,
             prompts_file,
+            mmlu_eval,
+            mmlu_out,
             vision_pack,
             image,
             audio_pack,
@@ -1490,6 +1498,8 @@ fn main() -> ExitCode {
             prompt_ids.as_deref(),
             eval_logits_out.as_deref(),
             prompts_file.as_deref(),
+            mmlu_eval.as_deref(),
+            mmlu_out.as_deref(),
             vision_pack.as_deref(),
             image.as_deref(),
             audio_pack.as_deref(),
@@ -2130,6 +2140,142 @@ fn load_batch_prompts(path: &Path) -> Result<Vec<(String, String)>, String> {
     }
 }
 
+struct MmluQuestion {
+    id: String,
+    subject: String,
+    category: String,
+    input_ids: Option<Vec<u32>>,
+    prompt: Option<String>,
+    option_token_ids: Option<[u32; 4]>,
+    answer: usize,
+}
+
+fn load_mmlu_jsonl(path: &Path) -> Result<Vec<MmluQuestion>, String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("reading MMLU file {}: {e}", path.display()))?;
+    let mut out = Vec::new();
+    for (idx, line) in raw.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let val: serde_json::Value = serde_json::from_str(trimmed)
+            .map_err(|e| format!("parsing MMLU line {}: {e}", idx + 1))?;
+        let obj = val
+            .as_object()
+            .ok_or_else(|| format!("MMLU line {} is not a JSON object", idx + 1))?;
+        let id = match obj.get("id") {
+            Some(serde_json::Value::String(s)) => s.clone(),
+            Some(serde_json::Value::Number(n)) => n.to_string(),
+            _ => format!("q{idx}"),
+        };
+        let subject = obj
+            .get("subject")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown")
+            .to_string();
+        let category = obj
+            .get("category")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown")
+            .to_string();
+        let parse_u32_vec = |key: &str| -> Result<Option<Vec<u32>>, String> {
+            let Some(arr_val) = obj.get(key) else {
+                return Ok(None);
+            };
+            let arr = arr_val
+                .as_array()
+                .ok_or_else(|| format!("MMLU line {} '{key}' must be an array", idx + 1))?;
+            let mut ids = Vec::with_capacity(arr.len());
+            for v in arr {
+                let n = v
+                    .as_u64()
+                    .and_then(|u| u32::try_from(u).ok())
+                    .ok_or_else(|| format!("MMLU line {} invalid u32 in '{key}'", idx + 1))?;
+                ids.push(n);
+            }
+            Ok(Some(ids))
+        };
+        let input_ids = match parse_u32_vec("input_ids")? {
+            Some(v) => Some(v),
+            None => parse_u32_vec("prompt_ids")?,
+        };
+        let prompt = obj
+            .get("prompt")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        if input_ids.is_none() && prompt.is_none() {
+            return Err(format!(
+                "MMLU line {} must contain 'input_ids', 'prompt_ids', or 'prompt'",
+                idx + 1
+            ));
+        }
+        let option_token_ids =
+            match parse_u32_vec("option_token_ids")?.or(parse_u32_vec("choice_token_ids")?) {
+                Some(v) => {
+                    if v.len() != 4 {
+                        return Err(format!(
+                            "MMLU line {} option_token_ids must have length 4, got {}",
+                            idx + 1,
+                            v.len()
+                        ));
+                    }
+                    Some([v[0], v[1], v[2], v[3]])
+                }
+                None => None,
+            };
+        let answer_val = obj
+            .get("answer")
+            .or_else(|| obj.get("gold"))
+            .or_else(|| obj.get("label"))
+            .ok_or_else(|| format!("MMLU line {} missing 'answer'", idx + 1))?;
+        let answer = match answer_val {
+            serde_json::Value::Number(n) => {
+                let a = n
+                    .as_u64()
+                    .ok_or_else(|| format!("MMLU line {} invalid numeric answer", idx + 1))?
+                    as usize;
+                if a >= 4 {
+                    return Err(format!(
+                        "MMLU line {} answer {a} out of range 0..4",
+                        idx + 1
+                    ));
+                }
+                a
+            }
+            serde_json::Value::String(s) => match s.trim().to_ascii_uppercase().as_str() {
+                "A" | "0" => 0,
+                "B" | "1" => 1,
+                "C" | "2" => 2,
+                "D" | "3" => 3,
+                other => {
+                    return Err(format!(
+                        "MMLU line {} unsupported answer {other:?}",
+                        idx + 1
+                    ));
+                }
+            },
+            _ => return Err(format!("MMLU line {} unsupported answer type", idx + 1)),
+        };
+        out.push(MmluQuestion {
+            id,
+            subject,
+            category,
+            input_ids,
+            prompt,
+            option_token_ids,
+            answer,
+        });
+    }
+    if out.is_empty() {
+        return Err(format!(
+            "MMLU file {} contains no questions",
+            path.display()
+        ));
+    }
+    Ok(out)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn cmd_pack_llm(
     pack: &Path,
@@ -2137,6 +2283,8 @@ fn cmd_pack_llm(
     prompt_ids: Option<&str>,
     eval_logits_out: Option<&Path>,
     prompts_file: Option<&Path>,
+    mmlu_eval: Option<&Path>,
+    mmlu_out: Option<&Path>,
     vision_pack: Option<&Path>,
     image: Option<&Path>,
     audio_pack: Option<&Path>,
@@ -2290,6 +2438,175 @@ fn cmd_pack_llm(
             println!("Chat date: {date}");
         }
     };
+    if let Some(mmlu_path) = mmlu_eval {
+        let questions = load_mmlu_jsonl(mmlu_path)?;
+        let default_opt_ids: Option<[u32; 4]> = runner.tokenizer().and_then(|tok| {
+            let mut ids = [0u32; 4];
+            for (i, label) in [" A", " B", " C", " D"].iter().enumerate() {
+                let enc = tok.encode(label).ok()?;
+                let last = *enc.last()?;
+                ids[i] = last;
+            }
+            Some(ids)
+        });
+        let letters = ["A", "B", "C", "D"];
+        let mut correct = 0usize;
+        let mut total_tokens = 0usize;
+        let mut total_prefill_ms = 0.0f64;
+        let mut total_npu_ms = 0.0f64;
+        let mut by_category: std::collections::BTreeMap<String, (usize, usize)> =
+            std::collections::BTreeMap::new();
+        let mut by_subject: std::collections::BTreeMap<String, (usize, usize)> =
+            std::collections::BTreeMap::new();
+        let mut items_out = Vec::with_capacity(questions.len());
+        let t_all = std::time::Instant::now();
+
+        for (idx, q) in questions.iter().enumerate() {
+            let ids = if let Some(ref pre) = q.input_ids {
+                pre.clone()
+            } else {
+                let p_text = q.prompt.as_deref().unwrap_or("");
+                let tok = runner.tokenizer().ok_or_else(|| {
+                    "pack missing tokenizer.json for text MMLU prompts".to_string()
+                })?;
+                tok.encode(p_text).map_err(|e| e.to_string())?
+            };
+            let opt_ids = q.option_token_ids.or(default_opt_ids).ok_or_else(|| {
+                format!(
+                    "MMLU question {} missing option_token_ids and pack has no tokenizer",
+                    q.id
+                )
+            })?;
+            let (logits, prefill_ms, prefill_npu_ms) =
+                runner.eval_last_logits(&ids).map_err(|e| e.to_string())?;
+            let mut choice_logits = [f32::NEG_INFINITY; 4];
+            let mut pred = 0usize;
+            let mut best = f32::NEG_INFINITY;
+            for (ci, &tid) in opt_ids.iter().enumerate() {
+                let lv = logits.get(tid as usize).copied().ok_or_else(|| {
+                    format!(
+                        "MMLU option token id {tid} out of vocab range {}",
+                        logits.len()
+                    )
+                })?;
+                choice_logits[ci] = lv;
+                if lv > best {
+                    best = lv;
+                    pred = ci;
+                }
+            }
+            let is_ok = pred == q.answer;
+            if is_ok {
+                correct += 1;
+            }
+            total_tokens += ids.len();
+            total_prefill_ms += prefill_ms;
+            total_npu_ms += prefill_npu_ms;
+            let cat = by_category.entry(q.category.clone()).or_insert((0, 0));
+            cat.0 += usize::from(is_ok);
+            cat.1 += 1;
+            let subj = by_subject.entry(q.subject.clone()).or_insert((0, 0));
+            subj.0 += usize::from(is_ok);
+            subj.1 += 1;
+            if verbose && ((idx + 1) % 50 == 0 || idx + 1 == questions.len()) {
+                eprintln!(
+                    "  [mmlu] {}/{} acc={:.2}% ({}/{}) elapsed={:.1}s",
+                    idx + 1,
+                    questions.len(),
+                    100.0 * (correct as f64) / ((idx + 1) as f64),
+                    correct,
+                    idx + 1,
+                    t_all.elapsed().as_secs_f64(),
+                );
+            }
+            items_out.push(serde_json::json!({
+                "id": q.id,
+                "subject": q.subject,
+                "category": q.category,
+                "prompt_tokens": ids.len(),
+                "gold": q.answer,
+                "gold_letter": letters[q.answer],
+                "pred": pred,
+                "pred_letter": letters[pred],
+                "correct": is_ok,
+                "choice_logits": choice_logits,
+                "prefill_ms": prefill_ms,
+                "prefill_npu_ms": prefill_npu_ms,
+            }));
+        }
+        let total = questions.len();
+        let accuracy = (correct as f64) / (total as f64);
+        let wall_ms = t_all.elapsed().as_secs_f64() * 1000.0;
+        let (rt_ver, rt_sha) = aries_ext::runtime_build_info();
+        let cat_json: serde_json::Map<String, serde_json::Value> = by_category
+            .iter()
+            .map(|(k, &(c, t))| {
+                (
+                    k.clone(),
+                    serde_json::json!({"correct": c, "total": t, "accuracy": (c as f64) / (t as f64)}),
+                )
+            })
+            .collect();
+        let subj_json: serde_json::Map<String, serde_json::Value> = by_subject
+            .iter()
+            .map(|(k, &(c, t))| {
+                (
+                    k.clone(),
+                    serde_json::json!({"correct": c, "total": t, "accuracy": (c as f64) / (t as f64)}),
+                )
+            })
+            .collect();
+        let full_report = serde_json::json!({
+            "pack": pack.display().to_string(),
+            "mmlu_file": mmlu_path.display().to_string(),
+            "runtime_version": rt_ver,
+            "runtime_commit": rt_sha,
+            "pack_compiler": runner.pack_compiler(),
+            "load_ms": runner.load_ms(),
+            "ddr_mib": (runner.ddr_allocated_bytes() as f64) / (1024.0 * 1024.0),
+            "total": total,
+            "correct": correct,
+            "accuracy": accuracy,
+            "total_prompt_tokens": total_tokens,
+            "wall_ms": wall_ms,
+            "total_prefill_ms": total_prefill_ms,
+            "total_npu_ms": total_npu_ms,
+            "total_host_ms": (total_prefill_ms - total_npu_ms).max(0.0),
+            "by_category": cat_json,
+            "by_subject": subj_json,
+            "items": items_out,
+        });
+        if let Some(out_path) = mmlu_out {
+            let s = serde_json::to_string_pretty(&full_report).map_err(|e| e.to_string())?;
+            std::fs::write(out_path, s)
+                .map_err(|e| format!("writing MMLU report to {}: {e}", out_path.display()))?;
+        }
+        if json {
+            let mut summary = full_report;
+            if mmlu_out.is_some()
+                && let Some(obj) = summary.as_object_mut()
+            {
+                obj.remove("items");
+            }
+            print_json_report(summary)?;
+        } else {
+            println!(
+                "MMLU ({}): {}/{} = {:.2}% | tokens={} | wall={:.1} ms (npu={:.1} ms, host={:.1} ms) | load={:.1} ms | DDR={:.2} MiB",
+                mmlu_path.display(),
+                correct,
+                total,
+                accuracy * 100.0,
+                total_tokens,
+                wall_ms,
+                total_npu_ms,
+                (total_prefill_ms - total_npu_ms).max(0.0),
+                runner.load_ms(),
+                (runner.ddr_allocated_bytes() as f64) / (1024.0 * 1024.0),
+            );
+        }
+        return Ok(());
+    }
+
     if let Some(items) = batch {
         let mut results = Vec::with_capacity(items.len());
         for (id, p_text) in &items {
@@ -2329,6 +2646,8 @@ fn cmd_pack_llm(
                 "generated_ids": rep.generated_ids,
                 "generated_text": rep.generated_text,
                 "prefill_ms": rep.prefill_ms,
+                "prefill_npu_ms": rep.prefill_npu_ms,
+                "prefill_host_ms": rep.prefill_host_ms,
                 "decode_ms": rep.decode_ms,
                 "decode_tok_s": rep.decode_tok_s,
                 "npu_ms_per_tok": rep.npu_ms_per_tok,
@@ -2488,11 +2807,13 @@ fn cmd_pack_llm(
             rep.runtime_version, rep.runtime_commit, rep.pack_compiler
         );
         println!(
-            "Load: {:.1} ms | DDR: {:.2} MiB | Prefill ({} tok): {:.1} ms | Decode ({} tok): {:.1} ms ({:.2} tok/s; npu={:.2} ms/tok, host={:.2} ms/tok)",
+            "Load: {:.1} ms | DDR: {:.2} MiB | Prefill ({} tok): {:.1} ms (npu={:.1} ms, host={:.1} ms) | Decode ({} tok): {:.1} ms ({:.2} tok/s; npu={:.2} ms/tok, host={:.2} ms/tok)",
             rep.load_ms,
             rep.ddr_allocated_mib,
             rep.prompt_tokens,
             rep.prefill_ms,
+            rep.prefill_npu_ms,
+            rep.prefill_host_ms,
             rep.generated_tokens,
             rep.decode_ms,
             rep.decode_tok_s,
