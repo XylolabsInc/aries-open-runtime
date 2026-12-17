@@ -1721,11 +1721,14 @@ impl Gemma4MmEncoder {
             if v > 20.0 {
                 v
             } else {
-                (1.0 + crate::portable_math::portable_exp_f32(v)).ln()
+                crate::portable_math::portable_ln_f32(
+                    1.0 + crate::portable_math::portable_exp_f32(v),
+                )
             }
         };
         let q_scale = (a.cfg.head_dim as f32).powf(-0.5) / std::f32::consts::LN_2;
-        let k_scale = (1.0f32 + std::f32::consts::E).ln() / std::f32::consts::LN_2;
+        let k_scale = crate::portable_math::portable_ln_f32(1.0f32 + std::f32::consts::E)
+            / std::f32::consts::LN_2;
 
         let mut xn = vec![vec![0.0f32; h]; t2];
         let mut cl_h = vec![vec![0.0f32; h]; t2];
