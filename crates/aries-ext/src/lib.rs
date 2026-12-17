@@ -56,7 +56,10 @@ pub use pack_llm::{
     format_gemma4_chat_prompt, runtime_build_info,
 };
 pub use pack_mm::Gemma4MmEncoder;
-pub use pack_qwen::{QwenLlamaPackRunner, format_qwen_chat_prompt};
+pub use pack_qwen::{
+    QwenLlamaPackRunner, format_llama3_chat_prompt, format_qwen_chat_prompt,
+    format_qwen25_chat_prompt,
+};
 pub use schema::{
     ARIES_C0_DYN_PARAM_BASE, ARIES_C1_DYN_PARAM_BASE, ARIES_DEFAULT_CARD_DDR_BYTES,
     ArchComponentRef, ArchFamily, AudioMelHint, CardMemoryBudget, ClassificationHint, CollectiveOp,

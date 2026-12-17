@@ -298,8 +298,15 @@ impl MxqPackManifest {
         };
         if let Some([start, count]) = meta.chunk_range {
             let s = start as usize;
-            let e = (s + count as usize).min(self.stream_chunks.chunks.len());
-            self.stream_chunks.chunks[s..e].iter().collect()
+            let e = s
+                .saturating_add(count as usize)
+                .min(self.stream_chunks.chunks.len());
+            self.stream_chunks
+                .chunks
+                .get(s..e)
+                .unwrap_or_default()
+                .iter()
+                .collect()
         } else {
             self.stream_chunks
                 .chunks
@@ -401,6 +408,16 @@ impl MxqPackArchive {
             });
         }
         let manifest: MxqPackManifest = serde_json::from_slice(manifest_slice)?;
+        for entry in &manifest.entries {
+            if let Some([start, count]) = entry.chunk_range
+                && u64::from(start) + u64::from(count) > manifest.stream_chunks.chunks.len() as u64
+            {
+                return Err(ExtRuntimeError::Validation(format!(
+                    "{}: chunk range exceeds the chunk table",
+                    entry.name,
+                )));
+            }
+        }
         if manifest.format_version != header.version {
             return Err(ExtRuntimeError::Validation(format!(
                 "MXQP manifest format_version {} does not match header version {}",
@@ -583,9 +600,25 @@ impl MxqPackArchive {
             let stored = self.toc_stored_slice(meta.toc_index as usize)?;
             return decompress_bytes(stored, toc_entry.raw_len as usize, toc_entry.compression);
         }
-        let mut out = Vec::with_capacity(meta.raw_len as usize);
+        let expected = usize::try_from(meta.raw_len)
+            .map_err(|e| ExtRuntimeError::Validation(format!("{name}: {e}")))?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(expected)
+            .map_err(|e| ExtRuntimeError::Validation(format!("{name}: {e}")))?;
         for ch in chunks {
-            out.extend_from_slice(&self.read_chunk(ch)?);
+            let raw = self.read_chunk(ch)?;
+            if raw.len() > expected - out.len() {
+                return Err(ExtRuntimeError::Validation(format!(
+                    "{name}: decoded chunks exceed declared length {expected}",
+                )));
+            }
+            out.extend_from_slice(&raw);
+        }
+        if out.len() != expected {
+            return Err(ExtRuntimeError::Validation(format!(
+                "{name}: decoded {} bytes, expected {expected}",
+                out.len(),
+            )));
         }
         let crc = crc32fast::hash(&out);
         if crc != meta.crc32 {
@@ -800,12 +833,23 @@ pub fn decompress_bytes(stored: &[u8], raw_len: usize, kind: CompressionKind) ->
             if raw_len == 0 && stored.is_empty() {
                 return Ok(Vec::new());
             }
-            lz4_flex::block::decompress(stored, raw_len).map_err(|e| {
+            let mut out = Vec::new();
+            out.try_reserve_exact(raw_len).map_err(|e| {
+                ExtRuntimeError::Validation(format!("LZ4 decoded length {raw_len}: {e}"))
+            })?;
+            out.resize(raw_len, 0);
+            let len = lz4_flex::block::decompress_into(stored, &mut out).map_err(|e| {
                 ExtRuntimeError::Decompression {
                     codec: "lz4",
                     message: e.to_string(),
                 }
-            })
+            })?;
+            if len != raw_len {
+                return Err(ExtRuntimeError::Validation(format!(
+                    "LZ4 decoded {len} bytes, expected {raw_len}",
+                )));
+            }
+            Ok(out)
         }
         CompressionKind::Zstd => {
             let out = zstd::bulk::decompress(stored, raw_len.max(1)).map_err(|e| {
@@ -829,6 +873,21 @@ pub fn decompress_bytes(stored: &[u8], raw_len: usize, kind: CompressionKind) ->
 mod mxqp_v2_tests {
     use super::*;
     use crate::schema::XyloExt;
+
+    #[test]
+    fn lz4_decoded_length_must_fit_and_match() {
+        let data = lz4_flex::block::compress(b"abc");
+        assert_eq!(
+            decompress_bytes(&data, 3, CompressionKind::Lz4).unwrap(),
+            b"abc"
+        );
+        for len in [4, usize::MAX] {
+            assert!(matches!(
+                decompress_bytes(&data, len, CompressionKind::Lz4),
+                Err(ExtRuntimeError::Validation(_))
+            ));
+        }
+    }
 
     fn build_minimal_pack(
         version: u16,

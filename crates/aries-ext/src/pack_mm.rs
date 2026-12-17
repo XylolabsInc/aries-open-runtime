@@ -960,7 +960,6 @@ impl Gemma4MmEncoder {
                     "vision_pos_embed",
                     "vision_pos_embed_scales",
                     cfg.hidden_size,
-                    cfg.hidden_size,
                     2 * cfg.position_embedding_size,
                 )?;
                 let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
@@ -1242,7 +1241,6 @@ impl Gemma4MmEncoder {
                     &reader,
                     "uni_pos_embed",
                     "uni_pos_embed_scales",
-                    cfg.mm_embed_dim,
                     cfg.mm_embed_dim,
                     cfg.mm_posemb_size * 2,
                 )?;

@@ -17,6 +17,7 @@ use aries_ioctl::{
 use aries_mxq::{CoreMode, MXQ_MAGIC, MXQ_SENTINEL, MxqFile, MxqPackage, mxq_byte_sum};
 use aries_rt::{AriesRuntime, GenerationParams, LlmRunner, VisionRunner};
 use clap::{Parser, Subcommand};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -194,6 +195,9 @@ enum Command {
         /// Optional comma-separated raw prompt token IDs (overrides --prompt)
         #[arg(long)]
         prompt_ids: Option<String>,
+        /// Write one vocabulary-ordered row of little-endian f32 logits per prompt token
+        #[arg(long, value_name = "PATH", conflicts_with_all = ["prompts_file", "image", "audio"])]
+        eval_logits_out: Option<PathBuf>,
         /// Optional JSON/text file of prompts for single-load batch evaluation
         #[arg(long)]
         prompts_file: Option<PathBuf>,
@@ -212,7 +216,7 @@ enum Command {
         /// Optional vision soft-token budget override (e.g. 70, 140, 280)
         #[arg(long)]
         max_soft_tokens: Option<usize>,
-        /// Wrap --prompt in the model family's chat template (Gemma 4 IT or ChatML)
+        /// Wrap --prompt in the model family's chat template
         #[arg(long)]
         chat: bool,
         /// Override thought-channel stub (`true`/`false`); default auto-selects per model (Gemma4 E2B/E4B=false, 12B=true; Qwen3/3.5=true; Qwen2.5/Llama3=false)
@@ -1459,6 +1463,7 @@ fn main() -> ExitCode {
             pack,
             prompt,
             prompt_ids,
+            eval_logits_out,
             prompts_file,
             vision_pack,
             image,
@@ -1479,6 +1484,7 @@ fn main() -> ExitCode {
             &pack,
             &prompt,
             prompt_ids.as_deref(),
+            eval_logits_out.as_deref(),
             prompts_file.as_deref(),
             vision_pack.as_deref(),
             image.as_deref(),
@@ -2119,6 +2125,7 @@ fn cmd_pack_llm(
     pack: &Path,
     prompt: &str,
     prompt_ids: Option<&str>,
+    eval_logits_out: Option<&Path>,
     prompts_file: Option<&Path>,
     vision_pack: Option<&Path>,
     image: Option<&Path>,
@@ -2341,6 +2348,43 @@ fn cmd_pack_llm(
         };
         tok.encode(&text).map_err(|e| e.to_string())?
     };
+
+    if let Some(path) = eval_logits_out {
+        let t_eval = std::time::Instant::now();
+        let logits = runner.eval_prompt_logits(&ids).map_err(|e| e.to_string())?;
+        let eval_ms = t_eval.elapsed().as_secs_f64() * 1000.0;
+        let write_logits = || -> std::io::Result<()> {
+            let mut out = BufWriter::new(std::fs::File::create(path)?);
+            for logit in &logits {
+                out.write_all(&logit.to_le_bytes())?;
+            }
+            out.flush()
+        };
+        write_logits().map_err(|e| format!("writing logits to {}: {e}", path.display()))?;
+        if max_tokens == 0 {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "prompt_tokens": ids.len(),
+                        "logits_len": logits.len(),
+                        "eval_ms": eval_ms,
+                        "eval_logits_out": path.display().to_string(),
+                    }))
+                    .map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "Evaluated {} prompt tokens ({} logits) in {:.1} ms -> {}",
+                    ids.len(),
+                    logits.len(),
+                    eval_ms,
+                    path.display()
+                );
+            }
+            return Ok(());
+        }
+    }
 
     let rep = if has_mm {
         let aries_ext::PackLlmRunner::Gemma4(ref mut g4) = runner else {

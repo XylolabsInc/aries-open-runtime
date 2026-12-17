@@ -12,15 +12,16 @@ use std::time::Instant;
 
 use aries_ioctl::{AriesDevice, CoreSelection, LockCoreMode, MockDevice};
 use aries_rt::{AriesRuntime, SimpleTokenizer};
+use serde_json::Value;
 
 use crate::archive::{FEATURE_HADAMARD_BLOCK_V1, MxqPackArchive};
 use crate::error::{ExtRuntimeError, Result};
 use crate::pack_llm::{
     BankAllocator, FlatKvCache, HostTable, MlpGateUp, PackBackend, PackGenReport, PackLlmOptions,
-    ShardedProj, SharedIoArena, apply_prep_inplace, extract_pack_compiler_info,
-    fwht_blocks_inplace, load_sharded_proj, read_host_f32, read_host_f32_opt, read_host_table,
+    ShardedProj, SharedIoArena, apply_prep_inplace, checked_dimension, extract_pack_compiler_info,
+    fwht_blocks_inplace, load_sharded_proj, prompt_logits_buffer, read_host_f32, read_host_table,
     rms_norm_heads_inplace, rms_norm_into, run_sharded_argmax, run_sharded_proj,
-    runtime_build_info,
+    runtime_build_info, validate_length, zeroed_f32,
 };
 use crate::schema::{ArchFamily, XyloArch};
 
@@ -58,9 +59,88 @@ fn add_bias_inplace(x: &mut [f32], bias: Option<&[f32]>) {
     }
 }
 
-/// Standard Hugging Face partial/full RoPE table matching `Qwen3_5TextRotaryEmbedding` and
-/// `LlamaRotaryEmbedding`: rotates `(head[i], head[i + rdim/2])` for `i in 0..rdim/2` using
-/// `inv_freq = theta^(-2*i / rdim)` and leaves `head[rdim..head_dim]` unchanged.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum RopeScaling {
+    None,
+    Llama3 {
+        factor: f64,
+        low_freq_factor: f64,
+        high_freq_factor: f64,
+        original_max_position_embeddings: f64,
+    },
+}
+
+impl RopeScaling {
+    fn from_config(params: Option<&Value>) -> Result<Self> {
+        let Some(params) = params else {
+            return Ok(Self::None);
+        };
+        let Some(rope_type) = params.get("rope_type").or_else(|| params.get("type")) else {
+            return Ok(Self::None);
+        };
+        let rope_type = rope_type
+            .as_str()
+            .ok_or_else(|| ExtRuntimeError::Validation("rope_type must be a string".into()))?;
+        if rope_type != "llama3" {
+            return Ok(Self::None);
+        }
+        let number = |key, default| -> Result<f64> {
+            let number = config_f64(params.get(key), key)?.unwrap_or(default);
+            if number <= 0.0 || !number.is_finite() {
+                return Err(ExtRuntimeError::Validation(format!(
+                    "llama3 RoPE {key} must be finite and positive"
+                )));
+            }
+            Ok(number)
+        };
+        let factor = number("factor", 8.0)?;
+        let low_freq_factor = number("low_freq_factor", 1.0)?;
+        let high_freq_factor = number("high_freq_factor", 4.0)?;
+        let original_max_position_embeddings = number("original_max_position_embeddings", 8192.0)?;
+        if high_freq_factor <= low_freq_factor {
+            return Err(ExtRuntimeError::Validation(
+                "llama3 RoPE high_freq_factor must exceed low_freq_factor".into(),
+            ));
+        }
+        Ok(Self::Llama3 {
+            factor,
+            low_freq_factor,
+            high_freq_factor,
+            original_max_position_embeddings,
+        })
+    }
+
+    fn llama3_inv_freq(self, theta: f64, exponent: f64) -> Option<f32> {
+        let Self::Llama3 {
+            factor,
+            low_freq_factor,
+            high_freq_factor,
+            original_max_position_embeddings: original,
+        } = self
+        else {
+            return None;
+        };
+        // Transformers computes the power, reciprocal and scaling as FP32 tensors.
+        // Retain each rounding step since long contexts amplify differences in the phase.
+        let base_inv = (f64::from(theta as f32).powf(f64::from(exponent as f32)) as f32).recip();
+        let wavelen = std::f32::consts::TAU * base_inv.recip();
+        let low_wavelen = (original / low_freq_factor) as f32;
+        let high_wavelen = (original / high_freq_factor) as f32;
+        let factor = factor as f32;
+        let inv_freq = if wavelen < high_wavelen {
+            base_inv
+        } else if wavelen > low_wavelen {
+            base_inv / factor
+        } else {
+            let smooth = (original as f32 * wavelen.recip() - low_freq_factor as f32)
+                / (high_freq_factor - low_freq_factor) as f32;
+            (1.0 - smooth) * base_inv / factor + smooth * base_inv
+        };
+        Some(inv_freq)
+    }
+}
+
+/// Rotate `(head[i], head[i + rotary_dim/2])` within the rotary part of each attention head.
 struct PartialRopeTable {
     head_dim: usize,
     rot_half: usize,
@@ -69,25 +149,45 @@ struct PartialRopeTable {
 }
 
 impl PartialRopeTable {
-    fn new(max_seq: usize, head_dim: usize, rotary_dim: usize, theta: f64) -> Self {
-        let rdim = rotary_dim.min(head_dim) & !1;
-        let rot_half = rdim / 2;
-        let mut cos = vec![0.0f32; max_seq * rot_half];
-        let mut sin = vec![0.0f32; max_seq * rot_half];
+    fn new(
+        max_seq: usize,
+        head_dim: usize,
+        rotary_dim: usize,
+        theta: f64,
+        scaling: RopeScaling,
+    ) -> Result<Self> {
+        let rot_half = rotary_dim / 2;
+        let len = checked_dimension(max_seq.checked_mul(rot_half), "RoPE table")?;
+        let mut cos = zeroed_f32(len, "RoPE cosine table")?;
+        let mut sin = zeroed_f32(len, "RoPE sine table")?;
         for i in 0..rot_half {
-            let inv_freq = theta.powf(-(2.0 * i as f64) / (rdim as f64));
+            let exponent = 2.0 * i as f64 / rotary_dim as f64;
+            let scaled = scaling.llama3_inv_freq(theta, exponent);
+            if scaled.is_some_and(|freq| !freq.is_finite()) {
+                return Err(ExtRuntimeError::Validation(
+                    "llama3 RoPE inverse frequency must be finite".into(),
+                ));
+            }
+            let base_inv = if scaled.is_none() {
+                theta.powf(exponent).recip()
+            } else {
+                0.0
+            };
             for pos in 0..max_seq {
-                let angle = (pos as f64) * inv_freq;
+                let angle = match scaled {
+                    Some(inv_freq) => f64::from(pos as f32 * inv_freq),
+                    None => pos as f64 * base_inv,
+                };
                 cos[pos * rot_half + i] = angle.cos() as f32;
                 sin[pos * rot_half + i] = angle.sin() as f32;
             }
         }
-        Self {
+        Ok(Self {
             head_dim,
             rot_half,
             cos,
             sin,
-        }
+        })
     }
 
     #[inline]
@@ -114,6 +214,127 @@ impl PartialRopeTable {
 // Configuration & Chat Formatting
 // ============================================================================
 
+fn config_usize(config: &Value, key: &str) -> Result<Option<usize>> {
+    config
+        .get(key)
+        .map(|value| {
+            value
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| {
+                    ExtRuntimeError::Validation(format!(
+                        "config field '{key}' must be an unsigned integer"
+                    ))
+                })
+        })
+        .transpose()
+}
+
+fn config_f64(value: Option<&Value>, key: &str) -> Result<Option<f64>> {
+    value
+        .map(|value| {
+            value.as_f64().ok_or_else(|| {
+                ExtRuntimeError::Validation(format!("config field '{key}' must be a number"))
+            })
+        })
+        .transpose()
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct GdnConfig {
+    num_value_heads: usize,
+    key_head_dim: usize,
+    value_head_dim: usize,
+    conv_kernel_dim: usize,
+    value_heads_per_key: usize,
+    key_dim: usize,
+    val_dim: usize,
+    conv_dim: usize,
+    in_proj_dim: usize,
+    ab_len: usize,
+    conv_len: usize,
+    conv_hist_len: usize,
+    state_len: usize,
+}
+
+impl GdnConfig {
+    fn from_config(config: &Value, hidden_size: usize) -> Result<Self> {
+        Self::new(
+            hidden_size,
+            config_usize(config, "linear_num_key_heads")?.unwrap_or(0),
+            config_usize(config, "linear_num_value_heads")?.unwrap_or(0),
+            config_usize(config, "linear_key_head_dim")?.unwrap_or(0),
+            config_usize(config, "linear_value_head_dim")?.unwrap_or(0),
+            config_usize(config, "linear_conv_kernel_dim")?.unwrap_or(4),
+        )
+    }
+
+    fn new(
+        hidden_size: usize,
+        num_key_heads: usize,
+        num_value_heads: usize,
+        key_head_dim: usize,
+        value_head_dim: usize,
+        conv_kernel_dim: usize,
+    ) -> Result<Self> {
+        for (name, dim) in [
+            ("linear_num_key_heads", num_key_heads),
+            ("linear_num_value_heads", num_value_heads),
+            ("linear_key_head_dim", key_head_dim),
+            ("linear_value_head_dim", value_head_dim),
+            ("linear_conv_kernel_dim", conv_kernel_dim),
+        ] {
+            if dim == 0 {
+                return Err(ExtRuntimeError::Validation(format!(
+                    "{name} must be positive"
+                )));
+            }
+        }
+        if !num_value_heads.is_multiple_of(num_key_heads) {
+            return Err(ExtRuntimeError::Validation(
+                "linear_num_value_heads must be divisible by linear_num_key_heads".into(),
+            ));
+        }
+        let key_dim =
+            checked_dimension(num_key_heads.checked_mul(key_head_dim), "GDN key dimension")?;
+        let val_dim = checked_dimension(
+            num_value_heads.checked_mul(value_head_dim),
+            "GDN value dimension",
+        )?;
+        let conv_dim = checked_dimension(
+            key_dim.checked_mul(2).and_then(|n| n.checked_add(val_dim)),
+            "GDN convolution dimension",
+        )?;
+        Ok(Self {
+            num_value_heads,
+            key_head_dim,
+            value_head_dim,
+            conv_kernel_dim,
+            value_heads_per_key: num_value_heads / num_key_heads,
+            key_dim,
+            val_dim,
+            conv_dim,
+            in_proj_dim: checked_dimension(
+                conv_dim.checked_add(val_dim),
+                "GDN fused projection dimension",
+            )?,
+            ab_len: checked_dimension(
+                num_value_heads.checked_mul(hidden_size),
+                "GDN gate weights",
+            )?,
+            conv_len: checked_dimension(
+                conv_dim.checked_mul(conv_kernel_dim),
+                "GDN convolution weights",
+            )?,
+            conv_hist_len: checked_dimension(
+                conv_dim.checked_mul(conv_kernel_dim - 1),
+                "GDN convolution history",
+            )?,
+            state_len: checked_dimension(val_dim.checked_mul(key_head_dim), "GDN state")?,
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 struct QwenLlamaPackConfig {
     model_name: String,
@@ -126,15 +347,17 @@ struct QwenLlamaPackConfig {
     head_dim: usize,
     vocab_size: usize,
     rope_theta: f64,
+    rope_scaling: RopeScaling,
     partial_rotary_factor: f64,
     rms_norm_eps: f32,
     attn_output_gate: bool,
     layer_types: Vec<String>,
-    linear_num_key_heads: usize,
-    linear_num_value_heads: usize,
-    linear_key_head_dim: usize,
-    linear_value_head_dim: usize,
-    linear_conv_kernel_dim: usize,
+    q_dim: usize,
+    q_proj_out_dim: usize,
+    kv_dim: usize,
+    qkv_proj_dim: usize,
+    gate_up_dim: usize,
+    gdn: Option<GdnConfig>,
     bos_token_id: Option<u32>,
     eos_token_ids: Vec<u32>,
 }
@@ -145,22 +368,25 @@ impl QwenLlamaPackConfig {
         arch: &XyloArch,
         tokenizer: Option<&SimpleTokenizer>,
     ) -> Result<Self> {
-        let top: serde_json::Value = if reader.manifest().find_entry("config.json").is_some() {
+        let top: Value = if reader.manifest().find_entry("config.json").is_some() {
             let raw = reader.read_entry("config.json")?;
             serde_json::from_slice(&raw)
                 .map_err(|e| ExtRuntimeError::Validation(format!("config.json: {e}")))?
         } else {
             serde_json::json!({})
         };
+        if !top.is_object() {
+            return Err(ExtRuntimeError::Validation(
+                "config.json must be an object".into(),
+            ));
+        }
         let v = top
             .get("text_config")
             .filter(|x| x.is_object())
             .unwrap_or(&top);
 
         let get_usize = |key: &str, fallback: Option<u32>| -> Result<usize> {
-            v.get(key)
-                .and_then(serde_json::Value::as_u64)
-                .map(|x| x as usize)
+            config_usize(v, key)?
                 .or_else(|| fallback.map(|x| x as usize))
                 .ok_or_else(|| {
                     ExtRuntimeError::Validation(format!("missing required config field '{key}'"))
@@ -171,41 +397,80 @@ impl QwenLlamaPackConfig {
         let intermediate_size = get_usize("intermediate_size", arch.intermediate_size)?;
         let num_hidden_layers = get_usize("num_hidden_layers", arch.num_hidden_layers)?;
         let num_attention_heads = get_usize("num_attention_heads", arch.num_attention_heads)?;
-        let num_key_value_heads = v
-            .get("num_key_value_heads")
-            .and_then(serde_json::Value::as_u64)
-            .map(|x| x as usize)
+        let num_key_value_heads = config_usize(v, "num_key_value_heads")?
             .or_else(|| arch.num_key_value_heads.map(|x| x as usize))
             .unwrap_or(num_attention_heads);
-        let head_dim = v
-            .get("head_dim")
-            .and_then(serde_json::Value::as_u64)
-            .map(|x| x as usize)
+        let head_dim = config_usize(v, "head_dim")?
             .or_else(|| arch.head_dim.map(|x| x as usize))
-            .unwrap_or(hidden_size / num_attention_heads.max(1));
+            .unwrap_or_else(|| hidden_size.checked_div(num_attention_heads).unwrap_or(0));
         let vocab_size = get_usize("vocab_size", arch.vocab_size)?;
+        for (name, dim) in [
+            ("vocab_size", vocab_size),
+            ("hidden_size", hidden_size),
+            ("intermediate_size", intermediate_size),
+            ("num_attention_heads", num_attention_heads),
+            ("num_key_value_heads", num_key_value_heads),
+            ("head_dim", head_dim),
+        ] {
+            if dim == 0 {
+                return Err(ExtRuntimeError::Validation(format!(
+                    "{name} must be positive"
+                )));
+            }
+        }
+        if !head_dim.is_multiple_of(2) {
+            return Err(ExtRuntimeError::Validation("head_dim must be even".into()));
+        }
+        if !num_attention_heads.is_multiple_of(num_key_value_heads) {
+            return Err(ExtRuntimeError::Validation(
+                "num_attention_heads must be divisible by num_key_value_heads".into(),
+            ));
+        }
 
-        let rope_params = v.get("rope_parameters").filter(|x| x.is_object());
-        let rope_theta = rope_params
-            .and_then(|rp| rp.get("rope_theta"))
-            .and_then(serde_json::Value::as_f64)
-            .or_else(|| v.get("rope_theta").and_then(serde_json::Value::as_f64))
+        let rope_object = |key: &str| -> Result<Option<&Value>> {
+            let value = v.get(key).or_else(|| top.get(key));
+            match value {
+                Some(value) if value.is_object() => Ok(Some(value)),
+                None | Some(Value::Null) => Ok(None),
+                _ => Err(ExtRuntimeError::Validation(format!(
+                    "{key} must be an object"
+                ))),
+            }
+        };
+        let rope_params = rope_object("rope_parameters")?;
+        let scaling_params = rope_object("rope_scaling")?;
+        let rope_field = |key: &str| {
+            rope_params
+                .and_then(|p| p.get(key))
+                .or_else(|| scaling_params.and_then(|p| p.get(key)))
+                .or_else(|| v.get(key))
+                .or_else(|| top.get(key))
+        };
+        let rope_scaling = RopeScaling::from_config(scaling_params.or(rope_params))?;
+        let rope_theta = config_f64(rope_field("rope_theta"), "rope_theta")?
             .or(arch.rope_theta)
             .unwrap_or(500_000.0);
-        let partial_rotary_factor = rope_params
-            .and_then(|rp| rp.get("partial_rotary_factor"))
-            .and_then(serde_json::Value::as_f64)
-            .or_else(|| {
-                v.get("partial_rotary_factor")
-                    .and_then(serde_json::Value::as_f64)
-            })
-            .unwrap_or(1.0);
-        let rms_norm_eps = v
-            .get("rms_norm_eps")
-            .and_then(serde_json::Value::as_f64)
+        let partial_rotary_factor =
+            config_f64(rope_field("partial_rotary_factor"), "partial_rotary_factor")?
+                .unwrap_or(1.0);
+        let rms_norm_eps = config_f64(v.get("rms_norm_eps"), "rms_norm_eps")?
             .or(arch.rms_norm_eps)
-            .map(|x| x as f32)
-            .unwrap_or(1e-5);
+            .unwrap_or(1e-5) as f32;
+        if rms_norm_eps <= 0.0 || !rms_norm_eps.is_finite() {
+            return Err(ExtRuntimeError::Validation(
+                "rms_norm_eps must be finite and positive".into(),
+            ));
+        }
+        if rope_theta <= 0.0 || !rope_theta.is_finite() {
+            return Err(ExtRuntimeError::Validation(
+                "rope_theta must be finite and positive".into(),
+            ));
+        }
+        if !(partial_rotary_factor > 0.0 && partial_rotary_factor <= 1.0) {
+            return Err(ExtRuntimeError::Validation(
+                "partial_rotary_factor must be in (0, 1]".into(),
+            ));
+        }
 
         let is_q35 = arch.family == ArchFamily::Qwen3_5;
         let attn_output_gate = v
@@ -214,38 +479,28 @@ impl QwenLlamaPackConfig {
             .unwrap_or(is_q35);
         let layer_types: Vec<String> = v
             .get("layer_types")
-            .and_then(serde_json::Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(|x| x.as_str().map(str::to_string))
-                    .collect()
-            })
+            .map(|value| serde_json::from_value(value.clone()))
+            .transpose()
+            .map_err(|e| ExtRuntimeError::Validation(format!("layer_types: {e}")))?
             .unwrap_or_default();
-        let linear_num_key_heads = v
-            .get("linear_num_key_heads")
-            .and_then(serde_json::Value::as_u64)
-            .map(|x| x as usize)
-            .unwrap_or(0);
-        let linear_num_value_heads = v
-            .get("linear_num_value_heads")
-            .and_then(serde_json::Value::as_u64)
-            .map(|x| x as usize)
-            .unwrap_or(0);
-        let linear_key_head_dim = v
-            .get("linear_key_head_dim")
-            .and_then(serde_json::Value::as_u64)
-            .map(|x| x as usize)
-            .unwrap_or(0);
-        let linear_value_head_dim = v
-            .get("linear_value_head_dim")
-            .and_then(serde_json::Value::as_u64)
-            .map(|x| x as usize)
-            .unwrap_or(0);
-        let linear_conv_kernel_dim = v
-            .get("linear_conv_kernel_dim")
-            .and_then(serde_json::Value::as_u64)
-            .map(|x| x as usize)
-            .unwrap_or(4);
+        let gdn = layer_types
+            .iter()
+            .any(|kind| kind == "linear_attention")
+            .then(|| GdnConfig::from_config(v, hidden_size))
+            .transpose()?;
+        let q_dim = checked_dimension(num_attention_heads.checked_mul(head_dim), "Q dimension")?;
+        let q_proj_out_dim = checked_dimension(
+            q_dim.checked_mul(if attn_output_gate { 2 } else { 1 }),
+            "Q projection dimension",
+        )?;
+        let kv_dim = checked_dimension(num_key_value_heads.checked_mul(head_dim), "KV dimension")?;
+        let qkv_proj_dim = checked_dimension(
+            kv_dim
+                .checked_mul(2)
+                .and_then(|n| q_proj_out_dim.checked_add(n)),
+            "QKV dimension",
+        )?;
+        let gate_up_dim = checked_dimension(intermediate_size.checked_mul(2), "gate/up dimension")?;
 
         let bos_token_id = v
             .get("bos_token_id")
@@ -310,15 +565,17 @@ impl QwenLlamaPackConfig {
             head_dim,
             vocab_size,
             rope_theta,
+            rope_scaling,
             partial_rotary_factor,
             rms_norm_eps,
             attn_output_gate,
             layer_types,
-            linear_num_key_heads,
-            linear_num_value_heads,
-            linear_key_head_dim,
-            linear_value_head_dim,
-            linear_conv_kernel_dim,
+            q_dim,
+            q_proj_out_dim,
+            kv_dim,
+            qkv_proj_dim,
+            gate_up_dim,
+            gdn,
             bos_token_id,
             eos_token_ids,
         })
@@ -331,38 +588,12 @@ impl QwenLlamaPackConfig {
     }
 
     fn rotary_dim(&self) -> usize {
-        let r = ((self.head_dim as f64) * self.partial_rotary_factor).round() as usize;
-        r.clamp(2, self.head_dim) & !1
-    }
-
-    fn q_dim(&self) -> usize {
-        self.num_attention_heads * self.head_dim
-    }
-
-    fn q_proj_out_dim(&self) -> usize {
-        let q = self.q_dim();
-        if self.attn_output_gate { q * 2 } else { q }
-    }
-
-    fn kv_dim(&self) -> usize {
-        self.num_key_value_heads * self.head_dim
-    }
-
-    fn gdn_key_dim(&self) -> usize {
-        self.linear_num_key_heads * self.linear_key_head_dim
-    }
-
-    fn gdn_val_dim(&self) -> usize {
-        self.linear_num_value_heads * self.linear_value_head_dim
-    }
-
-    fn gdn_conv_dim(&self) -> usize {
-        2 * self.gdn_key_dim() + self.gdn_val_dim()
+        let rdim = (self.head_dim as f64 * self.partial_rotary_factor) as usize;
+        rdim.min(self.head_dim) & !1
     }
 }
 
-/// Format a user turn with the standard ChatML template used by Qwen2.5, Qwen3, Qwen3.5, and
-/// A.X-3.1-Light. When `empty_thought` is true, appends an empty `<think>\n\n</think>\n\n` stub so
+/// Format a ChatML user turn. When `empty_thought` is true, append an empty thought block so
 /// reasoning-capable Qwen3 / Qwen3.5 checkpoints answer directly without emitting a long reasoning trace.
 pub fn format_qwen_chat_prompt(user_prompt: &str, empty_thought: bool) -> String {
     if empty_thought {
@@ -372,6 +603,20 @@ pub fn format_qwen_chat_prompt(user_prompt: &str, empty_thought: bool) -> String
     } else {
         format!("<|im_start|>user\n{user_prompt}<|im_end|>\n<|im_start|>assistant\n")
     }
+}
+
+/// Format a Llama 3 Instruct user turn and open the assistant turn.
+pub fn format_llama3_chat_prompt(user_prompt: &str) -> String {
+    format!(
+        "<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\n{user_prompt}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
+    )
+}
+
+/// Format a Qwen2.5 user turn with its default system message.
+pub fn format_qwen25_chat_prompt(user_prompt: &str) -> String {
+    format!(
+        "<|im_start|>system\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.<|im_end|>\n<|im_start|>user\n{user_prompt}<|im_end|>\n<|im_start|>assistant\n"
+    )
 }
 
 // ============================================================================
@@ -405,6 +650,7 @@ struct FullAttnBlock {
 }
 
 struct GdnBlock {
+    cfg: GdnConfig,
     in_proj: GdnInProj,
     in_proj_a: Vec<f32>, // [hv * h]
     in_proj_b: Vec<f32>, // [hv * h]
@@ -432,11 +678,6 @@ impl GdnBlock {
         xn_raw: &[f32],
         raw_qkv: &[f32],
         z_vec: &[f32],
-        hk: usize,
-        hv: usize,
-        dk: usize,
-        dv: usize,
-        conv_k: usize,
         eps: f32,
         mixed_buf: &mut [f32],
         q_normed: &mut [f32],
@@ -446,11 +687,18 @@ impl GdnBlock {
         out: &mut [f32],
     ) {
         let h = xn_raw.len();
-        let key_dim = hk * dk;
-        let conv_dim = 2 * key_dim + hv * dv;
-        let rep = (hv / hk.max(1)).max(1);
+        let GdnConfig {
+            key_dim,
+            conv_dim,
+            num_value_heads: hv,
+            key_head_dim: dk,
+            value_head_dim: dv,
+            conv_kernel_dim: conv_k,
+            value_heads_per_key: rep,
+            ..
+        } = self.cfg;
         let q_scale = (dk as f32).sqrt().recip();
-        let hist_slots = conv_k.saturating_sub(1);
+        let hist_slots = conv_k - 1;
 
         // 1. Causal depthwise conv1d + SiLU, then shift history buffer
         for c in 0..conv_dim {
@@ -459,9 +707,7 @@ impl GdnBlock {
             for (j, &wj) in cw.iter().take(hist_slots).enumerate() {
                 acc += self.conv_hist[j * conv_dim + c] * wj;
             }
-            if conv_k > 0 {
-                acc += raw_qkv[c] * cw[conv_k - 1];
-            }
+            acc += raw_qkv[c] * cw[conv_k - 1];
             mixed_buf[c] = silu_f32(acc);
         }
         if hist_slots > 0 {
@@ -625,6 +871,11 @@ fn has_proj_entry(reader: &MxqPackArchive, base_name: &str) -> bool {
 
 impl QwenLlamaPackRunner {
     pub fn load(pack_path: &Path, opts: PackLlmOptions) -> Result<Self> {
+        if opts.max_seq_len == 0 {
+            return Err(ExtRuntimeError::Validation(
+                "max_seq_len must be positive".into(),
+            ));
+        }
         let t_load = Instant::now();
         let reader = MxqPackArchive::open(pack_path)?;
         let arch = reader
@@ -654,6 +905,43 @@ impl QwenLlamaPackRunner {
         };
 
         let cfg = QwenLlamaPackConfig::from_pack(&reader, arch, tokenizer.as_ref())?;
+        if cfg.num_hidden_layers > reader.manifest().entries.len() {
+            return Err(ExtRuntimeError::Validation(format!(
+                "num_hidden_layers {} exceeds the number of pack entries",
+                cfg.num_hidden_layers
+            )));
+        }
+        let h = cfg.hidden_size;
+        let inter = cfg.intermediate_size;
+        let embed_tokens = read_host_table(
+            &reader,
+            "embed_tokens",
+            "embed_tokens_scales",
+            h,
+            cfg.vocab_size,
+        )?;
+        let tensor = |name: &str, len| -> Result<Vec<f32>> {
+            let data = read_host_f32(&reader, name)?;
+            validate_length(name, "element", data.len(), len)?;
+            Ok(data)
+        };
+        let optional_tensor = |name: &str, len| -> Result<Option<Vec<f32>>> {
+            if reader.manifest().find_entry(name).is_some() {
+                tensor(name, len).map(Some)
+            } else {
+                Ok(None)
+            }
+        };
+        let final_norm = tensor("final_norm", h)?;
+        let hadamard_blk = optional_tensor("hadamard_max_block", 1)?
+            .map(|v| v[0].round() as usize)
+            .unwrap_or(0);
+        if reader.has_required_feature(FEATURE_HADAMARD_BLOCK_V1) && hadamard_blk <= 1 {
+            return Err(ExtRuntimeError::Validation(
+                "MXQP v2 bundle declares hadamard_block_v1 without valid hadamard_max_block > 1"
+                    .into(),
+            ));
+        }
 
         let dev: Option<Arc<dyn AriesDevice>> = match &opts.backend {
             PackBackend::Device(path) => {
@@ -670,20 +958,14 @@ impl QwenLlamaPackRunner {
             PackBackend::CpuSim => None,
         };
 
-        let h = cfg.hidden_size;
-        let q_dim = cfg.q_dim();
-        let q_proj_dim = cfg.q_proj_out_dim();
-        let kv_dim = cfg.kv_dim();
-        let gdn_conv_dim = cfg.gdn_conv_dim();
-        let gdn_val_dim = cfg.gdn_val_dim();
+        let q_dim = cfg.q_dim;
+        let kv_dim = cfg.kv_dim;
+        let gdn_dims = cfg.gdn.unwrap_or_default();
+        let qkv_buf_len = cfg.qkv_proj_dim.max(gdn_dims.in_proj_dim);
 
         let mut alloc = BankAllocator::new(opts.num_banks);
-        let max_in = h.max(cfg.intermediate_size).max(q_dim).max(gdn_val_dim);
-        let max_out = cfg
-            .vocab_size
-            .max(2 * cfg.intermediate_size)
-            .max(q_proj_dim + 2 * kv_dim)
-            .max(gdn_conv_dim + gdn_val_dim);
+        let max_in = h.max(inter).max(q_dim).max(gdn_dims.val_dim);
+        let max_out = cfg.vocab_size.max(cfg.gate_up_dim).max(qkv_buf_len);
 
         let io = if let Some(ref d) = dev {
             Some(SharedIoArena::new(
@@ -698,270 +980,126 @@ impl QwenLlamaPackRunner {
             None
         };
 
-        let embed_tokens = read_host_table(
-            &reader,
-            "embed_tokens",
-            "embed_tokens_scales",
-            h,
-            h,
-            cfg.vocab_size,
-        )?;
-        let hadamard_blk = read_host_f32_opt(&reader, "hadamard_max_block")?
-            .and_then(|v| v.first().copied())
-            .map(|v| v.round() as usize)
-            .unwrap_or(0);
-        if reader.has_required_feature(FEATURE_HADAMARD_BLOCK_V1) && hadamard_blk <= 1 {
-            return Err(ExtRuntimeError::Validation(
-                "MXQP v2 bundle declares hadamard_block_v1 without valid hadamard_max_block > 1"
-                    .into(),
-            ));
-        }
-
-        let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
-        for l in 0..cfg.num_hidden_layers {
-            let in_ln = read_host_f32(&reader, &format!("layer_{l:02}_input_layernorm"))?;
-            let mixer = if cfg.is_linear_attn_layer(l) {
-                let gdn_in_name = format!("layer_{l:02}_gdn_in_proj");
-                let in_proj = if has_proj_entry(&reader, &gdn_in_name) {
-                    GdnInProj::Fused(load_sharded_proj(
-                        &reader,
-                        &gdn_in_name,
-                        &opts.backend,
-                        dev.as_ref(),
-                        &mut alloc,
-                        io.as_ref(),
-                    )?)
-                } else {
-                    let qkv = load_sharded_proj(
-                        &reader,
-                        &format!("layer_{l:02}_gdn_qkv_proj"),
-                        &opts.backend,
-                        dev.as_ref(),
-                        &mut alloc,
-                        io.as_ref(),
-                    )?;
-                    let z = load_sharded_proj(
-                        &reader,
-                        &format!("layer_{l:02}_gdn_z_proj"),
-                        &opts.backend,
-                        dev.as_ref(),
-                        &mut alloc,
-                        io.as_ref(),
-                    )?;
-                    GdnInProj::Separate { qkv, z }
-                };
-                let in_proj_a = read_host_f32(&reader, &format!("layer_{l:02}_gdn_in_proj_a"))?;
-                let in_proj_b = read_host_f32(&reader, &format!("layer_{l:02}_gdn_in_proj_b"))?;
-                let conv1d_w = read_host_f32(&reader, &format!("layer_{l:02}_gdn_conv1d"))?;
-                let a_log = read_host_f32(&reader, &format!("layer_{l:02}_gdn_a_log"))?;
-                let dt_bias = read_host_f32(&reader, &format!("layer_{l:02}_gdn_dt_bias"))?;
-                let gdn_norm = read_host_f32(&reader, &format!("layer_{l:02}_gdn_norm"))?;
-                let out_proj = load_sharded_proj(
-                    &reader,
-                    &format!("layer_{l:02}_gdn_out_proj"),
-                    &opts.backend,
-                    dev.as_ref(),
-                    &mut alloc,
-                    io.as_ref(),
-                )?;
-                let o_smooth_inv =
-                    read_host_f32_opt(&reader, &format!("layer_{l:02}_o_in_smooth_inv"))?;
-
-                let hv = cfg.linear_num_value_heads;
-                let dk = cfg.linear_key_head_dim;
-                let dv = cfg.linear_value_head_dim;
-                let conv_k = cfg.linear_conv_kernel_dim;
-                let expected_hist = conv_k.saturating_sub(1) * gdn_conv_dim;
-                if in_proj_a.len() != hv * h || in_proj_b.len() != hv * h {
-                    return Err(ExtRuntimeError::Validation(format!(
-                        "layer {l} GDN in_proj_a/b length mismatch (got {}/{}, expected {})",
-                        in_proj_a.len(),
-                        in_proj_b.len(),
-                        hv * h
-                    )));
-                }
-                if conv1d_w.len() != gdn_conv_dim * conv_k {
-                    return Err(ExtRuntimeError::Validation(format!(
-                        "layer {l} GDN conv1d length mismatch (got {}, expected {})",
-                        conv1d_w.len(),
-                        gdn_conv_dim * conv_k
-                    )));
-                }
-                if a_log.len() != hv || dt_bias.len() != hv || gdn_norm.len() != dv {
-                    return Err(ExtRuntimeError::Validation(format!(
-                        "layer {l} GDN scalar/norm vector length mismatch"
-                    )));
-                }
-                MixerBlock::Gdn(GdnBlock {
-                    in_proj,
-                    in_proj_a,
-                    in_proj_b,
-                    conv1d_w,
-                    a_log,
-                    dt_bias,
-                    gdn_norm,
-                    out_proj,
-                    o_smooth_inv,
-                    conv_hist: vec![0.0f32; expected_hist],
-                    state: vec![0.0f32; hv * dk * dv],
-                })
-            } else {
-                let qkv_name = format!("layer_{l:02}_qkv_proj");
-                let qkv = if has_proj_entry(&reader, &qkv_name) {
-                    QkvProj::Fused(load_sharded_proj(
-                        &reader,
-                        &qkv_name,
-                        &opts.backend,
-                        dev.as_ref(),
-                        &mut alloc,
-                        io.as_ref(),
-                    )?)
-                } else {
-                    let q = load_sharded_proj(
-                        &reader,
-                        &format!("layer_{l:02}_q_proj"),
-                        &opts.backend,
-                        dev.as_ref(),
-                        &mut alloc,
-                        io.as_ref(),
-                    )?;
-                    let k = load_sharded_proj(
-                        &reader,
-                        &format!("layer_{l:02}_k_proj"),
-                        &opts.backend,
-                        dev.as_ref(),
-                        &mut alloc,
-                        io.as_ref(),
-                    )?;
-                    let v = load_sharded_proj(
-                        &reader,
-                        &format!("layer_{l:02}_v_proj"),
-                        &opts.backend,
-                        dev.as_ref(),
-                        &mut alloc,
-                        io.as_ref(),
-                    )?;
-                    QkvProj::Separate { q, k, v }
-                };
-                let q_bias = read_host_f32_opt(&reader, &format!("layer_{l:02}_q_bias"))?;
-                let k_bias = read_host_f32_opt(&reader, &format!("layer_{l:02}_k_bias"))?;
-                let v_bias = read_host_f32_opt(&reader, &format!("layer_{l:02}_v_bias"))?;
-                let q_norm = read_host_f32_opt(&reader, &format!("layer_{l:02}_q_norm"))?;
-                let k_norm = read_host_f32_opt(&reader, &format!("layer_{l:02}_k_norm"))?;
-                let o_proj = load_sharded_proj(
-                    &reader,
-                    &format!("layer_{l:02}_o_proj"),
-                    &opts.backend,
-                    dev.as_ref(),
-                    &mut alloc,
-                    io.as_ref(),
-                )?;
-                let o_smooth_inv =
-                    read_host_f32_opt(&reader, &format!("layer_{l:02}_o_in_smooth_inv"))?;
-                let kv_cache =
-                    FlatKvCache::new(opts.max_seq_len, cfg.num_key_value_heads, cfg.head_dim);
-                MixerBlock::FullAttn(FullAttnBlock {
-                    qkv,
-                    q_bias,
-                    k_bias,
-                    v_bias,
-                    q_norm,
-                    k_norm,
-                    o_proj,
-                    o_smooth_inv,
-                    kv_cache,
-                })
-            };
-
-            let post_ln =
-                read_host_f32(&reader, &format!("layer_{l:02}_post_attention_layernorm"))?;
-            let gu_name = format!("layer_{l:02}_gate_up_proj");
-            let gate_up = if has_proj_entry(&reader, &gu_name) {
-                MlpGateUp::Fused(load_sharded_proj(
-                    &reader,
-                    &gu_name,
-                    &opts.backend,
-                    dev.as_ref(),
-                    &mut alloc,
-                    io.as_ref(),
-                )?)
-            } else {
-                let gate = load_sharded_proj(
-                    &reader,
-                    &format!("layer_{l:02}_gate_proj"),
-                    &opts.backend,
-                    dev.as_ref(),
-                    &mut alloc,
-                    io.as_ref(),
-                )?;
-                let up = load_sharded_proj(
-                    &reader,
-                    &format!("layer_{l:02}_up_proj"),
-                    &opts.backend,
-                    dev.as_ref(),
-                    &mut alloc,
-                    io.as_ref(),
-                )?;
-                MlpGateUp::Separate { gate, up }
-            };
-            let down_proj = load_sharded_proj(
+        let mut proj = |name: &str, k, n| -> Result<ShardedProj> {
+            let proj = load_sharded_proj(
                 &reader,
-                &format!("layer_{l:02}_down_proj"),
+                name,
                 &opts.backend,
                 dev.as_ref(),
                 &mut alloc,
                 io.as_ref(),
             )?;
-            let down_smooth_inv =
-                read_host_f32_opt(&reader, &format!("layer_{l:02}_down_in_smooth_inv"))?;
+            proj.validate_dims(k, n, name)?;
+            Ok(proj)
+        };
 
+        let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
+        for l in 0..cfg.num_hidden_layers {
+            let prefix = format!("layer_{l:02}");
+            let name = |suffix: &str| format!("{prefix}_{suffix}");
+            let in_ln = tensor(&name("input_layernorm"), h)?;
+            let post_ln = tensor(&name("post_attention_layernorm"), h)?;
+            let mixer = if let Some(gdn) = cfg.gdn.filter(|_| cfg.is_linear_attn_layer(l)) {
+                let gdn_in_name = name("gdn_in_proj");
+                let in_proj = if has_proj_entry(&reader, &gdn_in_name) {
+                    GdnInProj::Fused(proj(&gdn_in_name, h, gdn.in_proj_dim)?)
+                } else {
+                    GdnInProj::Separate {
+                        qkv: proj(&name("gdn_qkv_proj"), h, gdn.conv_dim)?,
+                        z: proj(&name("gdn_z_proj"), h, gdn.val_dim)?,
+                    }
+                };
+                MixerBlock::Gdn(GdnBlock {
+                    cfg: gdn,
+                    in_proj,
+                    in_proj_a: tensor(&name("gdn_in_proj_a"), gdn.ab_len)?,
+                    in_proj_b: tensor(&name("gdn_in_proj_b"), gdn.ab_len)?,
+                    conv1d_w: tensor(&name("gdn_conv1d"), gdn.conv_len)?,
+                    a_log: tensor(&name("gdn_a_log"), gdn.num_value_heads)?,
+                    dt_bias: tensor(&name("gdn_dt_bias"), gdn.num_value_heads)?,
+                    gdn_norm: tensor(&name("gdn_norm"), gdn.value_head_dim)?,
+                    out_proj: proj(&name("gdn_out_proj"), gdn.val_dim, h)?,
+                    o_smooth_inv: optional_tensor(&name("o_in_smooth_inv"), gdn.val_dim)?,
+                    conv_hist: zeroed_f32(gdn.conv_hist_len, "GDN convolution history")?,
+                    state: zeroed_f32(gdn.state_len, "GDN state")?,
+                })
+            } else {
+                let qkv_name = name("qkv_proj");
+                let qkv = if has_proj_entry(&reader, &qkv_name) {
+                    QkvProj::Fused(proj(&qkv_name, h, cfg.qkv_proj_dim)?)
+                } else {
+                    QkvProj::Separate {
+                        q: proj(&name("q_proj"), h, cfg.q_proj_out_dim)?,
+                        k: proj(&name("k_proj"), h, kv_dim)?,
+                        v: proj(&name("v_proj"), h, kv_dim)?,
+                    }
+                };
+                MixerBlock::FullAttn(FullAttnBlock {
+                    qkv,
+                    q_bias: optional_tensor(&name("q_bias"), cfg.q_proj_out_dim)?,
+                    k_bias: optional_tensor(&name("k_bias"), kv_dim)?,
+                    v_bias: optional_tensor(&name("v_bias"), kv_dim)?,
+                    q_norm: optional_tensor(&name("q_norm"), cfg.head_dim)?,
+                    k_norm: optional_tensor(&name("k_norm"), cfg.head_dim)?,
+                    o_proj: proj(&name("o_proj"), q_dim, h)?,
+                    o_smooth_inv: optional_tensor(&name("o_in_smooth_inv"), q_dim)?,
+                    kv_cache: FlatKvCache::new(
+                        opts.max_seq_len,
+                        cfg.num_key_value_heads,
+                        cfg.head_dim,
+                    )?,
+                })
+            };
+
+            let gu_name = name("gate_up_proj");
+            let gate_up = if has_proj_entry(&reader, &gu_name) {
+                MlpGateUp::Fused(proj(&gu_name, h, cfg.gate_up_dim)?)
+            } else {
+                MlpGateUp::Separate {
+                    gate: proj(&name("gate_proj"), h, inter)?,
+                    up: proj(&name("up_proj"), h, inter)?,
+                }
+            };
             layers.push(QwenLlamaLayer {
                 in_ln,
                 mixer,
                 post_ln,
                 gate_up,
-                down_proj,
-                down_smooth_inv,
+                down_proj: proj(&name("down_proj"), inter, h)?,
+                down_smooth_inv: optional_tensor(&name("down_in_smooth_inv"), inter)?,
             });
         }
 
-        let final_norm = read_host_f32(&reader, "final_norm")?;
-        let lm_head = load_sharded_proj(
-            &reader,
-            "lm_head",
-            &opts.backend,
-            dev.as_ref(),
-            &mut alloc,
-            io.as_ref(),
-        )?;
-
+        let lm_head = proj("lm_head", h, cfg.vocab_size)?;
         let rope = PartialRopeTable::new(
             opts.max_seq_len,
             cfg.head_dim,
             cfg.rotary_dim(),
             cfg.rope_theta,
-        );
-
-        let qkv_buf_len = (q_proj_dim + 2 * kv_dim).max(gdn_conv_dim + gdn_val_dim);
+            cfg.rope_scaling,
+        )?;
         let scratch = QwenLlamaScratch {
-            hidden: vec![0.0f32; h],
-            xn_raw: vec![0.0f32; h],
-            xn_rot: vec![0.0f32; h],
-            qkv_buf: vec![0.0f32; qkv_buf_len],
-            q_split: vec![0.0f32; q_dim],
-            q_gate: vec![0.0f32; if cfg.attn_output_gate { q_dim } else { 0 }],
-            attn_buf: vec![0.0f32; q_dim.max(gdn_val_dim)],
-            o_buf: vec![0.0f32; h],
-            gu_buf: vec![0.0f32; 2 * cfg.intermediate_size],
-            act_buf: vec![0.0f32; cfg.intermediate_size],
-            down_buf: vec![0.0f32; h],
-            scores_buf: vec![0.0f32; opts.max_seq_len],
-            gdn_mixed: vec![0.0f32; gdn_conv_dim],
-            gdn_q_norm: vec![0.0f32; cfg.linear_key_head_dim],
-            gdn_k_norm: vec![0.0f32; cfg.linear_key_head_dim],
-            gdn_kv_mem: vec![0.0f32; cfg.linear_value_head_dim],
-            gdn_y_head: vec![0.0f32; cfg.linear_value_head_dim],
-            logits: vec![0.0f32; cfg.vocab_size],
+            hidden: zeroed_f32(h, "hidden state")?,
+            xn_raw: zeroed_f32(h, "normalized hidden state")?,
+            xn_rot: zeroed_f32(h, "projection input")?,
+            qkv_buf: zeroed_f32(qkv_buf_len, "mixer projection output")?,
+            q_split: zeroed_f32(q_dim, "query")?,
+            q_gate: zeroed_f32(
+                if cfg.attn_output_gate { q_dim } else { 0 },
+                "attention gate",
+            )?,
+            attn_buf: zeroed_f32(q_dim.max(gdn_dims.val_dim), "mixer output")?,
+            o_buf: zeroed_f32(h, "output projection")?,
+            gu_buf: zeroed_f32(cfg.gate_up_dim, "gate/up projection")?,
+            act_buf: zeroed_f32(inter, "MLP activation")?,
+            down_buf: zeroed_f32(h, "down projection")?,
+            scores_buf: zeroed_f32(opts.max_seq_len, "attention scores")?,
+            gdn_mixed: zeroed_f32(gdn_dims.conv_dim, "GDN convolution output")?,
+            gdn_q_norm: zeroed_f32(gdn_dims.key_head_dim, "GDN query")?,
+            gdn_k_norm: zeroed_f32(gdn_dims.key_head_dim, "GDN key")?,
+            gdn_kv_mem: zeroed_f32(gdn_dims.value_head_dim, "GDN memory")?,
+            gdn_y_head: zeroed_f32(gdn_dims.value_head_dim, "GDN head output")?,
+            logits: zeroed_f32(cfg.vocab_size, "logits")?,
         };
 
         let pack_compiler = extract_pack_compiler_info(&reader, lm_head.first_header());
@@ -1023,15 +1161,23 @@ impl QwenLlamaPackRunner {
         self.ddr_allocated_bytes
     }
 
-    /// Format a user prompt with ChatML. For `Qwen3` and `Qwen3_5`, defaults `empty_thought` to
-    /// `true` (`<think>\n\n</think>\n\n`) so greedy chat answers directly; `Qwen2_5` and `Llama3`
-    /// default to `false`.
+    /// Use the model's chat template. Qwen3 and Qwen3.5 include an empty thought block by default.
     pub fn format_chat_prompt(&self, user_prompt: &str, empty_thought: Option<bool>) -> String {
-        let default_stub = matches!(
-            self.cfg.arch_family,
-            ArchFamily::Qwen3 | ArchFamily::Qwen3_5
-        );
-        format_qwen_chat_prompt(user_prompt, empty_thought.unwrap_or(default_stub))
+        match self.cfg.arch_family {
+            ArchFamily::Llama3 => {
+                if self
+                    .tokenizer
+                    .as_ref()
+                    .is_none_or(|tok| tok.token_id("<|start_header_id|>").is_some())
+                {
+                    format_llama3_chat_prompt(user_prompt)
+                } else {
+                    format_qwen_chat_prompt(user_prompt, false)
+                }
+            }
+            ArchFamily::Qwen2_5 => format_qwen25_chat_prompt(user_prompt),
+            _ => format_qwen_chat_prompt(user_prompt, empty_thought.unwrap_or(true)),
+        }
     }
 
     /// Reset all recurrent GDN state (conv1d history and recurrent matrices) before a new sequence.
@@ -1050,29 +1196,27 @@ impl QwenLlamaPackRunner {
                 self.opts.max_seq_len
             )));
         }
+        if token_id >= self.cfg.vocab_size {
+            return Err(ExtRuntimeError::Validation(format!(
+                "token_id {token_id} >= vocab_size {}",
+                self.cfg.vocab_size
+            )));
+        }
         let h = self.cfg.hidden_size;
         let eps = self.cfg.rms_norm_eps;
         let hblk = self.hadamard_blk;
-        let q_dim = self.cfg.q_dim();
-        let q_proj_dim = self.cfg.q_proj_out_dim();
-        let kv_dim = self.cfg.kv_dim();
+        let q_dim = self.cfg.q_dim;
+        let q_proj_dim = self.cfg.q_proj_out_dim;
+        let kv_dim = self.cfg.kv_dim;
         let hd = self.cfg.head_dim;
         let n_heads = self.cfg.num_attention_heads;
         let attn_scale = (hd as f32).sqrt().recip();
         let inter = self.cfg.intermediate_size;
-        let hk = self.cfg.linear_num_key_heads;
-        let hv = self.cfg.linear_num_value_heads;
-        let dk = self.cfg.linear_key_head_dim;
-        let dv = self.cfg.linear_value_head_dim;
-        let conv_k = self.cfg.linear_conv_kernel_dim;
-        let gdn_conv_dim = self.cfg.gdn_conv_dim();
-        let gdn_val_dim = self.cfg.gdn_val_dim();
         let attn_output_gate = self.cfg.attn_output_gate;
 
         let sc = &mut self.scratch;
-        let tid = token_id % self.cfg.vocab_size;
         self.embed_tokens
-            .decode_row_scaled(tid, 1.0, &mut sc.hidden);
+            .decode_row_scaled(token_id, 1.0, &mut sc.hidden);
 
         for layer in &mut self.layers {
             rms_norm_into(&sc.hidden, &layer.in_ln, eps, &mut sc.xn_raw);
@@ -1083,6 +1227,12 @@ impl QwenLlamaPackRunner {
 
             match &mut layer.mixer {
                 MixerBlock::Gdn(gdn) => {
+                    let GdnConfig {
+                        conv_dim,
+                        val_dim,
+                        in_proj_dim,
+                        ..
+                    } = gdn.cfg;
                     match &gdn.in_proj {
                         GdnInProj::Fused(fused) => {
                             run_sharded_proj(
@@ -1092,7 +1242,7 @@ impl QwenLlamaPackRunner {
                                 self.dev.as_ref(),
                                 self.io.as_mut(),
                                 self.opts.timeout_ms,
-                                &mut sc.qkv_buf[..gdn_conv_dim + gdn_val_dim],
+                                &mut sc.qkv_buf[..in_proj_dim],
                                 npu_ns,
                             )?;
                         }
@@ -1104,7 +1254,7 @@ impl QwenLlamaPackRunner {
                                 self.dev.as_ref(),
                                 self.io.as_mut(),
                                 self.opts.timeout_ms,
-                                &mut sc.qkv_buf[..gdn_conv_dim],
+                                &mut sc.qkv_buf[..conv_dim],
                                 npu_ns,
                             )?;
                             run_sharded_proj(
@@ -1114,38 +1264,32 @@ impl QwenLlamaPackRunner {
                                 self.dev.as_ref(),
                                 self.io.as_mut(),
                                 self.opts.timeout_ms,
-                                &mut sc.qkv_buf[gdn_conv_dim..gdn_conv_dim + gdn_val_dim],
+                                &mut sc.qkv_buf[conv_dim..in_proj_dim],
                                 npu_ns,
                             )?;
                         }
                     }
-                    let (raw_qkv, rest) = sc.qkv_buf.split_at(gdn_conv_dim);
-                    let z_vec = &rest[..gdn_val_dim];
+                    let (raw_qkv, z_vec) = sc.qkv_buf[..in_proj_dim].split_at(conv_dim);
                     gdn.step_into(
                         &sc.xn_raw,
                         raw_qkv,
                         z_vec,
-                        hk,
-                        hv,
-                        dk,
-                        dv,
-                        conv_k,
                         eps,
                         &mut sc.gdn_mixed,
                         &mut sc.gdn_q_norm,
                         &mut sc.gdn_k_norm,
                         &mut sc.gdn_kv_mem,
                         &mut sc.gdn_y_head,
-                        &mut sc.attn_buf[..gdn_val_dim],
+                        &mut sc.attn_buf[..val_dim],
                     );
                     apply_prep_inplace(
-                        &mut sc.attn_buf[..gdn_val_dim],
+                        &mut sc.attn_buf[..val_dim],
                         hblk,
                         gdn.o_smooth_inv.as_deref(),
                     );
                     run_sharded_proj(
                         &gdn.out_proj,
-                        &sc.attn_buf[..gdn_val_dim],
+                        &sc.attn_buf[..val_dim],
                         &self.opts.backend,
                         self.dev.as_ref(),
                         self.io.as_mut(),
@@ -1164,7 +1308,7 @@ impl QwenLlamaPackRunner {
                                 self.dev.as_ref(),
                                 self.io.as_mut(),
                                 self.opts.timeout_ms,
-                                &mut sc.qkv_buf[..q_proj_dim + 2 * kv_dim],
+                                &mut sc.qkv_buf[..self.cfg.qkv_proj_dim],
                                 npu_ns,
                             )?;
                         }
@@ -1196,7 +1340,7 @@ impl QwenLlamaPackRunner {
                                 self.dev.as_ref(),
                                 self.io.as_mut(),
                                 self.opts.timeout_ms,
-                                &mut sc.qkv_buf[q_proj_dim + kv_dim..q_proj_dim + 2 * kv_dim],
+                                &mut sc.qkv_buf[q_proj_dim + kv_dim..self.cfg.qkv_proj_dim],
                                 npu_ns,
                             )?;
                         }
@@ -1281,7 +1425,7 @@ impl QwenLlamaPackRunner {
                         self.dev.as_ref(),
                         self.io.as_mut(),
                         self.opts.timeout_ms,
-                        &mut sc.gu_buf[..2 * inter],
+                        &mut sc.gu_buf,
                         npu_ns,
                     )?;
                 }
@@ -1303,7 +1447,7 @@ impl QwenLlamaPackRunner {
                         self.dev.as_ref(),
                         self.io.as_mut(),
                         self.opts.timeout_ms,
-                        &mut sc.gu_buf[inter..2 * inter],
+                        &mut sc.gu_buf[inter..],
                         npu_ns,
                     )?;
                 }
@@ -1351,6 +1495,11 @@ impl QwenLlamaPackRunner {
         if !compute_logits {
             return Ok(None);
         }
+        self.compute_logits(npu_ns)?;
+        Ok(Some(self.scratch.logits.clone()))
+    }
+
+    fn compute_logits(&mut self, npu_ns: &mut u64) -> Result<()> {
         run_sharded_proj(
             &self.lm_head,
             &self.scratch.xn_rot,
@@ -1360,8 +1509,21 @@ impl QwenLlamaPackRunner {
             self.opts.timeout_ms,
             &mut self.scratch.logits,
             npu_ns,
-        )?;
-        Ok(Some(self.scratch.logits.clone()))
+        )
+    }
+
+    /// Evaluate one logit row per prompt token in sequence order.
+    pub fn eval_prompt_logits(&mut self, prompt_ids: &[u32]) -> Result<Vec<f32>> {
+        let mut logits =
+            prompt_logits_buffer(prompt_ids.len(), self.cfg.vocab_size, self.opts.max_seq_len)?;
+        self.reset_state();
+        let mut npu_ns = 0;
+        for (pos, &id) in prompt_ids.iter().enumerate() {
+            self.forward_to_final_xn(id as usize, pos, &mut npu_ns)?;
+            self.compute_logits(&mut npu_ns)?;
+            logits.extend_from_slice(&self.scratch.logits);
+        }
+        Ok(logits)
     }
 
     /// Fast zero-alloc greedy decode step using direct `i8` `lm_head` argmax.
@@ -1483,6 +1645,10 @@ impl QwenLlamaPackRunner {
 }
 
 #[cfg(test)]
+#[path = "pack_qwen/hf_tests.rs"]
+mod hf_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::archive::{
@@ -1492,6 +1658,7 @@ mod tests {
     };
     use crate::pack_llm::PackLlmRunner;
     use crate::schema::XyloExt;
+    use serde_json::json;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1506,11 +1673,6 @@ mod tests {
     }
 
     fn build_synthetic_single_i8_mxq(ic: usize, oc: usize, w_val: i8) -> Vec<u8> {
-        use aries_ioctl::ARIES_DRAM_BASE_ADDR;
-        use aries_mxq::{MXQ_MAGIC, MXQ_SENTINEL, mxq_byte_sum};
-
-        let k = ic as u32;
-        let n = oc as u32;
         let n_oc_blocks = oc.div_ceil(64);
         let n_ic_blocks = ic.div_ceil(64);
         let weg_bytes = vec![w_val as u8; n_oc_blocks * n_ic_blocks * 64 * 64];
@@ -1523,6 +1685,21 @@ mod tests {
             }
             prm_bytes[base + 496] = 23; // base_shift_hw = 23
         }
+        build_synthetic_i8_mxq(ic, oc, &weg_bytes, &prm_bytes, &[1.0 / 127.0])
+    }
+
+    pub(super) fn build_synthetic_i8_mxq(
+        ic: usize,
+        oc: usize,
+        weg_bytes: &[u8],
+        prm_bytes: &[u8],
+        out_scales: &[f32],
+    ) -> Vec<u8> {
+        use aries_ioctl::ARIES_DRAM_BASE_ADDR;
+        use aries_mxq::{MXQ_MAGIC, MXQ_SENTINEL, mxq_byte_sum};
+
+        let k = ic as u32;
+        let n = oc as u32;
         let imem_bytes = [0x01u8; 72];
 
         let mut out = Vec::new();
@@ -1639,7 +1816,7 @@ mod tests {
         out.extend_from_slice(&(ARIES_DRAM_BASE_ADDR + 0x1000).to_le_bytes());
         out.extend_from_slice(&0u32.to_le_bytes());
         out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&u32::from(out_scales.len() > 1).to_le_bytes());
         out.extend_from_slice(&7u16.to_le_bytes());
         out.extend_from_slice(&1u16.to_le_bytes());
         for d in [1u32, 1, n, 1, 1, n, 1, 1, n] {
@@ -1649,7 +1826,7 @@ mod tests {
             out.extend_from_slice(&d.to_le_bytes());
         }
         out.extend_from_slice(&0u32.to_le_bytes());
-        let out_sc = (1.0f32 / 127.0f32).to_le_bytes();
+        let out_sc = f32_to_le(out_scales);
         out.extend_from_slice(&out_sc);
         out.extend_from_slice(&mxq_byte_sum(&out_sc).to_le_bytes());
         out.extend_from_slice(&0u32.to_le_bytes());
@@ -1667,8 +1844,8 @@ mod tests {
         out.extend_from_slice(b"@BIN");
         out.extend_from_slice(&3u32.to_le_bytes());
         for (tag, addr, data) in [
-            (0xFF4Cu32, ARIES_DRAM_BASE_ADDR + 0x2000, &weg_bytes[..]),
-            (0xFF44u32, ARIES_DRAM_BASE_ADDR + prm_off, &prm_bytes[..]),
+            (0xFF4Cu32, ARIES_DRAM_BASE_ADDR + 0x2000, weg_bytes),
+            (0xFF44u32, ARIES_DRAM_BASE_ADDR + prm_off, prm_bytes),
             (0xFF14u32, 0x1_0080_0000u64, &imem_bytes[..]),
         ] {
             out.extend_from_slice(&tag.to_le_bytes());
@@ -1711,38 +1888,32 @@ mod tests {
         out
     }
 
-    struct SynthEntry<'a> {
-        name: &'a str,
+    #[derive(Clone)]
+    pub(super) struct SynthEntry {
+        name: String,
         kind: EntryKind,
         meta: Option<(HostTensorDtype, Vec<u64>)>,
         data: Vec<u8>,
     }
 
-    impl<'a> SynthEntry<'a> {
-        fn tensor(name: &'a str, shape: Vec<u64>, data: &[f32]) -> Self {
+    impl SynthEntry {
+        pub(super) fn tensor(name: impl Into<String>, shape: Vec<u64>, data: &[f32]) -> Self {
             Self {
-                name,
+                name: name.into(),
                 kind: EntryKind::HostTensor,
                 meta: Some((HostTensorDtype::Fp32, shape)),
                 data: f32_to_le(data),
             }
         }
 
-        fn mxq(name: &'a str, data: Vec<u8>) -> Self {
+        pub(super) fn mxq(name: impl Into<String>, data: Vec<u8>) -> Self {
             Self {
-                name,
+                name: name.into(),
                 kind: EntryKind::MxqSubgraph,
                 meta: None,
                 data,
             }
         }
-    }
-
-    struct OwnedEntry {
-        name: String,
-        kind: EntryKind,
-        meta: Option<(HostTensorDtype, Vec<u64>)>,
-        data: Vec<u8>,
     }
 
     struct RawPayload {
@@ -1753,18 +1924,18 @@ mod tests {
         sha: [u8; 32],
     }
 
-    struct TempPack(PathBuf);
+    pub(super) struct TempPack(pub(super) PathBuf);
     impl Drop for TempPack {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.0);
         }
     }
 
-    fn write_synthetic_pack(
+    pub(super) fn write_synthetic_pack(
         family: ArchFamily,
         config: serde_json::Value,
         hadamard_blk: usize,
-        entries: &[SynthEntry<'_>],
+        entries: &[SynthEntry],
     ) -> TempPack {
         let mut arch = XyloArch::new(family);
         arch.model_name = Some(format!("synth-{family:?}"));
@@ -1783,32 +1954,26 @@ mod tests {
             MXQP_VERSION
         };
 
-        let mut all_entries: Vec<OwnedEntry> = vec![OwnedEntry {
-            name: "config.json".into(),
+        let config_entry = SynthEntry {
+            name: if family == ArchFamily::Gemma4 {
+                "gemma4_config.json"
+            } else {
+                "config.json"
+            }
+            .into(),
             kind: EntryKind::Config,
             meta: None,
             data: serde_json::to_vec(&config).unwrap(),
-        }];
-        if hadamard_blk > 1 {
-            all_entries.push(OwnedEntry {
-                name: "hadamard_max_block".into(),
-                kind: EntryKind::HostTensor,
-                meta: Some((HostTensorDtype::Fp32, vec![1])),
-                data: (hadamard_blk as f32).to_le_bytes().to_vec(),
-            });
-        }
-        for e in entries {
-            all_entries.push(OwnedEntry {
-                name: e.name.to_string(),
-                kind: e.kind,
-                meta: e.meta.clone(),
-                data: e.data.clone(),
-            });
-        }
+        };
+        let hadamard_entry = (hadamard_blk > 1)
+            .then(|| SynthEntry::tensor("hadamard_max_block", vec![1], &[hadamard_blk as f32]));
+        let all_entries = std::iter::once(&config_entry)
+            .chain(hadamard_entry.iter())
+            .chain(entries);
 
         let mut manifest_entries = Vec::new();
         let mut raw_payloads: Vec<RawPayload> = Vec::new();
-        for (idx, e) in all_entries.iter().enumerate() {
+        for (idx, e) in all_entries.enumerate() {
             let crc = crc32_hash(&e.data);
             let sha = sha256_bytes(&e.data);
             manifest_entries.push(BundleEntryMeta {
@@ -1903,6 +2068,341 @@ mod tests {
         ));
         std::fs::write(&path, &blob).unwrap();
         TempPack(path)
+    }
+
+    fn tiny_config() -> Value {
+        json!({
+            "hidden_size": 64, "intermediate_size": 64, "vocab_size": 64,
+            "num_hidden_layers": 1, "num_attention_heads": 2, "num_key_value_heads": 1,
+        })
+    }
+
+    fn tiny_weights() -> Vec<SynthEntry> {
+        vec![
+            SynthEntry::tensor("embed_tokens", vec![64, 64], &[1.0; 64 * 64]),
+            SynthEntry::tensor("final_norm", vec![64], &[1.0; 64]),
+            SynthEntry::tensor("layer_00_input_layernorm", vec![64], &[1.0; 64]),
+            SynthEntry::tensor("layer_00_post_attention_layernorm", vec![64], &[1.0; 64]),
+            SynthEntry::tensor("layer_00_q_norm", vec![32], &[1.0; 32]),
+            SynthEntry::mxq(
+                "layer_00_qkv_proj.mxq",
+                build_synthetic_single_i8_mxq(64, 128, 1),
+            ),
+            SynthEntry::mxq(
+                "layer_00_o_proj.mxq",
+                build_synthetic_single_i8_mxq(64, 64, 1),
+            ),
+            SynthEntry::mxq(
+                "layer_00_gate_up_proj.mxq",
+                build_synthetic_single_i8_mxq(64, 128, 1),
+            ),
+            SynthEntry::mxq(
+                "layer_00_down_proj.mxq",
+                build_synthetic_single_i8_mxq(64, 64, 1),
+            ),
+            SynthEntry::mxq("lm_head.mxq", build_synthetic_single_i8_mxq(64, 64, 1)),
+        ]
+    }
+
+    fn cpu_opts() -> PackLlmOptions {
+        PackLlmOptions {
+            backend: PackBackend::CpuSim,
+            max_seq_len: 8,
+            ..PackLlmOptions::default()
+        }
+    }
+
+    fn assert_validation<T>(result: Result<T>, expected: &str) {
+        match result {
+            Err(ExtRuntimeError::Validation(message)) => {
+                assert!(
+                    message.contains(expected),
+                    "expected {expected:?} in {message:?}"
+                );
+            }
+            Err(other) => panic!("expected validation error about {expected}, got {other}"),
+            Ok(_) => panic!("expected validation error about {expected}"),
+        }
+    }
+
+    #[test]
+    fn malformed_config_dimensions_and_scaling_are_rejected() {
+        for (key, value, expected) in [
+            ("vocab_size", json!(0), "vocab_size"),
+            ("hidden_size", json!(0), "hidden_size"),
+            ("intermediate_size", json!(0), "intermediate_size"),
+            ("num_attention_heads", json!(0), "num_attention_heads"),
+            ("num_key_value_heads", json!(0), "num_key_value_heads"),
+            ("num_key_value_heads", json!(3), "divisible"),
+            ("head_dim", json!(0), "head_dim"),
+            ("head_dim", json!(31), "head_dim"),
+            ("head_dim", json!(usize::MAX - 1), "Q dimension"),
+            ("rms_norm_eps", json!(1e100), "rms_norm_eps"),
+            ("rope_theta", json!(-1.0), "rope_theta"),
+            (
+                "partial_rotary_factor",
+                json!(1.25),
+                "partial_rotary_factor",
+            ),
+            ("partial_rotary_factor", json!(0), "partial_rotary_factor"),
+            (
+                "rope_scaling",
+                json!({"type":"llama3", "factor":0}),
+                "factor",
+            ),
+            (
+                "rope_parameters",
+                json!({"rope_type":"llama3", "factor":"8"}),
+                "factor",
+            ),
+            (
+                "rope_parameters",
+                json!({"rope_type":"llama3", "high_freq_factor":1}),
+                "high_freq_factor",
+            ),
+            (
+                "rope_parameters",
+                json!({"rope_type":"llama3", "original_max_position_embeddings":0}),
+                "original_max_position_embeddings",
+            ),
+        ] {
+            let mut config = tiny_config();
+            config[key] = value;
+            let pack = write_synthetic_pack(ArchFamily::Llama3, config, 0, &[]);
+            assert_validation(QwenLlamaPackRunner::load(&pack.0, cpu_opts()), expected);
+        }
+        let mut config = tiny_config();
+        config["num_attention_heads"] = json!(5);
+        config["num_key_value_heads"] = json!(2);
+        config["head_dim"] = json!(16);
+        let pack = write_synthetic_pack(ArchFamily::Llama3, config, 0, &[]);
+        assert_validation(QwenLlamaPackRunner::load(&pack.0, cpu_opts()), "divisible");
+    }
+
+    #[test]
+    fn malformed_gdn_dimensions_are_rejected() {
+        for (key, value, expected) in [
+            ("linear_num_key_heads", json!(0), "linear_num_key_heads"),
+            ("linear_num_value_heads", json!(0), "linear_num_value_heads"),
+            ("linear_num_value_heads", json!(5), "divisible"),
+            ("linear_key_head_dim", json!(0), "linear_key_head_dim"),
+            ("linear_value_head_dim", json!(0), "linear_value_head_dim"),
+            ("linear_conv_kernel_dim", json!(0), "linear_conv_kernel_dim"),
+            (
+                "linear_conv_kernel_dim",
+                json!(usize::MAX),
+                "GDN convolution weights",
+            ),
+            (
+                "linear_key_head_dim",
+                json!(usize::MAX),
+                "GDN key dimension",
+            ),
+        ] {
+            let mut config = tiny_config();
+            config["layer_types"] = json!(["linear_attention"]);
+            config["linear_num_key_heads"] = json!(2);
+            config["linear_num_value_heads"] = json!(4);
+            config["linear_key_head_dim"] = json!(8);
+            config["linear_value_head_dim"] = json!(16);
+            config["linear_conv_kernel_dim"] = json!(4);
+            config[key] = value;
+            let pack = write_synthetic_pack(ArchFamily::Qwen3_5, config, 0, &[]);
+            assert_validation(QwenLlamaPackRunner::load(&pack.0, cpu_opts()), expected);
+        }
+    }
+
+    #[test]
+    fn llama3_rope_scaling_defaults_apply_to_legacy_and_nested_configs() {
+        for (field, rope_type) in [("rope_scaling", "type"), ("rope_parameters", "rope_type")] {
+            let mut config = tiny_config();
+            config[field] = json!({(rope_type): "llama3"});
+            let pack =
+                write_synthetic_pack(ArchFamily::Llama3, json!({"text_config":config}), 0, &[]);
+            let reader = MxqPackArchive::open(&pack.0).unwrap();
+            let cfg =
+                QwenLlamaPackConfig::from_pack(&reader, &XyloArch::new(ArchFamily::Llama3), None)
+                    .unwrap();
+            assert_eq!(
+                cfg.rope_scaling,
+                RopeScaling::Llama3 {
+                    factor: 8.0,
+                    low_freq_factor: 1.0,
+                    high_freq_factor: 4.0,
+                    original_max_position_embeddings: 8192.0,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_qwen_tensors_and_projections_are_rejected_at_load() {
+        let valid = tiny_weights();
+        for (name, bytes_to_remove) in [
+            ("embed_tokens", 4),
+            ("embed_tokens", 1),
+            ("layer_00_input_layernorm", 4),
+            ("layer_00_q_norm", 4),
+            ("final_norm", 4),
+        ] {
+            let mut entries = valid.clone();
+            let tensor = entries.iter_mut().find(|entry| entry.name == name).unwrap();
+            tensor.data.truncate(tensor.data.len() - bytes_to_remove);
+            let pack = write_synthetic_pack(ArchFamily::Qwen3, tiny_config(), 0, &entries);
+            assert_validation(QwenLlamaPackRunner::load(&pack.0, cpu_opts()), name);
+        }
+        for ((first_k, first_n), (second_k, second_n), message) in [
+            ((64, 64), (32, 64), "input dimension"),
+            ((64, 64), (64, 32), "output dimension"),
+        ] {
+            let mut entries = valid.clone();
+            entries.retain(|entry| entry.name != "layer_00_qkv_proj.mxq");
+            entries.extend([
+                SynthEntry::mxq(
+                    "layer_00_qkv_proj_s0.mxq",
+                    build_synthetic_single_i8_mxq(first_k, first_n, 1),
+                ),
+                SynthEntry::mxq(
+                    "layer_00_qkv_proj_s1.mxq",
+                    build_synthetic_single_i8_mxq(second_k, second_n, 1),
+                ),
+            ]);
+            let pack = write_synthetic_pack(ArchFamily::Qwen3, tiny_config(), 0, &entries);
+            assert_validation(QwenLlamaPackRunner::load(&pack.0, cpu_opts()), message);
+        }
+    }
+
+    #[test]
+    fn invalid_max_seq_len_is_rejected() {
+        let pack = write_synthetic_pack(ArchFamily::Qwen3, tiny_config(), 0, &tiny_weights());
+        for (max_seq_len, expected) in [(0, "max_seq_len"), (usize::MAX, "KV cache")] {
+            let opts = PackLlmOptions {
+                max_seq_len,
+                ..cpu_opts()
+            };
+            assert_validation(QwenLlamaPackRunner::load(&pack.0, opts), expected);
+        }
+    }
+
+    #[test]
+    fn host_tables_require_exact_bytes_and_scales() {
+        for (dtype, bytes, expected_rows) in [
+            (
+                HostTensorDtype::Fp32,
+                f32_to_le(&[1.0, -2.0, 3.0]),
+                [1.0, -2.0, 3.0],
+            ),
+            (
+                HostTensorDtype::Fp16,
+                vec![0, 0x3c, 0, 0xc0, 0, 0x42],
+                [1.0, -2.0, 3.0],
+            ),
+            (
+                HostTensorDtype::Bf16,
+                vec![0x80, 0x3f, 0, 0xc0, 0x40, 0x40],
+                [1.0, -2.0, 3.0],
+            ),
+            (HostTensorDtype::Q8, vec![1, 254, 3], [2.0, -1.0, 12.0]),
+            (HostTensorDtype::Q4, vec![0xe1, 3], [2.0, -1.0, 12.0]),
+        ] {
+            let table = SynthEntry {
+                name: "table".into(),
+                kind: EntryKind::HostTensor,
+                meta: Some((dtype, vec![3, 1])),
+                data: bytes,
+            };
+            let scales = SynthEntry::tensor("table_scales", vec![3], &[2.0, 0.5, 4.0]);
+            let read = |entries: &[SynthEntry], n_rows, row_cols| {
+                let pack = write_synthetic_pack(ArchFamily::Qwen3, tiny_config(), 0, entries);
+                let reader = MxqPackArchive::open(&pack.0).unwrap();
+                read_host_table(&reader, "table", "table_scales", row_cols, n_rows)
+            };
+            let entries = [table.clone(), scales.clone()];
+            let loaded = read(&entries, 3, 1).unwrap();
+            for (row, expected) in expected_rows.into_iter().enumerate() {
+                let mut value = [0.0];
+                loaded.decode_row_scaled(row, 1.0, &mut value);
+                assert_eq!(value[0], expected, "{dtype:?} row {row}");
+            }
+            assert_validation(read(&entries, 0, 1), "empty");
+            assert_validation(read(&entries, usize::MAX, 2), "overflow");
+            for extra in [false, true] {
+                let mut wrong = table.clone();
+                if extra {
+                    wrong.data.push(0);
+                } else {
+                    wrong.data.pop();
+                }
+                assert_validation(read(&[wrong, scales.clone()], 3, 1), "byte length");
+            }
+            if matches!(dtype, HostTensorDtype::Q8 | HostTensorDtype::Q4) {
+                assert_validation(
+                    read(std::slice::from_ref(&table), 3, 1),
+                    "missing companion",
+                );
+                for len in [2, 4] {
+                    let wrong =
+                        SynthEntry::tensor("table_scales", vec![len], &vec![1.0; len as usize]);
+                    assert_validation(read(&[table.clone(), wrong], 3, 1), "table_scales");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn chat_templates_follow_each_family() {
+        let chatml = "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n";
+        let qwen_thought =
+            "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+        let qwen25 = "<|im_start|>system\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n";
+        let llama3 = "<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\nHi<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n";
+        for (family, default, without_thought, with_thought) in [
+            (ArchFamily::Llama3, llama3, llama3, llama3),
+            (ArchFamily::Qwen2_5, qwen25, qwen25, qwen25),
+            (ArchFamily::Qwen3, qwen_thought, chatml, qwen_thought),
+            (ArchFamily::Qwen3_5, qwen_thought, chatml, qwen_thought),
+        ] {
+            let mut config = tiny_config();
+            config["num_hidden_layers"] = json!(0);
+            let entries: Vec<_> = tiny_weights()
+                .into_iter()
+                .filter(|e| !e.name.starts_with("layer_"))
+                .collect();
+            let pack = write_synthetic_pack(family, config, 0, &entries);
+            let runner = PackLlmRunner::load(&pack.0, cpu_opts()).unwrap();
+            assert_eq!(runner.format_chat_prompt("Hi", None), default);
+            assert_eq!(
+                runner.format_chat_prompt("Hi", Some(false)),
+                without_thought
+            );
+            assert_eq!(runner.format_chat_prompt("Hi", Some(true)), with_thought);
+        }
+    }
+
+    #[test]
+    fn llama3_chat_template_uses_tokenizer_markers() {
+        for (marker, expected) in [
+            ("<|im_start|>", format_qwen_chat_prompt("Hi", false)),
+            ("<|start_header_id|>", format_llama3_chat_prompt("Hi")),
+        ] {
+            let mut entries = tiny_weights();
+            entries.push(SynthEntry {
+                name: "tokenizer.json".into(),
+                kind: EntryKind::Tokenizer,
+                meta: None,
+                data: json!({
+                    "model":{"type":"BPE","vocab":{"a":0},"merges":[]},
+                    "added_tokens":[{"id":1,"content":marker}],
+                    "pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"use_regex":false},
+                    "decoder":{"type":"ByteLevel"},
+                })
+                .to_string()
+                .into_bytes(),
+            });
+            let pack = write_synthetic_pack(ArchFamily::Llama3, tiny_config(), 0, &entries);
+            let runner = PackLlmRunner::load(&pack.0, cpu_opts()).unwrap();
+            assert_eq!(runner.format_chat_prompt("Hi", Some(true)), expected);
+        }
     }
 
     #[test]
@@ -2020,6 +2520,7 @@ mod tests {
 
         // Incremental GdnBlock::step_into (dummy out_proj not touched in unit test)
         let mut block = GdnBlock {
+            cfg: GdnConfig::new(h, hk, hv, dk, dv, conv_k).unwrap(),
             in_proj: GdnInProj::Fused(ShardedProj::empty_for_test()),
             in_proj_a,
             in_proj_b,
@@ -2044,11 +2545,6 @@ mod tests {
                 &xns[t],
                 &raw_qkvs[t],
                 &zs[t],
-                hk,
-                hv,
-                dk,
-                dv,
-                conv_k,
                 eps,
                 &mut mixed,
                 &mut qn,
