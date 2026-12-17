@@ -17,6 +17,9 @@ pub enum MxqError {
     #[error("unsupported MXQ format version: {0} (supported: 7, 8)")]
     UnsupportedVersion(u16),
 
+    #[error("invalid MXQ format: {0}")]
+    InvalidFormat(String),
+
     #[error("unexpected EOF at offset 0x{offset:x} while reading {context}")]
     UnexpectedEof {
         offset: usize,

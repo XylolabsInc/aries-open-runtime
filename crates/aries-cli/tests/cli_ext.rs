@@ -6,10 +6,11 @@
 use std::process::Command;
 
 use aries_ext::{
-    ArchFamily, BundleEntryMeta, CompressionKind, EntryKind, FLAG_HAS_STREAM_CHUNKS,
-    FLAG_HAS_XYLO_EXT, MXQP_HEADER_SIZE, MXQP_MAGIC, MXQP_VERSION, MxqPackManifest, PAYLOAD_ALIGN,
-    StreamChunkDesc, StreamChunkTable, TOC_ENTRY_SIZE, XyloArch, XyloDynParams, XyloExt,
-    crc32_hash, hex_encode, sha256_bytes,
+    ArchFamily, BundleEntryMeta, CompressionKind, EntryKind, FEATURE_A16_S8S8_V1,
+    FLAG_HAS_A16_ACTIVATIONS, FLAG_HAS_STREAM_CHUNKS, FLAG_HAS_XYLO_EXT, MXQP_HEADER_SIZE,
+    MXQP_MAGIC, MXQP_VERSION, MXQP_VERSION_EXTENDED, MxqPackArchive, MxqPackManifest,
+    PAYLOAD_ALIGN, StreamChunkDesc, StreamChunkTable, TOC_ENTRY_SIZE, XyloArch, XyloDynParams,
+    XyloExt, crc32_hash, hex_encode, sha256_bytes,
 };
 use aries_ioctl::ARIES_DRAM_BASE_ADDR;
 use aries_mxq::{MXQ_MAGIC, MXQ_SENTINEL, mxq_byte_sum};
@@ -18,7 +19,7 @@ fn aries_rt_bin() -> &'static str {
     env!("CARGO_BIN_EXE_aries-rt")
 }
 
-fn build_min_mxq_with_ext() -> Vec<u8> {
+fn build_min_mxq_with_ext(a16: bool) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&MXQ_MAGIC);
     out.extend_from_slice(&0u16.to_le_bytes());
@@ -33,7 +34,7 @@ fn build_min_mxq_with_ext() -> Vec<u8> {
 
     // MsgPack: {"info": {}, "xylo_ext": {"schema_version": 1, "xylo_arch": {"family": "Yolo"}}}
     let mut mp = Vec::new();
-    mp.push(0x82); // fixmap(2)
+    mp.push(if a16 { 0x83 } else { 0x82 });
     mp.push(0xa4);
     mp.extend_from_slice(b"info");
     mp.push(0x80); // {}
@@ -50,6 +51,10 @@ fn build_min_mxq_with_ext() -> Vec<u8> {
     mp.extend_from_slice(b"family");
     mp.push(0xa4);
     mp.extend_from_slice(b"Yolo");
+    if a16 {
+        mp.extend_from_slice(b"\xa8mxcc_sim\x82\xabin_act_bits\x10\xacout_act_bits\x10");
+    }
+    let padded_channels = if a16 { 128 } else { 8 };
 
     out.extend_from_slice(b"@MMA");
     out.extend_from_slice(&1u32.to_le_bytes());
@@ -90,7 +95,7 @@ fn build_min_mxq_with_ext() -> Vec<u8> {
     out.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(&7u16.to_le_bytes());
     out.extend_from_slice(&1u16.to_le_bytes());
-    for d in [1u32, 1, 8, 1, 1, 8, 1, 1, 8] {
+    for d in [1u32, 1, 8, 1, 1, 8, 1, 1, padded_channels] {
         out.extend_from_slice(&d.to_le_bytes());
     }
     for d in [-1i32, -1, -1] {
@@ -120,7 +125,7 @@ fn build_min_mxq_with_ext() -> Vec<u8> {
     out.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(&7u16.to_le_bytes());
     out.extend_from_slice(&1u16.to_le_bytes());
-    for d in [1u32, 1, 8, 1, 1, 8, 1, 1, 8] {
+    for d in [1u32, 1, 8, 1, 1, 8, 1, 1, padded_channels] {
         out.extend_from_slice(&d.to_le_bytes());
     }
     for d in [-1i32, -1, -1] {
@@ -157,12 +162,19 @@ fn build_min_mxq_with_ext() -> Vec<u8> {
     out
 }
 
-fn build_min_mxqpack(mxq: &[u8]) -> Vec<u8> {
+fn build_min_mxqpack(mxq: &[u8], declare_a16: bool) -> Vec<u8> {
     let align = |v: u64, a: u64| (v + (a - 1)) & !(a - 1);
     let sha = sha256_bytes(mxq);
     let crc = crc32_hash(mxq);
+    let mut flags = FLAG_HAS_STREAM_CHUNKS | FLAG_HAS_XYLO_EXT;
+    let (version, required_features) = if declare_a16 {
+        flags |= FLAG_HAS_A16_ACTIVATIONS;
+        (MXQP_VERSION_EXTENDED, vec![FEATURE_A16_S8S8_V1.into()])
+    } else {
+        (MXQP_VERSION, Vec::new())
+    };
     let mut manifest = MxqPackManifest {
-        format_version: MXQP_VERSION,
+        format_version: version,
         bundle_name: "cli-test".into(),
         default_chunk_bytes: 64 * 1024 * 1024,
         xylo_ext: XyloExt {
@@ -200,7 +212,7 @@ fn build_min_mxqpack(mxq: &[u8]) -> Vec<u8> {
             }],
         },
         expert_table: None,
-        required_features: Vec::new(),
+        required_features,
     };
 
     let toc_bytes = TOC_ENTRY_SIZE as u64;
@@ -219,8 +231,7 @@ fn build_min_mxqpack(mxq: &[u8]) -> Vec<u8> {
     let total_size = payload_off + mxq.len() as u64;
     let mut hdr = [0u8; MXQP_HEADER_SIZE];
     hdr[0..4].copy_from_slice(&MXQP_MAGIC);
-    hdr[4..6].copy_from_slice(&MXQP_VERSION.to_le_bytes());
-    let flags = FLAG_HAS_STREAM_CHUNKS | FLAG_HAS_XYLO_EXT;
+    hdr[4..6].copy_from_slice(&version.to_le_bytes());
     hdr[6..8].copy_from_slice(&flags.to_le_bytes());
     hdr[0x08..0x10].copy_from_slice(&64u64.to_le_bytes());
     hdr[0x10..0x18].copy_from_slice(&(mb.len() as u64).to_le_bytes());
@@ -261,9 +272,9 @@ fn cli_ext_inspect_bundle_inspect_and_bundle_run_mock() {
 
     let mxq_path = base.join("yolo_ext.mxq");
     let pack_path = base.join("yolo.mxqpack");
-    let mxq_bytes = build_min_mxq_with_ext();
+    let mxq_bytes = build_min_mxq_with_ext(false);
     std::fs::write(&mxq_path, &mxq_bytes).expect("write mxq");
-    std::fs::write(&pack_path, build_min_mxqpack(&mxq_bytes)).expect("write pack");
+    std::fs::write(&pack_path, build_min_mxqpack(&mxq_bytes, false)).expect("write pack");
 
     // Standard `aries-rt inspect --verify-checksums` still works unchanged on enriched .mxq!
     let st = Command::new(aries_rt_bin())
@@ -308,4 +319,27 @@ fn cli_ext_inspect_bundle_inspect_and_bundle_run_mock() {
     assert!(stdout.contains("bar4_writes=8"), "stdout: {stdout}");
 
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn bundle_run_mock_rejects_valid_a16_v2_pack() {
+    let path = std::env::temp_dir().join(format!("aries_cli_a16_{}.mxqpack", std::process::id()));
+    let pack = build_min_mxqpack(&build_min_mxq_with_ext(true), true);
+    let archive = MxqPackArchive::from_bytes(pack.clone()).unwrap();
+    assert_eq!(archive.header().version, MXQP_VERSION_EXTENDED);
+    archive.verify_all().expect("verify A16 v2 fixture");
+    std::fs::write(&path, pack).unwrap();
+
+    let result = Command::new(aries_rt_bin())
+        .arg("bundle-run")
+        .arg(&path)
+        .arg("--mock")
+        .output();
+    std::fs::remove_file(&path).unwrap();
+
+    let result = result.expect("bundle-run");
+    assert!(!result.status.success());
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains(FEATURE_A16_S8S8_V1), "{stderr}");
+    assert!(stderr.contains("aries-rt pack-llm"), "{stderr}");
 }

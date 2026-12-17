@@ -6,6 +6,7 @@
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
+use aries_mxq::MxqArchive;
 use memmap2::Mmap;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -29,9 +30,51 @@ pub const FLAG_HAS_XYLO_EXT: u16 = 1 << 2;
 pub const FLAG_COMPRESSED_CHUNKS: u16 = 1 << 3;
 /// Header flag set on MXQP v2 bundles requiring block Walsh-Hadamard input rotation.
 pub const FLAG_HAS_HADAMARD_ROTATION: u16 = 1 << 4;
+/// Header flag set on MXQP v2 bundles containing 16-bit `PL_HL_S8S8` activation/output subgraphs.
+pub const FLAG_HAS_A16_ACTIVATIONS: u16 = 1 << 5;
 
 /// Manifest `required_features` token for orthogonal block Walsh-Hadamard activation rotation.
 pub const FEATURE_HADAMARD_BLOCK_V1: &str = "hadamard_block_v1";
+/// Manifest `required_features` token for 16-bit `PL_HL_S8S8` input/output activations.
+pub const FEATURE_A16_S8S8_V1: &str = "a16_s8s8_v1";
+
+pub(crate) fn validate_subgraph_activations(
+    name: &str,
+    archive: &MxqArchive<'_>,
+    allow_a16: bool,
+) -> Result<()> {
+    let in_bits = archive.graph.in_act_bits;
+    let out_bits = archive.graph.out_act_bits;
+    if (in_bits == 16 || out_bits == 16) && !allow_a16 {
+        return Err(ExtRuntimeError::Validation(format!(
+            "{name}: A16/O16 subgraphs require MXQP v2 feature {FEATURE_A16_S8S8_V1}"
+        )));
+    }
+
+    for bundle in &archive.bundles {
+        for (key, bits, tensors) in [
+            ("in_act_bits", in_bits, &bundle.inputs),
+            ("out_act_bits", out_bits, &bundle.outputs),
+        ] {
+            for tensor in tensors {
+                let has_s8s8_layout = tensor.checked_s8s8_bytes().is_some();
+                if bits == 16 && !has_s8s8_layout {
+                    return Err(ExtRuntimeError::Validation(format!(
+                        "{name}: {key}=16 requires a 1×1×C byte tensor with 128 padded bytes per 64-channel tile (tensor '{}')",
+                        tensor.name
+                    )));
+                }
+                if bits == 8 && has_s8s8_layout {
+                    return Err(ExtRuntimeError::Validation(format!(
+                        "{name}: double-width tensor '{}' requires explicit {key}=16 and MXQP v2 feature {FEATURE_A16_S8S8_V1}",
+                        tensor.name
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -425,11 +468,11 @@ impl MxqPackArchive {
             )));
         }
         if header.version == MXQP_VERSION {
-            if (header.flags & FLAG_HAS_HADAMARD_ROTATION) != 0
+            if (header.flags & (FLAG_HAS_HADAMARD_ROTATION | FLAG_HAS_A16_ACTIVATIONS)) != 0
                 || !manifest.required_features.is_empty()
             {
                 return Err(ExtRuntimeError::Validation(
-                    "MXQP v1 bundle must not declare extended required_features or Hadamard flags"
+                    "MXQP v1 bundle must not declare extended required_features or v2 feature flags"
                         .into(),
                 ));
             }
@@ -441,23 +484,36 @@ impl MxqPackArchive {
                 )));
             }
             for feat in &manifest.required_features {
-                if feat != FEATURE_HADAMARD_BLOCK_V1 {
+                if feat != FEATURE_HADAMARD_BLOCK_V1 && feat != FEATURE_A16_S8S8_V1 {
                     return Err(ExtRuntimeError::Validation(format!(
                         "unsupported MXQP required_feature '{feat}'"
                     )));
                 }
             }
-            let has_feat = manifest.has_required_feature(FEATURE_HADAMARD_BLOCK_V1);
-            let has_flag = (header.flags & FLAG_HAS_HADAMARD_ROTATION) != 0;
-            if has_feat && !has_flag {
+            let has_had_feat = manifest.has_required_feature(FEATURE_HADAMARD_BLOCK_V1);
+            let has_had_flag = (header.flags & FLAG_HAS_HADAMARD_ROTATION) != 0;
+            if has_had_feat && !has_had_flag {
                 return Err(ExtRuntimeError::Validation(
                     "MXQP bundle declares hadamard_block_v1 without FLAG_HAS_HADAMARD_ROTATION"
                         .into(),
                 ));
             }
-            if has_flag && !has_feat {
+            if has_had_flag && !has_had_feat {
                 return Err(ExtRuntimeError::Validation(
                     "MXQP bundle sets FLAG_HAS_HADAMARD_ROTATION without hadamard_block_v1 in required_features"
+                        .into(),
+                ));
+            }
+            let has_a16_feat = manifest.has_required_feature(FEATURE_A16_S8S8_V1);
+            let has_a16_flag = (header.flags & FLAG_HAS_A16_ACTIVATIONS) != 0;
+            if has_a16_feat && !has_a16_flag {
+                return Err(ExtRuntimeError::Validation(
+                    "MXQP bundle declares a16_s8s8_v1 without FLAG_HAS_A16_ACTIVATIONS".into(),
+                ));
+            }
+            if has_a16_flag && !has_a16_feat {
+                return Err(ExtRuntimeError::Validation(
+                    "MXQP bundle sets FLAG_HAS_A16_ACTIVATIONS without a16_s8s8_v1 in required_features"
                         .into(),
                 ));
             }
@@ -631,6 +687,17 @@ impl MxqPackArchive {
         Ok(out)
     }
 
+    /// Read a packed MXQ subgraph and validate its activation metadata and layout.
+    pub fn read_mxq_subgraph(&self, name: &str) -> Result<Vec<u8>> {
+        let data = self.read_entry(name)?;
+        validate_subgraph_activations(
+            name,
+            &MxqArchive::parse(&data)?,
+            self.has_required_feature(FEATURE_A16_S8S8_V1),
+        )?;
+        Ok(data)
+    }
+
     /// Read and decompress a specific MoE expert blob `(layer_idx, expert_idx)`.
     pub fn read_expert(&self, layer_idx: u32, expert_idx: u32) -> Result<Vec<u8>> {
         let et = self
@@ -660,7 +727,7 @@ impl MxqPackArchive {
         Ok(raw)
     }
 
-    /// Deeply verify every TOC entry, 4 KiB alignment, CRC-32, SHA-256, chunk bound, and expert.
+    /// Verify TOC entries, checksums, chunk bounds, experts, and embedded MXQ activation layouts.
     pub fn verify_all(&self) -> Result<BundleVerifyReport> {
         if self.manifest.stream_chunks.max_chunk_bytes == 0
             || self.manifest.stream_chunks.max_chunk_bytes > MAX_STREAM_CHUNK_BYTES
@@ -747,6 +814,7 @@ impl MxqPackArchive {
             }
         }
 
+        let allow_a16 = self.has_required_feature(FEATURE_A16_S8S8_V1);
         for ent in &self.manifest.entries {
             let data = self.read_entry(&ent.name)?;
             let sha = hex_encode(&sha256_bytes(&data));
@@ -756,6 +824,9 @@ impl MxqPackArchive {
                     expected: ent.sha256.clone(),
                     computed: sha,
                 });
+            }
+            if ent.kind == EntryKind::MxqSubgraph {
+                validate_subgraph_activations(&ent.name, &MxqArchive::parse(&data)?, allow_a16)?;
             }
         }
 
@@ -1009,5 +1080,49 @@ mod mxqp_v2_tests {
             MxqPackArchive::from_bytes(bad_v3),
             Err(ExtRuntimeError::UnsupportedVersion(3))
         ));
+
+        // v2 with a16_s8s8_v1 standalone and combined with hadamard_block_v1
+        let v2_a16 = build_minimal_pack(
+            MXQP_VERSION_EXTENDED,
+            FLAG_HAS_A16_ACTIVATIONS,
+            MXQP_VERSION_EXTENDED,
+            vec![FEATURE_A16_S8S8_V1],
+        );
+        assert!(matches!(
+            MxqPackHeader::parse_v1_strict(&v2_a16),
+            Err(ExtRuntimeError::UnsupportedVersion(MXQP_VERSION_EXTENDED))
+        ));
+        let r_a16 = MxqPackArchive::from_bytes(v2_a16).expect("v2 a16 open");
+        assert!(r_a16.has_required_feature(FEATURE_A16_S8S8_V1));
+        assert!(!r_a16.has_required_feature(FEATURE_HADAMARD_BLOCK_V1));
+
+        let v2_both = build_minimal_pack(
+            MXQP_VERSION_EXTENDED,
+            FLAG_HAS_HADAMARD_ROTATION | FLAG_HAS_A16_ACTIVATIONS,
+            MXQP_VERSION_EXTENDED,
+            vec![FEATURE_A16_S8S8_V1, FEATURE_HADAMARD_BLOCK_V1],
+        );
+        let r_both = MxqPackArchive::from_bytes(v2_both).expect("v2 both open");
+        assert!(r_both.has_required_feature(FEATURE_A16_S8S8_V1));
+        assert!(r_both.has_required_feature(FEATURE_HADAMARD_BLOCK_V1));
+
+        // Fail closed on v1 with A16 flag or v2 with A16 flag/feature mismatch
+        let bad_v1_a16_flag =
+            build_minimal_pack(MXQP_VERSION, FLAG_HAS_A16_ACTIVATIONS, MXQP_VERSION, vec![]);
+        assert!(MxqPackArchive::from_bytes(bad_v1_a16_flag).is_err());
+        let bad_v2_a16_noflag = build_minimal_pack(
+            MXQP_VERSION_EXTENDED,
+            0,
+            MXQP_VERSION_EXTENDED,
+            vec![FEATURE_A16_S8S8_V1],
+        );
+        assert!(MxqPackArchive::from_bytes(bad_v2_a16_noflag).is_err());
+        let bad_v2_a16_nofeat = build_minimal_pack(
+            MXQP_VERSION_EXTENDED,
+            FLAG_HAS_HADAMARD_ROTATION | FLAG_HAS_A16_ACTIVATIONS,
+            MXQP_VERSION_EXTENDED,
+            vec![FEATURE_HADAMARD_BLOCK_V1],
+        );
+        assert!(MxqPackArchive::from_bytes(bad_v2_a16_nofeat).is_err());
     }
 }

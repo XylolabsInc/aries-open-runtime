@@ -19,10 +19,10 @@ use serde::Deserialize;
 
 use crate::pack_llm::{
     BankAllocator, HostTable, PackBackend, PackLlmOptions, ShardedProj, SharedIoArena,
-    extract_pack_compiler_info, fast_tanh_f32, fwht_blocks_inplace, gelu_pytorch_tanh,
-    load_sharded_proj, parse_hadamard_max_block, read_host_f32, read_host_f32_opt, read_host_table,
-    rms_norm_add_into, rms_norm_heads_inplace, rms_norm_into, run_sharded_proj,
-    v_norm_heads_inplace,
+    checked_arena_bytes, extract_pack_compiler_info, fast_tanh_f32, fwht_blocks_inplace,
+    gelu_pytorch_tanh, load_sharded_proj, parse_hadamard_max_block, read_host_f32,
+    read_host_f32_opt, read_host_table, rms_norm_add_into, rms_norm_heads_inplace, rms_norm_into,
+    run_sharded_proj, v_norm_heads_inplace,
 };
 use crate::{ExtRuntimeError, MxqPackArchive, Result};
 
@@ -920,12 +920,18 @@ impl Gemma4MmEncoder {
         };
 
         let mut alloc = BankAllocator::new(opts.num_banks);
+        let a16_scale = if reader.has_required_feature(crate::archive::FEATURE_A16_S8S8_V1) {
+            2
+        } else {
+            1
+        };
         let io = if let Some(ref d) = dev {
+            let arena_bytes = checked_arena_bytes(16_384, a16_scale, "Gemma 4 multimodal arena")?;
             Some(SharedIoArena::new(
                 d,
                 &mut alloc,
-                16_384,
-                16_384,
+                arena_bytes,
+                arena_bytes,
                 opts.use_mmap_imem,
                 opts.shared_io,
             )?)

@@ -1698,12 +1698,17 @@ fn cmd_bundle_run(
                 .to_owned(),
         );
     }
+    if archive.has_required_feature(aries_ext::FEATURE_A16_S8S8_V1) {
+        return Err(
+            "bundle requires a16_s8s8_v1 activations. Run it with `aries-rt pack-llm`.".into(),
+        );
+    }
     let primary_name = archive
         .primary_mxq_name()
         .ok_or_else(|| "bundle contains no MxqSubgraph entry".to_owned())?
         .to_owned();
     let mxq_bytes = archive
-        .read_entry(&primary_name)
+        .read_mxq_subgraph(&primary_name)
         .map_err(|e| e.to_string())?;
 
     let tmp_path = std::env::temp_dir().join(format!(

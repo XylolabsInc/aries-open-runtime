@@ -210,6 +210,8 @@ impl AriesRuntime {
         let plan = validate(&archive, mode)?;
         let inputs = bundle.inputs.clone();
         let outputs = bundle.outputs.clone();
+        let in_act_bits = archive.graph.in_act_bits;
+        let out_act_bits = archive.graph.out_act_bits;
         let rmi_entries = bundle.rmi_entries.clone();
         let legacy_local_rmi =
             archive.header.compiler_major == 1 && archive.header.compiler_minor < 4;
@@ -284,6 +286,8 @@ impl AriesRuntime {
                 summary,
                 inputs,
                 outputs,
+                in_act_bits,
+                out_act_bits,
                 rmi_entries,
                 static_rmi_indices,
                 always_write_rmi: legacy_local_rmi,
@@ -475,6 +479,8 @@ pub struct LoadedModel {
     summary: MxqSummary,
     inputs: Vec<TensorDesc>,
     outputs: Vec<TensorDesc>,
+    in_act_bits: u8,
+    out_act_bits: u8,
     rmi_entries: Vec<RmiEntry>,
     static_rmi_indices: Vec<u32>,
     always_write_rmi: bool,
@@ -541,7 +547,8 @@ impl LoadedModel {
     }
 
     pub fn supports_pipelined(&self) -> bool {
-        self.outputs.len() == 1
+        !self.uses_s8s8_activations()
+            && self.outputs.len() == 1
             && self
                 .memory_plan
                 .ping_pong_pool()
@@ -566,6 +573,9 @@ impl LoadedModel {
     /// True if output tensor 0 is contiguous per-tensor INT8 with a single positive scale,
     /// enabling exact zero-dequant greedy argmax directly on the pinned DMA byte buffer.
     pub fn supports_greedy_i8_output(&self) -> bool {
+        if self.uses_s8s8_activations() {
+            return false;
+        }
         let Some(out_desc) = self.outputs.first() else {
             return false;
         };
@@ -577,6 +587,19 @@ impl LoadedModel {
             [s] => s.is_finite() && *s > 0.0,
             _ => false,
         }
+    }
+
+    fn uses_s8s8_activations(&self) -> bool {
+        self.in_act_bits == 16 || self.out_act_bits == 16
+    }
+
+    fn validate_float_io(&self) -> Result<()> {
+        if self.uses_s8s8_activations() {
+            return Err(RuntimeError::InvalidConfig(
+                "float inference does not support A16/O16 activations. Use infer_raw with packed bytes or run the model's pack with `aries-rt pack-llm`.".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn resolve_tensor_addr(&self, desc: &TensorDesc, core_seq: usize) -> u64 {
@@ -789,6 +812,7 @@ impl LoadedModel {
     /// Submit one input frame asynchronously into a ping-pong DDR arena (`quantize` + input DMA
     /// complete before returning, NPU compute overlaps with the caller's next frame).
     pub fn submit_f32_pipelined(self: &Arc<Self>, input: &[f32]) -> Result<PendingInfer> {
+        self.validate_float_io()?;
         let pp = self.memory_plan.ping_pong_pool().ok_or_else(|| {
             RuntimeError::InvalidConfig("model does not have ping-pong arenas".into())
         })?;
@@ -885,6 +909,7 @@ impl LoadedModel {
     /// Execute one synchronous inference pass writing output tensor 0 directly into `out_first`
     /// with zero intermediate `Vec<f32>` allocation (ideal for low-latency C FFI callers).
     pub fn infer_f32_into(&self, input: &[f32], out_first: &mut [f32]) -> Result<usize> {
+        self.validate_float_io()?;
         let in_desc = self
             .inputs
             .first()
@@ -1091,6 +1116,7 @@ impl LoadedModel {
         reg_writes: &[(u64, u32)],
         out_first: &mut [f32],
     ) -> Result<u64> {
+        self.validate_float_io()?;
         let lease = self
             .scheduler
             .acquire_topology(self.mode, &self.memory_plan.topology)?;
@@ -1106,6 +1132,7 @@ impl LoadedModel {
         reg_writes: &[(u64, u32)],
         out_first: &mut [f32],
     ) -> Result<u64> {
+        self.validate_float_io()?;
         let start = Instant::now();
         let in_desc = self
             .inputs
@@ -1206,6 +1233,7 @@ impl LoadedModel {
         variant_id: Option<u32>,
         reg_writes: &[(u64, u32)],
     ) -> Result<GreedyStepOutput> {
+        self.validate_float_io()?;
         let start = Instant::now();
         let in_desc = self
             .inputs
@@ -1293,6 +1321,7 @@ impl LoadedModel {
         variant_id: Option<u32>,
         reg_writes: &[(u64, u32)],
     ) -> Result<GreedyStepOutput> {
+        self.validate_float_io()?;
         let start = Instant::now();
         if inputs.len() != self.inputs.len() {
             return Err(RuntimeError::InvalidConfig(format!(
@@ -1389,6 +1418,7 @@ impl LoadedModel {
         reg_writes: &[(u64, u32)],
         out_first: &mut [f32],
     ) -> Result<u64> {
+        self.validate_float_io()?;
         let start = Instant::now();
         if inputs.len() != self.inputs.len() {
             return Err(RuntimeError::InvalidConfig(format!(
@@ -1488,6 +1518,7 @@ impl LoadedModel {
         variant_name: Option<String>,
         reg_writes: &[(u64, u32)],
     ) -> Result<InferenceResult> {
+        self.validate_float_io()?;
         let start = Instant::now();
         let in_desc = self
             .inputs
@@ -1653,6 +1684,7 @@ impl LoadedModel {
         reg_writes: &[(u64, u32)],
         all_output_seq_len: Option<usize>,
     ) -> Result<InferenceResult> {
+        self.validate_float_io()?;
         let start = Instant::now();
         if inputs.len() != self.inputs.len() {
             return Err(RuntimeError::InvalidConfig(format!(
@@ -1803,6 +1835,31 @@ impl LoadedModel {
             .outputs
             .first()
             .ok_or_else(|| RuntimeError::InvalidConfig("model declares no outputs".into()))?;
+        if self.in_act_bits == 16 {
+            let expected = in_desc.checked_s8s8_bytes().ok_or_else(|| {
+                RuntimeError::InvalidConfig(
+                    "input tensor layout does not match in_act_bits=16".into(),
+                )
+            })?;
+            if input_bytes.len() != expected {
+                return Err(RuntimeError::InvalidConfig(format!(
+                    "A16 input requires {expected} bytes, got {}",
+                    input_bytes.len()
+                )));
+            }
+        }
+        let out_bytes = if self.out_act_bits == 16 {
+            out_desc.checked_s8s8_bytes().ok_or_else(|| {
+                RuntimeError::InvalidConfig(
+                    "output tensor layout does not match out_act_bits=16".into(),
+                )
+            })?
+        } else {
+            out_desc
+                .checked_logical_elements()
+                .and_then(|n| n.checked_mul(out_desc.elem_bytes()))
+                .ok_or_else(|| RuntimeError::InvalidConfig("output byte length overflows".into()))?
+        };
 
         let lease = self
             .scheduler
@@ -1846,12 +1903,7 @@ impl LoadedModel {
         }
         exec_res?;
 
-        let mut out = vec![
-            0u8;
-            out_desc
-                .logical_elements()
-                .saturating_mul(out_desc.elem_bytes())
-        ];
+        let mut out = vec![0u8; out_bytes];
         {
             let kind = if out.len() <= 65_536 {
                 DmaTransferKind::Polled

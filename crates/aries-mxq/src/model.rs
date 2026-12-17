@@ -130,6 +130,14 @@ pub struct ModelGraphMetadata {
     pub subgraphs: Vec<SubgraphMeta>,
     pub tensor_shapes: BTreeMap<String, Vec<i64>>,
     pub raw_provenance: serde_json::Value,
+    #[serde(default = "default_activation_bits")]
+    pub in_act_bits: u8,
+    #[serde(default = "default_activation_bits")]
+    pub out_act_bits: u8,
+}
+
+fn default_activation_bits() -> u8 {
+    8
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -254,19 +262,53 @@ impl TensorDesc {
     }
 
     pub fn num_elements(&self) -> usize {
-        self.orig_shape[0] as usize * self.orig_shape[1] as usize * self.orig_shape[2] as usize
+        self.orig_shape
+            .into_iter()
+            .fold(1usize, |n, d| n.saturating_mul(d as usize))
     }
 
     pub fn logical_elements(&self) -> usize {
-        self.logical_shape[0] as usize
-            * self.logical_shape[1] as usize
-            * self.logical_shape[2] as usize
+        self.logical_shape
+            .into_iter()
+            .fold(1usize, |n, d| n.saturating_mul(d as usize))
     }
 
     pub fn padded_elements(&self) -> usize {
-        self.padded_shape[0] as usize
-            * self.padded_shape[1] as usize
-            * self.padded_shape[2] as usize
+        self.padded_shape
+            .into_iter()
+            .fold(1usize, |n, d| n.saturating_mul(d as usize))
+    }
+
+    pub fn checked_num_elements(&self) -> Option<usize> {
+        self.orig_shape
+            .into_iter()
+            .try_fold(1usize, |n, d| n.checked_mul(d as usize))
+    }
+
+    pub fn checked_logical_elements(&self) -> Option<usize> {
+        self.logical_shape
+            .into_iter()
+            .try_fold(1usize, |n, d| n.checked_mul(d as usize))
+    }
+
+    pub fn checked_padded_elements(&self) -> Option<usize> {
+        self.padded_shape
+            .into_iter()
+            .try_fold(1usize, |n, d| n.checked_mul(d as usize))
+    }
+
+    /// Validate a planar S8S8 tensor layout and return its padded byte length.
+    /// The declared activation width comes from the graph metadata.
+    pub fn checked_s8s8_bytes(&self) -> Option<usize> {
+        let [1, 1, channels] = self.logical_shape else {
+            return None;
+        };
+        if self.elem_bytes() != 1 || channels == 0 {
+            return None;
+        }
+        let expected = (channels as usize).div_ceil(64).checked_mul(128)?;
+        self.checked_padded_elements()
+            .filter(|&size| size == expected)
     }
 
     pub fn has_dynamic_axis(&self) -> bool {
