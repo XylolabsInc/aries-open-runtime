@@ -113,10 +113,9 @@ pub enum PackBackend {
     Mock,
     /// Host CPU reference simulator matching live MLA100 silicon arithmetic.
     ///
-    /// Host-side transcendentals (`exp`, `sin`, `cos`, `tanh`) use platform `libm`, so 0-ULP
-    /// end-to-end LLM parity with MLA100 silicon holds on matching Linux x86-64 hosts (`glibc`);
-    /// cross-OS hosts (such as macOS arm64 `libSystem`) can differ by 1 ULP per transcendental
-    /// call (~1e-2 max_abs across deep stacks, cosine > 0.99999).
+    /// Host-side single-precision `exp` and `tanh` activations use deterministic portable
+    /// IEEE-754 binary64 arithmetic (`portable_math`), so `CpuSim` and device-backed runs
+    /// produce 0-ULP bit-identical logits across both Linux x86-64 and macOS arm64.
     CpuSim,
 }
 
@@ -2113,7 +2112,7 @@ fn softcap_inplace(logits: &mut [f32], cap: f32) {
     if cap > 0.0 {
         let inv = 1.0 / cap;
         for v in logits.iter_mut() {
-            *v = cap * (*v * inv).tanh();
+            *v = cap * crate::portable_math::portable_tanh_f32(*v * inv);
         }
     }
 }

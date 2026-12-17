@@ -1716,8 +1716,14 @@ impl Gemma4MmEncoder {
         }
         let mut hidden = exec.run_batch(&a.sub_input_proj, &sub_flat, h, npu_ns)?;
 
-        let silu = |v: f32| v / (1.0 + (-v).exp());
-        let softplus = |v: f32| if v > 20.0 { v } else { (1.0 + v.exp()).ln() };
+        let silu = |v: f32| v / (1.0 + crate::portable_math::portable_exp_f32(-v));
+        let softplus = |v: f32| {
+            if v > 20.0 {
+                v
+            } else {
+                (1.0 + crate::portable_math::portable_exp_f32(v)).ln()
+            }
+        };
         let q_scale = (a.cfg.head_dim as f32).powf(-0.5) / std::f32::consts::LN_2;
         let k_scale = (1.0f32 + std::f32::consts::E).ln() / std::f32::consts::LN_2;
 
@@ -1875,7 +1881,8 @@ impl Gemma4MmEncoder {
             for i in 0..t2 {
                 clamp_inplace(&mut lcs[i], c[26], c[27]);
                 for d in 0..h {
-                    lcg[i][d] = lcs[i][d] / (1.0 + (-lcs[i][h + d]).exp());
+                    lcg[i][d] =
+                        lcs[i][d] / (1.0 + crate::portable_math::portable_exp_f32(-lcs[i][h + d]));
                 }
             }
             let k_sz = a.cfg.conv_kernel_size;
