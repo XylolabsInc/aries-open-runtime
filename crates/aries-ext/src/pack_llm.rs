@@ -3559,6 +3559,14 @@ impl PackLlmRunner {
         matches!(self, Self::QwenLlama(runner) if runner.uses_llama3_chat_template())
     }
 
+    /// Return the model's default date for the Llama 3 Instruct template.
+    pub fn default_llama3_chat_date(&self) -> Option<String> {
+        match self {
+            Self::QwenLlama(runner) => runner.default_llama3_chat_date(),
+            Self::Gemma4(_) => None,
+        }
+    }
+
     /// Use the model's chat template with an optional date for Llama 3 Instruct.
     pub fn format_chat_prompt_with_date(
         &self,

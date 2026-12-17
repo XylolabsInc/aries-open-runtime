@@ -2263,12 +2263,13 @@ fn cmd_pack_llm(
         && batch
             .as_ref()
             .map_or(prompt_ids.is_none() && !has_mm, |items| !items.is_empty());
-    let resolved_chat_date =
-        (uses_chat_template && runner.uses_llama3_chat_template()).then(|| {
-            chat_date
-                .map(|date| date.trim().to_owned())
-                .unwrap_or_else(aries_ext::current_llama3_chat_date)
-        });
+    let resolved_chat_date = if uses_chat_template && runner.uses_llama3_chat_template() {
+        chat_date
+            .map(|date| date.trim().to_owned())
+            .or_else(|| runner.default_llama3_chat_date())
+    } else {
+        None
+    };
     let print_json_report = |mut report: serde_json::Value| -> Result<(), String> {
         if let Some(date) = &resolved_chat_date {
             report["chat_date"] = serde_json::json!(date);

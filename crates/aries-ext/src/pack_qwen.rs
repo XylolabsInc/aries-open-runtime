@@ -7,8 +7,9 @@
 //! across `Device`, `Mock`, and `CpuSim` backends.
 
 use std::path::Path;
+use std::process::Command;
 use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use aries_ioctl::{AriesDevice, CoreSelection, LockCoreMode, MockDevice};
 use aries_rt::{AriesRuntime, SimpleTokenizer};
@@ -71,10 +72,7 @@ enum RopeScaling {
 }
 
 impl RopeScaling {
-    fn from_config(
-        params: &serde_json::Map<String, Value>,
-        require_rope_type: bool,
-    ) -> Result<Self> {
+    fn from_config(params: &serde_json::Map<String, Value>, field_name: &str) -> Result<Self> {
         let mut rope_type = None;
         for key in ["rope_type", "type"] {
             let Some(value) = params.get(key) else {
@@ -95,12 +93,10 @@ impl RopeScaling {
             }
             rope_type = Some(kind);
         }
-        if require_rope_type && rope_type.is_none() {
-            return Err(ExtRuntimeError::Validation(
-                "rope_scaling must specify rope_type or type".into(),
-            ));
-        }
-        let allowed_keys: &[&str] = if rope_type == Some("llama3") {
+        let rope_type = rope_type.ok_or_else(|| {
+            ExtRuntimeError::Validation(format!("{field_name} must specify rope_type or type"))
+        })?;
+        let allowed_keys: &[&str] = if rope_type == "llama3" {
             &[
                 "rope_type",
                 "type",
@@ -128,7 +124,7 @@ impl RopeScaling {
                 )));
             }
         }
-        if rope_type != Some("llama3") {
+        if rope_type != "llama3" {
             return Ok(Self::None);
         }
         let number = |key, default| -> Result<f64> {
@@ -491,10 +487,7 @@ impl QwenLlamaPackConfig {
             for value in configs.into_iter().flatten().filter_map(|c| c.get(key)) {
                 params = match value {
                     Value::Null => None,
-                    Value::Object(fields) => Some((
-                        value,
-                        RopeScaling::from_config(fields, key == "rope_scaling")?,
-                    )),
+                    Value::Object(fields) => Some((value, RopeScaling::from_config(fields, key)?)),
                     _ => {
                         return Err(ExtRuntimeError::Validation(format!(
                             "{key} must be an object"
@@ -506,6 +499,13 @@ impl QwenLlamaPackConfig {
         };
         let rope_params = rope_object("rope_parameters")?;
         let scaling_params = rope_object("rope_scaling")?;
+        if let (Some((_, parameters)), Some((_, scaling))) = (rope_params, scaling_params)
+            && parameters != scaling
+        {
+            return Err(ExtRuntimeError::Validation(
+                "conflicting rope_scaling and rope_parameters".into(),
+            ));
+        }
         let rope_field = |key: &str| {
             rope_params
                 .and_then(|(params, _)| params.get(key))
@@ -674,43 +674,100 @@ pub fn format_qwen_chat_prompt(user_prompt: &str, empty_thought: bool) -> String
     }
 }
 
-// Howard Hinnant's civil_from_days algorithm converts Unix days to Gregorian dates.
-fn civil_from_days(days: i64) -> (i64, usize, i64) {
-    let shifted_days = days + 719_468;
-    let era = shifted_days.div_euclid(146_097);
-    let day_of_era = shifted_days - era * 146_097;
-    let year_of_era =
-        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let year = year_of_era + era * 400;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_from_march = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * month_from_march + 2) / 5 + 1;
-    let month = if month_from_march < 10 {
-        month_from_march + 3
-    } else {
-        month_from_march - 9
-    };
-    (year + i64::from(month <= 2), month as usize, day)
+const FIXED_LLAMA3_CHAT_DATE: &str = "26 Jul 2024";
+
+#[derive(Clone, Copy)]
+enum Llama3ChatDateDefault {
+    Fixed26Jul2024,
+    LocalToday,
 }
 
-fn format_llama3_chat_date(days: i64) -> String {
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    let (year, month, day) = civil_from_days(days);
-    let mon = MONTHS[month - 1];
-    format!("{day:02} {mon} {year:04}")
-}
+impl Llama3ChatDateDefault {
+    fn from_pack(reader: &MxqPackArchive, cfg: &QwenLlamaPackConfig) -> Self {
+        let tokenizer_config = reader
+            .read_entry("tokenizer_config.json")
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok());
+        if let Some(template) = tokenizer_config
+            .as_ref()
+            .and_then(|config| config.get("chat_template"))
+            .and_then(Value::as_str)
+        {
+            if template.contains("strftime_now") {
+                return Self::LocalToday;
+            }
+            if template.contains(FIXED_LLAMA3_CHAT_DATE) {
+                return Self::Fixed26Jul2024;
+            }
+        }
 
-/// Return today's UTC date in the Llama 3.2 Instruct template's format.
-pub fn current_llama3_chat_date() -> String {
-    match SystemTime::now().duration_since(UNIX_EPOCH) {
-        Ok(elapsed) => format_llama3_chat_date((elapsed.as_secs() / 86_400) as i64),
-        Err(_) => "26 Jul 2024".into(),
+        let model_name = cfg.model_name.to_ascii_lowercase();
+        if [
+            "3.2", "llama32", "llama-32", "llama_32", "llama3_2", "llama3-2",
+        ]
+        .into_iter()
+        .any(|marker| model_name.contains(marker))
+        {
+            return Self::LocalToday;
+        }
+        if [
+            "3.1", "llama31", "llama-31", "llama_31", "llama3_1", "llama3-1",
+        ]
+        .into_iter()
+        .any(|marker| model_name.contains(marker))
+        {
+            return Self::Fixed26Jul2024;
+        }
+        match cfg.rope_scaling {
+            RopeScaling::Llama3 { factor, .. } if factor >= 16.0 => Self::LocalToday,
+            _ => Self::Fixed26Jul2024,
+        }
     }
 }
 
-/// Format a Llama 3 Instruct user turn with today's UTC date and open the assistant turn.
+fn is_llama3_chat_date(date: &str) -> bool {
+    const MONTHS: [&[u8]; 12] = [
+        b"Jan", b"Feb", b"Mar", b"Apr", b"May", b"Jun", b"Jul", b"Aug", b"Sep", b"Oct", b"Nov",
+        b"Dec",
+    ];
+    let bytes = date.as_bytes();
+    bytes.len() == 11
+        && bytes[2] == b' '
+        && bytes[6] == b' '
+        && bytes[..2].iter().all(u8::is_ascii_digit)
+        && (1..=31).contains(&((bytes[0] - b'0') * 10 + (bytes[1] - b'0')))
+        && MONTHS.contains(&&bytes[3..6])
+        && bytes[7..].iter().all(u8::is_ascii_digit)
+}
+
+fn local_llama3_chat_date_with_tz(tz: Option<&str>) -> Option<String> {
+    ["date", "/bin/date", "/usr/bin/date"]
+        .into_iter()
+        .find_map(|program| {
+            let mut command = Command::new(program);
+            command
+                .env("LC_ALL", "C")
+                .env("LC_TIME", "C")
+                .arg("+%d %b %Y");
+            if let Some(tz) = tz {
+                command.env("TZ", tz);
+            }
+            let output = command.output().ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            let stdout = std::str::from_utf8(&output.stdout).ok()?;
+            let date = stdout.strip_suffix('\n').unwrap_or(stdout);
+            is_llama3_chat_date(date).then(|| date.to_owned())
+        })
+}
+
+/// Return today's local date in the Llama 3.2 Instruct template's format.
+pub fn current_llama3_chat_date() -> String {
+    local_llama3_chat_date_with_tz(None).unwrap_or_else(|| FIXED_LLAMA3_CHAT_DATE.to_owned())
+}
+
+/// Format a Llama 3 Instruct user turn with today's local date and open the assistant turn.
 pub fn format_llama3_chat_prompt(user_prompt: &str) -> String {
     format_llama3_chat_prompt_with_date(user_prompt, &current_llama3_chat_date())
 }
@@ -949,6 +1006,7 @@ struct QwenLlamaScratch {
 /// MLA100 silicon (`Device`), `Mock`, or `CpuSim`.
 pub struct QwenLlamaPackRunner {
     cfg: QwenLlamaPackConfig,
+    llama3_chat_date_default: Option<Llama3ChatDateDefault>,
     opts: PackLlmOptions,
     dev: Option<Arc<dyn AriesDevice>>,
     io: Option<SharedIoArena>,
@@ -1020,6 +1078,11 @@ impl QwenLlamaPackRunner {
         };
 
         let cfg = QwenLlamaPackConfig::from_pack(&reader, arch, tokenizer.as_ref())?;
+        let llama3_chat_date_default = (cfg.arch_family == ArchFamily::Llama3
+            && tokenizer
+                .as_ref()
+                .is_none_or(|tok| tok.token_id("<|start_header_id|>").is_some()))
+        .then(|| Llama3ChatDateDefault::from_pack(&reader, &cfg));
         if cfg.num_hidden_layers > reader.manifest().entries.len() {
             return Err(ExtRuntimeError::Validation(format!(
                 "num_hidden_layers {} exceeds the number of pack entries",
@@ -1223,6 +1286,7 @@ impl QwenLlamaPackRunner {
 
         Ok(Self {
             cfg,
+            llama3_chat_date_default,
             opts,
             dev,
             io,
@@ -1274,11 +1338,15 @@ impl QwenLlamaPackRunner {
     }
 
     pub(crate) fn uses_llama3_chat_template(&self) -> bool {
-        self.cfg.arch_family == ArchFamily::Llama3
-            && self
-                .tokenizer
-                .as_ref()
-                .is_none_or(|tok| tok.token_id("<|start_header_id|>").is_some())
+        self.llama3_chat_date_default.is_some()
+    }
+
+    /// Return the model's fixed or local date for its Llama 3 Instruct template.
+    pub fn default_llama3_chat_date(&self) -> Option<String> {
+        self.llama3_chat_date_default.map(|default| match default {
+            Llama3ChatDateDefault::Fixed26Jul2024 => FIXED_LLAMA3_CHAT_DATE.to_owned(),
+            Llama3ChatDateDefault::LocalToday => current_llama3_chat_date(),
+        })
     }
 
     /// Use the model's chat template with an optional date for Llama 3 Instruct.
@@ -1289,11 +1357,17 @@ impl QwenLlamaPackRunner {
         chat_date: Option<&str>,
     ) -> String {
         match self.cfg.arch_family {
-            ArchFamily::Llama3 if self.uses_llama3_chat_template() => match chat_date {
-                Some(date) => format_llama3_chat_prompt_with_date(user_prompt, date),
-                None => format_llama3_chat_prompt(user_prompt),
-            },
-            ArchFamily::Llama3 => format_qwen_chat_prompt(user_prompt, false),
+            ArchFamily::Llama3 => {
+                if let Some(date) = chat_date
+                    && self.uses_llama3_chat_template()
+                {
+                    return format_llama3_chat_prompt_with_date(user_prompt, date);
+                }
+                self.default_llama3_chat_date().map_or_else(
+                    || format_qwen_chat_prompt(user_prompt, false),
+                    |date| format_llama3_chat_prompt_with_date(user_prompt, &date),
+                )
+            }
             ArchFamily::Qwen2_5 => format_qwen25_chat_prompt(user_prompt),
             _ => format_qwen_chat_prompt(user_prompt, thought_stub.unwrap_or(true)),
         }
@@ -2086,7 +2160,10 @@ pub(crate) mod tests {
         entries: &[SynthEntry],
     ) -> TempPack {
         let mut arch = XyloArch::new(family);
-        arch.model_name = Some(format!("synth-{family:?}"));
+        arch.model_name = config
+            .get("model_name")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         let xylo_ext = XyloExt {
             schema_version: crate::schema::XYLO_EXT_SCHEMA_VERSION,
             xylo_arch: Some(arch),
@@ -2394,7 +2471,14 @@ pub(crate) mod tests {
             let mut nested_config = tiny_config();
             nested_config["rope_parameters"] = scaling;
             nested_config["rope_parameters"]["rope_theta"] = json!(500_000.0);
-            for config in [legacy_config, json!({"text_config": nested_config})] {
+            let mut both_fields = legacy_config.clone();
+            both_fields["rope_scaling"] = json!({"type": "llama3", "factor": factor});
+            both_fields["rope_parameters"] = nested_config["rope_parameters"].clone();
+            for config in [
+                legacy_config,
+                json!({"text_config": nested_config}),
+                both_fields,
+            ] {
                 let pack = write_synthetic_pack(ArchFamily::Llama3, config, 0, &[]);
                 let reader = MxqPackArchive::open(&pack.0).unwrap();
                 let cfg = QwenLlamaPackConfig::from_pack(
@@ -2469,7 +2553,7 @@ pub(crate) mod tests {
             (
                 "rope_parameters",
                 json!({"rope_typo": "llama3", "factor": 32}),
-                "unsupported RoPE parameter",
+                "rope_parameters must specify rope_type or type",
             ),
             (
                 "rope_parameters",
@@ -2647,18 +2731,33 @@ pub(crate) mod tests {
     );
 
     #[test]
-    fn llama3_chat_dates_convert_unix_days() {
-        for (days, date, formatted) in [
-            (0, (1970, 1, 1), "01 Jan 1970"),
-            (19_930, (2024, 7, 26), "26 Jul 2024"),
-            (20_804, (2026, 12, 17), "17 Dec 2026"),
-            (19_782, (2024, 2, 29), "29 Feb 2024"),
-            (20_088, (2024, 12, 31), "31 Dec 2024"),
-            (47_541, (2100, 3, 1), "01 Mar 2100"),
-        ] {
-            assert_eq!(civil_from_days(days), date);
-            assert_eq!(format_llama3_chat_date(days), formatted);
+    fn llama3_chat_date_has_a_two_digit_day_english_month_and_four_digit_year() {
+        for date in ["01 Jan 1970", "26 Jul 2024", "31 Dec 2026"] {
+            assert!(is_llama3_chat_date(date), "{date:?}");
         }
+        for date in [
+            "1 Jan 1970",
+            "00 Jan 1970",
+            "32 Jan 1970",
+            "+1 Jan 1970",
+            "01 JAN 1970",
+            "01 Fév 2026",
+            "01 Jan 197",
+            "01 Jan 197X",
+            "01/Jan/1970",
+            "01 Jan 1970 ",
+        ] {
+            assert!(!is_llama3_chat_date(date), "{date:?}");
+        }
+    }
+
+    #[test]
+    fn llama3_chat_date_follows_the_requested_time_zone() {
+        let honolulu = local_llama3_chat_date_with_tz(Some("Pacific/Honolulu")).unwrap();
+        let kiritimati = local_llama3_chat_date_with_tz(Some("Pacific/Kiritimati")).unwrap();
+        assert!(is_llama3_chat_date(&honolulu));
+        assert!(is_llama3_chat_date(&kiritimati));
+        assert_ne!(honolulu, kiritimati);
     }
 
     #[test]
@@ -2675,12 +2774,77 @@ pub(crate) mod tests {
         let before = current_llama3_chat_date();
         let rendered = format_llama3_chat_prompt("  hello  ");
         let after = current_llama3_chat_date();
-        // Either date is valid if the system clock crosses UTC midnight during the test.
+        // Either date is valid if the system clock crosses local midnight during the test.
         assert!(
             [before, after]
                 .iter()
                 .any(|date| { rendered == PINNED_LLAMA3_CHAT.replace("26 Jul 2024", date) })
         );
+    }
+
+    #[test]
+    fn llama3_packs_resolve_default_dates_from_template_name_or_rope_scaling() {
+        const OVERRIDE: &str = "01 Jan 2000";
+        for (template, name, factor, local) in [
+            (
+                Some("{{ 'Today Date: 26 Jul 2024' }}"),
+                Some("Llama-3.2-1B-Instruct"),
+                32.0,
+                false,
+            ),
+            (
+                Some(
+                    "{{ strftime_now('%d %b %Y') if strftime_now is defined else '26 Jul 2024' }}",
+                ),
+                Some("Meta-Llama-3.1-8B-Instruct"),
+                8.0,
+                true,
+            ),
+            (None, Some("Meta-Llama-3.1-8B-Instruct"), 32.0, false),
+            (None, Some("llama31_8b"), 32.0, false),
+            (None, None, 8.0, false),
+            (None, Some("Llama-3.2-1B-Instruct"), 8.0, true),
+            (None, Some("llama32_1b"), 8.0, true),
+            (None, None, 32.0, true),
+        ] {
+            let mut config = tiny_config();
+            if let Some(name) = name {
+                config["model_name"] = json!(name);
+            }
+            config["rope_scaling"] = json!({"rope_type": "llama3", "factor": factor});
+            let mut entries = tiny_weights();
+            if let Some(template) = template {
+                entries.push(SynthEntry {
+                    name: "tokenizer_config.json".into(),
+                    kind: EntryKind::Config,
+                    meta: None,
+                    data: serde_json::to_vec(&json!({"chat_template": template})).unwrap(),
+                });
+            }
+            let pack = write_synthetic_pack(ArchFamily::Llama3, config, 0, &entries);
+            let runner = PackLlmRunner::load(&pack.0, cpu_opts()).unwrap();
+
+            let before = current_llama3_chat_date();
+            let default = runner.default_llama3_chat_date().unwrap();
+            let rendered = runner.format_chat_prompt("  hello  ", None);
+            let after = current_llama3_chat_date();
+            let expected: &[&str] = if local {
+                &[&before, &after]
+            } else {
+                &[FIXED_LLAMA3_CHAT_DATE]
+            };
+            assert!(
+                expected.contains(&default.as_str()),
+                "{template:?}, {name:?}, factor={factor}: {default:?}"
+            );
+            assert!(expected.iter().any(|date| {
+                rendered == PINNED_LLAMA3_CHAT.replace(FIXED_LLAMA3_CHAT_DATE, date)
+            }));
+            assert_eq!(
+                runner.format_chat_prompt_with_date("  hello  ", None, Some(OVERRIDE)),
+                PINNED_LLAMA3_CHAT.replace(FIXED_LLAMA3_CHAT_DATE, OVERRIDE)
+            );
+        }
     }
 
     #[test]
@@ -2715,6 +2879,10 @@ pub(crate) mod tests {
                 .collect();
             let pack = write_synthetic_pack(family, config, 0, &entries);
             let runner = PackLlmRunner::load(&pack.0, cpu_opts()).unwrap();
+            assert_eq!(
+                runner.default_llama3_chat_date().as_deref(),
+                (family == ArchFamily::Llama3).then_some(FIXED_LLAMA3_CHAT_DATE)
+            );
             for (thought_stub, expected) in [
                 (None, default),
                 (Some(false), without_thought),
@@ -2730,7 +2898,10 @@ pub(crate) mod tests {
 
     #[test]
     fn llama3_chat_template_uses_tokenizer_markers() {
-        for (marker, uses_date) in [("<|im_start|>", false), ("<|start_header_id|>", true)] {
+        for (marker, name, uses_date) in [
+            ("<|im_start|>", "A.X-3.1-Light", false),
+            ("<|start_header_id|>", "Meta-Llama-3.1-8B-Instruct", true),
+        ] {
             let mut entries = tiny_weights();
             entries.push(SynthEntry {
                 name: "tokenizer.json".into(),
@@ -2745,9 +2916,15 @@ pub(crate) mod tests {
                 .to_string()
                 .into_bytes(),
             });
-            let pack = write_synthetic_pack(ArchFamily::Llama3, tiny_config(), 0, &entries);
+            let mut config = tiny_config();
+            config["model_name"] = json!(name);
+            let pack = write_synthetic_pack(ArchFamily::Llama3, config, 0, &entries);
             let runner = PackLlmRunner::load(&pack.0, cpu_opts()).unwrap();
             assert_eq!(runner.uses_llama3_chat_template(), uses_date);
+            assert_eq!(
+                runner.default_llama3_chat_date().as_deref(),
+                uses_date.then_some(FIXED_LLAMA3_CHAT_DATE)
+            );
             let rendered =
                 runner.format_chat_prompt_with_date("  hello  ", Some(true), Some("26 Jul 2024"));
             if uses_date {
@@ -2945,7 +3122,7 @@ pub(crate) mod tests {
             "num_key_value_heads": n_kv_heads,
             "head_dim": hd,
             "vocab_size": vocab,
-            "rope_parameters": {"rope_theta": 10000000.0, "partial_rotary_factor": 0.5},
+            "rope_parameters": {"rope_type": "default", "rope_theta": 10000000.0, "partial_rotary_factor": 0.5},
             "rms_norm_eps": 1e-6,
             "attn_output_gate": true,
             "layer_types": ["linear_attention", "full_attention"],

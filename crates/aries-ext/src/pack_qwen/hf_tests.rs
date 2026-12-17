@@ -310,6 +310,50 @@ fn llama32_logits_match_hf_fp32() {
     assert_fp32_parity(ArchFamily::Llama3, &LLAMA32_LOGITS);
 }
 
+#[test]
+fn llama3_packs_reject_missing_rope_types_and_conflicting_scaling() {
+    let family = ArchFamily::Llama3;
+    let weights = pack_weights(family);
+    for (parameters, scaling, expected) in [
+        (
+            json!({}),
+            Value::Null,
+            "rope_parameters must specify rope_type or type",
+        ),
+        (
+            json!({"rope_theta": 500_000.0}),
+            Value::Null,
+            "rope_parameters must specify rope_type or type",
+        ),
+        (
+            Value::Null,
+            json!({}),
+            "rope_scaling must specify rope_type or type",
+        ),
+        (
+            json!({"rope_type": "llama3", "factor": 32.0}),
+            json!({"type": "llama3", "factor": 8.0}),
+            "conflicting rope_scaling and rope_parameters",
+        ),
+    ] {
+        let mut config = pack_config(family);
+        config["rope_parameters"] = parameters;
+        config["rope_scaling"] = scaling;
+        let pack = write_synthetic_pack(family, config, 0, &weights);
+        let opts = PackLlmOptions {
+            backend: PackBackend::CpuSim,
+            max_seq_len: 16,
+            ..PackLlmOptions::default()
+        };
+        let result = PackLlmRunner::load(&pack.0, opts);
+        assert!(
+            matches!(result, Err(ExtRuntimeError::Validation(ref message)) if message == expected),
+            "expected {expected:?}, got {:?}",
+            result.err(),
+        );
+    }
+}
+
 fn gemma_config() -> Value {
     json!({
         "model_name": "tiny-gemma4",
@@ -383,6 +427,7 @@ fn prompt_logits_match_first_generated_token() {
             ..PackLlmOptions::default()
         };
         let mut runner = PackLlmRunner::load(&pack.0, opts).unwrap();
+        assert_eq!(runner.default_llama3_chat_date(), None);
         let logits = runner.eval_prompt_logits(&PROMPT).unwrap();
         assert_eq!(logits.len(), PROMPT.len() * WIDTH);
         assert!(logits.iter().all(|v| v.is_finite()));
