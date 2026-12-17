@@ -60,9 +60,9 @@ Two quirks in older `.mxq` files are handled automatically by `aries-rt`:
 
 `aries-open-driver` caps single DMA allocations/transfers at `256 MiB` by default (`1 GiB` hard cap) plus per-FD (`1 GiB`), global (`max(RAM / 4, 256 MiB)`), and `RLIMIT_MEMLOCK` caps:
 
-- All static, instruction, IMEM, and tensor transfers route through a shared chunking layer defaulting to `DEFAULT_CHUNK_BYTES = 64 MiB` (override via `ARIES_DMA_CHUNK_BYTES`, decimal bytes `>= PAGE_SIZE`).
-- On Linux open, the runtime reads `max_dma_bytes` from `FAST_INFO.max_dma_bytes`, falling back to `/sys/module/aries_open/parameters/max_dma_bytes` and then `256 MiB`.
-- Each transfer reuses one page-aligned staging buffer across equal-sized chunks and registers short final tails at exact length (avoiding driver temporary subrange pins).
+- All static, instruction, IMEM, and tensor transfers route through a shared chunking layer capped at up to `DEFAULT_CHUNK_BYTES = 64 MiB` by default (override via `ARIES_DMA_CHUNK_BYTES`, decimal bytes `>= PAGE_SIZE`).
+- On Linux open, the runtime reads `max_dma_bytes` from `FAST_INFO.max_dma_bytes`, falling back to `/sys/module/aries_open/parameters/max_dma_bytes` and then `256 MiB`. The effective chunk takes `min(chunk_bytes, max_dma_bytes)`, rejects limits below one system page, and rounds down to whole system pages (`(max_chunk / page) * page`).
+- Each transfer allocates `min(chunk, transfer_length)` bytes of usable page-aligned staging capacity, reuses one pin across equal-sized chunks, and registers short final tails at exact length (avoiding driver temporary subrange pins).
 - On `ENOMEM` or `EAGAIN`, the engine runs up to two bounded backoff retries and halves the chunk down to `PAGE_SIZE`, reporting attempted bytes and limit sources on error.
 
 ## Trademarks
