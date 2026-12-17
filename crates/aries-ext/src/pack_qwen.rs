@@ -21,9 +21,9 @@ use crate::pack_llm::{
     BankAllocator, FlatKvCache, HostTable, MlpGateUp, PackBackend, PackGenReport, PackLlmOptions,
     ShardedProj, SharedIoArena, apply_prep_inplace, checked_arena_bytes, checked_dimension,
     extract_pack_compiler_info, fwht_blocks_inplace, has_proj_entry, load_sharded_proj,
-    parse_hadamard_max_block, prompt_logits_buffer, read_host_f32, read_host_table,
-    rms_norm_heads_inplace, rms_norm_into, run_sharded_argmax, run_sharded_proj,
-    runtime_build_info, validate_length, zeroed_f32,
+    pack_batched_arena_requirements, parse_hadamard_max_block, prompt_logits_buffer, read_host_f32,
+    read_host_table, rms_norm_heads_inplace, rms_norm_into, run_sharded_argmax, run_sharded_proj,
+    run_sharded_proj_batched, runtime_build_info, validate_length, zeroed_f32,
 };
 use crate::schema::{ArchFamily, XyloArch};
 
@@ -1092,16 +1092,18 @@ impl QwenLlamaPackRunner {
         } else {
             1
         };
-        let max_in = checked_arena_bytes(
+        let base_max_in = checked_arena_bytes(
             h.max(inter).max(q_dim).max(gdn_dims.val_dim),
             a16_scale,
             "Qwen/Llama input arena",
         )?;
-        let max_out = checked_arena_bytes(
+        let base_max_out = checked_arena_bytes(
             cfg.vocab_size.max(cfg.gate_up_dim).max(qkv_buf_len),
             a16_scale,
             "Qwen/Llama output arena",
         )?;
+        let (max_in, max_out) =
+            pack_batched_arena_requirements(&reader, base_max_in, base_max_out)?;
 
         let embed_tokens = read_host_table(
             &reader,
@@ -1709,12 +1711,506 @@ impl QwenLlamaPackRunner {
         )
     }
 
+    fn batched_prefill_chunk_size(&self) -> usize {
+        self.layers
+            .iter()
+            .map(|layer| {
+                let mut m = layer.down_proj.max_prefill_rows();
+                match &layer.mixer {
+                    MixerBlock::Gdn(gdn) => {
+                        m = m.max(gdn.out_proj.max_prefill_rows());
+                        match &gdn.in_proj {
+                            GdnInProj::Fused(f) => m = m.max(f.max_prefill_rows()),
+                            GdnInProj::Separate { qkv, z } => {
+                                m = m.max(qkv.max_prefill_rows()).max(z.max_prefill_rows());
+                            }
+                        }
+                    }
+                    MixerBlock::FullAttn(attn) => {
+                        m = m.max(attn.o_proj.max_prefill_rows());
+                        match &attn.qkv {
+                            QkvProj::Fused(f) => m = m.max(f.max_prefill_rows()),
+                            QkvProj::Separate { q, k, v } => {
+                                m = m
+                                    .max(q.max_prefill_rows())
+                                    .max(k.max_prefill_rows())
+                                    .max(v.max_prefill_rows());
+                            }
+                        }
+                    }
+                }
+                match &layer.gate_up {
+                    MlpGateUp::Fused(gu) => m = m.max(gu.max_prefill_rows()),
+                    MlpGateUp::Separate { gate, up } => {
+                        m = m.max(gate.max_prefill_rows()).max(up.max_prefill_rows());
+                    }
+                }
+                m
+            })
+            .max()
+            .unwrap_or(1)
+    }
+
+    fn forward_prompt_batched(
+        &mut self,
+        prompt_ids: &[u32],
+        collect_all_xn: bool,
+        npu_ns: &mut u64,
+    ) -> Result<Vec<Vec<f32>>> {
+        if prompt_ids.is_empty() {
+            return Err(ExtRuntimeError::Validation("empty prompt_ids".into()));
+        }
+        if prompt_ids.len() > self.opts.max_seq_len {
+            return Err(ExtRuntimeError::Validation(format!(
+                "prompt length {} exceeds max_seq_len {}",
+                prompt_ids.len(),
+                self.opts.max_seq_len
+            )));
+        }
+        for &tid in prompt_ids {
+            if (tid as usize) >= self.cfg.vocab_size {
+                return Err(ExtRuntimeError::Validation(format!(
+                    "token_id {tid} >= vocab_size {}",
+                    self.cfg.vocab_size
+                )));
+            }
+        }
+        let chunk_cap = self.batched_prefill_chunk_size().max(1);
+        let h = self.cfg.hidden_size;
+        let eps = self.cfg.rms_norm_eps;
+        let hblk = self.hadamard_blk;
+        let q_dim = self.cfg.q_dim;
+        let q_proj_dim = self.cfg.q_proj_out_dim;
+        let kv_dim = self.cfg.kv_dim;
+        let hd = self.cfg.head_dim;
+        let n_heads = self.cfg.num_attention_heads;
+        let attn_scale = (hd as f32).sqrt().recip();
+        let inter = self.cfg.intermediate_size;
+        let attn_output_gate = self.cfg.attn_output_gate;
+
+        let mut all_xns = if collect_all_xn {
+            Vec::with_capacity(prompt_ids.len())
+        } else {
+            Vec::new()
+        };
+
+        let mut chunk_start = 0usize;
+        while chunk_start < prompt_ids.len() {
+            let chunk_end = (chunk_start + chunk_cap).min(prompt_ids.len());
+            let chunk_ids = &prompt_ids[chunk_start..chunk_end];
+            let c = chunk_ids.len();
+
+            let mut h_rows = vec![0.0f32; c * h];
+            let mut xn_raw_rows = vec![0.0f32; c * h];
+            let mut xn_rot_rows = vec![0.0f32; c * h];
+            let mut o_rows = vec![0.0f32; c * h];
+            let mut down_rows = vec![0.0f32; c * h];
+            let mut act_rows = vec![0.0f32; c * inter];
+
+            for (r, &tid) in chunk_ids.iter().enumerate() {
+                self.embed_tokens.decode_row_scaled(
+                    tid as usize,
+                    1.0,
+                    &mut h_rows[r * h..(r + 1) * h],
+                );
+            }
+
+            let sc = &mut self.scratch;
+            for layer in &mut self.layers {
+                for r in 0..c {
+                    let h_r = &h_rows[r * h..(r + 1) * h];
+                    let raw_r = &mut xn_raw_rows[r * h..(r + 1) * h];
+                    let rot_r = &mut xn_rot_rows[r * h..(r + 1) * h];
+                    rms_norm_into(h_r, &layer.in_ln, eps, raw_r);
+                    rot_r.copy_from_slice(raw_r);
+                    if hblk > 1 {
+                        fwht_blocks_inplace(rot_r, hblk);
+                    }
+                }
+
+                match &mut layer.mixer {
+                    MixerBlock::Gdn(gdn) => {
+                        let GdnConfig {
+                            conv_dim,
+                            val_dim,
+                            in_proj_dim,
+                            ..
+                        } = gdn.cfg;
+                        let mut attn_rows = vec![0.0f32; c * val_dim];
+                        match &gdn.in_proj {
+                            GdnInProj::Fused(fused) => {
+                                let mut in_rows = vec![0.0f32; c * in_proj_dim];
+                                run_sharded_proj_batched(
+                                    fused,
+                                    c,
+                                    &xn_rot_rows,
+                                    &self.opts.backend,
+                                    self.dev.as_ref(),
+                                    self.io.as_mut(),
+                                    self.opts.timeout_ms,
+                                    &mut in_rows,
+                                    npu_ns,
+                                )?;
+                                for r in 0..c {
+                                    let (raw_qkv, z_vec) = in_rows
+                                        [r * in_proj_dim..(r + 1) * in_proj_dim]
+                                        .split_at(conv_dim);
+                                    gdn.step_into(
+                                        &xn_raw_rows[r * h..(r + 1) * h],
+                                        raw_qkv,
+                                        z_vec,
+                                        eps,
+                                        &mut sc.gdn_mixed,
+                                        &mut sc.gdn_q_norm,
+                                        &mut sc.gdn_k_norm,
+                                        &mut sc.gdn_kv_mem,
+                                        &mut sc.gdn_y_head,
+                                        &mut attn_rows[r * val_dim..(r + 1) * val_dim],
+                                    );
+                                }
+                            }
+                            GdnInProj::Separate { qkv, z } => {
+                                let z_dim = in_proj_dim - conv_dim;
+                                let mut qkv_rows = vec![0.0f32; c * conv_dim];
+                                let mut z_rows = vec![0.0f32; c * z_dim];
+                                run_sharded_proj_batched(
+                                    qkv,
+                                    c,
+                                    &xn_rot_rows,
+                                    &self.opts.backend,
+                                    self.dev.as_ref(),
+                                    self.io.as_mut(),
+                                    self.opts.timeout_ms,
+                                    &mut qkv_rows,
+                                    npu_ns,
+                                )?;
+                                run_sharded_proj_batched(
+                                    z,
+                                    c,
+                                    &xn_rot_rows,
+                                    &self.opts.backend,
+                                    self.dev.as_ref(),
+                                    self.io.as_mut(),
+                                    self.opts.timeout_ms,
+                                    &mut z_rows,
+                                    npu_ns,
+                                )?;
+                                for r in 0..c {
+                                    gdn.step_into(
+                                        &xn_raw_rows[r * h..(r + 1) * h],
+                                        &qkv_rows[r * conv_dim..(r + 1) * conv_dim],
+                                        &z_rows[r * z_dim..(r + 1) * z_dim],
+                                        eps,
+                                        &mut sc.gdn_mixed,
+                                        &mut sc.gdn_q_norm,
+                                        &mut sc.gdn_k_norm,
+                                        &mut sc.gdn_kv_mem,
+                                        &mut sc.gdn_y_head,
+                                        &mut attn_rows[r * val_dim..(r + 1) * val_dim],
+                                    );
+                                }
+                            }
+                        }
+                        for r in 0..c {
+                            apply_prep_inplace(
+                                &mut attn_rows[r * val_dim..(r + 1) * val_dim],
+                                hblk,
+                                gdn.o_smooth_inv.as_deref(),
+                            );
+                        }
+                        run_sharded_proj_batched(
+                            &gdn.out_proj,
+                            c,
+                            &attn_rows,
+                            &self.opts.backend,
+                            self.dev.as_ref(),
+                            self.io.as_mut(),
+                            self.opts.timeout_ms,
+                            &mut o_rows,
+                            npu_ns,
+                        )?;
+                    }
+                    MixerBlock::FullAttn(attn) => {
+                        let mut attn_rows = vec![0.0f32; c * q_dim];
+                        let qkv_stride = self.cfg.qkv_proj_dim;
+                        let mut q_rows_sep = Vec::new();
+                        let mut k_rows_sep = Vec::new();
+                        let mut v_rows_sep = Vec::new();
+                        let mut qkv_rows_fused = Vec::new();
+                        let is_fused = match &attn.qkv {
+                            QkvProj::Fused(qkv) => {
+                                qkv_rows_fused.resize(c * qkv_stride, 0.0);
+                                run_sharded_proj_batched(
+                                    qkv,
+                                    c,
+                                    &xn_rot_rows,
+                                    &self.opts.backend,
+                                    self.dev.as_ref(),
+                                    self.io.as_mut(),
+                                    self.opts.timeout_ms,
+                                    &mut qkv_rows_fused,
+                                    npu_ns,
+                                )?;
+                                true
+                            }
+                            QkvProj::Separate { q, k, v } => {
+                                q_rows_sep.resize(c * q_proj_dim, 0.0);
+                                k_rows_sep.resize(c * kv_dim, 0.0);
+                                v_rows_sep.resize(c * kv_dim, 0.0);
+                                run_sharded_proj_batched(
+                                    q,
+                                    c,
+                                    &xn_rot_rows,
+                                    &self.opts.backend,
+                                    self.dev.as_ref(),
+                                    self.io.as_mut(),
+                                    self.opts.timeout_ms,
+                                    &mut q_rows_sep,
+                                    npu_ns,
+                                )?;
+                                run_sharded_proj_batched(
+                                    k,
+                                    c,
+                                    &xn_rot_rows,
+                                    &self.opts.backend,
+                                    self.dev.as_ref(),
+                                    self.io.as_mut(),
+                                    self.opts.timeout_ms,
+                                    &mut k_rows_sep,
+                                    npu_ns,
+                                )?;
+                                run_sharded_proj_batched(
+                                    v,
+                                    c,
+                                    &xn_rot_rows,
+                                    &self.opts.backend,
+                                    self.dev.as_ref(),
+                                    self.io.as_mut(),
+                                    self.opts.timeout_ms,
+                                    &mut v_rows_sep,
+                                    npu_ns,
+                                )?;
+                                false
+                            }
+                        };
+
+                        for r in 0..c {
+                            let pos = chunk_start + r;
+                            let (q_raw, k_part, v_part): (&mut [f32], &mut [f32], &mut [f32]) =
+                                if is_fused {
+                                    let (q_raw, rest) = qkv_rows_fused
+                                        [r * qkv_stride..(r + 1) * qkv_stride]
+                                        .split_at_mut(q_proj_dim);
+                                    let (k_part, v_rest) = rest.split_at_mut(kv_dim);
+                                    (q_raw, k_part, &mut v_rest[..kv_dim])
+                                } else {
+                                    (
+                                        &mut q_rows_sep[r * q_proj_dim..(r + 1) * q_proj_dim],
+                                        &mut k_rows_sep[r * kv_dim..(r + 1) * kv_dim],
+                                        &mut v_rows_sep[r * kv_dim..(r + 1) * kv_dim],
+                                    )
+                                };
+                            add_bias_inplace(q_raw, attn.q_bias.as_deref());
+                            add_bias_inplace(k_part, attn.k_bias.as_deref());
+                            add_bias_inplace(v_part, attn.v_bias.as_deref());
+
+                            let q_slice: &mut [f32] = if attn_output_gate {
+                                for h_idx in 0..n_heads {
+                                    let src = h_idx * 2 * hd;
+                                    let dst = h_idx * hd;
+                                    sc.q_split[dst..dst + hd]
+                                        .copy_from_slice(&q_raw[src..src + hd]);
+                                    sc.q_gate[dst..dst + hd]
+                                        .copy_from_slice(&q_raw[src + hd..src + 2 * hd]);
+                                }
+                                &mut sc.q_split[..q_dim]
+                            } else {
+                                &mut q_raw[..q_dim]
+                            };
+
+                            if let Some(ref qn) = attn.q_norm {
+                                rms_norm_heads_inplace(q_slice, qn, eps);
+                            }
+                            if let Some(ref kn) = attn.k_norm {
+                                rms_norm_heads_inplace(k_part, kn, eps);
+                            }
+                            self.rope.apply_inplace(q_slice, pos);
+                            self.rope.apply_inplace(k_part, pos);
+                            attn.kv_cache.write_pos(pos, k_part, v_part);
+                            let attn_r = &mut attn_rows[r * q_dim..(r + 1) * q_dim];
+                            attn.kv_cache.attend_into(
+                                q_slice,
+                                pos + 1,
+                                n_heads,
+                                attn_scale,
+                                None,
+                                &mut sc.scores_buf,
+                                attn_r,
+                            );
+                            if attn_output_gate {
+                                for i in 0..q_dim {
+                                    attn_r[i] *= sigmoid_f32(sc.q_gate[i]);
+                                }
+                            }
+                            apply_prep_inplace(attn_r, hblk, attn.o_smooth_inv.as_deref());
+                        }
+                        run_sharded_proj_batched(
+                            &attn.o_proj,
+                            c,
+                            &attn_rows,
+                            &self.opts.backend,
+                            self.dev.as_ref(),
+                            self.io.as_mut(),
+                            self.opts.timeout_ms,
+                            &mut o_rows,
+                            npu_ns,
+                        )?;
+                    }
+                }
+
+                for r in 0..c {
+                    let h_r = &mut h_rows[r * h..(r + 1) * h];
+                    let o_r = &o_rows[r * h..(r + 1) * h];
+                    for i in 0..h {
+                        h_r[i] += o_r[i];
+                    }
+                    let rot_r = &mut xn_rot_rows[r * h..(r + 1) * h];
+                    rms_norm_into(h_r, &layer.post_ln, eps, rot_r);
+                    if hblk > 1 {
+                        fwht_blocks_inplace(rot_r, hblk);
+                    }
+                }
+
+                match &layer.gate_up {
+                    MlpGateUp::Fused(gu) => {
+                        let mut gu_rows = vec![0.0f32; c * 2 * inter];
+                        run_sharded_proj_batched(
+                            gu,
+                            c,
+                            &xn_rot_rows,
+                            &self.opts.backend,
+                            self.dev.as_ref(),
+                            self.io.as_mut(),
+                            self.opts.timeout_ms,
+                            &mut gu_rows,
+                            npu_ns,
+                        )?;
+                        for r in 0..c {
+                            let gu_r = &gu_rows[r * 2 * inter..(r + 1) * 2 * inter];
+                            let act_r = &mut act_rows[r * inter..(r + 1) * inter];
+                            for i in 0..inter {
+                                act_r[i] = silu_f32(gu_r[i]) * gu_r[inter + i];
+                            }
+                        }
+                    }
+                    MlpGateUp::Separate { gate, up } => {
+                        let mut g_rows = vec![0.0f32; c * inter];
+                        let mut u_rows = vec![0.0f32; c * inter];
+                        run_sharded_proj_batched(
+                            gate,
+                            c,
+                            &xn_rot_rows,
+                            &self.opts.backend,
+                            self.dev.as_ref(),
+                            self.io.as_mut(),
+                            self.opts.timeout_ms,
+                            &mut g_rows,
+                            npu_ns,
+                        )?;
+                        run_sharded_proj_batched(
+                            up,
+                            c,
+                            &xn_rot_rows,
+                            &self.opts.backend,
+                            self.dev.as_ref(),
+                            self.io.as_mut(),
+                            self.opts.timeout_ms,
+                            &mut u_rows,
+                            npu_ns,
+                        )?;
+                        for r in 0..c {
+                            let g_r = &g_rows[r * inter..(r + 1) * inter];
+                            let u_r = &u_rows[r * inter..(r + 1) * inter];
+                            let act_r = &mut act_rows[r * inter..(r + 1) * inter];
+                            for i in 0..inter {
+                                act_r[i] = silu_f32(g_r[i]) * u_r[i];
+                            }
+                        }
+                    }
+                }
+
+                for r in 0..c {
+                    apply_prep_inplace(
+                        &mut act_rows[r * inter..(r + 1) * inter],
+                        hblk,
+                        layer.down_smooth_inv.as_deref(),
+                    );
+                }
+                run_sharded_proj_batched(
+                    &layer.down_proj,
+                    c,
+                    &act_rows,
+                    &self.opts.backend,
+                    self.dev.as_ref(),
+                    self.io.as_mut(),
+                    self.opts.timeout_ms,
+                    &mut down_rows,
+                    npu_ns,
+                )?;
+                for r in 0..c {
+                    let h_r = &mut h_rows[r * h..(r + 1) * h];
+                    let d_r = &down_rows[r * h..(r + 1) * h];
+                    for i in 0..h {
+                        h_r[i] += d_r[i];
+                    }
+                }
+            }
+
+            if collect_all_xn {
+                for r in 0..c {
+                    rms_norm_into(
+                        &h_rows[r * h..(r + 1) * h],
+                        &self.final_norm,
+                        eps,
+                        &mut self.scratch.xn_rot,
+                    );
+                    if hblk > 1 {
+                        fwht_blocks_inplace(&mut self.scratch.xn_rot, hblk);
+                    }
+                    all_xns.push(self.scratch.xn_rot.clone());
+                }
+            } else if chunk_end == prompt_ids.len() {
+                let last = c - 1;
+                rms_norm_into(
+                    &h_rows[last * h..(last + 1) * h],
+                    &self.final_norm,
+                    eps,
+                    &mut self.scratch.xn_rot,
+                );
+                if hblk > 1 {
+                    fwht_blocks_inplace(&mut self.scratch.xn_rot, hblk);
+                }
+            }
+            chunk_start = chunk_end;
+        }
+        Ok(all_xns)
+    }
+
     /// Evaluate one logit row per prompt token in sequence order.
     pub fn eval_prompt_logits(&mut self, prompt_ids: &[u32]) -> Result<Vec<f32>> {
         let mut logits =
             prompt_logits_buffer(prompt_ids.len(), self.cfg.vocab_size, self.opts.max_seq_len)?;
         self.reset_state();
         let mut npu_ns = 0;
+        if prompt_ids.len() > 1 && self.batched_prefill_chunk_size() > 1 {
+            let xns = self.forward_prompt_batched(prompt_ids, true, &mut npu_ns)?;
+            for xn in xns {
+                self.scratch.xn_rot.copy_from_slice(&xn);
+                self.compute_logits(&mut npu_ns)?;
+                logits.extend_from_slice(&self.scratch.logits);
+            }
+            return Ok(logits);
+        }
         for (pos, &id) in prompt_ids.iter().enumerate() {
             self.forward_to_final_xn(id as usize, pos, &mut npu_ns)?;
             self.compute_logits(&mut npu_ns)?;
@@ -1739,8 +2235,12 @@ impl QwenLlamaPackRunner {
         self.reset_state();
         let mut npu_ns = 0u64;
         let t0 = Instant::now();
-        for (pos, &id) in prompt_ids.iter().enumerate() {
-            self.forward_to_final_xn(id as usize, pos, &mut npu_ns)?;
+        if prompt_ids.len() > 1 && self.batched_prefill_chunk_size() > 1 {
+            self.forward_prompt_batched(prompt_ids, false, &mut npu_ns)?;
+        } else {
+            for (pos, &id) in prompt_ids.iter().enumerate() {
+                self.forward_to_final_xn(id as usize, pos, &mut npu_ns)?;
+            }
         }
         self.compute_logits(&mut npu_ns)?;
         let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1783,12 +2283,18 @@ impl QwenLlamaPackRunner {
         let mut prefill_npu_ns = 0u64;
         let t_prefill = Instant::now();
         let mut last_logits = Vec::new();
-        for (pos, &tid) in prompt_ids.iter().enumerate() {
-            let need_logits = pos + 1 == prompt_ids.len();
-            if let Some(logits) =
-                self.step_token(tid as usize, pos, need_logits, &mut prefill_npu_ns)?
-            {
-                last_logits = logits;
+        if prompt_ids.len() > 1 && self.batched_prefill_chunk_size() > 1 {
+            self.forward_prompt_batched(prompt_ids, false, &mut prefill_npu_ns)?;
+            self.compute_logits(&mut prefill_npu_ns)?;
+            last_logits = self.scratch.logits.clone();
+        } else {
+            for (pos, &tid) in prompt_ids.iter().enumerate() {
+                let need_logits = pos + 1 == prompt_ids.len();
+                if let Some(logits) =
+                    self.step_token(tid as usize, pos, need_logits, &mut prefill_npu_ns)?
+                {
+                    last_logits = logits;
+                }
             }
         }
         let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;

@@ -920,6 +920,11 @@ impl Gemma4MmEncoder {
         };
 
         let mut alloc = BankAllocator::new(opts.num_banks);
+        if reader.has_required_feature(crate::archive::FEATURE_BATCHED_GEMM_V1) {
+            return Err(ExtRuntimeError::Validation(
+                "Gemma 4 multimodal pack runner does not support batched_gemm_v1 bundles".into(),
+            ));
+        }
         let a16_scale = if reader.has_required_feature(crate::archive::FEATURE_A16_S8S8_V1) {
             2
         } else {

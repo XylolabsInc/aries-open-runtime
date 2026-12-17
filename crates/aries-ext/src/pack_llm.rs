@@ -22,7 +22,8 @@ use aries_ioctl::{
     MockDevice,
 };
 use aries_mxq::{
-    ARIES_DRAM_BASE, ARIES_MAX_DDR_BANKS, BlobKind, CoreMode, MxqArchive, RelocGroup, TensorDesc,
+    ARIES_DRAM_BASE, ARIES_MAX_DDR_BANKS, BlobKind, CoreMode, GemmInputLayout, GemmOutputLayout,
+    MxqArchive, RelocGroup, TensorDesc,
 };
 use aries_rt::quant::unpack_f16_to_f32_into;
 use aries_rt::{
@@ -32,8 +33,8 @@ use aries_rt::{
 use serde::{Deserialize, Serialize};
 
 use crate::archive::{
-    FEATURE_A16_S8S8_V1, FEATURE_HADAMARD_BLOCK_V1, HostTensorDtype, MxqPackArchive,
-    validate_subgraph_activations,
+    EntryKind, FEATURE_A16_S8S8_V1, FEATURE_BATCHED_GEMM_V1, FEATURE_HADAMARD_BLOCK_V1,
+    HostTensorDtype, MxqPackArchive, validate_subgraph_activations,
 };
 use crate::error::{ExtRuntimeError, Result};
 use crate::schema::ArchFamily;
@@ -826,9 +827,12 @@ impl BankAllocator {
     }
 }
 
+/// Per-bank resident DDR window `(alloc_phy_base, compiled_win_start, win_len)`.
+type BankWindow = (u64, u64, u64);
+
 fn translate_multibank_addr(
     compiled: u64,
-    bank_bases: &[Option<u64>; ARIES_MAX_DDR_BANKS],
+    bank_windows: &[Option<BankWindow>; ARIES_MAX_DDR_BANKS],
 ) -> Result<u64> {
     if compiled < ARIES_DRAM_BASE {
         return Ok(compiled);
@@ -836,12 +840,28 @@ fn translate_multibank_addr(
     let rel = compiled - ARIES_DRAM_BASE;
     let src_bank = (rel / BANK_STRIDE) as usize;
     let in_bank_off = rel % BANK_STRIDE;
-    let new_base = bank_bases.get(src_bank).copied().flatten().ok_or_else(|| {
+    let (new_base, win_start, win_len) =
+        bank_windows
+            .get(src_bank)
+            .copied()
+            .flatten()
+            .ok_or_else(|| {
+                ExtRuntimeError::Validation(format!(
+                    "missing DDR allocation for compiled bank {src_bank} (addr 0x{compiled:010x})"
+                ))
+            })?;
+    let rel_in_win = in_bank_off.checked_sub(win_start).ok_or_else(|| {
         ExtRuntimeError::Validation(format!(
-            "missing DDR allocation for compiled bank {src_bank} (addr 0x{compiled:010x})"
+            "compiled DDR address 0x{compiled:010x} precedes bank {src_bank} resident window 0x{win_start:x}"
         ))
     })?;
-    let dst = new_base.checked_add(in_bank_off).ok_or_else(|| {
+    if rel_in_win >= win_len {
+        return Err(ExtRuntimeError::Validation(format!(
+            "compiled DDR address 0x{compiled:010x} exceeds bank {src_bank} resident window [0x{win_start:x}, 0x{:x})",
+            win_start.saturating_add(win_len)
+        )));
+    }
+    let dst = new_base.checked_add(rel_in_win).ok_or_else(|| {
         ExtRuntimeError::Validation(format!(
             "relocated DDR address overflow for 0x{compiled:010x}"
         ))
@@ -857,7 +877,7 @@ fn translate_multibank_addr(
 fn apply_reloc_regions_multibank(
     blob: &mut [u8],
     rg: &RelocGroup,
-    bank_bases: &[Option<u64>; ARIES_MAX_DDR_BANKS],
+    bank_windows: &[Option<BankWindow>; ARIES_MAX_DDR_BANKS],
     in_redirect: Option<(u64, u64)>,
     out_redirect: Option<(u64, u64)>,
 ) -> Result<()> {
@@ -877,7 +897,7 @@ fn apply_reloc_regions_multibank(
                 ((dst >> 32).wrapping_sub(src >> 32) & 0xF) as u32,
             )
         } else if patch.base_addr >= ARIES_DRAM_BASE {
-            let dst = translate_multibank_addr(patch.base_addr, bank_bases)?;
+            let dst = translate_multibank_addr(patch.base_addr, bank_windows)?;
             (
                 (dst & 0xFFFF_FFFF).wrapping_sub(patch.base_addr & 0xFFFF_FFFF) as u32,
                 ((dst >> 32).wrapping_sub(patch.base_addr >> 32) & 0xF) as u32,
@@ -1199,6 +1219,169 @@ impl SharedIoArena {
                 ))
             })
     }
+
+    fn validate_pin_capacity_batched(
+        &self,
+        shards: &[ResidentSubgraph],
+        m_rows: usize,
+    ) -> Result<()> {
+        for shard in shards {
+            let var = shard.variant_for_rows(m_rows).ok_or_else(|| {
+                ExtRuntimeError::Validation(format!(
+                    "{}: missing batched prefill variant for rows={m_rows}",
+                    shard.name
+                ))
+            })?;
+            for (pin, len, cap) in [
+                ("in_pin", var.in_bytes, self.in_pin.len()),
+                ("out_pin", var.out_bytes, self.out_pin.len()),
+            ] {
+                if len > cap {
+                    return Err(ExtRuntimeError::Validation(format!(
+                        "{}: batched transfer length {len} (rows={m_rows}) exceeds SharedIoArena {pin} capacity {cap}",
+                        shard.name
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn stage_wave_batched(
+        &mut self,
+        dev: &dyn AriesDevice,
+        wave: &[ResidentSubgraph],
+        m_rows: usize,
+        rows_valid: usize,
+        x_rows: &[f32],
+    ) -> Result<(u32, Vec<Vec<f32>>)> {
+        let mut core_mask = 0u32;
+        let mut inv_ratios: Vec<Vec<f32>> = Vec::with_capacity(wave.len());
+        let mut row_major_scratch = Vec::new();
+        for (idx, shard) in wave.iter().enumerate() {
+            let var = shard.variant_for_rows(m_rows).ok_or_else(|| {
+                ExtRuntimeError::Validation(format!(
+                    "{}: missing batched prefill variant for rows={m_rows}",
+                    shard.name
+                ))
+            })?;
+            let addr = shard.in_ddr_addr;
+            let staged = wave[..idx].iter().position(|p| p.in_ddr_addr == addr);
+            let ratios = if let Some(prev) = staged {
+                inv_ratios[prev].clone()
+            } else {
+                let max_w_l2 = if shard.in_is_16 {
+                    wave[idx..]
+                        .iter()
+                        .filter(|p| p.in_ddr_addr == addr)
+                        .map(|p| p.max_w_l2)
+                        .fold(0.0, f32::max)
+                } else {
+                    0.0
+                };
+                let dst = &mut self.in_pin.as_mut_slice()[..var.in_bytes];
+                let ratios = stage_batched_rows_into(
+                    shard,
+                    var,
+                    rows_valid,
+                    x_rows,
+                    max_w_l2,
+                    dst,
+                    &mut row_major_scratch,
+                );
+                self.in_pin.write_to_npu(addr, var.in_bytes)?;
+                ratios
+            };
+            inv_ratios.push(ratios);
+            if matches!(shard.exec_mode, CoreMode::Global4 | CoreMode::Global8) {
+                for &(seq, ref boot) in &var.imem_boots {
+                    let imem_addr = core_seq_to_imem_addr(seq).expect("global core IMEM");
+                    self.upload_imem(dev, imem_addr, boot)?;
+                    if seq == 0 || seq == 5 {
+                        core_mask |= 1u32 << seq;
+                    }
+                }
+            } else {
+                let seq = LOCAL_CORES[idx];
+                let imem_addr = core_seq_to_imem_addr(seq).expect("local core IMEM");
+                self.upload_imem(dev, imem_addr, &var.imem_boots[0].1)?;
+                core_mask |= 1u32 << seq;
+            }
+        }
+        Ok((core_mask, inv_ratios))
+    }
+
+    fn read_wave_output_batched(
+        &mut self,
+        wave: &[ResidentSubgraph],
+        m_rows: usize,
+    ) -> Result<Option<u64>> {
+        if !self.shared_io_enabled {
+            return Ok(None);
+        }
+        let start = wave[0].out_ddr_addr;
+        let mut end = start;
+        for shard in wave {
+            let Some(var) = shard.variant_for_rows(m_rows) else {
+                return Ok(None);
+            };
+            if shard.out_ddr_addr < end {
+                return Ok(None);
+            }
+            let Some(shard_end) = shard.out_ddr_addr.checked_add(var.out_bytes as u64) else {
+                return Ok(None);
+            };
+            end = shard_end;
+        }
+        let Ok(len) = usize::try_from(end - start) else {
+            return Ok(None);
+        };
+        if len > self.out_pin.len() {
+            return Ok(None);
+        }
+        self.out_pin.read_from_npu(start, len)?;
+        Ok(Some(start))
+    }
+
+    fn read_shard_output_batched(
+        &mut self,
+        shard: &ResidentSubgraph,
+        var: &BatchedVariant,
+        wave_start: Option<u64>,
+    ) -> Result<&[u8]> {
+        let data = if let Some(start) = wave_start {
+            self.out_pin
+                .as_slice()
+                .get((shard.out_ddr_addr - start) as usize..)
+        } else if var.out_bytes <= self.out_pin.len() {
+            self.out_pin
+                .read_from_npu(shard.out_ddr_addr, var.out_bytes)?;
+            Some(self.out_pin.as_slice())
+        } else {
+            None
+        };
+        data.and_then(|data| data.get(..var.out_bytes))
+            .ok_or_else(|| {
+                ExtRuntimeError::Validation(format!(
+                    "{}: batched output range ({} B) exceeds SharedIoArena out_pin capacity {}",
+                    shard.name,
+                    var.out_bytes,
+                    self.out_pin.len()
+                ))
+            })
+    }
+}
+
+struct BatchedVariant {
+    rows: usize,
+    input_layout: GemmInputLayout,
+    output_layout: GemmOutputLayout,
+    k_super_lim: usize,
+    in_row_bytes: usize,
+    out_row_bytes: usize,
+    in_bytes: usize,
+    out_bytes: usize,
+    imem_boots: Vec<(usize, Vec<u8>)>,
 }
 
 struct ResidentSubgraph {
@@ -1217,8 +1400,29 @@ struct ResidentSubgraph {
     in_ddr_addr: u64,
     out_ddr_addr: u64,
     imem_boots: Vec<(usize, Vec<u8>)>,
+    prefill_variants: Vec<BatchedVariant>,
     cpu_sim: Option<CpuSimLinear>,
     mxq_header: aries_mxq::MxqHeader,
+}
+
+impl ResidentSubgraph {
+    fn max_in_bytes(&self) -> usize {
+        self.prefill_variants
+            .iter()
+            .map(|v| v.in_bytes)
+            .fold(self.in_bytes, usize::max)
+    }
+
+    fn max_out_bytes(&self) -> usize {
+        self.prefill_variants
+            .iter()
+            .map(|v| v.out_bytes)
+            .fold(self.out_bytes, usize::max)
+    }
+
+    fn variant_for_rows(&self, rows: usize) -> Option<&BatchedVariant> {
+        self.prefill_variants.iter().find(|v| v.rows == rows)
+    }
 }
 
 fn validate_shared_inputs(shards: &[ResidentSubgraph]) -> Result<()> {
@@ -1328,6 +1532,22 @@ impl ShardedProj {
         Ok(total_n)
     }
 
+    pub(crate) fn common_prefill_rows(&self) -> Vec<usize> {
+        let Some((first, rest)) = self.shards.split_first() else {
+            return Vec::new();
+        };
+        first
+            .prefill_variants
+            .iter()
+            .map(|v| v.rows)
+            .filter(|&rows| rest.iter().all(|s| s.variant_for_rows(rows).is_some()))
+            .collect()
+    }
+
+    pub(crate) fn max_prefill_rows(&self) -> usize {
+        self.common_prefill_rows().into_iter().max().unwrap_or(1)
+    }
+
     #[cfg(test)]
     pub(crate) fn empty_for_test() -> Self {
         Self {
@@ -1337,16 +1557,75 @@ impl ShardedProj {
     }
 }
 
+fn validate_shared_batched_inputs(shards: &[ResidentSubgraph], m_rows: usize) -> Result<()> {
+    for (idx, shard) in shards.iter().enumerate() {
+        let Some(var) = shard.variant_for_rows(m_rows) else {
+            return Err(ExtRuntimeError::Validation(format!(
+                "{}: missing batched prefill variant for rows={m_rows}",
+                shard.name
+            )));
+        };
+        if let Some(other) = shards[..idx].iter().find(|other| {
+            let other_var = other.variant_for_rows(m_rows);
+            shard.in_ddr_addr != 0
+                && shard.in_ddr_addr == other.in_ddr_addr
+                && other_var.is_none_or(|ov| {
+                    var.input_layout != ov.input_layout
+                        || var.k_super_lim != ov.k_super_lim
+                        || var.in_row_bytes != ov.in_row_bytes
+                        || var.in_bytes != ov.in_bytes
+                })
+        }) {
+            return Err(ExtRuntimeError::Validation(format!(
+                "{} and {}: incompatible batched inputs (rows={m_rows}) at shared input DDR address 0x{:x}",
+                other.name, shard.name, shard.in_ddr_addr,
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_imem_boots_for_mode(
+    name: &str,
+    exec_mode: CoreMode,
+    imem_boots: &[(usize, Vec<u8>)],
+) -> Result<()> {
+    match exec_mode {
+        CoreMode::Single if imem_boots.is_empty() => {
+            return Err(ExtRuntimeError::Validation(format!(
+                "{name}: missing 0xFF14 IMEM bootstrap blob"
+            )));
+        }
+        CoreMode::Global4 if !imem_boots.iter().any(|(seq, _)| *seq == 0) => {
+            return Err(ExtRuntimeError::Validation(format!(
+                "{name}: Global4 subgraph missing Cluster-0 Global 0xFF14 bootstrap (seq 0)"
+            )));
+        }
+        CoreMode::Global8
+            if !(imem_boots.iter().any(|(seq, _)| *seq == 0)
+                && imem_boots.iter().any(|(seq, _)| *seq == 5)) =>
+        {
+            return Err(ExtRuntimeError::Validation(format!(
+                "{name}: Global8 subgraph missing Cluster-0/Cluster-1 Global 0xFF14 bootstraps (seq 0 & 5)"
+            )));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn load_subgraph_archive(
     name: &str,
     archive: &MxqArchive,
     allow_a16: bool,
+    allow_batched: bool,
     backend: &PackBackend,
     dev: Option<&Arc<dyn AriesDevice>>,
     alloc: &mut BankAllocator,
     shared_io: Option<(u64, u64)>,
 ) -> Result<ResidentSubgraph> {
-    validate_subgraph_activations(name, archive, allow_a16)?;
+    validate_subgraph_activations(name, archive, allow_a16, allow_batched)?;
     let exec_mode = select_pack_exec_mode(archive);
     let bundle = archive
         .bundles
@@ -1379,12 +1658,12 @@ fn load_subgraph_archive(
                     desc.padded_shape
                 ))
             })?;
-        Ok::<_, ExtRuntimeError>((logical, if is_16 { padded } else { logical }))
+        Ok::<_, ExtRuntimeError>((logical, padded, if is_16 { padded } else { logical }))
     };
     let in_is_16 = archive.graph.in_act_bits == 16;
     let out_is_16 = archive.graph.out_act_bits == 16;
-    let (k, in_bytes) = activation_size(in_desc, in_is_16, "input")?;
-    let (n, out_bytes) = activation_size(out_desc, out_is_16, "output")?;
+    let (k, in_row_padded, in_bytes) = activation_size(in_desc, in_is_16, "input")?;
+    let (n, out_row_padded, out_bytes) = activation_size(out_desc, out_is_16, "output")?;
     let max_w_l2 = if in_is_16 {
         max_weight_row_l2_from_archive(archive, exec_mode, n, k)?
     } else {
@@ -1397,8 +1676,83 @@ fn load_subgraph_archive(
         out_desc.scales.clone()
     };
 
+    let build_variant_meta = |rows: usize,
+                              input_layout: GemmInputLayout,
+                              output_layout: GemmOutputLayout,
+                              k_super_lim: usize,
+                              imem_boots: Vec<(usize, Vec<u8>)>|
+     -> Result<BatchedVariant> {
+        if input_layout == GemmInputLayout::TileMajor {
+            return Err(ExtRuntimeError::Validation(format!(
+                "{name}: unsupported batched input_layout TileMajor (rows={rows})"
+            )));
+        }
+        let in_tile_bytes = if in_is_16 {
+            ARIES_TILE_IC * 2
+        } else {
+            ARIES_TILE_IC
+        };
+        let out_tile_bytes = if out_is_16 {
+            ARIES_TILE_OC * 2
+        } else {
+            ARIES_TILE_OC
+        };
+        if matches!(
+            input_layout,
+            GemmInputLayout::PlanarTileMajor | GemmInputLayout::ParityChunkRow
+        ) && !in_row_padded.is_multiple_of(in_tile_bytes)
+        {
+            return Err(ExtRuntimeError::Validation(format!(
+                "{name}: batched input row bytes {in_row_padded} not divisible by tile size {in_tile_bytes}"
+            )));
+        }
+        if output_layout == GemmOutputLayout::PlanarPerOcTile
+            && !out_row_padded.is_multiple_of(out_tile_bytes)
+        {
+            return Err(ExtRuntimeError::Validation(format!(
+                "{name}: batched output row bytes {out_row_padded} not divisible by tile size {out_tile_bytes}"
+            )));
+        }
+        let var_in_bytes = rows.checked_mul(in_row_padded).ok_or_else(|| {
+            ExtRuntimeError::Validation(format!(
+                "{name}: batched input size overflow (rows={rows}, row_bytes={in_row_padded})"
+            ))
+        })?;
+        let var_out_bytes = rows.checked_mul(out_row_padded).ok_or_else(|| {
+            ExtRuntimeError::Validation(format!(
+                "{name}: batched output size overflow (rows={rows}, row_bytes={out_row_padded})"
+            ))
+        })?;
+        Ok(BatchedVariant {
+            rows,
+            input_layout,
+            output_layout,
+            k_super_lim,
+            in_row_bytes: in_row_padded,
+            out_row_bytes: out_row_padded,
+            in_bytes: var_in_bytes,
+            out_bytes: var_out_bytes,
+            imem_boots,
+        })
+    };
+
     if matches!(backend, PackBackend::CpuSim) {
         let sim = CpuSimLinear::from_archive(archive, exec_mode, n, k, out_is_16)?;
+        let mut prefill_variants = Vec::new();
+        if let Some(ref gv) = archive.graph.gemm_variants {
+            for v in &gv.variants {
+                if v.rows > 1 {
+                    prefill_variants.push(build_variant_meta(
+                        v.rows,
+                        v.input_layout,
+                        v.output_layout,
+                        v.k_super_lim.unwrap_or(gv.k_super_lim),
+                        Vec::new(),
+                    )?);
+                }
+            }
+            prefill_variants.sort_by_key(|v| v.rows);
+        }
         return Ok(ResidentSubgraph {
             name: name.to_string(),
             exec_mode,
@@ -1415,6 +1769,7 @@ fn load_subgraph_archive(
             in_ddr_addr: 0,
             out_ddr_addr: 0,
             imem_boots: Vec::new(),
+            prefill_variants,
             cpu_sim: Some(sim),
             mxq_header: archive.header.clone(),
         });
@@ -1425,30 +1780,43 @@ fn load_subgraph_archive(
     let out_compiled = out_desc.addr_for_mode(exec_mode).unwrap_or(ARIES_DRAM_BASE);
     let in_redirect = shared_io.map(|(in_phy, _)| (in_compiled, in_phy));
     let out_redirect = shared_io.map(|(_, out_phy)| (out_compiled, out_phy));
+    let skip_io = if shared_io.is_some() {
+        vec![in_compiled, out_compiled]
+    } else {
+        Vec::new()
+    };
 
-    let spans = archive.ddr_bank_spans(exec_mode);
-    let active_banks: Vec<(usize, u64)> = spans
+    let raw_windows = archive.resident_bank_windows(exec_mode, &skip_io);
+    let active_banks: Vec<(usize, u64, u64)> = raw_windows
         .iter()
-        .copied()
         .enumerate()
-        .filter(|&(_, s)| s > 0)
+        .filter_map(|(b, win)| {
+            win.and_then(|(start, end)| {
+                let len = end.saturating_sub(start);
+                (len > 0).then_some((b, start, len))
+            })
+        })
         .collect();
     let mut ddr_allocs = Vec::with_capacity(active_banks.len().max(1));
-    let mut bank_bases = [None; ARIES_MAX_DDR_BANKS];
+    let mut bank_windows: [Option<BankWindow>; ARIES_MAX_DDR_BANKS] = [None; ARIES_MAX_DDR_BANKS];
     if active_banks.len() <= 1 {
-        let (b0, sp0) = active_banks.first().copied().unwrap_or((0, 65_536));
-        let ddr = alloc.alloc(dev, sp0.max(65_536))?;
-        bank_bases[b0] = Some(ddr.phy_addr());
+        let (b0, start0, len0) = active_banks.first().copied().unwrap_or((0, 0, 65_536));
+        let alloc_len = len0.max(65_536);
+        let ddr = alloc.alloc(dev, alloc_len)?;
+        bank_windows[b0] = Some((ddr.phy_addr(), start0, len0));
         ddr_allocs.push(ddr);
     } else {
-        for (b, sp) in active_banks {
-            let ddr = alloc.alloc_in_bank(dev, b, sp.max(65_536))?;
-            bank_bases[b] = Some(ddr.phy_addr());
+        for (b, start, len) in active_banks {
+            let alloc_len = len.max(65_536);
+            let ddr = alloc.alloc_in_bank(dev, b, alloc_len)?;
+            bank_windows[b] = Some((ddr.phy_addr(), start, len));
             ddr_allocs.push(ddr);
         }
     }
-    let any_bank_shifted = bank_bases.iter().enumerate().any(|(b, base)| {
-        base.is_some_and(|addr| addr != ARIES_DRAM_BASE + (b as u64) * BANK_STRIDE)
+    let any_bank_shifted = bank_windows.iter().enumerate().any(|(b, win)| {
+        win.is_some_and(|(addr, win_start, _)| {
+            addr != ARIES_DRAM_BASE + (b as u64) * BANK_STRIDE + win_start
+        })
     });
     let needs_inst_reloc = any_bank_shifted || in_redirect.is_some() || out_redirect.is_some();
 
@@ -1466,9 +1834,27 @@ fn load_subgraph_archive(
     } else {
         None
     };
+    if let Some(ref gv) = archive.graph.gemm_variants
+        && let Some(decode_var) = gv.variants.iter().find(|v| v.rows == 1)
+    {
+        if selected_v8_variant != Some(decode_var.id) {
+            return Err(ExtRuntimeError::Validation(format!(
+                "{name}: @IVG decode variant {selected_v8_variant:?} does not match gemm_variants_v1 rows=1 id={}",
+                decode_var.id
+            )));
+        }
+        if decode_var.input_layout != GemmInputLayout::RowMajor
+            || decode_var.output_layout != GemmOutputLayout::RowMajor
+        {
+            return Err(ExtRuntimeError::Validation(format!(
+                "{name}: gemm_variants_v1 decode (rows=1) variant must use row_major input/output layouts"
+            )));
+        }
+    }
 
-    let mut imem_boots: Vec<(usize, Vec<u8>)> = Vec::new();
-    let mut process_blob = |blob: &aries_mxq::BlobDesc| -> Result<()> {
+    let process_blob = |blob: &aries_mxq::BlobDesc,
+                        target_boots: &mut Vec<(usize, Vec<u8>)>|
+     -> Result<()> {
         let addrs = blob.addrs_for_mode(exec_mode);
         if addrs.is_empty() {
             return Ok(());
@@ -1476,14 +1862,14 @@ fn load_subgraph_archive(
         let raw = archive.blob_bytes(blob);
         for target_addr in addrs {
             if target_addr >= ARIES_DRAM_BASE {
-                let dst = translate_multibank_addr(target_addr, &bank_bases)?;
+                let dst = translate_multibank_addr(target_addr, &bank_windows)?;
                 if blob.kind == BlobKind::Instruction && needs_inst_reloc {
                     let mut patched = raw.to_vec();
                     if let Some(ref rg) = blob.inline_reloc {
                         apply_reloc_regions_multibank(
                             &mut patched,
                             rg,
-                            &bank_bases,
+                            &bank_windows,
                             in_redirect,
                             out_redirect,
                         )?;
@@ -1493,7 +1879,7 @@ fn load_subgraph_archive(
                                 apply_reloc_regions_multibank(
                                     &mut patched,
                                     rg,
-                                    &bank_bases,
+                                    &bank_windows,
                                     in_redirect,
                                     out_redirect,
                                 )?;
@@ -1509,14 +1895,14 @@ fn load_subgraph_archive(
                 let mut patched = raw.to_vec();
                 if any_bank_shifted {
                     if let Some(ref rg) = blob.inline_reloc {
-                        apply_reloc_regions_multibank(&mut patched, rg, &bank_bases, None, None)?;
+                        apply_reloc_regions_multibank(&mut patched, rg, &bank_windows, None, None)?;
                     } else {
                         for rg in &bundle.reloc_groups {
                             if rg.target_blobs.iter().any(|tb| tb.blob_addr == target_addr) {
                                 apply_reloc_regions_multibank(
                                     &mut patched,
                                     rg,
-                                    &bank_bases,
+                                    &bank_windows,
                                     None,
                                     None,
                                 )?;
@@ -1533,54 +1919,66 @@ fn load_subgraph_archive(
                         "{name}: unrecognized IMEM bootstrap address 0x{target_addr:010x}"
                     ))
                 })?;
-                if let Some(existing) = imem_boots.iter_mut().find(|(seq, _)| *seq == core_seq) {
+                if let Some(existing) = target_boots.iter_mut().find(|(seq, _)| *seq == core_seq) {
                     existing.1 = patched;
                 } else {
-                    imem_boots.push((core_seq, patched));
+                    target_boots.push((core_seq, patched));
                 }
             }
         }
         Ok(())
     };
+
+    let mut imem_boots: Vec<(usize, Vec<u8>)> = Vec::new();
     for blob in &bundle.static_blobs {
-        process_blob(blob)?;
+        process_blob(blob, &mut imem_boots)?;
     }
     if let Some(vid) = selected_v8_variant {
         for blob in &bundle.instruction_blobs {
             if blob.variant_id.is_none_or(|bvid| bvid == vid) {
-                process_blob(blob)?;
+                process_blob(blob, &mut imem_boots)?;
             }
         }
     }
     imem_boots.sort_by_key(|(seq, _)| *seq);
-    match exec_mode {
-        CoreMode::Single if imem_boots.is_empty() => {
-            return Err(ExtRuntimeError::Validation(format!(
-                "{name}: missing 0xFF14 IMEM bootstrap blob"
-            )));
+    validate_imem_boots_for_mode(name, exec_mode, &imem_boots)?;
+
+    let mut prefill_variants = Vec::new();
+    if let Some(ref gv) = archive.graph.gemm_variants {
+        for v in &gv.variants {
+            if v.rows <= 1 {
+                continue;
+            }
+            let mut var_boots: Vec<(usize, Vec<u8>)> = Vec::new();
+            for blob in &bundle.instruction_blobs {
+                if blob.variant_id == Some(v.id) {
+                    process_blob(blob, &mut var_boots)?;
+                }
+            }
+            var_boots.sort_by_key(|(seq, _)| *seq);
+            validate_imem_boots_for_mode(
+                &format!("{name}[prefill_m{}]", v.rows),
+                exec_mode,
+                &var_boots,
+            )?;
+            prefill_variants.push(build_variant_meta(
+                v.rows,
+                v.input_layout,
+                v.output_layout,
+                v.k_super_lim.unwrap_or(gv.k_super_lim),
+                var_boots,
+            )?);
         }
-        CoreMode::Global4 if !imem_boots.iter().any(|(seq, _)| *seq == 0) => {
-            return Err(ExtRuntimeError::Validation(format!(
-                "{name}: Global4 subgraph missing Cluster-0 Global 0xFF14 bootstrap (seq 0)"
-            )));
-        }
-        CoreMode::Global8
-            if !(imem_boots.iter().any(|(seq, _)| *seq == 0)
-                && imem_boots.iter().any(|(seq, _)| *seq == 5)) =>
-        {
-            return Err(ExtRuntimeError::Validation(format!(
-                "{name}: Global8 subgraph missing Cluster-0/Cluster-1 Global 0xFF14 bootstraps (seq 0 & 5)"
-            )));
-        }
-        _ => {}
+        prefill_variants.sort_by_key(|v| v.rows);
     }
+
     let in_ddr_addr = match shared_io {
         Some((in_phy, _)) => in_phy,
-        None => translate_multibank_addr(in_compiled, &bank_bases)?,
+        None => translate_multibank_addr(in_compiled, &bank_windows)?,
     };
     let out_ddr_addr = match shared_io {
         Some((_, out_phy)) => out_phy,
-        None => translate_multibank_addr(out_compiled, &bank_bases)?,
+        None => translate_multibank_addr(out_compiled, &bank_windows)?,
     };
 
     Ok(ResidentSubgraph {
@@ -1599,6 +1997,7 @@ fn load_subgraph_archive(
         in_ddr_addr,
         out_ddr_addr,
         imem_boots,
+        prefill_variants,
         cpu_sim: None,
         mxq_header: archive.header.clone(),
     })
@@ -1615,7 +2014,9 @@ fn load_subgraph(
     shared_io: Option<(u64, u64)>,
 ) -> Result<ResidentSubgraph> {
     let archive = MxqArchive::parse(mxq_bytes)?;
-    load_subgraph_archive(name, &archive, allow_a16, backend, dev, alloc, shared_io)
+    load_subgraph_archive(
+        name, &archive, allow_a16, false, backend, dev, alloc, shared_io,
+    )
 }
 
 pub(crate) fn has_proj_entry(reader: &MxqPackArchive, base_name: &str) -> bool {
@@ -1624,6 +2025,89 @@ pub(crate) fn has_proj_entry(reader: &MxqPackArchive, base_name: &str) -> bool {
         || manifest
             .find_entry(&format!("{base_name}_s0.mxq"))
             .is_some()
+}
+
+/// Inspect all `MxqSubgraph` entries in a `batched_gemm_v1` pack to compute the exact
+/// `(max_in_bytes, max_out_bytes)` needed by `SharedIoArena` without multiplying `vocab_size`
+/// by the body prefill batch size `M`.
+pub(crate) fn pack_batched_arena_requirements(
+    reader: &MxqPackArchive,
+    base_max_in: usize,
+    base_max_out: usize,
+) -> Result<(usize, usize)> {
+    if !reader.has_required_feature(FEATURE_BATCHED_GEMM_V1) {
+        return Ok((base_max_in, base_max_out));
+    }
+    let mut max_in = base_max_in;
+    let mut max_out = base_max_out;
+    // Group sharded Single projections by base projection name to size contiguous multi-shard
+    // waves accurately when batched variants span multiple local shards.
+    let mut wave_out_by_base: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
+    for ent in &reader.manifest().entries {
+        if ent.kind != EntryKind::MxqSubgraph {
+            continue;
+        }
+        let owned;
+        let bytes = match reader.entry_zero_copy_slice(&ent.name)? {
+            Some(slice) => slice,
+            None => {
+                owned = reader.read_entry(&ent.name)?;
+                owned.as_slice()
+            }
+        };
+        let archive = MxqArchive::parse(bytes)?;
+        let Some(ref gv) = archive.graph.gemm_variants else {
+            continue;
+        };
+        let max_rows = gv.max_rows;
+        if max_rows <= 1 {
+            continue;
+        }
+        let Some(bundle) = archive.bundles.first() else {
+            continue;
+        };
+        let Some(in_desc) = bundle.inputs.first() else {
+            continue;
+        };
+        let Some(out_desc) = bundle.outputs.first() else {
+            continue;
+        };
+        let in_row = in_desc.checked_padded_elements().ok_or_else(|| {
+            ExtRuntimeError::Validation(format!("{}: input padded size overflow", ent.name))
+        })?;
+        let out_row = out_desc.checked_padded_elements().ok_or_else(|| {
+            ExtRuntimeError::Validation(format!("{}: output padded size overflow", ent.name))
+        })?;
+        let sg_in = checked_dimension(max_rows.checked_mul(in_row), &ent.name)?;
+        let sg_out = checked_dimension(max_rows.checked_mul(out_row), &ent.name)?;
+        max_in = max_in.max(sg_in);
+        max_out = max_out.max(sg_out);
+        let is_global = matches!(
+            select_pack_exec_mode(&archive),
+            CoreMode::Global4 | CoreMode::Global8
+        );
+        if !is_global && let Some(stem) = ent.name.strip_suffix(".mxq") {
+            let (base, shard_idx) = stem
+                .rsplit_once("_s")
+                .and_then(|(b, s)| s.parse::<usize>().ok().map(|idx| (b, idx)))
+                .unwrap_or((stem, 0));
+            wave_out_by_base
+                .entry(base.to_owned())
+                .or_default()
+                .push((shard_idx, align_up_4k(sg_out)?));
+        }
+    }
+    for shard_outs in wave_out_by_base.values_mut() {
+        shard_outs.sort_by_key(|&(idx, _)| idx);
+        for chunk in shard_outs.chunks(LOCAL_CORES.len()) {
+            let mut sum = 0usize;
+            for &(_, s) in chunk {
+                sum = checked_dimension(sum.checked_add(s), "batched wave output arena")?;
+            }
+            max_out = max_out.max(sum);
+        }
+    }
+    Ok((max_in, max_out))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1637,6 +2121,7 @@ pub(crate) fn load_sharded_proj(
     shared_io: bool,
 ) -> Result<ShardedProj> {
     let allow_a16 = reader.has_required_feature(FEATURE_A16_S8S8_V1);
+    let allow_batched = reader.has_required_feature(FEATURE_BATCHED_GEMM_V1);
     let active_arena = io.filter(|a| a.shared_io_enabled);
     let effective_shared_io = io.map_or(shared_io, |a| a.shared_io_enabled);
     let shared_base = active_arena.map(|a| (a.in_phy, a.out_phy));
@@ -1648,22 +2133,25 @@ pub(crate) fn load_sharded_proj(
             &single,
             &archive,
             allow_a16,
+            allow_batched,
             backend,
             dev,
             alloc,
             shared_base,
         )?;
         if let Some(arena) = active_arena {
-            if sg.in_bytes > arena.in_ddr_size {
+            let max_in = sg.max_in_bytes();
+            let max_out = sg.max_out_bytes();
+            if max_in > arena.in_ddr_size {
                 return Err(ExtRuntimeError::Validation(format!(
-                    "{single}: shared_io input size {} exceeds arena in_ddr_size {}",
-                    sg.in_bytes, arena.in_ddr_size
+                    "{single}: shared_io input size {max_in} exceeds arena in_ddr_size {}",
+                    arena.in_ddr_size
                 )));
             }
-            if align_up_4k(sg.out_bytes)? > arena.out_ddr_size {
+            if align_up_4k(max_out)? > arena.out_ddr_size {
                 return Err(ExtRuntimeError::Validation(format!(
-                    "{single}: shared_io output size {} exceeds arena out_ddr_size {}",
-                    sg.out_bytes, arena.out_ddr_size
+                    "{single}: shared_io output size {max_out} exceeds arena out_ddr_size {}",
+                    arena.out_ddr_size
                 )));
             }
         }
@@ -1700,16 +2188,26 @@ pub(crate) fn load_sharded_proj(
         } else {
             None
         };
-        let sg = load_subgraph_archive(&name, &archive, allow_a16, backend, dev, alloc, sio)?;
-        let stride = align_up_4k(sg.out_bytes)?;
+        let sg = load_subgraph_archive(
+            &name,
+            &archive,
+            allow_a16,
+            allow_batched,
+            backend,
+            dev,
+            alloc,
+            sio,
+        )?;
+        let stride = align_up_4k(sg.max_out_bytes())?;
         let next_off = wave_out_off.checked_add(stride).ok_or_else(|| {
             ExtRuntimeError::Validation(format!("{name}: shared_io wave offset overflow"))
         })?;
         if let Some(arena) = active_arena {
-            if sg.in_bytes > arena.in_ddr_size {
+            let max_in = sg.max_in_bytes();
+            if max_in > arena.in_ddr_size {
                 return Err(ExtRuntimeError::Validation(format!(
-                    "{name}: shared_io input size {} exceeds arena in_ddr_size {}",
-                    sg.in_bytes, arena.in_ddr_size
+                    "{name}: shared_io input size {max_in} exceeds arena in_ddr_size {}",
+                    arena.in_ddr_size
                 )));
             }
             if next_off > arena.out_ddr_size {
@@ -1955,6 +2453,392 @@ pub(crate) fn run_sharded_proj(
             }
             global_off = end;
         }
+    }
+    Ok(())
+}
+
+/// Reorder row-major batched activation tiles `[m_rows, k_tiles, tile_bytes]` into
+/// silicon-verified `PlanarTileMajor` order:
+/// `[parity][super_chunk][j][HI: m_rows x 64 B][LO: m_rows x 64 B]` (A16) or
+/// `[parity][super_chunk][j][m_rows x 64 B]` (A8).
+fn pack_batched_planar_tile_major_into(
+    row_major: &[u8],
+    m_rows: usize,
+    k_tiles: usize,
+    in_is_16: bool,
+    super_lim: usize,
+    dst: &mut [u8],
+) {
+    let step = super_lim.max(2);
+    let mut out_off = 0usize;
+    for parity in 0..2usize {
+        let mut s = 0usize;
+        while s < k_tiles {
+            let c = (k_tiles - s).min(step);
+            let even_c = c.div_ceil(2);
+            let q = if parity == 0 { even_c } else { c - even_c };
+            for j in 0..q {
+                let kt = s + parity + 2 * j;
+                if in_is_16 {
+                    for row in 0..m_rows {
+                        let src_off = (row * k_tiles + kt) * 128;
+                        dst[out_off..out_off + 64]
+                            .copy_from_slice(&row_major[src_off..src_off + 64]);
+                        out_off += 64;
+                    }
+                    for row in 0..m_rows {
+                        let src_off = (row * k_tiles + kt) * 128 + 64;
+                        dst[out_off..out_off + 64]
+                            .copy_from_slice(&row_major[src_off..src_off + 64]);
+                        out_off += 64;
+                    }
+                } else {
+                    for row in 0..m_rows {
+                        let src_off = (row * k_tiles + kt) * 64;
+                        dst[out_off..out_off + 64]
+                            .copy_from_slice(&row_major[src_off..src_off + 64]);
+                        out_off += 64;
+                    }
+                }
+            }
+            s += c;
+        }
+    }
+    debug_assert_eq!(out_off, dst.len());
+}
+
+/// Reorder row-major batched activation tiles `[m_rows, k_tiles, tile_bytes]` into
+/// parity-separated super-chunk order matching legacy `ParityChunkRow` DMA.
+fn pack_batched_parity_chunk_row_into(
+    row_major: &[u8],
+    m_rows: usize,
+    k_tiles: usize,
+    tile_bytes: usize,
+    super_lim: usize,
+    dst: &mut [u8],
+) {
+    let step = super_lim.max(2);
+    let mut out_off = 0usize;
+    for parity in 0..2usize {
+        let mut s = 0usize;
+        while s < k_tiles {
+            let c = (k_tiles - s).min(step);
+            let even_c = c.div_ceil(2);
+            let q = if parity == 0 { even_c } else { c - even_c };
+            for row in 0..m_rows {
+                for j in 0..q {
+                    let kt = s + parity + 2 * j;
+                    let src_off = (row * k_tiles + kt) * tile_bytes;
+                    dst[out_off..out_off + tile_bytes]
+                        .copy_from_slice(&row_major[src_off..src_off + tile_bytes]);
+                    out_off += tile_bytes;
+                }
+            }
+            s += c;
+        }
+    }
+    debug_assert_eq!(out_off, dst.len());
+}
+
+/// Dequantize silicon-verified `PlanarPerOcTile` batched output
+/// (`[oc_tile][HI: m_rows x 64 B][LO: m_rows x 64 B]` for O16, or `[oc_tile][m_rows x 64 B]` for O8)
+/// directly into row-major `[rows_valid, total_n]` at `(row_off, global_off)` at 0 ULP vs M=1.
+#[allow(clippy::too_many_arguments)]
+fn dequant_planar_per_oc_tile_into(
+    raw: &[u8],
+    m_rows: usize,
+    rows_valid: usize,
+    n: usize,
+    out_is_16: bool,
+    out_scales: &[f32],
+    inv_ratios: &[f32],
+    row_off: usize,
+    total_n: usize,
+    global_off: usize,
+    dst_rows: &mut [f32],
+) {
+    let oc_tiles = n.div_ceil(ARIES_TILE_OC);
+    let tile_bytes = if out_is_16 { 128usize } else { 64usize };
+    let oc_stride = m_rows * tile_bytes;
+    let per_ch = out_scales.len() >= n;
+    let fallback_scale = out_scales.first().copied().unwrap_or(1.0);
+    for t in 0..oc_tiles {
+        let base = t * oc_stride;
+        let o0 = t * ARIES_TILE_OC;
+        let lim = ARIES_TILE_OC.min(n - o0);
+        if out_is_16 {
+            let lo_base = base + m_rows * 64;
+            for (r, &inv_ratio) in inv_ratios.iter().enumerate().take(rows_valid) {
+                let hi_row = &raw[base + r * 64..base + r * 64 + lim];
+                let lo_row = &raw[lo_base + r * 64..lo_base + r * 64 + lim];
+                let out_base = (row_off + r) * total_n + global_off + o0;
+                let dst = &mut dst_rows[out_base..out_base + lim];
+                let fallback = fallback_scale * inv_ratio;
+                for c in 0..lim {
+                    let v = decode_a16_s8s8_lane(hi_row[c] as i8, lo_row[c] as i8);
+                    let sc = if per_ch {
+                        out_scales[o0 + c] * inv_ratio
+                    } else {
+                        fallback
+                    };
+                    dst[c] = (v as f32) * sc;
+                }
+            }
+        } else {
+            for (r, &inv_ratio) in inv_ratios.iter().enumerate().take(rows_valid) {
+                let row_raw = &raw[base + r * 64..base + r * 64 + lim];
+                let out_base = (row_off + r) * total_n + global_off + o0;
+                let dst = &mut dst_rows[out_base..out_base + lim];
+                let fallback = fallback_scale * inv_ratio;
+                for c in 0..lim {
+                    let sc = if per_ch {
+                        out_scales[o0 + c] * inv_ratio
+                    } else {
+                        fallback
+                    };
+                    dst[c] = f32::from(row_raw[c] as i8) * sc;
+                }
+            }
+        }
+    }
+}
+
+fn stage_batched_rows_into(
+    shard: &ResidentSubgraph,
+    var: &BatchedVariant,
+    rows_valid: usize,
+    x_rows: &[f32],
+    max_w_l2: f32,
+    dst: &mut [u8],
+    row_major_scratch: &mut Vec<u8>,
+) -> Vec<f32> {
+    let k = shard.k;
+    let row_bytes = var.in_row_bytes;
+    let m_rows = var.rows;
+    let needs_repack = matches!(
+        var.input_layout,
+        GemmInputLayout::PlanarTileMajor | GemmInputLayout::ParityChunkRow
+    );
+    let mut inv_ratios = Vec::with_capacity(rows_valid);
+    {
+        let target: &mut [u8] = if needs_repack {
+            row_major_scratch.resize(var.in_bytes, 0);
+            row_major_scratch.as_mut_slice()
+        } else {
+            dst
+        };
+        for r in 0..rows_valid {
+            let x_row = &x_rows[r * k..(r + 1) * k];
+            let row_dst = &mut target[r * row_bytes..(r + 1) * row_bytes];
+            let ratio = if shard.in_is_16 {
+                quantize_input_dynamic_a16(x_row, shard.in_scale, max_w_l2, row_dst)
+            } else {
+                let ratio = quantize_input_dynamic(x_row, shard.in_scale, &mut row_dst[..k]);
+                if row_bytes > k {
+                    row_dst[k..].fill(0);
+                }
+                ratio
+            };
+            inv_ratios.push(ratio);
+        }
+        if rows_valid < m_rows {
+            target[rows_valid * row_bytes..m_rows * row_bytes].fill(0);
+        }
+    }
+    if needs_repack {
+        let tile_bytes = if shard.in_is_16 {
+            ARIES_TILE_IC * 2
+        } else {
+            ARIES_TILE_IC
+        };
+        let k_tiles = row_bytes / tile_bytes;
+        match var.input_layout {
+            GemmInputLayout::PlanarTileMajor => pack_batched_planar_tile_major_into(
+                row_major_scratch.as_slice(),
+                m_rows,
+                k_tiles,
+                shard.in_is_16,
+                var.k_super_lim,
+                dst,
+            ),
+            GemmInputLayout::ParityChunkRow => pack_batched_parity_chunk_row_into(
+                row_major_scratch.as_slice(),
+                m_rows,
+                k_tiles,
+                tile_bytes,
+                var.k_super_lim,
+                dst,
+            ),
+            GemmInputLayout::RowMajor | GemmInputLayout::TileMajor => unreachable!(),
+        }
+    }
+    inv_ratios
+}
+
+/// Execute `proj` on `rows_valid` contiguous input rows (`x_rows`: `[rows_valid, k]`), writing
+/// `[rows_valid, total_n]` into `dst_rows`. Uses resident multi-variant MXQv8 prefill variants
+/// (`M > 1`) when present and falls back seamlessly to `M = 1` per row otherwise.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_sharded_proj_batched(
+    proj: &ShardedProj,
+    rows_valid: usize,
+    x_rows: &[f32],
+    backend: &PackBackend,
+    dev: Option<&Arc<dyn AriesDevice>>,
+    mut io: Option<&mut SharedIoArena>,
+    timeout_ms: u32,
+    dst_rows: &mut [f32],
+    npu_ns: &mut u64,
+) -> Result<()> {
+    if rows_valid == 0 {
+        return Ok(());
+    }
+    let Some(first) = proj.shards.first() else {
+        return Ok(());
+    };
+    let k = first.k;
+    let total_n = checked_dimension(
+        proj.shards
+            .iter()
+            .try_fold(0usize, |acc, s| acc.checked_add(s.n)),
+        "batched projection output",
+    )?;
+    let need_in = checked_dimension(rows_valid.checked_mul(k), "batched projection input")?;
+    let need_out = checked_dimension(rows_valid.checked_mul(total_n), "batched projection output")?;
+    if x_rows.len() < need_in {
+        return Err(ExtRuntimeError::Validation(format!(
+            "batched projection input needs {need_in} elements ({rows_valid}x{k}), got {}",
+            x_rows.len()
+        )));
+    }
+    if dst_rows.len() < need_out {
+        return Err(ExtRuntimeError::Validation(format!(
+            "batched projection output needs {need_out} elements ({rows_valid}x{total_n}), got {}",
+            dst_rows.len()
+        )));
+    }
+    proj.validate_input_dimensions()?;
+    for wave in proj.shards.chunks(proj.wave_size()) {
+        validate_shared_inputs(wave)?;
+    }
+
+    let common_rows = proj.common_prefill_rows();
+    if rows_valid == 1 || common_rows.is_empty() || matches!(backend, PackBackend::CpuSim) {
+        for r in 0..rows_valid {
+            run_sharded_proj(
+                proj,
+                &x_rows[r * k..(r + 1) * k],
+                backend,
+                dev,
+                io.as_deref_mut(),
+                timeout_ms,
+                &mut dst_rows[r * total_n..(r + 1) * total_n],
+                npu_ns,
+            )?;
+        }
+        return Ok(());
+    }
+
+    let dev_ref = dev.expect("device required");
+    let io_ref = io.expect("SharedIoArena required");
+    io_ref.ensure_usable()?;
+
+    let mut row_off = 0usize;
+    while row_off < rows_valid {
+        let rem = rows_valid - row_off;
+        if rem == 1 {
+            run_sharded_proj(
+                proj,
+                &x_rows[row_off * k..(row_off + 1) * k],
+                backend,
+                Some(dev_ref),
+                Some(io_ref),
+                timeout_ms,
+                &mut dst_rows[row_off * total_n..(row_off + 1) * total_n],
+                npu_ns,
+            )?;
+            row_off += 1;
+            continue;
+        }
+        let m_var = common_rows
+            .iter()
+            .copied()
+            .find(|&m| m >= rem)
+            .unwrap_or(*common_rows.last().expect("non-empty common_rows"));
+        let take = rem.min(m_var);
+        for wave in proj.shards.chunks(proj.wave_size()) {
+            validate_shared_batched_inputs(wave, m_var)?;
+        }
+        io_ref.validate_pin_capacity_batched(&proj.shards, m_var)?;
+
+        let chunk_x = &x_rows[row_off * k..(row_off + take) * k];
+        let mut global_off = 0usize;
+        for chunk in proj.shards.chunks(proj.wave_size()) {
+            let (core_mask, inv_ratios) =
+                io_ref.stage_wave_batched(dev_ref.as_ref(), chunk, m_var, take, chunk_x)?;
+            let op = CqBatchOp {
+                core_mask,
+                cq_value: 0,
+                flags: ARIES_OPEN_OP_WAIT_DONE,
+                timeout_ms,
+            };
+            let t_submit = Instant::now();
+            if let Err(e) = dev_ref.submit_batch(&[op]) {
+                let msg = format!("{}: batched(M={m_var}) submit_batch: {e}", chunk[0].name);
+                io_ref.mark_aborted(msg.clone());
+                return Err(ExtRuntimeError::Validation(msg));
+            }
+            *npu_ns += t_submit.elapsed().as_nanos() as u64;
+
+            let wave_start = io_ref.read_wave_output_batched(chunk, m_var)?;
+            for (idx, p) in chunk.iter().enumerate() {
+                let var = p
+                    .variant_for_rows(m_var)
+                    .expect("validated batched variant");
+                let end = checked_dimension(global_off.checked_add(p.n), &p.name)?;
+                let raw = io_ref.read_shard_output_batched(p, var, wave_start)?;
+                match var.output_layout {
+                    GemmOutputLayout::PlanarPerOcTile => dequant_planar_per_oc_tile_into(
+                        raw,
+                        m_var,
+                        take,
+                        p.n,
+                        p.out_is_16,
+                        &p.out_scales,
+                        &inv_ratios[idx],
+                        row_off,
+                        total_n,
+                        global_off,
+                        dst_rows,
+                    ),
+                    GemmOutputLayout::RowMajor => {
+                        for r in 0..take {
+                            let row_raw = &raw[r * var.out_row_bytes..(r + 1) * var.out_row_bytes];
+                            let out_base = (row_off + r) * total_n;
+                            let output = &mut dst_rows[out_base + global_off..out_base + end];
+                            if p.out_is_16 {
+                                dequant_o16_into(
+                                    row_raw,
+                                    p.n,
+                                    &p.out_scales,
+                                    inv_ratios[idx][r],
+                                    output,
+                                );
+                            } else {
+                                dequant_into(
+                                    &row_raw[..p.n],
+                                    &p.out_scales,
+                                    inv_ratios[idx][r],
+                                    output,
+                                );
+                            }
+                        }
+                    }
+                }
+                global_off = end;
+            }
+        }
+        row_off += take;
     }
     Ok(())
 }
@@ -2882,16 +3766,18 @@ impl Gemma4PackRunner {
             1
         };
         let h = cfg.hidden_size;
-        let max_in = checked_arena_bytes(
+        let base_max_in = checked_arena_bytes(
             h.max(max_inter).max(max_q),
             a16_scale,
             "Gemma 4 input arena",
         )?;
-        let max_out = checked_arena_bytes(
+        let base_max_out = checked_arena_bytes(
             cfg.vocab_size.max(gate_up_dim).max(attn_out_dim),
             a16_scale,
             "Gemma 4 output arena",
         )?;
+        let (max_in, max_out) =
+            pack_batched_arena_requirements(&reader, base_max_in, base_max_out)?;
         let hadamard_blk = parse_hadamard_max_block(&reader)?;
 
         let tokenizer = if reader.manifest().find_entry("tokenizer.json").is_some() {
@@ -3814,11 +4700,618 @@ impl Gemma4PackRunner {
         Ok(())
     }
 
+    fn batched_prefill_chunk_size(&self) -> usize {
+        self.layers
+            .iter()
+            .map(|layer| {
+                let mut m = layer.o_proj.max_prefill_rows();
+                m = m.max(layer.down_proj.max_prefill_rows());
+                match &layer.attn_proj {
+                    AttnProj::QOnly(p) | AttnProj::FusedQk(p) | AttnProj::FusedQkv(p) => {
+                        m = m.max(p.max_prefill_rows());
+                    }
+                    AttnProj::SeparateQk { q, k } => {
+                        m = m.max(q.max_prefill_rows()).max(k.max_prefill_rows());
+                    }
+                    AttnProj::SeparateQkv { q, k, v } => {
+                        m = m
+                            .max(q.max_prefill_rows())
+                            .max(k.max_prefill_rows())
+                            .max(v.max_prefill_rows());
+                    }
+                }
+                match &layer.gate_up {
+                    MlpGateUp::Fused(gu) => m = m.max(gu.max_prefill_rows()),
+                    MlpGateUp::Separate { gate, up } => {
+                        m = m.max(gate.max_prefill_rows()).max(up.max_prefill_rows());
+                    }
+                }
+                m
+            })
+            .max()
+            .unwrap_or(1)
+    }
+
+    /// Layer-major batched causal prefill over `prompt_ids` (`0..prompt_ids.len()`), populating
+    /// every layer's KV cache and writing the last token's normalized+rotated final hidden state
+    /// into `self.scratch.xn`. When `collect_all_xn` is true, returns one final `xn` per prompt token.
+    fn forward_prompt_batched(
+        &mut self,
+        prompt_ids: &[u32],
+        collect_all_xn: bool,
+        npu_ns: &mut u64,
+    ) -> Result<Vec<Vec<f32>>> {
+        if prompt_ids.is_empty() {
+            return Err(ExtRuntimeError::Validation("empty prompt_ids".into()));
+        }
+        if prompt_ids.len() > self.opts.max_seq_len {
+            return Err(ExtRuntimeError::Validation(format!(
+                "prompt length {} exceeds max_seq_len {}",
+                prompt_ids.len(),
+                self.opts.max_seq_len
+            )));
+        }
+        for &tid in prompt_ids {
+            if (tid as usize) >= self.cfg.vocab_size {
+                return Err(ExtRuntimeError::Validation(format!(
+                    "token_id {tid} >= vocab_size {}",
+                    self.cfg.vocab_size
+                )));
+            }
+        }
+        let chunk_cap = self.batched_prefill_chunk_size().max(1);
+        let h = self.cfg.hidden_size;
+        let eps = self.cfg.rms_norm_eps;
+        let hblk = self.hadamard_blk;
+        let emb_scale = (h as f32).sqrt();
+        let has_ple = self.cfg.has_ple();
+        let ple_dim = self.cfg.hidden_size_per_layer_input;
+        let n_l = self.cfg.num_hidden_layers;
+        let total_ple = n_l * ple_dim;
+
+        let mut all_xns = if collect_all_xn {
+            Vec::with_capacity(prompt_ids.len())
+        } else {
+            Vec::new()
+        };
+
+        let mut chunk_start = 0usize;
+        while chunk_start < prompt_ids.len() {
+            let chunk_end = (chunk_start + chunk_cap).min(prompt_ids.len());
+            let chunk_ids = &prompt_ids[chunk_start..chunk_end];
+            let c = chunk_ids.len();
+
+            let mut h_rows = vec![0.0f32; c * h];
+            let mut xn_rows = vec![0.0f32; c * h];
+            for (r, &tid) in chunk_ids.iter().enumerate() {
+                self.embed_tokens.decode_row_scaled(
+                    tid as usize,
+                    emb_scale,
+                    &mut h_rows[r * h..(r + 1) * h],
+                );
+            }
+
+            let mut tok_ple_rows = if has_ple {
+                let ple_scale = (ple_dim as f32).sqrt();
+                let inv_sqrt_h = 1.0 / emb_scale;
+                let inv_sqrt_2 = std::f32::consts::FRAC_1_SQRT_2;
+                let ple = self.embed_ple.as_ref().expect("embed_ple");
+                let mut tple = vec![0.0f32; c * total_ple];
+                for (r, &tid) in chunk_ids.iter().enumerate() {
+                    let first_row = ((tid as usize) % self.cfg.ple_vocab_size()) * n_l;
+                    let dst_tok = &mut tple[r * total_ple..(r + 1) * total_ple];
+                    for (layer, dst) in dst_tok.chunks_exact_mut(ple_dim).enumerate() {
+                        ple.decode_row_scaled(first_row + layer, ple_scale, dst);
+                    }
+                    let xn_r = &mut xn_rows[r * h..(r + 1) * h];
+                    xn_r.copy_from_slice(&h_rows[r * h..(r + 1) * h]);
+                    apply_prep_inplace(xn_r, hblk, self.ple_model_proj_smooth_inv.as_deref());
+                }
+                let mut ctx_all_rows = vec![0.0f32; c * total_ple];
+                run_sharded_proj_batched(
+                    self.ple_model_proj.as_ref().expect("ple_model_proj"),
+                    c,
+                    &xn_rows,
+                    &self.opts.backend,
+                    self.dev.as_ref(),
+                    self.io.as_mut(),
+                    self.opts.timeout_ms,
+                    &mut ctx_all_rows,
+                    npu_ns,
+                )?;
+                let pnorm = self.ple_proj_norm.as_ref().expect("ple_proj_norm");
+                let mut tmp_s = vec![0.0f32; ple_dim];
+                let mut tmp_n = vec![0.0f32; ple_dim];
+                for r in 0..c {
+                    let row_base = r * total_ple;
+                    for l in 0..n_l {
+                        let s = row_base + l * ple_dim;
+                        for d in 0..ple_dim {
+                            tmp_s[d] = ctx_all_rows[s + d] * inv_sqrt_h;
+                        }
+                        rms_norm_into(&tmp_s, pnorm, eps, &mut tmp_n);
+                        for d in 0..ple_dim {
+                            tple[s + d] = (tmp_n[d] + tple[s + d]) * inv_sqrt_2;
+                        }
+                    }
+                }
+                tple
+            } else {
+                Vec::new()
+            };
+
+            let mut o_rows = vec![0.0f32; c * h];
+            let mut down_rows = vec![0.0f32; c * h];
+            let mut pg_rows = if has_ple {
+                vec![0.0f32; c * ple_dim]
+            } else {
+                Vec::new()
+            };
+            let mut pp_rows = if has_ple {
+                vec![0.0f32; c * h]
+            } else {
+                Vec::new()
+            };
+
+            for l_idx in 0..self.layers.len() {
+                let layer = &self.layers[l_idx];
+                let q_dim = layer.q_dim;
+                let kv_dim = layer.kv_dim;
+                let hd = layer.head_dim;
+                let inter = layer.inter;
+                let rope = if layer.is_full {
+                    &self.rope_full
+                } else {
+                    &self.rope_sliding
+                };
+                let sw = if layer.is_full {
+                    None
+                } else {
+                    Some(self.cfg.sliding_window)
+                };
+
+                for r in 0..c {
+                    let xn_r = &mut xn_rows[r * h..(r + 1) * h];
+                    rms_norm_into(&h_rows[r * h..(r + 1) * h], &layer.in_ln, eps, xn_r);
+                    if hblk > 1 {
+                        fwht_blocks_inplace(xn_r, hblk);
+                    }
+                }
+
+                let mut attn_rows = vec![0.0f32; c * q_dim];
+                match &layer.attn_proj {
+                    AttnProj::QOnly(qp) => {
+                        let mut q_rows = vec![0.0f32; c * q_dim];
+                        run_sharded_proj_batched(
+                            qp,
+                            c,
+                            &xn_rows,
+                            &self.opts.backend,
+                            self.dev.as_ref(),
+                            self.io.as_mut(),
+                            self.opts.timeout_ms,
+                            &mut q_rows,
+                            npu_ns,
+                        )?;
+                        let kv = &self.kv_caches[&layer.kv_source];
+                        for r in 0..c {
+                            let pos = chunk_start + r;
+                            let q_part = &mut q_rows[r * q_dim..(r + 1) * q_dim];
+                            rms_norm_heads_inplace(q_part, &layer.q_norm, eps);
+                            rope.apply_inplace(q_part, pos);
+                            kv.attend_into(
+                                q_part,
+                                pos + 1,
+                                self.cfg.num_attention_heads,
+                                1.0,
+                                sw,
+                                &mut self.scratch.scores_buf,
+                                &mut attn_rows[r * q_dim..(r + 1) * q_dim],
+                            );
+                        }
+                    }
+                    AttnProj::FusedQk(qkp) => {
+                        let stride = q_dim + kv_dim;
+                        let mut qk_rows = vec![0.0f32; c * stride];
+                        run_sharded_proj_batched(
+                            qkp,
+                            c,
+                            &xn_rows,
+                            &self.opts.backend,
+                            self.dev.as_ref(),
+                            self.io.as_mut(),
+                            self.opts.timeout_ms,
+                            &mut qk_rows,
+                            npu_ns,
+                        )?;
+                        let kv = self.kv_caches.get_mut(&l_idx).expect("kv cache");
+                        let mut v_part = vec![0.0f32; kv_dim];
+                        for r in 0..c {
+                            let pos = chunk_start + r;
+                            let (q_part, k_part) =
+                                qk_rows[r * stride..(r + 1) * stride].split_at_mut(q_dim);
+                            v_part.copy_from_slice(k_part);
+                            rms_norm_heads_inplace(q_part, &layer.q_norm, eps);
+                            rms_norm_heads_inplace(k_part, layer.k_norm.as_ref().unwrap(), eps);
+                            rope.apply_inplace(q_part, pos);
+                            rope.apply_inplace(k_part, pos);
+                            v_norm_heads_inplace(&mut v_part, hd, eps);
+                            kv.write_pos(pos, k_part, &v_part);
+                            kv.attend_into(
+                                q_part,
+                                pos + 1,
+                                self.cfg.num_attention_heads,
+                                1.0,
+                                sw,
+                                &mut self.scratch.scores_buf,
+                                &mut attn_rows[r * q_dim..(r + 1) * q_dim],
+                            );
+                        }
+                    }
+                    AttnProj::FusedQkv(qkvp) => {
+                        let stride = q_dim + 2 * kv_dim;
+                        let mut qkv_rows = vec![0.0f32; c * stride];
+                        run_sharded_proj_batched(
+                            qkvp,
+                            c,
+                            &xn_rows,
+                            &self.opts.backend,
+                            self.dev.as_ref(),
+                            self.io.as_mut(),
+                            self.opts.timeout_ms,
+                            &mut qkv_rows,
+                            npu_ns,
+                        )?;
+                        let kv = self.kv_caches.get_mut(&l_idx).expect("kv cache");
+                        for r in 0..c {
+                            let pos = chunk_start + r;
+                            let (q_part, rest) =
+                                qkv_rows[r * stride..(r + 1) * stride].split_at_mut(q_dim);
+                            let (k_part, v_part) = rest.split_at_mut(kv_dim);
+                            rms_norm_heads_inplace(q_part, &layer.q_norm, eps);
+                            rms_norm_heads_inplace(k_part, layer.k_norm.as_ref().unwrap(), eps);
+                            rope.apply_inplace(q_part, pos);
+                            rope.apply_inplace(k_part, pos);
+                            v_norm_heads_inplace(v_part, hd, eps);
+                            kv.write_pos(pos, k_part, v_part);
+                            kv.attend_into(
+                                q_part,
+                                pos + 1,
+                                self.cfg.num_attention_heads,
+                                1.0,
+                                sw,
+                                &mut self.scratch.scores_buf,
+                                &mut attn_rows[r * q_dim..(r + 1) * q_dim],
+                            );
+                        }
+                    }
+                    AttnProj::SeparateQk { q, k } => {
+                        let mut q_rows = vec![0.0f32; c * q_dim];
+                        let mut k_rows = vec![0.0f32; c * kv_dim];
+                        run_sharded_proj_batched(
+                            q,
+                            c,
+                            &xn_rows,
+                            &self.opts.backend,
+                            self.dev.as_ref(),
+                            self.io.as_mut(),
+                            self.opts.timeout_ms,
+                            &mut q_rows,
+                            npu_ns,
+                        )?;
+                        run_sharded_proj_batched(
+                            k,
+                            c,
+                            &xn_rows,
+                            &self.opts.backend,
+                            self.dev.as_ref(),
+                            self.io.as_mut(),
+                            self.opts.timeout_ms,
+                            &mut k_rows,
+                            npu_ns,
+                        )?;
+                        let kv = self.kv_caches.get_mut(&l_idx).expect("kv cache");
+                        let mut v_part = vec![0.0f32; kv_dim];
+                        for r in 0..c {
+                            let pos = chunk_start + r;
+                            let q_part = &mut q_rows[r * q_dim..(r + 1) * q_dim];
+                            let k_part = &mut k_rows[r * kv_dim..(r + 1) * kv_dim];
+                            v_part.copy_from_slice(k_part);
+                            rms_norm_heads_inplace(q_part, &layer.q_norm, eps);
+                            rms_norm_heads_inplace(k_part, layer.k_norm.as_ref().unwrap(), eps);
+                            rope.apply_inplace(q_part, pos);
+                            rope.apply_inplace(k_part, pos);
+                            v_norm_heads_inplace(&mut v_part, hd, eps);
+                            kv.write_pos(pos, k_part, &v_part);
+                            kv.attend_into(
+                                q_part,
+                                pos + 1,
+                                self.cfg.num_attention_heads,
+                                1.0,
+                                sw,
+                                &mut self.scratch.scores_buf,
+                                &mut attn_rows[r * q_dim..(r + 1) * q_dim],
+                            );
+                        }
+                    }
+                    AttnProj::SeparateQkv { q, k, v } => {
+                        let mut q_rows = vec![0.0f32; c * q_dim];
+                        let mut k_rows = vec![0.0f32; c * kv_dim];
+                        let mut v_rows = vec![0.0f32; c * kv_dim];
+                        run_sharded_proj_batched(
+                            q,
+                            c,
+                            &xn_rows,
+                            &self.opts.backend,
+                            self.dev.as_ref(),
+                            self.io.as_mut(),
+                            self.opts.timeout_ms,
+                            &mut q_rows,
+                            npu_ns,
+                        )?;
+                        run_sharded_proj_batched(
+                            k,
+                            c,
+                            &xn_rows,
+                            &self.opts.backend,
+                            self.dev.as_ref(),
+                            self.io.as_mut(),
+                            self.opts.timeout_ms,
+                            &mut k_rows,
+                            npu_ns,
+                        )?;
+                        run_sharded_proj_batched(
+                            v,
+                            c,
+                            &xn_rows,
+                            &self.opts.backend,
+                            self.dev.as_ref(),
+                            self.io.as_mut(),
+                            self.opts.timeout_ms,
+                            &mut v_rows,
+                            npu_ns,
+                        )?;
+                        let kv = self.kv_caches.get_mut(&l_idx).expect("kv cache");
+                        for r in 0..c {
+                            let pos = chunk_start + r;
+                            let q_part = &mut q_rows[r * q_dim..(r + 1) * q_dim];
+                            let k_part = &mut k_rows[r * kv_dim..(r + 1) * kv_dim];
+                            let v_part = &mut v_rows[r * kv_dim..(r + 1) * kv_dim];
+                            rms_norm_heads_inplace(q_part, &layer.q_norm, eps);
+                            rms_norm_heads_inplace(k_part, layer.k_norm.as_ref().unwrap(), eps);
+                            rope.apply_inplace(q_part, pos);
+                            rope.apply_inplace(k_part, pos);
+                            v_norm_heads_inplace(v_part, hd, eps);
+                            kv.write_pos(pos, k_part, v_part);
+                            kv.attend_into(
+                                q_part,
+                                pos + 1,
+                                self.cfg.num_attention_heads,
+                                1.0,
+                                sw,
+                                &mut self.scratch.scores_buf,
+                                &mut attn_rows[r * q_dim..(r + 1) * q_dim],
+                            );
+                        }
+                    }
+                }
+
+                for r in 0..c {
+                    apply_prep_inplace(
+                        &mut attn_rows[r * q_dim..(r + 1) * q_dim],
+                        hblk,
+                        layer.o_smooth_inv.as_deref(),
+                    );
+                }
+                run_sharded_proj_batched(
+                    &layer.o_proj,
+                    c,
+                    &attn_rows,
+                    &self.opts.backend,
+                    self.dev.as_ref(),
+                    self.io.as_mut(),
+                    self.opts.timeout_ms,
+                    &mut o_rows,
+                    npu_ns,
+                )?;
+                for r in 0..c {
+                    rms_norm_add_into(
+                        &o_rows[r * h..(r + 1) * h],
+                        &layer.post_attn_ln,
+                        eps,
+                        &mut h_rows[r * h..(r + 1) * h],
+                    );
+                    let xn_r = &mut xn_rows[r * h..(r + 1) * h];
+                    rms_norm_into(&h_rows[r * h..(r + 1) * h], &layer.pre_ff_ln, eps, xn_r);
+                    if hblk > 1 {
+                        fwht_blocks_inplace(xn_r, hblk);
+                    }
+                }
+
+                let mut act_rows = vec![0.0f32; c * inter];
+                match &layer.gate_up {
+                    MlpGateUp::Fused(gu) => {
+                        let mut gu_rows = vec![0.0f32; c * 2 * inter];
+                        run_sharded_proj_batched(
+                            gu,
+                            c,
+                            &xn_rows,
+                            &self.opts.backend,
+                            self.dev.as_ref(),
+                            self.io.as_mut(),
+                            self.opts.timeout_ms,
+                            &mut gu_rows,
+                            npu_ns,
+                        )?;
+                        for r in 0..c {
+                            let gu_r = &gu_rows[r * 2 * inter..(r + 1) * 2 * inter];
+                            let act_r = &mut act_rows[r * inter..(r + 1) * inter];
+                            for i in 0..inter {
+                                act_r[i] = gelu_pytorch_tanh(gu_r[i]) * gu_r[inter + i];
+                            }
+                        }
+                    }
+                    MlpGateUp::Separate { gate, up } => {
+                        let mut g_rows = vec![0.0f32; c * inter];
+                        let mut u_rows = vec![0.0f32; c * inter];
+                        run_sharded_proj_batched(
+                            gate,
+                            c,
+                            &xn_rows,
+                            &self.opts.backend,
+                            self.dev.as_ref(),
+                            self.io.as_mut(),
+                            self.opts.timeout_ms,
+                            &mut g_rows,
+                            npu_ns,
+                        )?;
+                        run_sharded_proj_batched(
+                            up,
+                            c,
+                            &xn_rows,
+                            &self.opts.backend,
+                            self.dev.as_ref(),
+                            self.io.as_mut(),
+                            self.opts.timeout_ms,
+                            &mut u_rows,
+                            npu_ns,
+                        )?;
+                        for r in 0..c {
+                            let g_r = &g_rows[r * inter..(r + 1) * inter];
+                            let u_r = &u_rows[r * inter..(r + 1) * inter];
+                            let act_r = &mut act_rows[r * inter..(r + 1) * inter];
+                            for i in 0..inter {
+                                act_r[i] = gelu_pytorch_tanh(g_r[i]) * u_r[i];
+                            }
+                        }
+                    }
+                }
+                for r in 0..c {
+                    apply_prep_inplace(
+                        &mut act_rows[r * inter..(r + 1) * inter],
+                        hblk,
+                        layer.down_smooth_inv.as_deref(),
+                    );
+                }
+                run_sharded_proj_batched(
+                    &layer.down_proj,
+                    c,
+                    &act_rows,
+                    &self.opts.backend,
+                    self.dev.as_ref(),
+                    self.io.as_mut(),
+                    self.opts.timeout_ms,
+                    &mut down_rows,
+                    npu_ns,
+                )?;
+                for r in 0..c {
+                    rms_norm_add_into(
+                        &down_rows[r * h..(r + 1) * h],
+                        &layer.post_ff_ln,
+                        eps,
+                        &mut h_rows[r * h..(r + 1) * h],
+                    );
+                }
+
+                if has_ple {
+                    for r in 0..c {
+                        let xn_r = &mut xn_rows[r * h..(r + 1) * h];
+                        xn_r.copy_from_slice(&h_rows[r * h..(r + 1) * h]);
+                        apply_prep_inplace(xn_r, hblk, layer.ple_gate_smooth_inv.as_deref());
+                    }
+                    run_sharded_proj_batched(
+                        layer.ple_gate.as_ref().expect("ple_gate"),
+                        c,
+                        &xn_rows,
+                        &self.opts.backend,
+                        self.dev.as_ref(),
+                        self.io.as_mut(),
+                        self.opts.timeout_ms,
+                        &mut pg_rows,
+                        npu_ns,
+                    )?;
+                    for r in 0..c {
+                        let pg_r = &mut pg_rows[r * ple_dim..(r + 1) * ple_dim];
+                        let ple_slice = &tok_ple_rows[r * total_ple + l_idx * ple_dim
+                            ..r * total_ple + (l_idx + 1) * ple_dim];
+                        for d in 0..ple_dim {
+                            pg_r[d] = gelu_pytorch_tanh(pg_r[d]) * ple_slice[d];
+                        }
+                        apply_prep_inplace(pg_r, hblk, layer.ple_proj_smooth_inv.as_deref());
+                    }
+                    run_sharded_proj_batched(
+                        layer.ple_proj.as_ref().expect("ple_proj"),
+                        c,
+                        &pg_rows,
+                        &self.opts.backend,
+                        self.dev.as_ref(),
+                        self.io.as_mut(),
+                        self.opts.timeout_ms,
+                        &mut pp_rows,
+                        npu_ns,
+                    )?;
+                    let post_ple_ln = layer.post_ple_ln.as_ref().expect("post_ple_ln");
+                    for r in 0..c {
+                        rms_norm_add_into(
+                            &pp_rows[r * h..(r + 1) * h],
+                            post_ple_ln,
+                            eps,
+                            &mut h_rows[r * h..(r + 1) * h],
+                        );
+                    }
+                }
+
+                let ls = layer.layer_scalar;
+                for v in &mut h_rows {
+                    *v *= ls;
+                }
+            }
+
+            let _ = &mut tok_ple_rows;
+            if collect_all_xn {
+                for r in 0..c {
+                    rms_norm_into(
+                        &h_rows[r * h..(r + 1) * h],
+                        &self.final_norm,
+                        eps,
+                        &mut self.scratch.xn,
+                    );
+                    if hblk > 1 {
+                        fwht_blocks_inplace(&mut self.scratch.xn, hblk);
+                    }
+                    all_xns.push(self.scratch.xn.clone());
+                }
+            } else if chunk_end == prompt_ids.len() {
+                let last = c - 1;
+                rms_norm_into(
+                    &h_rows[last * h..(last + 1) * h],
+                    &self.final_norm,
+                    eps,
+                    &mut self.scratch.xn,
+                );
+                if hblk > 1 {
+                    fwht_blocks_inplace(&mut self.scratch.xn, hblk);
+                }
+            }
+            chunk_start = chunk_end;
+        }
+        Ok(all_xns)
+    }
+
     /// Evaluate one logit row per prompt token in sequence order.
     pub fn eval_prompt_logits(&mut self, prompt_ids: &[u32]) -> Result<Vec<f32>> {
         let mut logits =
             prompt_logits_buffer(prompt_ids.len(), self.cfg.vocab_size, self.opts.max_seq_len)?;
         let mut npu_ns = 0;
+        if prompt_ids.len() > 1 && self.batched_prefill_chunk_size() > 1 {
+            let xns = self.forward_prompt_batched(prompt_ids, true, &mut npu_ns)?;
+            for xn in xns {
+                self.scratch.xn.copy_from_slice(&xn);
+                self.compute_logits(&mut npu_ns)?;
+                logits.extend_from_slice(&self.scratch.logits);
+            }
+            return Ok(logits);
+        }
         for (pos, &id) in prompt_ids.iter().enumerate() {
             self.forward_to_final_xn(id as usize, pos, &mut npu_ns)?;
             self.compute_logits(&mut npu_ns)?;
@@ -3842,8 +5335,12 @@ impl Gemma4PackRunner {
         }
         let mut npu_ns = 0u64;
         let t0 = Instant::now();
-        for (pos, &id) in prompt_ids.iter().enumerate() {
-            self.forward_to_final_xn(id as usize, pos, &mut npu_ns)?;
+        if prompt_ids.len() > 1 && self.batched_prefill_chunk_size() > 1 {
+            self.forward_prompt_batched(prompt_ids, false, &mut npu_ns)?;
+        } else {
+            for (pos, &id) in prompt_ids.iter().enumerate() {
+                self.forward_to_final_xn(id as usize, pos, &mut npu_ns)?;
+            }
         }
         self.compute_logits(&mut npu_ns)?;
         let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -4194,6 +5691,17 @@ impl Gemma4PackRunner {
         let mut aud_cursor = 0usize;
         let use_bidir_vision = !self.cfg.has_ple();
         let mut pos = 0usize;
+
+        if image_embeds.is_none()
+            && audio_embeds.is_none()
+            && prompt_ids.len() > 1
+            && self.batched_prefill_chunk_size() > 1
+        {
+            self.forward_prompt_batched(prompt_ids, false, &mut prefill_npu_ns)?;
+            self.compute_logits(&mut prefill_npu_ns)?;
+            last_logits = self.scratch.logits.clone();
+            pos = prompt_ids.len();
+        }
 
         while pos < prompt_ids.len() {
             let tid = prompt_ids[pos];
@@ -6808,7 +8316,8 @@ mod tests {
             assert_eq!(banks_used, vec![0, 1, 2, 3]);
 
             // Verify relocated ISA DMA_LOAD bank nibbles stay 8, 9, 10, 11 across the 4 banks.
-            let isa_phy = proj_mock.shards[0]._ddr[0].phy_addr() + 0x7000;
+            // With shared_io=true, Bank-0 resident window compacts out the [0x0000, 0x2000) I/O hole.
+            let isa_phy = proj_mock.shards[0]._ddr[0].phy_addr() + (0x7000 - 0x2000);
             let mut isa_readback = vec![0u8; 64];
             dev.dma_read(isa_phy, &mut isa_readback).unwrap();
             for b in 0..4usize {
@@ -6873,7 +8382,7 @@ mod tests {
                 true,
             )
             .unwrap();
-            let isa_phy1 = proj_1b.shards[0]._ddr[0].phy_addr() + 0x7000;
+            let isa_phy1 = proj_1b.shards[0]._ddr[0].phy_addr() + (0x7000 - 0x2000);
             let mut isa_rb1 = vec![0u8; 64];
             dev1.dma_read(isa_phy1, &mut isa_rb1).unwrap();
             for b in 0..4usize {
@@ -7496,8 +9005,9 @@ mod tests {
                 assert_eq!(*seen_masks.lock().unwrap(), vec![expected_mask]);
 
                 // Confirm Global8 inline relocations updated bank nibbles correctly on both 1 and 4 banks.
+                // With shared_io=true, Bank-0 resident window compacts out the [0x0000, 0x2000) I/O hole.
                 if mode == CoreMode::Global8 {
-                    let isa_phy = proj.shards[0]._ddr[0].phy_addr() + 0x1_2000;
+                    let isa_phy = proj.shards[0]._ddr[0].phy_addr() + (0x1_2000 - 0x2000);
                     let mut isa_rb = vec![0u8; 64];
                     dev.dma_read(isa_phy, &mut isa_rb).unwrap();
                     for b in 0..4usize {
@@ -7749,5 +9259,704 @@ mod tests {
             npu_ms < 5.0,
             "npu_ms must measure only submit_batch wait (got {npu_ms:.2} ms vs wall {wall_ms:.2} ms)"
         );
+    }
+
+    /// Build a synthetic 4-bank Global8 dual-variant MXQv8 container (`decode_m1` + `prefill_m{M}`)
+    /// with a large `[0x0000, io_hole_bytes)` Bank-0 I/O prefix before resident weights/params/ISA.
+    fn build_synthetic_dual_variant_global8_mxq(
+        weights: &[u8],
+        params: &[u8],
+        out_scales: &[f32],
+        m_prefill: usize,
+        layout_tag: &str,
+        io_hole_bytes: u64,
+        a16: bool,
+    ) -> Vec<u8> {
+        use aries_mxq::{MXQ_MAGIC, MXQ_SENTINEL, mxq_byte_sum};
+        let k = 64u32;
+        let n = 512u32;
+        assert_eq!(weights.len(), 8 * 4096);
+        assert_eq!(params.len(), 8 * 512);
+        assert_eq!(out_scales.len(), n as usize);
+        assert!(io_hole_bytes >= 0x2000 && io_hole_bytes.is_multiple_of(4096));
+
+        fn mp_str(out: &mut Vec<u8>, s: &str) {
+            assert!(s.len() < 32);
+            out.push(0xa0 | (s.len() as u8));
+            out.extend_from_slice(s.as_bytes());
+        }
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&MXQ_MAGIC);
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&8u16.to_le_bytes()); // MXQv8
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.push(1);
+        out.push(0);
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0x9988_7766u32.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(b"mxcc");
+        out.extend_from_slice(b"00000003");
+
+        // @MMA with mxcc_sim.gemm_variants_v1
+        let mut mp = Vec::new();
+        mp.push(0x82); // {info, mxcc_sim}
+        mp_str(&mut mp, "info");
+        mp.push(0x81);
+        mp_str(&mut mp, "source");
+        mp_str(&mut mp, "mxcc-llm");
+        mp_str(&mut mp, "mxcc_sim");
+        mp.push(0x83);
+        mp_str(&mut mp, "in_act_bits");
+        mp.push(if a16 { 16 } else { 8 });
+        mp_str(&mut mp, "out_act_bits");
+        mp.push(if a16 { 16 } else { 8 });
+        mp_str(&mut mp, "gemm_variants_v1");
+        mp.push(0x83);
+        mp_str(&mut mp, "max_rows");
+        mp.push(m_prefill as u8);
+        mp_str(&mut mp, "k_super_lim");
+        mp.push(32);
+        mp_str(&mut mp, "variants");
+        mp.push(0x92);
+        // variant 0: decode_m1
+        mp.push(0x85);
+        mp_str(&mut mp, "id");
+        mp.push(0);
+        mp_str(&mut mp, "rows");
+        mp.push(1);
+        mp_str(&mut mp, "input_layout");
+        mp_str(&mut mp, "row_major");
+        mp_str(&mut mp, "output_layout");
+        mp_str(&mut mp, "row_major");
+        mp_str(&mut mp, "k_super_lim");
+        mp.push(32);
+        // variant 1: prefill_m{M}
+        mp.push(0x85);
+        mp_str(&mut mp, "id");
+        mp.push(1);
+        mp_str(&mut mp, "rows");
+        mp.push(m_prefill as u8);
+        mp_str(&mut mp, "input_layout");
+        mp_str(&mut mp, layout_tag);
+        mp_str(&mut mp, "output_layout");
+        mp_str(&mut mp, "planar_per_oc_tile");
+        mp_str(&mut mp, "k_super_lim");
+        mp.push(16);
+
+        out.extend_from_slice(b"@MMA");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&0x1fe0u32.to_le_bytes());
+        out.extend_from_slice(&(mp.len() as u32).to_le_bytes());
+        out.extend_from_slice(&mp);
+        out.extend_from_slice(&mxq_byte_sum(&mp).to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(&MXQ_SENTINEL);
+
+        // @GCX (20 zero bytes)
+        out.extend_from_slice(b"@GCX");
+        out.extend_from_slice(&[0u8; 20]);
+        out.extend_from_slice(&MXQ_SENTINEL);
+
+        // @BDY + @MTA
+        out.extend_from_slice(b"@BDY");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(b"@MTA");
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+
+        // @CRE (Global8: 10 entries across clusters 1 & 2)
+        out.extend_from_slice(b"@CRE");
+        out.extend_from_slice(&10u32.to_le_bytes());
+        for cl in 1u16..=2 {
+            for (cid, mm) in [
+                (1i16, 0x24u32),
+                (2, 0x44),
+                (3, 0x84),
+                (4, 0x104),
+                (-2, 0x04),
+            ] {
+                out.extend_from_slice(&cid.to_le_bytes());
+                out.extend_from_slice(&cl.to_le_bytes());
+                out.extend_from_slice(&mm.to_le_bytes());
+                out.extend_from_slice(&MXQ_SENTINEL);
+            }
+        }
+        out.extend_from_slice(&MXQ_SENTINEL);
+
+        let in_addr = ARIES_DRAM_BASE;
+        let out_addr = ARIES_DRAM_BASE + (io_hole_bytes / 2);
+        let w_addrs = [
+            ARIES_DRAM_BASE + io_hole_bytes,
+            ARIES_DRAM_BASE + BANK_STRIDE,
+            ARIES_DRAM_BASE + 2 * BANK_STRIDE,
+            ARIES_DRAM_BASE + 3 * BANK_STRIDE,
+        ];
+        let p_addr = ARIES_DRAM_BASE + io_hole_bytes + 0x4000;
+        let isa_m1_addr = ARIES_DRAM_BASE + io_hole_bytes + 0x6000;
+        let isa_mp_addr = ARIES_DRAM_BASE + io_hole_bytes + 0x8000;
+
+        let write_loc = |buf: &mut Vec<u8>, addr: u64| {
+            buf.extend_from_slice(&1u32.to_le_bytes());
+            buf.extend_from_slice(&(-2i16).to_le_bytes());
+            buf.extend_from_slice(&1u16.to_le_bytes());
+            buf.extend_from_slice(&0x04u32.to_le_bytes());
+            buf.extend_from_slice(&0x3fu32.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&addr.to_le_bytes());
+        };
+
+        let elem_mul = if a16 { 2u32 } else { 1u32 };
+        for (tag, tname, addr, ch, scales_opt) in [
+            (b"@IPT", b"in0".as_slice(), in_addr, k, None),
+            (b"@OPT", b"out0".as_slice(), out_addr, n, Some(out_scales)),
+        ] {
+            out.extend_from_slice(tag);
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&(tname.len() as u32).to_le_bytes());
+            out.extend_from_slice(tname);
+            write_loc(&mut out, addr);
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            let flags = scales_opt.map_or(0u32, |s| u32::from(s.len() > 1));
+            out.extend_from_slice(&flags.to_le_bytes());
+            out.extend_from_slice(&7u16.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            for d in [1u32, 1, ch, 1, 1, ch, 1, 1, ch * elem_mul] {
+                out.extend_from_slice(&d.to_le_bytes());
+            }
+            for d in [-1i32, -1, -1] {
+                out.extend_from_slice(&d.to_le_bytes());
+            }
+            out.extend_from_slice(&0u32.to_le_bytes());
+            let mut sc_bytes = Vec::new();
+            match scales_opt {
+                None => sc_bytes.extend_from_slice(&(1.0f32 / 127.0).to_le_bytes()),
+                Some(sc) => {
+                    for &s in sc {
+                        sc_bytes.extend_from_slice(&s.to_le_bytes());
+                    }
+                }
+            }
+            out.extend_from_slice(&sc_bytes);
+            out.extend_from_slice(&mxq_byte_sum(&sc_bytes).to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&MXQ_SENTINEL);
+            out.extend_from_slice(&MXQ_SENTINEL);
+        }
+
+        out.extend_from_slice(b"@SQL");
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+
+        let write_blob_head = |buf: &mut Vec<u8>, kind: u32, addr: u64, data: &[u8]| {
+            buf.extend_from_slice(&kind.to_le_bytes());
+            write_loc(buf, addr);
+            buf.extend_from_slice(&(data.len() as u64).to_le_bytes());
+            buf.extend_from_slice(data);
+            buf.extend_from_slice(&mxq_byte_sum(data).to_le_bytes());
+            buf.extend_from_slice(&MXQ_SENTINEL);
+        };
+
+        // @BIN: shared 4-bank weights + params (ZERO duplicate weight bytes across variants)
+        let bank_w = weights.len() / 4;
+        out.extend_from_slice(b"@BIN");
+        out.extend_from_slice(&5u32.to_le_bytes());
+        for (b, &wa) in w_addrs.iter().enumerate() {
+            write_blob_head(&mut out, 0xFF4C, wa, &weights[b * bank_w..(b + 1) * bank_w]);
+        }
+        write_blob_head(&mut out, 0xFF44, p_addr, params);
+        out.extend_from_slice(&MXQ_SENTINEL);
+
+        out.extend_from_slice(b"@RMI");
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(b"@CAD");
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&MXQ_SENTINEL);
+
+        // @INB: 3 blobs for variant 0 (ISA + 2 bootstraps) + 3 blobs for variant 1 (ISA + 2 bootstraps)
+        out.extend_from_slice(b"@INB");
+        out.extend_from_slice(&6u32.to_le_bytes());
+        for (vid, isa_addr, marker) in [
+            (0u32, isa_m1_addr, 0xA001_0000u32),
+            (1u32, isa_mp_addr, 0xB002_0000u32),
+        ] {
+            let mut isa_bytes = Vec::with_capacity(64);
+            for (b, &wa) in w_addrs.iter().enumerate() {
+                isa_bytes.extend_from_slice(&((wa & 0xFFFF_FFFF) as u32).to_le_bytes());
+                isa_bytes.extend_from_slice(&0x2000_0022u32.to_le_bytes());
+                isa_bytes.extend_from_slice(&((8 + b as u32) << 8).to_le_bytes());
+                isa_bytes.extend_from_slice(&(0x0c20_0000u32 | (marker >> 16)).to_le_bytes());
+            }
+            write_blob_head(&mut out, 0xFF40, isa_addr, &isa_bytes);
+            // Inline reloc regions: in (kind 1), out (kind 2), 4 weights (kind 5), params (kind 6), isa (kind 3)
+            out.extend_from_slice(&8u32.to_le_bytes());
+            for (addr, sz, kind) in [
+                (in_addr, io_hole_bytes / 2, 1u32),
+                (out_addr, io_hole_bytes / 2, 2),
+            ] {
+                out.extend_from_slice(&addr.to_le_bytes());
+                out.extend_from_slice(&sz.to_le_bytes());
+                out.extend_from_slice(&kind.to_le_bytes());
+                out.extend_from_slice(&MXQ_SENTINEL);
+            }
+            for &wa in &w_addrs {
+                out.extend_from_slice(&wa.to_le_bytes());
+                out.extend_from_slice(&(bank_w as u64).to_le_bytes());
+                out.extend_from_slice(&5u32.to_le_bytes());
+                out.extend_from_slice(&MXQ_SENTINEL);
+            }
+            for (addr, sz, kind) in [(p_addr, 4096u64, 6u32), (isa_addr, 4096, 3)] {
+                out.extend_from_slice(&addr.to_le_bytes());
+                out.extend_from_slice(&sz.to_le_bytes());
+                out.extend_from_slice(&kind.to_le_bytes());
+                out.extend_from_slice(&MXQ_SENTINEL);
+            }
+            // Patches for the 4 weight banks
+            out.extend_from_slice(&4u32.to_le_bytes());
+            for (b, &wa) in w_addrs.iter().enumerate() {
+                out.extend_from_slice(&wa.to_le_bytes());
+                out.extend_from_slice(&1u32.to_le_bytes());
+                out.extend_from_slice(&((2 * b) as u32).to_le_bytes());
+                out.extend_from_slice(&1u32.to_le_bytes());
+                out.extend_from_slice(&((2 * b + 1) as u32).to_le_bytes());
+                out.extend_from_slice(&0u32.to_le_bytes());
+                out.extend_from_slice(&MXQ_SENTINEL);
+            }
+            out.extend_from_slice(&vid.to_le_bytes());
+
+            // Two global IMEM bootstraps (seq 0 & seq 5), each tagged with `marker` in word[0]
+            // and patched at word[1] (`isa_addr`).
+            for seq in [0usize, 5usize] {
+                let mut boot = vec![0u8; 72];
+                boot[0..4].copy_from_slice(&(marker | seq as u32).to_le_bytes());
+                boot[8..12].copy_from_slice(&((isa_addr & 0xFFFF_FFFF) as u32).to_le_bytes());
+                write_blob_head(&mut out, 0xFF14, core_seq_to_imem_addr(seq).unwrap(), &boot);
+                // Inline reloc for boot -> isa_addr
+                out.extend_from_slice(&1u32.to_le_bytes());
+                out.extend_from_slice(&isa_addr.to_le_bytes());
+                out.extend_from_slice(&4096u64.to_le_bytes());
+                out.extend_from_slice(&3u32.to_le_bytes());
+                out.extend_from_slice(&MXQ_SENTINEL);
+                out.extend_from_slice(&1u32.to_le_bytes());
+                out.extend_from_slice(&isa_addr.to_le_bytes());
+                out.extend_from_slice(&1u32.to_le_bytes());
+                out.extend_from_slice(&1u32.to_le_bytes()); // movi word[1]
+                out.extend_from_slice(&0u32.to_le_bytes());
+                out.extend_from_slice(&0u32.to_le_bytes());
+                out.extend_from_slice(&MXQ_SENTINEL);
+                out.extend_from_slice(&vid.to_le_bytes());
+            }
+        }
+        out.extend_from_slice(&MXQ_SENTINEL);
+
+        // @IVG: 1 mode (Global8 = 0x84), 2 variants (decode_m1 = 0, prefill_m{M} = 1)
+        out.extend_from_slice(b"@IVG");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&0x84u32.to_le_bytes());
+        out.extend_from_slice(&2u32.to_le_bytes());
+        for (vname, vid, rows) in [
+            ("decode_m1".to_string(), 0u32, 1u64),
+            (format!("prefill_m{m_prefill}"), 1u32, m_prefill as u64),
+        ] {
+            out.extend_from_slice(&(vname.len() as u32).to_le_bytes());
+            out.extend_from_slice(vname.as_bytes());
+            out.extend_from_slice(&vid.to_le_bytes());
+            for _ in 0..4 {
+                out.extend_from_slice(&0u32.to_le_bytes());
+            }
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&3u32.to_le_bytes());
+            out.extend_from_slice(&8193u32.to_le_bytes());
+            out.extend_from_slice(&5u32.to_le_bytes());
+            out.extend_from_slice(&rows.to_le_bytes());
+            out.extend_from_slice(&MXQ_SENTINEL);
+            out.extend_from_slice(&MXQ_SENTINEL);
+            out.extend_from_slice(&MXQ_SENTINEL);
+        }
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out.extend_from_slice(&MXQ_SENTINEL);
+        out
+    }
+
+    #[test]
+    fn dual_variant_mxqv8_zero_hole_ddr_and_batched_dispatch() {
+        use crate::archive::{
+            BundleEntryMeta, CompressionKind, EntryKind, FEATURE_A16_S8S8_V1,
+            FEATURE_BATCHED_GEMM_V1, FLAG_HAS_A16_ACTIVATIONS, FLAG_HAS_BATCHED_PREFILL,
+            FLAG_HAS_XYLO_EXT, MXQP_HEADER_SIZE, MXQP_MAGIC, MXQP_VERSION_EXTENDED,
+            MxqPackManifest, PAYLOAD_ALIGN, StreamChunkTable, TOC_ENTRY_SIZE, sha256_bytes,
+        };
+        use crate::schema::XyloExt;
+
+        let k = 64usize;
+        let n = 512usize;
+        let m_prefill = 4usize;
+        let io_hole_bytes = 0x10_0000u64; // 1 MiB I/O prefix before weights
+        let weights: Vec<u8> = (0..8 * 4096)
+            .map(|i| (((i * 19 + 7) % 13) as i8 - 6) as u8)
+            .collect();
+        let mut params = vec![0u8; 8 * 512];
+        for ob in 0..8 {
+            params[ob * 512 + 192..ob * 512 + 256].fill(1);
+            params[ob * 512 + 320..ob * 512 + 384].fill(1);
+            params[ob * 512 + 496] = 15;
+        }
+        let scales = vec![0.02f32; n];
+        let dual_mxq = build_synthetic_dual_variant_global8_mxq(
+            &weights,
+            &params,
+            &scales,
+            m_prefill,
+            "planar_tile_major",
+            io_hole_bytes,
+            true,
+        );
+
+        let make_pack = |with_batched_feature: bool| {
+            let mut flags = FLAG_HAS_XYLO_EXT | FLAG_HAS_A16_ACTIVATIONS;
+            let mut req = vec![FEATURE_A16_S8S8_V1.to_string()];
+            if with_batched_feature {
+                flags |= FLAG_HAS_BATCHED_PREFILL;
+                req.push(FEATURE_BATCHED_GEMM_V1.to_string());
+            }
+            let raw_crc = crc32fast::hash(&dual_mxq);
+            let raw_sha = sha256_bytes(&dual_mxq);
+            let manifest = MxqPackManifest {
+                format_version: MXQP_VERSION_EXTENDED,
+                bundle_name: "dual-var-test".into(),
+                default_chunk_bytes: 1024 * 1024,
+                xylo_ext: XyloExt::default(),
+                required_features: req,
+                entries: vec![BundleEntryMeta {
+                    toc_index: 0,
+                    name: "proj.mxq".into(),
+                    kind: EntryKind::MxqSubgraph,
+                    dtype: None,
+                    shape: vec![],
+                    compression: CompressionKind::None,
+                    raw_len: dual_mxq.len() as u64,
+                    stored_len: dual_mxq.len() as u64,
+                    crc32: raw_crc,
+                    sha256: crate::archive::hex_encode(&raw_sha),
+                    chunk_range: None,
+                    npu_ddr_addr: None,
+                }],
+                stream_chunks: StreamChunkTable {
+                    max_chunk_bytes: 1024 * 1024,
+                    chunks: vec![],
+                },
+                expert_table: None,
+            };
+            let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+            let manifest_crc = crc32fast::hash(&manifest_bytes);
+            let manifest_offset = MXQP_HEADER_SIZE as u64;
+            let toc_offset = manifest_offset + manifest_bytes.len() as u64;
+            let payload_offset =
+                (toc_offset + TOC_ENTRY_SIZE as u64).div_ceil(PAYLOAD_ALIGN) * PAYLOAD_ALIGN;
+            let total_size = payload_offset + dual_mxq.len() as u64;
+            let mut buf = vec![0u8; total_size as usize];
+            buf[manifest_offset as usize..manifest_offset as usize + manifest_bytes.len()]
+                .copy_from_slice(&manifest_bytes);
+            let t = toc_offset as usize;
+            buf[t..t + 4].copy_from_slice(&0u32.to_le_bytes());
+            buf[t + 4..t + 6].copy_from_slice(&0u16.to_le_bytes());
+            buf[t + 6..t + 8].copy_from_slice(&0u16.to_le_bytes());
+            buf[t + 8..t + 16].copy_from_slice(&payload_offset.to_le_bytes());
+            buf[t + 16..t + 24].copy_from_slice(&(dual_mxq.len() as u64).to_le_bytes());
+            buf[t + 24..t + 32].copy_from_slice(&(dual_mxq.len() as u64).to_le_bytes());
+            buf[t + 32..t + 36].copy_from_slice(&raw_crc.to_le_bytes());
+            buf[t + 36..t + 40].copy_from_slice(&raw_crc.to_le_bytes());
+            buf[t + 40..t + 72].copy_from_slice(&raw_sha);
+            buf[payload_offset as usize..payload_offset as usize + dual_mxq.len()]
+                .copy_from_slice(&dual_mxq);
+
+            let mut hdr = [0u8; MXQP_HEADER_SIZE];
+            hdr[0..4].copy_from_slice(&MXQP_MAGIC);
+            hdr[4..6].copy_from_slice(&MXQP_VERSION_EXTENDED.to_le_bytes());
+            hdr[6..8].copy_from_slice(&flags.to_le_bytes());
+            hdr[0x08..0x10].copy_from_slice(&manifest_offset.to_le_bytes());
+            hdr[0x10..0x18].copy_from_slice(&(manifest_bytes.len() as u64).to_le_bytes());
+            hdr[0x18..0x1C].copy_from_slice(&manifest_crc.to_le_bytes());
+            hdr[0x1C..0x20].copy_from_slice(&1u32.to_le_bytes());
+            hdr[0x20..0x28].copy_from_slice(&toc_offset.to_le_bytes());
+            hdr[0x28..0x30].copy_from_slice(&payload_offset.to_le_bytes());
+            hdr[0x30..0x38].copy_from_slice(&total_size.to_le_bytes());
+            let hcrc = crc32fast::hash(&hdr[0..0x3C]);
+            hdr[0x3C..0x40].copy_from_slice(&hcrc.to_le_bytes());
+            buf[0..MXQP_HEADER_SIZE].copy_from_slice(&hdr);
+            MxqPackArchive::from_bytes(buf).unwrap()
+        };
+
+        // 1. Pack missing FEATURE_BATCHED_GEMM_V1 must fail closed on verify & load.
+        let pack_missing = make_pack(false);
+        assert!(pack_missing.verify_all().is_err());
+
+        // 2. Pack with FEATURE_BATCHED_GEMM_V1 verifies and sizes SharedIoArena without vocab*M.
+        let pack = make_pack(true);
+        pack.verify_all().expect("dual-variant pack must verify");
+        let base_in = 128usize;
+        let base_out = 262_144 * 2; // decode vocab size
+        let (req_in, req_out) = pack_batched_arena_requirements(&pack, base_in, base_out).unwrap();
+        assert_eq!(req_in, m_prefill * k * 2);
+        assert_eq!(req_out, base_out); // vocab_size MUST NOT be multiplied by m_prefill
+
+        // 3. Load on 4-bank MockDevice with shared_io=true and verify ZERO-HOLE Bank-0 DDR.
+        let mock = Arc::new(MockDevice::new());
+        let dev: Arc<dyn AriesDevice> = mock.clone();
+        dev.lock_cores(CoreSelection::all(), LockCoreMode::All)
+            .unwrap();
+        let mut alloc = BankAllocator::new(4);
+        let mut io = SharedIoArena::new(&dev, &mut alloc, req_in, req_out, false, true).unwrap();
+        let proj = load_sharded_proj(
+            &pack,
+            "proj",
+            &PackBackend::Mock,
+            Some(&dev),
+            &mut alloc,
+            Some(&io),
+            true,
+        )
+        .unwrap();
+        let sg = &proj.shards[0];
+        assert_eq!(sg._ddr.len(), 4);
+        // Naive ddr_bank_spans would exceed 1 MiB (io_hole_bytes + 0x9000); compacted Bank-0 is 64 KiB.
+        assert!(
+            sg._ddr[0].byte_size() < io_hole_bytes,
+            "Bank-0 allocation {} must compact out the {io_hole_bytes}-byte I/O hole",
+            sg._ddr[0].byte_size()
+        );
+        assert_eq!(sg.prefill_variants.len(), 1);
+        assert_eq!(sg.prefill_variants[0].rows, m_prefill);
+        assert_eq!(
+            sg.prefill_variants[0].input_layout,
+            GemmInputLayout::PlanarTileMajor
+        );
+        assert_eq!(
+            sg.prefill_variants[0].output_layout,
+            GemmOutputLayout::PlanarPerOcTile
+        );
+        assert_eq!(sg.prefill_variants[0].k_super_lim, 16);
+        // Decode and prefill IMEM bootstraps must point to distinct compacted Bank-0 ISA addresses.
+        let decode_isa_lo = u32::from_le_bytes(sg.imem_boots[0].1[8..12].try_into().unwrap());
+        let prefill_isa_lo = u32::from_le_bytes(
+            sg.prefill_variants[0].imem_boots[0].1[8..12]
+                .try_into()
+                .unwrap(),
+        );
+        assert_ne!(decode_isa_lo, prefill_isa_lo);
+        assert_eq!(prefill_isa_lo.wrapping_sub(decode_isa_lo), 0x2000);
+
+        // 4. Dispatch rows_valid = 5 (m_prefill=4 + 1-token tail) and verify boot markers + core mask.
+        let seen_dispatches = Arc::new(std::sync::Mutex::new(Vec::<(u32, u32)>::new()));
+        let seen_cb = seen_dispatches.clone();
+        mock.set_compute_hook(Arc::new(move |sel, _req, mem| {
+            let mut mask = 0u32;
+            for (i, &on) in sel.cores.iter().enumerate() {
+                if on {
+                    mask |= 1u32 << i;
+                }
+            }
+            let mut boot_head = [0u8; 4];
+            mem.read(core_seq_to_imem_addr(0).unwrap(), &mut boot_head);
+            seen_cb
+                .lock()
+                .unwrap()
+                .push((mask, u32::from_le_bytes(boot_head)));
+        }));
+        let x_rows: Vec<f32> = (0..5 * k).map(|i| ((i % 17) as f32 - 8.0) * 0.1).collect();
+        let mut out_rows = vec![0.0f32; 5 * n];
+        let mut npu_ns = 0u64;
+        run_sharded_proj_batched(
+            &proj,
+            5,
+            &x_rows,
+            &PackBackend::Mock,
+            Some(&dev),
+            Some(&mut io),
+            1000,
+            &mut out_rows,
+            &mut npu_ns,
+        )
+        .unwrap();
+        // First dispatch: prefill_m4 (marker 0xB002_0000), second dispatch: decode_m1 tail (marker 0xA001_0000).
+        assert_eq!(
+            *seen_dispatches.lock().unwrap(),
+            vec![(0x21, 0xB002_0000), (0x21, 0xA001_0000)]
+        );
+
+        // 5. CpuSim batched execution matches M=1 row-by-row at 0 ULP.
+        let mut alloc_sim = BankAllocator::new(1);
+        let proj_sim = load_sharded_proj(
+            &pack,
+            "proj",
+            &PackBackend::CpuSim,
+            None,
+            &mut alloc_sim,
+            None,
+            true,
+        )
+        .unwrap();
+        let mut batched_sim = vec![0.0f32; 5 * n];
+        let mut single_sim = vec![0.0f32; 5 * n];
+        let mut ns_sim = 0u64;
+        run_sharded_proj_batched(
+            &proj_sim,
+            5,
+            &x_rows,
+            &PackBackend::CpuSim,
+            None,
+            None,
+            1000,
+            &mut batched_sim,
+            &mut ns_sim,
+        )
+        .unwrap();
+        for r in 0..5 {
+            run_sharded_proj(
+                &proj_sim,
+                &x_rows[r * k..(r + 1) * k],
+                &PackBackend::CpuSim,
+                None,
+                None,
+                1000,
+                &mut single_sim[r * n..(r + 1) * n],
+                &mut ns_sim,
+            )
+            .unwrap();
+        }
+        assert_f32_bits(&batched_sim, &single_sim);
+        assert_eq!(ns_sim, 0);
+    }
+
+    #[test]
+    fn planar_tile_major_and_planar_per_oc_tile_match_silicon_wire_layout_bit_exact() {
+        // Multi-superchunk A16 input (K=384 => 6 tiles, k_super_lim=4 => chunks [4, 2]):
+        // parity 0: kt in [0, 2] then [4]; parity 1: kt in [1, 3] then [5].
+        // Each kt stores [HI: M x 64 B][LO: M x 64 B].
+        let m = 4usize;
+        let k_tiles = 6usize;
+        let super_lim = 4usize;
+        let mut row_major = vec![0u8; m * k_tiles * 128];
+        for r in 0..m {
+            for kt in 0..k_tiles {
+                let off = (r * k_tiles + kt) * 128;
+                for c in 0..64 {
+                    row_major[off + c] = ((r * 37 + kt * 11 + c) & 0xff) as u8; // HI
+                    row_major[off + 64 + c] = ((r * 53 + kt * 7 + c + 1) & 0xff) as u8; // LO
+                }
+            }
+        }
+        let mut packed = vec![0u8; row_major.len()];
+        pack_batched_planar_tile_major_into(&row_major, m, k_tiles, true, super_lim, &mut packed);
+        let expected_kt_order = [0usize, 2, 4, 1, 3, 5];
+        let mut off = 0usize;
+        for &kt in &expected_kt_order {
+            for r in 0..m {
+                let src = (r * k_tiles + kt) * 128;
+                assert_eq!(&packed[off..off + 64], &row_major[src..src + 64]);
+                off += 64;
+            }
+            for r in 0..m {
+                let src = (r * k_tiles + kt) * 128 + 64;
+                assert_eq!(&packed[off..off + 64], &row_major[src..src + 64]);
+                off += 64;
+            }
+        }
+        assert_eq!(off, packed.len());
+
+        // PlanarPerOcTile O16 and O8 dequantization must match row-by-row M=1 dequant at 0 ULP.
+        let n = 150usize; // non-multiple of 64 (3 OC tiles, last tile partial = 22 lanes)
+        let oc_tiles = n.div_ceil(64);
+        let rows_valid = 3usize;
+        let out_scales: Vec<f32> = (0..n).map(|i| 0.001 * (i as f32 + 1.0)).collect();
+        let inv_ratios = [0.75f32, 1.25f32, 0.5f32];
+
+        // O16
+        let mut raw_o16_row = vec![0u8; m * oc_tiles * 128];
+        let mut raw_o16_planar = vec![0u8; m * oc_tiles * 128];
+        for r in 0..m {
+            for t in 0..oc_tiles {
+                let roff = (r * oc_tiles + t) * 128;
+                let pbase = t * m * 128;
+                for c in 0..64 {
+                    let hi = (((r * 19 + t * 13 + c) % 251) as i32 - 125) as i8 as u8;
+                    let lo = (((r * 23 + t * 7 + c) % 251) as i32 - 125) as i8 as u8;
+                    raw_o16_row[roff + c] = hi;
+                    raw_o16_row[roff + 64 + c] = lo;
+                    raw_o16_planar[pbase + r * 64 + c] = hi;
+                    raw_o16_planar[pbase + m * 64 + r * 64 + c] = lo;
+                }
+            }
+        }
+        let mut ref_o16 = vec![0.0f32; rows_valid * n];
+        for r in 0..rows_valid {
+            dequant_o16_into(
+                &raw_o16_row[r * oc_tiles * 128..(r + 1) * oc_tiles * 128],
+                n,
+                &out_scales,
+                inv_ratios[r],
+                &mut ref_o16[r * n..(r + 1) * n],
+            );
+        }
+        let mut got_o16 = vec![0.0f32; rows_valid * n];
+        dequant_planar_per_oc_tile_into(
+            &raw_o16_planar,
+            m,
+            rows_valid,
+            n,
+            true,
+            &out_scales,
+            &inv_ratios,
+            0,
+            n,
+            0,
+            &mut got_o16,
+        );
+        assert_f32_bits(&got_o16, &ref_o16);
+
+        // O8
+        let mut raw_o8_row = vec![0u8; m * oc_tiles * 64];
+        let mut raw_o8_planar = vec![0u8; m * oc_tiles * 64];
+        for r in 0..m {
+            for t in 0..oc_tiles {
+                let roff = (r * oc_tiles + t) * 64;
+                let pbase = t * m * 64;
+                for c in 0..64 {
+                    let b = (((r * 17 + t * 29 + c) % 251) as i32 - 125) as i8 as u8;
+                    raw_o8_row[roff + c] = b;
+                    raw_o8_planar[pbase + r * 64 + c] = b;
+                }
+            }
+        }
+        let mut ref_o8 = vec![0.0f32; rows_valid * n];
+        for r in 0..rows_valid {
+            dequant_into(
+                &raw_o8_row[r * oc_tiles * 64..r * oc_tiles * 64 + n],
+                &out_scales,
+                inv_ratios[r],
+                &mut ref_o8[r * n..(r + 1) * n],
+            );
+        }
+        let mut got_o8 = vec![0.0f32; rows_valid * n];
+        dequant_planar_per_oc_tile_into(
+            &raw_o8_planar,
+            m,
+            rows_valid,
+            n,
+            false,
+            &out_scales,
+            &inv_ratios,
+            0,
+            n,
+            0,
+            &mut got_o8,
+        );
+        assert_f32_bits(&got_o8, &ref_o8);
     }
 }

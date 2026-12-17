@@ -407,4 +407,174 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn parse_gemm_variants_v1_valid_and_rejects_malformed() {
+        // Minimal MsgPack encoder for gemm_variants_v1 test payloads inside mxcc_sim.
+        fn mp_str(out: &mut Vec<u8>, s: &str) {
+            assert!(s.len() < 32);
+            out.push(0xa0 | (s.len() as u8));
+            out.extend_from_slice(s.as_bytes());
+        }
+        let mut sim = Vec::new();
+        sim.push(0x83); // map(3): in_act_bits, out_act_bits, gemm_variants_v1
+        mp_str(&mut sim, "in_act_bits");
+        sim.push(16);
+        mp_str(&mut sim, "out_act_bits");
+        sim.push(16);
+        mp_str(&mut sim, "gemm_variants_v1");
+        sim.push(0x83); // map(3): max_rows, k_super_lim, variants
+        mp_str(&mut sim, "max_rows");
+        sim.push(32);
+        mp_str(&mut sim, "k_super_lim");
+        sim.push(16);
+        mp_str(&mut sim, "variants");
+        sim.push(0x92); // array(2)
+        // variant 0: decode_m1
+        sim.push(0x85);
+        mp_str(&mut sim, "id");
+        sim.push(0);
+        mp_str(&mut sim, "rows");
+        sim.push(1);
+        mp_str(&mut sim, "input_layout");
+        mp_str(&mut sim, "row_major");
+        mp_str(&mut sim, "output_layout");
+        mp_str(&mut sim, "row_major");
+        mp_str(&mut sim, "k_super_lim");
+        sim.push(32);
+        // variant 1: prefill_m32
+        sim.push(0x85);
+        mp_str(&mut sim, "id");
+        sim.push(1);
+        mp_str(&mut sim, "rows");
+        sim.push(32);
+        mp_str(&mut sim, "input_layout");
+        mp_str(&mut sim, "planar_tile_major");
+        mp_str(&mut sim, "output_layout");
+        mp_str(&mut sim, "planar_per_oc_tile");
+        mp_str(&mut sim, "k_super_lim");
+        sim.push(16);
+
+        let raw = build_synthetic_mxq_v7(Some(&sim), OUTPUT_SHAPES, TensorDesc::DTYPE_INT8);
+        let parsed = MxqArchive::parse(&raw).expect("valid gemm_variants_v1 must parse");
+        let gv = parsed
+            .graph
+            .gemm_variants
+            .as_ref()
+            .expect("gemm_variants populated");
+        assert_eq!(gv.max_rows, 32);
+        assert_eq!(gv.k_super_lim, 16);
+        assert_eq!(gv.variants.len(), 2);
+        assert_eq!(gv.variants[0].id, 0);
+        assert_eq!(gv.variants[0].rows, 1);
+        assert_eq!(gv.variants[0].input_layout, GemmInputLayout::RowMajor);
+        assert_eq!(gv.variants[0].output_layout, GemmOutputLayout::RowMajor);
+        assert_eq!(gv.variants[0].k_super_lim, Some(32));
+        assert_eq!(gv.variants[1].id, 1);
+        assert_eq!(gv.variants[1].rows, 32);
+        assert_eq!(
+            gv.variants[1].input_layout,
+            GemmInputLayout::PlanarTileMajor
+        );
+        assert_eq!(
+            gv.variants[1].output_layout,
+            GemmOutputLayout::PlanarPerOcTile
+        );
+        assert_eq!(gv.variants[1].k_super_lim, Some(16));
+
+        // Unknown output_layout must fail closed.
+        let mut bad_out = Vec::new();
+        bad_out.push(0x81);
+        mp_str(&mut bad_out, "gemm_variants_v1");
+        bad_out.push(0x82);
+        mp_str(&mut bad_out, "max_rows");
+        bad_out.push(32);
+        mp_str(&mut bad_out, "variants");
+        bad_out.push(0x91);
+        bad_out.push(0x84);
+        mp_str(&mut bad_out, "id");
+        bad_out.push(0);
+        mp_str(&mut bad_out, "rows");
+        bad_out.push(32);
+        mp_str(&mut bad_out, "input_layout");
+        mp_str(&mut bad_out, "planar_tile_major");
+        mp_str(&mut bad_out, "output_layout");
+        mp_str(&mut bad_out, "unknown_out");
+        let bad_out_raw =
+            build_synthetic_mxq_v7(Some(&bad_out), OUTPUT_SHAPES, TensorDesc::DTYPE_INT8);
+        assert!(matches!(
+            MxqArchive::parse(&bad_out_raw),
+            Err(MxqError::InvalidFormat(msg)) if msg.contains("unknown output_layout")
+        ));
+
+        // Out-of-range per-variant k_super_lim must fail closed.
+        let mut bad_k = Vec::new();
+        bad_k.push(0x81);
+        mp_str(&mut bad_k, "gemm_variants_v1");
+        bad_k.push(0x82);
+        mp_str(&mut bad_k, "max_rows");
+        bad_k.push(32);
+        mp_str(&mut bad_k, "variants");
+        bad_k.push(0x91);
+        bad_k.push(0x84);
+        mp_str(&mut bad_k, "id");
+        bad_k.push(0);
+        mp_str(&mut bad_k, "rows");
+        bad_k.push(32);
+        mp_str(&mut bad_k, "input_layout");
+        mp_str(&mut bad_k, "planar_tile_major");
+        mp_str(&mut bad_k, "k_super_lim");
+        bad_k.push(1);
+        let bad_k_raw = build_synthetic_mxq_v7(Some(&bad_k), OUTPUT_SHAPES, TensorDesc::DTYPE_INT8);
+        assert!(matches!(
+            MxqArchive::parse(&bad_k_raw),
+            Err(MxqError::InvalidFormat(msg)) if msg.contains("variants[].k_super_lim")
+        ));
+
+        // Unknown input_layout must fail closed.
+        let mut bad_sim = Vec::new();
+        bad_sim.push(0x81);
+        mp_str(&mut bad_sim, "gemm_variants_v1");
+        bad_sim.push(0x82);
+        mp_str(&mut bad_sim, "max_rows");
+        bad_sim.push(32);
+        mp_str(&mut bad_sim, "variants");
+        bad_sim.push(0x91);
+        bad_sim.push(0x83);
+        mp_str(&mut bad_sim, "id");
+        bad_sim.push(0);
+        mp_str(&mut bad_sim, "rows");
+        bad_sim.push(1);
+        mp_str(&mut bad_sim, "input_layout");
+        mp_str(&mut bad_sim, "unknown_layout");
+        let bad_raw = build_synthetic_mxq_v7(Some(&bad_sim), OUTPUT_SHAPES, TensorDesc::DTYPE_INT8);
+        assert!(matches!(
+            MxqArchive::parse(&bad_raw),
+            Err(MxqError::InvalidFormat(msg)) if msg.contains("unknown input_layout")
+        ));
+
+        // Duplicate variant rows must fail closed.
+        let mut dup_sim = Vec::new();
+        dup_sim.push(0x81);
+        mp_str(&mut dup_sim, "gemm_variants_v1");
+        dup_sim.push(0x82);
+        mp_str(&mut dup_sim, "max_rows");
+        dup_sim.push(32);
+        mp_str(&mut dup_sim, "variants");
+        dup_sim.push(0x92);
+        for id in [0u8, 1u8] {
+            dup_sim.push(0x83);
+            mp_str(&mut dup_sim, "id");
+            dup_sim.push(id);
+            mp_str(&mut dup_sim, "rows");
+            dup_sim.push(32);
+            mp_str(&mut dup_sim, "input_layout");
+            mp_str(&mut dup_sim, "row_major");
+        }
+        let dup_raw = build_synthetic_mxq_v7(Some(&dup_sim), OUTPUT_SHAPES, TensorDesc::DTYPE_INT8);
+        assert!(matches!(
+            MxqArchive::parse(&dup_raw),
+            Err(MxqError::InvalidFormat(msg)) if msg.contains("duplicate variant rows")
+        ));
+    }
 }
