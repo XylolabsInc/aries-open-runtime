@@ -1160,6 +1160,7 @@ impl QwenLlamaPackRunner {
                 dev.as_ref(),
                 &mut alloc,
                 io.as_ref(),
+                opts.shared_io,
             )?;
             proj.validate_dims(k, n, name)?;
             Ok(proj)

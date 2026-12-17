@@ -111,6 +111,12 @@ pub(crate) fn extract_pack_compiler_info(
 pub enum PackBackend {
     Device(PathBuf),
     Mock,
+    /// Host CPU reference simulator matching live MLA100 silicon arithmetic.
+    ///
+    /// Host-side transcendentals (`exp`, `sin`, `cos`, `tanh`) use platform `libm`, so 0-ULP
+    /// end-to-end LLM parity with MLA100 silicon holds on matching Linux x86-64 hosts (`glibc`);
+    /// cross-OS hosts (such as macOS arm64 `libSystem`) can differ by 1 ULP per transcendental
+    /// call (~1e-2 max_abs across deep stacks, cosine > 0.99999).
     CpuSim,
 }
 
@@ -1049,6 +1055,7 @@ fn validate_shared_inputs(shards: &[ResidentSubgraph]) -> Result<()> {
 
 pub(crate) struct ShardedProj {
     shards: Vec<ResidentSubgraph>,
+    shared_io: bool,
 }
 
 impl ShardedProj {
@@ -1124,7 +1131,10 @@ impl ShardedProj {
 
     #[cfg(test)]
     pub(crate) fn empty_for_test() -> Self {
-        Self { shards: Vec::new() }
+        Self {
+            shards: Vec::new(),
+            shared_io: true,
+        }
     }
 }
 
@@ -1312,6 +1322,7 @@ pub(crate) fn has_proj_entry(reader: &MxqPackArchive, base_name: &str) -> bool {
             .is_some()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn load_sharded_proj(
     reader: &MxqPackArchive,
     base_name: &str,
@@ -1319,9 +1330,11 @@ pub(crate) fn load_sharded_proj(
     dev: Option<&Arc<dyn AriesDevice>>,
     alloc: &mut BankAllocator,
     io: Option<&SharedIoArena>,
+    shared_io: bool,
 ) -> Result<ShardedProj> {
     let allow_a16 = reader.has_required_feature(FEATURE_A16_S8S8_V1);
     let active_arena = io.filter(|a| a.shared_io_enabled);
+    let effective_shared_io = io.map_or(shared_io, |a| a.shared_io_enabled);
     let shared_base = active_arena.map(|a| (a.in_phy, a.out_phy));
     let single = format!("{base_name}.mxq");
     if reader.manifest().find_entry(&single).is_some() {
@@ -1341,7 +1354,10 @@ pub(crate) fn load_sharded_proj(
                 )));
             }
         }
-        return Ok(ShardedProj { shards: vec![sg] });
+        return Ok(ShardedProj {
+            shards: vec![sg],
+            shared_io: effective_shared_io,
+        });
     }
     let mut shards = Vec::new();
     let mut wave_out_off = 0usize;
@@ -1390,7 +1406,10 @@ pub(crate) fn load_sharded_proj(
     if shards.is_empty() {
         return Err(ExtRuntimeError::EntryNotFound(format!("{base_name}.mxq")));
     }
-    let proj = ShardedProj { shards };
+    let proj = ShardedProj {
+        shards,
+        shared_io: effective_shared_io,
+    };
     proj.validate_input_dimensions()?;
     validate_shared_inputs(&proj.shards)?;
     Ok(proj)
@@ -1546,20 +1565,25 @@ pub(crate) fn run_sharded_proj(
             for sh in chunk {
                 let sim = sh.cpu_sim.as_ref().expect("cpu_sim");
                 if sh.in_is_16 {
-                    // Match the accumulator guard for a shared input in the device wave.
-                    let wave_w_l2 = chunk
-                        .iter()
-                        .filter(|p| {
-                            p.in_is_16
-                                && p.k == sh.k
-                                && p.in_bytes == sh.in_bytes
-                                && p.in_scale.to_bits() == sh.in_scale.to_bits()
-                        })
-                        .map(|p| p.max_w_l2)
-                        .fold(0.0, f32::max);
+                    // Match device staging: wave-shared accumulator guard when `shared_io` is
+                    // enabled, or each shard's own weight norm when staged separately.
+                    let guard_w_l2 = if proj.shared_io {
+                        chunk
+                            .iter()
+                            .filter(|p| {
+                                p.in_is_16
+                                    && p.k == sh.k
+                                    && p.in_bytes == sh.in_bytes
+                                    && p.in_scale.to_bits() == sh.in_scale.to_bits()
+                            })
+                            .map(|p| p.max_w_l2)
+                            .fold(0.0, f32::max)
+                    } else {
+                        sh.max_w_l2
+                    };
                     x_q16.resize(sh.k, 0);
                     let dyn_in =
-                        quantize_input_dynamic_a16_i32(&x_f32[..sh.k], wave_w_l2, &mut x_q16);
+                        quantize_input_dynamic_a16_i32(&x_f32[..sh.k], guard_w_l2, &mut x_q16);
                     let inv_ratio = dyn_in / sh.in_scale.max(1e-12);
                     sim.run_a16_into(&x_q16, &sh.out_scales, inv_ratio, &mut dst[off..off + sh.n]);
                 } else {
@@ -2614,6 +2638,7 @@ impl Gemma4PackRunner {
                 dev.as_ref(),
                 &mut alloc,
                 io.as_ref(),
+                opts.shared_io,
             )?;
             let pm_inv = read_host_f32_opt(&reader, "ple_model_proj_smooth_inv")?;
             (Some(ep), Some(pn), Some(pm), pm_inv)
@@ -2656,6 +2681,7 @@ impl Gemma4PackRunner {
                     dev.as_ref(),
                     &mut alloc,
                     io.as_ref(),
+                    opts.shared_io,
                 )?)
             } else if k_eq_v {
                 let qk_name = format!("layer_{l:02}_qk_proj");
@@ -2667,6 +2693,7 @@ impl Gemma4PackRunner {
                         dev.as_ref(),
                         &mut alloc,
                         io.as_ref(),
+                        opts.shared_io,
                     )?)
                 } else {
                     let q = load_sharded_proj(
@@ -2676,6 +2703,7 @@ impl Gemma4PackRunner {
                         dev.as_ref(),
                         &mut alloc,
                         io.as_ref(),
+                        opts.shared_io,
                     )?;
                     let k = load_sharded_proj(
                         &reader,
@@ -2684,6 +2712,7 @@ impl Gemma4PackRunner {
                         dev.as_ref(),
                         &mut alloc,
                         io.as_ref(),
+                        opts.shared_io,
                     )?;
                     AttnProj::SeparateQk { q, k }
                 }
@@ -2695,6 +2724,7 @@ impl Gemma4PackRunner {
                     dev.as_ref(),
                     &mut alloc,
                     io.as_ref(),
+                    opts.shared_io,
                 )?)
             } else {
                 let q = load_sharded_proj(
@@ -2704,6 +2734,7 @@ impl Gemma4PackRunner {
                     dev.as_ref(),
                     &mut alloc,
                     io.as_ref(),
+                    opts.shared_io,
                 )?;
                 let k = load_sharded_proj(
                     &reader,
@@ -2712,6 +2743,7 @@ impl Gemma4PackRunner {
                     dev.as_ref(),
                     &mut alloc,
                     io.as_ref(),
+                    opts.shared_io,
                 )?;
                 let v = load_sharded_proj(
                     &reader,
@@ -2720,6 +2752,7 @@ impl Gemma4PackRunner {
                     dev.as_ref(),
                     &mut alloc,
                     io.as_ref(),
+                    opts.shared_io,
                 )?;
                 AttnProj::SeparateQkv { q, k, v }
             };
@@ -2731,6 +2764,7 @@ impl Gemma4PackRunner {
                 dev.as_ref(),
                 &mut alloc,
                 io.as_ref(),
+                opts.shared_io,
             )?;
             let o_smooth_inv = read_host_f32_opt(&reader, &format!("layer_{l:02}_o_smooth_inv"))?;
             let post_attn_ln =
@@ -2747,6 +2781,7 @@ impl Gemma4PackRunner {
                     dev.as_ref(),
                     &mut alloc,
                     io.as_ref(),
+                    opts.shared_io,
                 )?)
             } else {
                 let gate = load_sharded_proj(
@@ -2756,6 +2791,7 @@ impl Gemma4PackRunner {
                     dev.as_ref(),
                     &mut alloc,
                     io.as_ref(),
+                    opts.shared_io,
                 )?;
                 let up = load_sharded_proj(
                     &reader,
@@ -2764,6 +2800,7 @@ impl Gemma4PackRunner {
                     dev.as_ref(),
                     &mut alloc,
                     io.as_ref(),
+                    opts.shared_io,
                 )?;
                 MlpGateUp::Separate { gate, up }
             };
@@ -2775,6 +2812,7 @@ impl Gemma4PackRunner {
                 dev.as_ref(),
                 &mut alloc,
                 io.as_ref(),
+                opts.shared_io,
             )?;
             let down_smooth_inv =
                 read_host_f32_opt(&reader, &format!("layer_{l:02}_down_smooth_inv"))?;
@@ -2791,6 +2829,7 @@ impl Gemma4PackRunner {
                             dev.as_ref(),
                             &mut alloc,
                             io.as_ref(),
+                            opts.shared_io,
                         )?),
                         read_host_f32_opt(&reader, &format!("layer_{l:02}_ple_gate_smooth_inv"))?,
                         Some(load_sharded_proj(
@@ -2800,6 +2839,7 @@ impl Gemma4PackRunner {
                             dev.as_ref(),
                             &mut alloc,
                             io.as_ref(),
+                            opts.shared_io,
                         )?),
                         read_host_f32_opt(&reader, &format!("layer_{l:02}_ple_proj_smooth_inv"))?,
                         Some(read_host_f32(
@@ -2857,6 +2897,7 @@ impl Gemma4PackRunner {
             dev.as_ref(),
             &mut alloc,
             io.as_ref(),
+            opts.shared_io,
         )?;
 
         let rope_sliding =
@@ -4132,6 +4173,7 @@ mod tests {
             None,
             &mut BankAllocator::new(1),
             None,
+            true,
         )
         .unwrap();
         let mut output = [f32::NAN; 4];
@@ -4960,6 +5002,7 @@ mod tests {
             Some(&dev),
             &mut alloc,
             Some(&io),
+            true,
         )
         .expect("load 4-shard projection");
         assert_eq!(proj.shards.len(), 4);
@@ -5357,6 +5400,7 @@ mod tests {
             None,
             &mut BankAllocator::new(1),
             None,
+            true,
         )
         .expect("CpuSim load A16->O16");
         assert!(proj_sim.shards[0].in_is_16 && proj_sim.shards[0].out_is_16);
@@ -5394,6 +5438,7 @@ mod tests {
             Some(&dev),
             &mut alloc,
             Some(&io),
+            true,
         )
         .expect("Mock load A16->O16");
         let in_addr = proj_mock.shards[0].in_ddr_addr;
@@ -5438,7 +5483,8 @@ mod tests {
             (PackBackend::Mock, Some(&dev), Some(&io)),
         ]
         .map(|(backend, dev, io)| {
-            let mut proj = load_sharded_proj(&archive, "p", &backend, dev, &mut alloc, io).unwrap();
+            let mut proj =
+                load_sharded_proj(&archive, "p", &backend, dev, &mut alloc, io, true).unwrap();
             // Raise the second shard's guard bound while keeping both projections as identities.
             proj.shards[1].max_w_l2 = 65_536.0;
             for shard in &mut proj.shards {
@@ -5480,6 +5526,76 @@ mod tests {
         assert_eq!(output[64..], expected);
     }
 
+    #[test]
+    fn a16_cpu_sim_honors_shared_io_false_per_shard_guard() {
+        let dev: Arc<dyn AriesDevice> = Arc::new(MockDevice::new());
+        let mut alloc = BankAllocator::new(1);
+        let mut io = SharedIoArena::new(&dev, &mut alloc, 128, 256, false, false).unwrap();
+        let shard = make_a16_shard(Some(16), Some(16), 128, 128);
+        let archive = build_synthetic_mxqpack_entries(
+            &[("p_s0.mxq", shard.clone()), ("p_s1.mxq", shard)],
+            true,
+        );
+        let [sim, mock] = [
+            (PackBackend::CpuSim, None, None),
+            (PackBackend::Mock, Some(&dev), Some(&io)),
+        ]
+        .map(|(backend, dev, io)| {
+            let mut proj =
+                load_sharded_proj(&archive, "p", &backend, dev, &mut alloc, io, false).unwrap();
+            // Only shard 1 hits the i30 guard; with shared_io=false shard 0 keeps its own norm.
+            proj.shards[1].max_w_l2 = 65_536.0;
+            for shard in &mut proj.shards {
+                shard.in_scale = 1.0;
+                shard.out_scales.fill(1.0);
+            }
+            proj
+        });
+        assert!(!sim.shared_io && !mock.shared_io);
+        assert_ne!(
+            mock.shards[0].in_ddr_addr, mock.shards[1].in_ddr_addr,
+            "shared_io=false must stage each shard at a distinct input DDR address"
+        );
+
+        let mut input = [1.0; 64];
+        input[0] = 0.001;
+        let (_, ratios) = io.stage_wave(dev.as_ref(), &mock.shards, &input).unwrap();
+        assert!(ratios[0] < ratios[1]);
+        assert_ne!(ratios[0].to_bits(), ratios[1].to_bits());
+
+        let mut expected = [0.0; 128];
+        for (idx, sh) in mock.shards.iter().enumerate() {
+            let mut packed = [0u8; 128];
+            dev.dma_read(sh.in_ddr_addr, &mut packed).unwrap();
+            dequant_o16_into(
+                &packed,
+                64,
+                &[1.0],
+                ratios[idx],
+                &mut expected[idx * 64..(idx + 1) * 64],
+            );
+        }
+        assert_ne!(expected[0].to_bits(), expected[64].to_bits());
+
+        let mut output = [0.0; 128];
+        run_sharded_proj(
+            &sim,
+            &input,
+            &PackBackend::CpuSim,
+            None,
+            None,
+            1000,
+            &mut output,
+            &mut 0,
+        )
+        .unwrap();
+        assert_eq!(
+            output.map(f32::to_bits),
+            expected.map(f32::to_bits),
+            "CpuSim with shared_io=false must match per-shard device staging bit-exact"
+        );
+    }
+
     fn assert_shard_rejected(archive: &MxqPackArchive, reason: &str) {
         let result = load_sharded_proj(
             archive,
@@ -5488,6 +5604,7 @@ mod tests {
             None,
             &mut BankAllocator::new(1),
             None,
+            true,
         );
         assert!(matches!(
             result,
@@ -5542,9 +5659,16 @@ mod tests {
                 for (backend, device) in
                     [(PackBackend::CpuSim, None), (PackBackend::Mock, Some(&dev))]
                 {
-                    let error =
-                        load_sharded_proj(&archive, "p", &backend, device, &mut alloc, Some(&io))
-                            .err();
+                    let error = load_sharded_proj(
+                        &archive,
+                        "p",
+                        &backend,
+                        device,
+                        &mut alloc,
+                        Some(&io),
+                        shared_io,
+                    )
+                    .err();
                     assert!(
                         matches!(
                             &error,
@@ -5574,6 +5698,7 @@ mod tests {
                 Some(&dev),
                 &mut alloc,
                 Some(&io),
+                shared_io,
             );
             if shared_io {
                 assert!(matches!(
@@ -5614,6 +5739,7 @@ mod tests {
                     .unwrap()
                 })
                 .collect(),
+            shared_io: false,
         };
         // Shards 1 and 2 alias each other while shard 0 has its own input buffer.
         let shared_addr = proj.shards[1].in_ddr_addr;
@@ -5726,8 +5852,16 @@ mod tests {
             (PackBackend::CpuSim, None, None),
             (PackBackend::Mock, Some(&dev), Some(io)),
         ] {
-            let proj = load_sharded_proj(&archive, "p", &backend, device, &mut alloc, io.as_ref())
-                .unwrap();
+            let proj = load_sharded_proj(
+                &archive,
+                "p",
+                &backend,
+                device,
+                &mut alloc,
+                io.as_ref(),
+                true,
+            )
+            .unwrap();
             let mut npu_ns = 0;
             for (input_len, output_len, reason) in [
                 (64, 127, "projection output needs 128"),
@@ -5785,6 +5919,7 @@ mod tests {
             Some(&dev),
             &mut alloc,
             Some(&io),
+            true,
         )
         .unwrap();
         let mut output = [0.0; 128];
