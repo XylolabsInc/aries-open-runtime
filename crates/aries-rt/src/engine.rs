@@ -301,6 +301,7 @@ impl AriesRuntime {
                 imem_tracker: self.imem_tracker.clone(),
                 stage_profile,
                 profiler: self.profiler.clone(),
+                aborted_lease: std::sync::Mutex::new(None),
             }),
             plan,
         ))
@@ -494,6 +495,9 @@ pub struct LoadedModel {
     imem_tracker: Arc<ImemTracker>,
     stage_profile: Arc<StageProfile>,
     profiler: Option<Arc<Profiler>>,
+    /// Poison state + retained `CoreLease` when `post_infer`/`wait_done` fails with uncertain
+    /// hardware completion, preventing cores from being unlocked or reused before recovery.
+    aborted_lease: std::sync::Mutex<Option<(String, Option<crate::scheduler::CoreLease>)>>,
 }
 
 impl LoadedModel {
@@ -1832,7 +1836,17 @@ impl LoadedModel {
 
     /// Execute a raw byte buffer directly against the primary input/output DDR slots with a
     /// caller-specified `wait_done` timeout in milliseconds.
+    ///
+    /// If `wait_done` fails after `post_infer` was issued, the model is poisoned and retains its
+    /// `CoreLease` locked so cores are not unlocked or reused while hardware completion is
+    /// unconfirmed; quiesce/reset the device and reload the model to recover.
     pub fn infer_raw_with_timeout(&self, input_bytes: &[u8], timeout_ms: u64) -> Result<Vec<u8>> {
+        if let Some((ref reason, _)) = *self.aborted_lease.lock().expect("aborted_lease lock") {
+            return Err(RuntimeError::InvalidConfig(format!(
+                "model '{}' poisoned after prior raw inference fault ({reason}); quiesce/reset device and reload model",
+                self.model_name
+            )));
+        }
         let in_desc = self
             .inputs
             .first()
@@ -1895,19 +1909,27 @@ impl LoadedModel {
         }
         self.prepare_bar4_regs_for_lease(&lease, &[])?;
         let dispatch = lease.dispatch_selection();
+        let mut posted = false;
         let exec_res = (|| -> Result<()> {
             let _pg =
                 TraceGuard::npu_exec(self.prof(), &self.model_name, self.mode, core_seq, None);
             self.device.post_infer(dispatch)?;
+            posted = true;
             self.device.wait_done(dispatch, timeout_ms)?;
             Ok(())
         })();
         self.imem_tracker.invalidate_cluster_locals_imem(dispatch);
-        if exec_res.is_err() {
+        if let Err(err) = exec_res {
             self.imem_tracker
                 .invalidate_rmi_for_selection(lease.selection());
+            if posted {
+                let mut guard = self.aborted_lease.lock().expect("aborted_lease lock");
+                if guard.is_none() {
+                    *guard = Some((err.to_string(), Some(lease)));
+                }
+            }
+            return Err(err);
         }
-        exec_res?;
 
         let mut out = vec![0u8; out_bytes];
         {

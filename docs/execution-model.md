@@ -38,7 +38,7 @@ Pick `single` with multiple workers for independent vision streams, `global4` fo
 
 - Replica striping: when one replica fits under `MAX_REPLICATED_DDR_BYTES` (`2 GiB`), `aries-rt` replicates static weights and I/O arenas across free DDR banks so concurrent workers avoid bank contention.
 - Multi-unit ping-pong: under `MAX_PINGPONG_DDR_BYTES` (`1,536 MiB` / `1.5 GiB`), `PingPongPool` alternates two DDR I/O arenas per execution unit so the next input quantizes and DMA-uploads while the previous inference finishes.
-- Pre-pinned polled DMA pools: `PinnedHostBuffer` 4 KiB-aligns and pins once via `ARIES_IOC_DMA_ALLOC` (up to `MAX_PINNED_POOL_BYTES = 64 MiB`, `MAX_PINNED_POOL_SLOTS = 24` slots/tensor). Mid-sized buffers in `(poll_dma_threshold, 4 * poll_dma_threshold]` (`64 KiB` threshold, e.g., `172 KiB` ImageNet inputs) register page-aligned `<= 64 KiB` sub-chunks for zero-IRQ polled DMA (disable via `ARIES_NO_CHUNKED_POLL=1`).
+- Pre-pinned polled DMA pools: `PinnedHostBuffer` 4 KiB-aligns and pins once via `ARIES_IOC_DMA_ALLOC` (up to `MAX_PINNED_POOL_BYTES = 64 MiB`, `MAX_PINNED_POOL_SLOTS = 24` slots/tensor). Mid-sized buffers exceeding `poll_dma_threshold` (`64 KiB` threshold, e.g., `172 KiB` ImageNet inputs or `512 KiB` `lm_head` outputs) register up to `16` page-aligned `<= poll_dma_threshold` sub-chunks (`<= 1 MiB` at `64 KiB` threshold) for zero-IRQ polled DMA (disable via `ARIES_NO_CHUNKED_POLL=1`).
 
 ## `ImemTracker`: Lock-Free Multi-Model IMEM Sharing
 
@@ -64,6 +64,11 @@ Two quirks in older `.mxq` files are handled automatically by `aries-rt`:
 - On Linux open, the runtime reads `max_dma_bytes` from `FAST_INFO.max_dma_bytes`, falling back to `/sys/module/aries_open/parameters/max_dma_bytes` and then `256 MiB`. The effective chunk takes `min(chunk_bytes, max_dma_bytes)`, rejects limits below one system page, and rounds down to whole system pages (`(max_chunk / page) * page`).
 - Each transfer allocates `min(chunk, transfer_length)` bytes of usable page-aligned staging capacity, reuses one pin across equal-sized chunks, and registers short final tails at exact length (avoiding driver temporary subrange pins).
 - On `ENOMEM` or `EAGAIN`, the engine runs up to two bounded backoff retries and halves the chunk down to `PAGE_SIZE`, reporting attempted bytes and limit sources on error.
+
+## Hardware-Reference Simulation and Timing Notes
+
+- Post-MAC O8 and O16 requantization in `CpuSim` rounds exact halves toward `+infinity` (`[-1, -3, 1, 3] / 2 -> [0, -1, 1, 2]`), matching live MLA100 silicon and `AriesVm`. This is an explicit compatibility exception on exact negative `.5` O8 ties relative to legacy magnitude-first `CpuSim` rounding.
+- `prefill_npu_ms` and per-token `npu_ms` measure blocking `submit_batch` + `WAIT_DONE` wall latency (including kernel driver and scheduling overhead, excluding BAR4 staging and DMA transfers); they do not report isolated NPU clock cycles.
 
 ## Trademarks
 

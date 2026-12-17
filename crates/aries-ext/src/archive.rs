@@ -6,7 +6,7 @@
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
-use aries_mxq::MxqArchive;
+use aries_mxq::{BlobKind, MxqArchive};
 use memmap2::Mmap;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -81,24 +81,65 @@ pub(crate) fn validate_subgraph_activations(
                 "{name}: gemm_variants_v1 requires @INB and @IVG sections"
             )));
         }
+        const MAX_IMEM_BOOT_BYTES: usize = 16 * 1024;
         for v in &gv.variants {
-            let has_ivg = bundle
-                .variant_tables
-                .iter()
-                .any(|vt| vt.variants.iter().any(|iv| iv.variant_idx == v.id));
-            if !has_ivg {
+            let mut ivg_matches = 0usize;
+            for vt in &bundle.variant_tables {
+                let mut mode_hits = 0usize;
+                for iv in &vt.variants {
+                    if iv.variant_idx == v.id {
+                        mode_hits += 1;
+                        ivg_matches += 1;
+                        let has_exact_row_cond = iv.conditions.iter().any(|c| {
+                            c.cond_type == 3
+                                && c.axis == 8193
+                                && c.op == 5
+                                && c.value == v.rows as u64
+                        });
+                        if !has_exact_row_cond {
+                            return Err(ExtRuntimeError::Validation(format!(
+                                "{name}: @IVG variant id={} does not match gemm_variants_v1 rows={}",
+                                v.id, v.rows
+                            )));
+                        }
+                    }
+                }
+                if mode_hits > 1 {
+                    return Err(ExtRuntimeError::Validation(format!(
+                        "{name}: duplicate @IVG entry for variant id={} in mode table 0x{:x}",
+                        v.id, vt.mode_id
+                    )));
+                }
+            }
+            if ivg_matches == 0 {
                 return Err(ExtRuntimeError::Validation(format!(
                     "{name}: gemm_variants_v1 variant id={} (rows={}) missing from @IVG",
                     v.id, v.rows
                 )));
             }
-            let has_inb = bundle
-                .instruction_blobs
-                .iter()
-                .any(|b| b.variant_id == Some(v.id));
-            if !has_inb {
+            let mut has_inst = false;
+            let mut has_boot = false;
+            for b in &bundle.instruction_blobs {
+                if b.variant_id != Some(v.id) {
+                    continue;
+                }
+                if b.kind == BlobKind::Instruction && b.data_len > 0 {
+                    has_inst = true;
+                }
+                if b.kind == BlobKind::ImemBootstrap {
+                    if b.data_len == 0 || (b.data_len & 3) != 0 || b.data_len > MAX_IMEM_BOOT_BYTES
+                    {
+                        return Err(ExtRuntimeError::Validation(format!(
+                            "{name}: gemm_variants_v1 variant id={} has invalid IMEM bootstrap length {} B",
+                            v.id, b.data_len
+                        )));
+                    }
+                    has_boot = true;
+                }
+            }
+            if !has_inst || !has_boot {
                 return Err(ExtRuntimeError::Validation(format!(
-                    "{name}: gemm_variants_v1 variant id={} (rows={}) has no @INB blobs",
+                    "{name}: gemm_variants_v1 variant id={} (rows={}) requires non-empty instruction and IMEM bootstrap @INB blobs",
                     v.id, v.rows
                 )));
             }

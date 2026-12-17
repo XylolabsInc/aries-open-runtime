@@ -312,12 +312,49 @@ pub struct PinnedHostBuffer {
 
 impl PinnedHostBuffer {
     pub fn new(device: Arc<dyn AriesDevice>, byte_len: usize, dir: DmaDirection) -> Result<Self> {
+        match Self::new_or_retain(device, byte_len, dir) {
+            Ok(buf) => Ok(buf),
+            Err(boxed) => {
+                let (mut retained, err) = *boxed;
+                // Backing pages remain registered on the device: never return them to the heap
+                // allocator while the hardware/driver may still retain the registration.
+                let leaked_storage = std::mem::take(&mut retained.storage);
+                std::mem::forget(leaked_storage);
+                retained.pinned_chunks.clear();
+                Err(err)
+            }
+        }
+    }
+
+    /// Allocate a 4 KiB-aligned DMA buffer and attempt to pin it.
+    ///
+    /// - Full pin success: returns `Ok(buf)` with `buf.is_pinned() == true`.
+    /// - Pin failure with clean rollback: returns `Ok(buf)` with `buf.is_pinned() == false`, so
+    ///   callers may safely fall back to unpinned or base buffers.
+    /// - Pin failure whose rollback `dma_unpin` fails: returns `Err(Box::new((buf, err)))`
+    ///   retaining full ownership of the backing allocation, device handle, and remaining live
+    ///   `pinned_chunks` until the caller retries `buf.try_unpin()` or tears down the device.
+    pub fn new_or_retain(
+        device: Arc<dyn AriesDevice>,
+        byte_len: usize,
+        dir: DmaDirection,
+    ) -> std::result::Result<Self, Box<(Self, RuntimeError)>> {
         if byte_len == 0 {
-            return Err(RuntimeError::InvalidConfig(
-                "cannot pin zero-length DMA buffer".into(),
-            ));
+            let empty = Self {
+                device,
+                storage: Box::new([]),
+                align_off: 0,
+                byte_len: 0,
+                dir,
+                pinned_chunks: Vec::new(),
+            };
+            return Err(Box::new((
+                empty,
+                RuntimeError::InvalidConfig("cannot pin zero-length DMA buffer".into()),
+            )));
         }
         const PAGE_SIZE: usize = 4096;
+        const MAX_POLL_CHUNKS: usize = 16;
         let storage = vec![0u8; byte_len + PAGE_SIZE].into_boxed_slice();
         let raw_ptr = storage.as_ptr() as usize;
         let align_off = (PAGE_SIZE - (raw_ptr & (PAGE_SIZE - 1))) & (PAGE_SIZE - 1);
@@ -329,13 +366,13 @@ impl PinnedHostBuffer {
             .flatten()
             .map(|fi| fi.poll_dma_threshold as usize)
             .unwrap_or(0);
-        let use_chunked_poll = poll_threshold >= PAGE_SIZE
+        let chunk_cap = (poll_threshold / PAGE_SIZE) * PAGE_SIZE;
+        let use_chunked_poll = chunk_cap >= PAGE_SIZE
             && byte_len > poll_threshold
-            && byte_len <= poll_threshold.saturating_mul(16)
+            && byte_len.div_ceil(chunk_cap) <= MAX_POLL_CHUNKS
             && std::env::var_os("ARIES_NO_CHUNKED_POLL").is_none();
 
         let planned_chunks: Vec<(usize, usize)> = if use_chunked_poll {
-            let chunk_cap = (poll_threshold / PAGE_SIZE) * PAGE_SIZE;
             let mut v = Vec::with_capacity(byte_len.div_ceil(chunk_cap));
             let mut off = 0usize;
             while off < byte_len {
@@ -361,21 +398,52 @@ impl PinnedHostBuffer {
                 break;
             }
         }
-        if !pin_ok {
-            for &(off, clen) in &pinned_chunks {
-                let _ = device.dma_unpin(base_ptr + off as u64, clen as u64, dir);
-            }
-            pinned_chunks.clear();
-        }
-
-        Ok(Self {
+        let mut buf = Self {
             device,
             storage,
             align_off,
             byte_len,
             dir,
             pinned_chunks,
-        })
+        };
+        if !pin_ok && let Err(unpin_err) = buf.try_unpin() {
+            return Err(Box::new((buf, unpin_err)));
+        }
+        Ok(buf)
+    }
+
+    /// Attempt to release every active DMA registration owned by this buffer.
+    ///
+    /// Chunks whose `dma_unpin` succeeds are removed; any chunk whose `dma_unpin` fails remains
+    /// tracked in `pinned_chunks` so backing storage stays pinned and callers can retry cleanup
+    /// before teardown.
+    pub fn try_unpin(&mut self) -> Result<()> {
+        if self.pinned_chunks.is_empty() {
+            return Ok(());
+        }
+        let base_ptr = self.as_slice().as_ptr() as u64;
+        let mut remaining = Vec::new();
+        let mut first_err: Option<RuntimeError> = None;
+        for &(off, clen) in &self.pinned_chunks {
+            match self
+                .device
+                .dma_unpin(base_ptr + off as u64, clen as u64, self.dir)
+            {
+                Ok(()) => {}
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(RuntimeError::Ioctl(e));
+                    }
+                    remaining.push((off, clen));
+                }
+            }
+        }
+        self.pinned_chunks = remaining;
+        if let Some(err) = first_err {
+            Err(err)
+        } else {
+            Ok(())
+        }
     }
 
     pub fn is_pinned(&self) -> bool {
@@ -460,13 +528,12 @@ impl PinnedHostBuffer {
 
 impl Drop for PinnedHostBuffer {
     fn drop(&mut self) {
-        if !self.pinned_chunks.is_empty() {
-            let base_ptr = self.as_slice().as_ptr() as u64;
-            for &(off, clen) in &self.pinned_chunks {
-                let _ = self
-                    .device
-                    .dma_unpin(base_ptr + off as u64, clen as u64, self.dir);
-            }
+        if self.try_unpin().is_err() && !self.pinned_chunks.is_empty() {
+            // Never return backing memory to the allocator while a device registration remains
+            // active; leak the boxed slice until process exit / device teardown instead.
+            let leaked_storage = std::mem::take(&mut self.storage);
+            std::mem::forget(leaked_storage);
+            self.pinned_chunks.clear();
         }
     }
 }

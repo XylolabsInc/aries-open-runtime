@@ -891,6 +891,211 @@ mod tests {
     }
 
     #[test]
+    fn chunked_polled_pinned_buffer_caps_registrations_at_16_for_unaligned_thresholds() {
+        struct CustomThresholdDevice {
+            inner: Arc<MockDevice>,
+            threshold: u32,
+        }
+        impl AriesDevice for CustomThresholdDevice {
+            fn backend_name(&self) -> &'static str {
+                "custom-threshold-mock"
+            }
+            fn driver_info(&self) -> aries_ioctl::Result<aries_ioctl::DriverInfo> {
+                self.inner.driver_info()
+            }
+            fn fast_info(&self) -> aries_ioctl::Result<Option<aries_ioctl::FastInfo>> {
+                Ok(self.inner.fast_info()?.map(|mut fi| {
+                    fi.poll_dma_threshold = self.threshold;
+                    fi
+                }))
+            }
+            fn telemetry(&self) -> aries_ioctl::Result<aries_ioctl::HardwareTelemetry> {
+                self.inner.telemetry()
+            }
+            fn alloc_ddr(&self, s: u64, a: u8, f: Option<u64>) -> aries_ioctl::Result<u64> {
+                self.inner.alloc_ddr(s, a, f)
+            }
+            fn free_ddr(&self, p: u64) -> aries_ioctl::Result<()> {
+                self.inner.free_ddr(p)
+            }
+            fn dma_write(&self, a: u64, d: &[u8]) -> aries_ioctl::Result<()> {
+                self.inner.dma_write(a, d)
+            }
+            fn dma_read(&self, a: u64, d: &mut [u8]) -> aries_ioctl::Result<()> {
+                self.inner.dma_read(a, d)
+            }
+            fn dma_pin(
+                &self,
+                p: u64,
+                s: u64,
+                dir: aries_ioctl::DmaDirection,
+            ) -> aries_ioctl::Result<()> {
+                self.inner.dma_pin(p, s, dir)
+            }
+            fn dma_unpin(
+                &self,
+                p: u64,
+                s: u64,
+                dir: aries_ioctl::DmaDirection,
+            ) -> aries_ioctl::Result<()> {
+                self.inner.dma_unpin(p, s, dir)
+            }
+            fn lock_cores(
+                &self,
+                r: aries_ioctl::CoreSelection,
+                m: aries_ioctl::LockCoreMode,
+            ) -> aries_ioctl::Result<aries_ioctl::CoreLockGrant> {
+                self.inner.lock_cores(r, m)
+            }
+            fn unlock_cores(&self, s: aries_ioctl::CoreSelection) -> aries_ioctl::Result<()> {
+                self.inner.unlock_cores(s)
+            }
+            fn post_infer(&self, s: aries_ioctl::CoreSelection) -> aries_ioctl::Result<()> {
+                self.inner.post_infer(s)
+            }
+            fn post_infer_cq(
+                &self,
+                s: aries_ioctl::CoreSelection,
+                c: u32,
+            ) -> aries_ioctl::Result<()> {
+                self.inner.post_infer_cq(s, c)
+            }
+            fn wait_done(&self, s: aries_ioctl::CoreSelection, t: u64) -> aries_ioctl::Result<()> {
+                self.inner.wait_done(s, t)
+            }
+            fn process_snapshots(&self) -> aries_ioctl::Result<Vec<aries_ioctl::ProcessInfo>> {
+                self.inner.process_snapshots()
+            }
+        }
+
+        // Unaligned thresholds (65,535 -> 61,440 B page chunk; 8,191 -> 4,096 B page chunk)
+        // previously produced 18 and 32 registrations at 16 * threshold; hard 16-chunk cap must
+        // keep registration counts <= 16 (falling back to 1 contiguous pin above 16 * chunk_cap).
+        for &(threshold, len, expected_chunks) in &[
+            (65_535u32, 65_535usize * 16, 1usize),
+            (65_535u32, 61_440usize * 16, 16usize),
+            (8_191u32, 8_191usize * 16, 1usize),
+            (8_191u32, 4_096usize * 16, 16usize),
+        ] {
+            let mock = Arc::new(MockDevice::new());
+            let dev: Arc<dyn AriesDevice> = Arc::new(CustomThresholdDevice {
+                inner: mock.clone(),
+                threshold,
+            });
+            let buf = PinnedHostBuffer::new(dev, len, aries_ioctl::DmaDirection::ToDevice).unwrap();
+            assert_eq!(
+                buf.pinned_chunk_count(),
+                expected_chunks,
+                "threshold={threshold} len={len}"
+            );
+            drop(buf);
+            assert_eq!(mock.stats().dma_pin_count, mock.stats().dma_unpin_count);
+        }
+    }
+
+    #[test]
+    fn infer_raw_with_timeout_poisons_model_and_retains_core_lease_on_wait_timeout() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct WaitTimeoutDevice {
+            inner: Arc<MockDevice>,
+            post_calls: AtomicUsize,
+            unlock_calls: AtomicUsize,
+        }
+        impl AriesDevice for WaitTimeoutDevice {
+            fn backend_name(&self) -> &'static str {
+                "wait-timeout-mock"
+            }
+            fn driver_info(&self) -> aries_ioctl::Result<aries_ioctl::DriverInfo> {
+                self.inner.driver_info()
+            }
+            fn fast_info(&self) -> aries_ioctl::Result<Option<aries_ioctl::FastInfo>> {
+                self.inner.fast_info()
+            }
+            fn telemetry(&self) -> aries_ioctl::Result<aries_ioctl::HardwareTelemetry> {
+                self.inner.telemetry()
+            }
+            fn alloc_ddr(&self, s: u64, a: u8, f: Option<u64>) -> aries_ioctl::Result<u64> {
+                self.inner.alloc_ddr(s, a, f)
+            }
+            fn free_ddr(&self, p: u64) -> aries_ioctl::Result<()> {
+                self.inner.free_ddr(p)
+            }
+            fn dma_write(&self, a: u64, d: &[u8]) -> aries_ioctl::Result<()> {
+                self.inner.dma_write(a, d)
+            }
+            fn dma_read(&self, a: u64, d: &mut [u8]) -> aries_ioctl::Result<()> {
+                self.inner.dma_read(a, d)
+            }
+            fn lock_cores(
+                &self,
+                r: aries_ioctl::CoreSelection,
+                m: aries_ioctl::LockCoreMode,
+            ) -> aries_ioctl::Result<aries_ioctl::CoreLockGrant> {
+                self.inner.lock_cores(r, m)
+            }
+            fn unlock_cores(&self, s: aries_ioctl::CoreSelection) -> aries_ioctl::Result<()> {
+                self.unlock_calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.unlock_cores(s)
+            }
+            fn post_infer(&self, s: aries_ioctl::CoreSelection) -> aries_ioctl::Result<()> {
+                self.post_calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.post_infer(s)
+            }
+            fn post_infer_cq(
+                &self,
+                s: aries_ioctl::CoreSelection,
+                c: u32,
+            ) -> aries_ioctl::Result<()> {
+                self.inner.post_infer_cq(s, c)
+            }
+            fn wait_done(&self, _s: aries_ioctl::CoreSelection, t: u64) -> aries_ioctl::Result<()> {
+                Err(aries_ioctl::IoctlError::Timeout { timeout_ms: t })
+            }
+            fn process_snapshots(&self) -> aries_ioctl::Result<Vec<aries_ioctl::ProcessInfo>> {
+                self.inner.process_snapshots()
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "aries_rt_test_raw_timeout_{}.mxq",
+            std::process::id()
+        ));
+        write_test_mxq(&tmp, 256);
+        let mock = Arc::new(MockDevice::new());
+        let dev = Arc::new(WaitTimeoutDevice {
+            inner: mock,
+            post_calls: AtomicUsize::new(0),
+            unlock_calls: AtomicUsize::new(0),
+        });
+        let rt = AriesRuntime::from_device(dev.clone());
+        let model = rt.load_mxq(&tmp, Some(CoreMode::Single)).unwrap();
+
+        let input = vec![1u8; 8 * 8 * 3];
+        let err1 = model.infer_raw_with_timeout(&input, 50).unwrap_err();
+        assert!(err1.to_string().contains("timed out") || err1.to_string().contains("Timeout"));
+        assert_eq!(dev.post_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            dev.unlock_calls.load(Ordering::SeqCst),
+            0,
+            "core lease must stay locked after post_infer + wait_done timeout"
+        );
+
+        let err2 = model.infer_raw_with_timeout(&input, 50).unwrap_err();
+        assert!(
+            err2.to_string().contains("poisoned"),
+            "second call after timeout must fail closed as poisoned, got: {err2}"
+        );
+        assert_eq!(
+            dev.post_calls.load(Ordering::SeqCst),
+            1,
+            "poisoned model must not issue a second post_infer"
+        );
+        drop(model);
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
     fn per_region_axi4_alignment_relocation() {
         let tmp = std::env::temp_dir().join(format!(
             "aries_rt_test_region_align_{}.mxq",
