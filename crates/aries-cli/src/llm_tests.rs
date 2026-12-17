@@ -644,6 +644,23 @@ fn pack_llm_mmlu_continuation_scoring_and_pinned_manifest_provenance() {
     );
     assert_eq!(manifest.answer_cue, "Answer:");
     assert_eq!(manifest.expected_jsonl_sha256.len(), 64);
+    let manifest_sha256 = aries_ext::hex_encode(&aries_ext::sha256_bytes(
+        PINNED_MMLU_1000_MANIFEST_JSON.as_bytes(),
+    ));
+    assert_eq!(
+        manifest_sha256,
+        "fe8ded239d60549079e63efe4864ac02a06b61f1a87e935bd22a37070485b1fa"
+    );
+    let pinned_report = build_pinned_manifest_report(&manifest, &manifest_sha256, true, true, true);
+    assert_eq!(
+        pinned_report["manifest_sha256"].as_str(),
+        Some("fe8ded239d60549079e63efe4864ac02a06b61f1a87e935bd22a37070485b1fa")
+    );
+    assert_eq!(
+        pinned_report["expected_jsonl_sha256"].as_str(),
+        Some(manifest.expected_jsonl_sha256.as_str())
+    );
+    assert_eq!(pinned_report["verified"].as_bool(), Some(true));
     assert!(
         manifest
             .ordered_mmlu_indices
@@ -697,7 +714,7 @@ fn pack_llm_mmlu_continuation_scoring_and_pinned_manifest_provenance() {
     };
     let base_ids = tok.encode(q_byte.prompt.as_deref().unwrap()).unwrap();
     let (prefix, opt_ids) =
-        resolve_mmlu_prompt_and_options(&q_byte, Some(&tok), &manifest).unwrap();
+        resolve_mmlu_prompt_and_options(&q_byte, Some(&tok), None, &manifest).unwrap();
     assert_eq!(
         prefix.len(),
         base_ids.len() + 1,
@@ -705,6 +722,159 @@ fn pack_llm_mmlu_continuation_scoring_and_pinned_manifest_provenance() {
     );
     assert_eq!(*prefix.last().unwrap(), 32u32);
     assert_eq!(opt_ids, [65, 66, 67, 68]);
+
+    // 2b. Mixed row (prompt + input_ids) on byte-level tokenizer:
+    //     pre-space input_ids with [65,66,67,68] scores one token early and MUST be rejected;
+    //     post-space input_ids matching derived prefix + [65,66,67,68] MUST be accepted.
+    let q_byte_mixed_early = MmluQuestion {
+        id: "byte_mixed_early".into(),
+        mmlu_index: Some(1),
+        subject: "math".into(),
+        category: "STEM".into(),
+        input_ids: Some(base_ids.clone()),
+        prompt: q_byte.prompt.clone(),
+        option_token_ids: Some([65, 66, 67, 68]),
+        answer: 1,
+    };
+    assert!(
+        resolve_mmlu_prompt_and_options(&q_byte_mixed_early, Some(&tok), None, &manifest).is_err(),
+        "mixed byte-level row missing trailing shared space token must be rejected"
+    );
+    let q_byte_mixed_ok = MmluQuestion {
+        id: "byte_mixed_ok".into(),
+        mmlu_index: Some(1),
+        subject: "math".into(),
+        category: "STEM".into(),
+        input_ids: Some(prefix.clone()),
+        prompt: q_byte.prompt.clone(),
+        option_token_ids: Some([65, 66, 67, 68]),
+        answer: 1,
+    };
+    assert_eq!(
+        resolve_mmlu_prompt_and_options(&q_byte_mixed_ok, Some(&tok), None, &manifest).unwrap(),
+        (prefix, [65, 66, 67, 68])
+    );
+
+    // 2c. Space-prefixed Gemma-style tokenizer with explicit bos_token_id=2:
+    //     " A".." D" merge into single option tokens [562, 603, 565, 622], while bare
+    //     "A".."D" have distinct IDs [65, 66, 67, 68]. Mixed rows MUST reject bare-letter IDs
+    //     and wrong/double leading tokens, while accepting frozen explicit <bos>=2 + [562..622].
+    let mut g_vocab = serde_json::Map::new();
+    g_vocab.insert("<bos>".into(), serde_json::json!(2u32));
+    for b in 33u8..=126u8 {
+        g_vocab.insert((b as char).to_string(), serde_json::json!(b as u32));
+    }
+    g_vocab.insert("\u{0120}".into(), serde_json::json!(32u32));
+    g_vocab.insert("\u{010a}".into(), serde_json::json!(10u32));
+    g_vocab.insert("\u{0120}A".into(), serde_json::json!(562u32));
+    g_vocab.insert("\u{0120}B".into(), serde_json::json!(603u32));
+    g_vocab.insert("\u{0120}C".into(), serde_json::json!(565u32));
+    g_vocab.insert("\u{0120}D".into(), serde_json::json!(622u32));
+    let g_tok_json = serde_json::json!({
+        "normalizer": serde_json::Value::Null,
+        "pre_tokenizer": {
+            "type": "ByteLevel",
+            "add_prefix_space": false,
+            "use_regex": false
+        },
+        "post_processor": { "type": "ByteLevel" },
+        "decoder": { "type": "ByteLevel" },
+        "model": {
+            "type": "BPE",
+            "vocab": g_vocab,
+            "merges": ["\u{0120} A", "\u{0120} B", "\u{0120} C", "\u{0120} D"],
+            "ignore_merges": false,
+            "byte_fallback": false
+        },
+        "added_tokens": [
+            { "id": 2, "content": "<bos>", "special": true, "normalized": false }
+        ]
+    });
+    let g_tok = aries_rt::SimpleTokenizer::from_hf_bytes(
+        serde_json::to_vec(&g_tok_json).unwrap().as_slice(),
+    )
+    .expect("build gemma-style tokenizer");
+    let g_prompt = "2+2?\nA. 3\nB. 4\nC. 5\nD. 6\nAnswer:";
+    let g_base = g_tok.encode(g_prompt).unwrap();
+    let mut g_with_bos = Vec::with_capacity(g_base.len() + 1);
+    g_with_bos.push(2u32);
+    g_with_bos.extend_from_slice(&g_base);
+
+    let q_gemma_frozen = MmluQuestion {
+        id: "gemma_frozen".into(),
+        mmlu_index: Some(1),
+        subject: "math".into(),
+        category: "STEM".into(),
+        input_ids: Some(g_with_bos.clone()),
+        prompt: Some(g_prompt.into()),
+        option_token_ids: Some([562, 603, 565, 622]),
+        answer: 1,
+    };
+    assert_eq!(
+        resolve_mmlu_prompt_and_options(&q_gemma_frozen, Some(&g_tok), Some(2), &manifest).unwrap(),
+        (g_with_bos.clone(), [562, 603, 565, 622]),
+        "frozen Gemma 4 row with explicit leading <bos> must be accepted and preserve <bos>"
+    );
+    assert_eq!(
+        resolve_mmlu_prompt_and_options(&q_gemma_frozen, Some(&g_tok), None, &manifest).unwrap(),
+        (g_with_bos.clone(), [562, 603, 565, 622]),
+        "frozen Gemma 4 row must also preserve tokenizer <bos> when runner bos_token_id is None"
+    );
+
+    // Reject bare-letter option_token_ids on a mixed row (Codex counterexample).
+    let q_gemma_bare = MmluQuestion {
+        id: "gemma_bare".into(),
+        mmlu_index: Some(1),
+        subject: "math".into(),
+        category: "STEM".into(),
+        input_ids: Some(g_with_bos.clone()),
+        prompt: Some(g_prompt.into()),
+        option_token_ids: Some([65, 66, 67, 68]),
+        answer: 1,
+    };
+    assert!(
+        resolve_mmlu_prompt_and_options(&q_gemma_bare, Some(&g_tok), Some(2), &manifest).is_err(),
+        "mixed row supplying bare-letter option IDs must be rejected"
+    );
+
+    // Reject wrong leading token and duplicate <bos> on a mixed row.
+    let mut g_bad_bos = Vec::with_capacity(g_base.len() + 1);
+    g_bad_bos.push(999u32);
+    g_bad_bos.extend_from_slice(&g_base);
+    let q_gemma_bad_bos = MmluQuestion {
+        id: "gemma_bad_bos".into(),
+        mmlu_index: Some(1),
+        subject: "math".into(),
+        category: "STEM".into(),
+        input_ids: Some(g_bad_bos),
+        prompt: Some(g_prompt.into()),
+        option_token_ids: Some([562, 603, 565, 622]),
+        answer: 1,
+    };
+    assert!(
+        resolve_mmlu_prompt_and_options(&q_gemma_bad_bos, Some(&g_tok), Some(2), &manifest)
+            .is_err(),
+        "mixed row with wrong leading token must be rejected"
+    );
+    let mut g_double_bos = Vec::with_capacity(g_base.len() + 2);
+    g_double_bos.push(2u32);
+    g_double_bos.push(2u32);
+    g_double_bos.extend_from_slice(&g_base);
+    let q_gemma_double_bos = MmluQuestion {
+        id: "gemma_double_bos".into(),
+        mmlu_index: Some(1),
+        subject: "math".into(),
+        category: "STEM".into(),
+        input_ids: Some(g_double_bos),
+        prompt: Some(g_prompt.into()),
+        option_token_ids: Some([562, 603, 565, 622]),
+        answer: 1,
+    };
+    assert!(
+        resolve_mmlu_prompt_and_options(&q_gemma_double_bos, Some(&g_tok), Some(2), &manifest)
+            .is_err(),
+        "mixed row with duplicate leading <bos> token must be rejected"
+    );
 
     // 3. Reject text prompt missing pinned "Answer:" cue.
     let q_bad_cue = MmluQuestion {
@@ -717,7 +887,7 @@ fn pack_llm_mmlu_continuation_scoring_and_pinned_manifest_provenance() {
         option_token_ids: None,
         answer: 1,
     };
-    assert!(resolve_mmlu_prompt_and_options(&q_bad_cue, Some(&tok), &manifest).is_err());
+    assert!(resolve_mmlu_prompt_and_options(&q_bad_cue, Some(&tok), None, &manifest).is_err());
 
     // 4. Reject pre-tokenized input_ids without explicit option_token_ids.
     let q_missing_opts = MmluQuestion {
@@ -730,7 +900,7 @@ fn pack_llm_mmlu_continuation_scoring_and_pinned_manifest_provenance() {
         option_token_ids: None,
         answer: 0,
     };
-    assert!(resolve_mmlu_prompt_and_options(&q_missing_opts, Some(&tok), &manifest).is_err());
+    assert!(resolve_mmlu_prompt_and_options(&q_missing_opts, Some(&tok), None, &manifest).is_err());
 
     // 5. Reject explicit option_token_ids that do not match prompt continuations.
     let q_mismatch_opts = MmluQuestion {
@@ -743,5 +913,7 @@ fn pack_llm_mmlu_continuation_scoring_and_pinned_manifest_provenance() {
         option_token_ids: Some([48, 49, 50, 51]),
         answer: 0,
     };
-    assert!(resolve_mmlu_prompt_and_options(&q_mismatch_opts, Some(&tok), &manifest).is_err());
+    assert!(
+        resolve_mmlu_prompt_and_options(&q_mismatch_opts, Some(&tok), None, &manifest).is_err()
+    );
 }

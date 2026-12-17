@@ -4381,6 +4381,13 @@ impl PackLlmRunner {
         }
     }
 
+    pub fn bos_token_id(&self) -> Option<u32> {
+        match self {
+            Self::Gemma4(r) => r.bos_token_id(),
+            Self::QwenLlama(r) => r.bos_token_id(),
+        }
+    }
+
     pub fn eos_token_ids(&self) -> &[u32] {
         match self {
             Self::Gemma4(r) => r.eos_token_ids(),
