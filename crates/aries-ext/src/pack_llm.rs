@@ -113,9 +113,11 @@ pub enum PackBackend {
     Mock,
     /// Host CPU reference simulator matching live MLA100 silicon arithmetic.
     ///
-    /// Host-side single-precision `exp` and `tanh` activations use deterministic portable
-    /// IEEE-754 binary64 arithmetic (`portable_math`), so `CpuSim` and device-backed runs
-    /// produce 0-ULP bit-identical logits across both Linux x86-64 and macOS arm64.
+    /// Host-side activations (`expf`, `tanhf`), Gated DeltaNet `softplus` (`lnf`), Gemma 4 audio
+    /// query scaling, and shared attention softmax normalizers (`exp`) use deterministic portable
+    /// IEEE-754 binary64 arithmetic (`portable_math`) with fixed summation order rather than
+    /// platform `libm`. Tested Llama 3, Qwen2.5/3/3.5, and Gemma 4 fixtures produce identical
+    /// logits at 0 ULP across Linux x86-64 and macOS arm64.
     CpuSim,
 }
 
@@ -2263,11 +2265,11 @@ impl FlatKvCache {
             }
             let mut sum = 0.0f64;
             for sc in &mut scores_buf[..win_len] {
-                let e = f64::from(*sc - max_s).exp();
+                let e = crate::portable_math::portable_exp_f64(f64::from(*sc - max_s));
                 *sc = e as f32;
                 sum += e;
             }
-            let inv = (1.0 / sum.max(1e-30)) as f32;
+            let inv = (1.0f64 / sum.max(1e-30)) as f32;
             let dst = &mut out[h * hd..(h + 1) * hd];
             dst.fill(0.0);
             for (wi, t) in (t_start..seq_len).enumerate() {
@@ -5956,5 +5958,38 @@ mod tests {
                 Err(ExtRuntimeError::Validation(message)) if message.contains(reason)
             ));
         }
+    }
+
+    #[test]
+    fn flat_kv_cache_attend_into_four_key_witness_cross_host_bit_exact() {
+        // Cross-host regression for the 4-key attention witness where platform `f64::exp`
+        // diverged by 1 ULP between macOS arm64 (`0x3f00005d`) and Linux x86-64 (`0x3f00005c`).
+        let hd = 128usize;
+        let mut kv = FlatKvCache::new(8, 1, hd).unwrap();
+        let key_score_bits = [0xb7ba_8000u32, 0xc178_9751, 0xc1f4_cb90, 0x0000_0000];
+        let mut k = vec![0.0f32; hd];
+        let mut v = vec![0.0f32; hd];
+        for (pos, &bits) in key_score_bits.iter().enumerate() {
+            k.fill(0.0);
+            v.fill(0.0);
+            k[0] = f32::from_bits(bits);
+            if pos == 3 {
+                v[0] = 1.0;
+            }
+            kv.write_pos(pos, &k, &v);
+        }
+        let mut q = vec![0.0f32; hd];
+        q[0] = 1.0;
+        let mut scores_buf = vec![0.0f32; 8];
+        let mut out = vec![0.0f32; hd];
+        kv.attend_into(&q, 4, 1, 1.0, None, &mut scores_buf, &mut out);
+        assert_eq!(
+            out[0].to_bits(),
+            0x3f00_005c,
+            "expected cross-host bit-exact 0x3f00005c, got {:#010x} ({})",
+            out[0].to_bits(),
+            out[0]
+        );
+        assert!(out[1..].iter().all(|&x| x.to_bits() == 0));
     }
 }
