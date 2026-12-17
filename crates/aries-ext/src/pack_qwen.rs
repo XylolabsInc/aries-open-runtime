@@ -14,7 +14,7 @@ use aries_ioctl::{AriesDevice, CoreSelection, LockCoreMode, MockDevice};
 use aries_rt::{AriesRuntime, SimpleTokenizer};
 use serde_json::Value;
 
-use crate::archive::{FEATURE_HADAMARD_BLOCK_V1, MxqPackArchive};
+use crate::archive::{FEATURE_A16_S8S8_V1, FEATURE_HADAMARD_BLOCK_V1, MxqPackArchive};
 use crate::error::{ExtRuntimeError, Result};
 use crate::pack_llm::{
     BankAllocator, FlatKvCache, HostTable, MlpGateUp, PackBackend, PackGenReport, PackLlmOptions,
@@ -964,8 +964,19 @@ impl QwenLlamaPackRunner {
         let qkv_buf_len = cfg.qkv_proj_dim.max(gdn_dims.in_proj_dim);
 
         let mut alloc = BankAllocator::new(opts.num_banks);
-        let max_in = h.max(inter).max(q_dim).max(gdn_dims.val_dim);
-        let max_out = cfg.vocab_size.max(cfg.gate_up_dim).max(qkv_buf_len);
+        let a16_scale = if reader.has_required_feature(FEATURE_A16_S8S8_V1) {
+            2
+        } else {
+            1
+        };
+        let max_in = h.max(inter).max(q_dim).max(gdn_dims.val_dim).div_ceil(64) * 64 * a16_scale;
+        let max_out = cfg
+            .vocab_size
+            .max(cfg.gate_up_dim)
+            .max(qkv_buf_len)
+            .div_ceil(64)
+            * 64
+            * a16_scale;
 
         let io = if let Some(ref d) = dev {
             Some(SharedIoArena::new(

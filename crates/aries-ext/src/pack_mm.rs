@@ -918,12 +918,17 @@ impl Gemma4MmEncoder {
         };
 
         let mut alloc = BankAllocator::new(opts.num_banks);
+        let a16_scale = if reader.has_required_feature(crate::archive::FEATURE_A16_S8S8_V1) {
+            2
+        } else {
+            1
+        };
         let io = if let Some(ref d) = dev {
             Some(SharedIoArena::new(
                 d,
                 &mut alloc,
-                16_384,
-                16_384,
+                16_384 * a16_scale,
+                16_384 * a16_scale,
                 opts.use_mmap_imem,
                 opts.shared_io,
             )?)

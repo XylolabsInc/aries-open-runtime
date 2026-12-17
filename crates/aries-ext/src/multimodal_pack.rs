@@ -371,6 +371,11 @@ impl VisionPackEncoder {
                 "VisionPackEncoder does not support hadamard_block_v1 rotated bundles".into(),
             ));
         }
+        if archive.has_required_feature(crate::archive::FEATURE_A16_S8S8_V1) {
+            return Err(ExtRuntimeError::Validation(
+                "VisionPackEncoder does not support a16_s8s8_v1 bundles".into(),
+            ));
+        }
         let family = detect_multimodal_pack_family(&archive).ok_or_else(|| {
             ExtRuntimeError::Validation(format!(
                 "cannot identify vision family from {}",
@@ -711,6 +716,11 @@ impl AudioPackEncoder {
         if archive.has_required_feature(crate::archive::FEATURE_HADAMARD_BLOCK_V1) {
             return Err(ExtRuntimeError::Validation(
                 "AudioPackEncoder does not support hadamard_block_v1 rotated bundles".into(),
+            ));
+        }
+        if archive.has_required_feature(crate::archive::FEATURE_A16_S8S8_V1) {
+            return Err(ExtRuntimeError::Validation(
+                "AudioPackEncoder does not support a16_s8s8_v1 bundles".into(),
             ));
         }
         let (model, tmp_guard) = load_subgraph_from_archive(rt, &archive, "audio", mode)?;

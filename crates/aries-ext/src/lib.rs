@@ -28,12 +28,12 @@ pub mod streaming;
 
 pub use archive::{
     BundleEntryMeta, BundleVerifyReport, CompressionKind, EntryKind, ExpertEntry, ExpertTable,
-    FEATURE_HADAMARD_BLOCK_V1, FLAG_COMPRESSED_CHUNKS, FLAG_HAS_EXPERT_TABLE,
-    FLAG_HAS_HADAMARD_ROTATION, FLAG_HAS_STREAM_CHUNKS, FLAG_HAS_XYLO_EXT, HostTensorDtype,
-    MAX_STREAM_CHUNK_BYTES, MXQP_HEADER_SIZE, MXQP_MAGIC, MXQP_VERSION, MXQP_VERSION_EXTENDED,
-    MxqPackArchive, MxqPackHeader, MxqPackManifest, PAYLOAD_ALIGN, StreamChunkDesc,
-    StreamChunkTable, TOC_ENTRY_SIZE, TocEntry, crc32_hash, decompress_bytes, hex_encode,
-    sha256_bytes,
+    FEATURE_A16_S8S8_V1, FEATURE_HADAMARD_BLOCK_V1, FLAG_COMPRESSED_CHUNKS,
+    FLAG_HAS_A16_ACTIVATIONS, FLAG_HAS_EXPERT_TABLE, FLAG_HAS_HADAMARD_ROTATION,
+    FLAG_HAS_STREAM_CHUNKS, FLAG_HAS_XYLO_EXT, HostTensorDtype, MAX_STREAM_CHUNK_BYTES,
+    MXQP_HEADER_SIZE, MXQP_MAGIC, MXQP_VERSION, MXQP_VERSION_EXTENDED, MxqPackArchive,
+    MxqPackHeader, MxqPackManifest, PAYLOAD_ALIGN, StreamChunkDesc, StreamChunkTable,
+    TOC_ENTRY_SIZE, TocEntry, crc32_hash, decompress_bytes, hex_encode, sha256_bytes,
 };
 pub use dyn_params::{DynParamValues, DynParamWriter};
 pub use error::{ExtRuntimeError, Result};

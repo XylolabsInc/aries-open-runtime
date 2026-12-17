@@ -1846,12 +1846,18 @@ impl LoadedModel {
         }
         exec_res?;
 
-        let mut out = vec![
-            0u8;
-            out_desc
-                .logical_elements()
-                .saturating_mul(out_desc.elem_bytes())
-        ];
+        let logical_elems = out_desc.logical_elements();
+        let padded_elems = out_desc.padded_elements();
+        let is_o16_s8s8 = out_desc.elem_bytes() == 1
+            && out_desc.logical_shape[0] == 1
+            && out_desc.logical_shape[1] == 1
+            && padded_elems == logical_elems.div_ceil(64).saturating_mul(128);
+        let out_bytes = if is_o16_s8s8 {
+            padded_elems
+        } else {
+            logical_elems.saturating_mul(out_desc.elem_bytes())
+        };
+        let mut out = vec![0u8; out_bytes];
         {
             let kind = if out.len() <= 65_536 {
                 DmaTransferKind::Polled
