@@ -299,25 +299,60 @@ struct QuarantinedDdr {
     phy_addr: u64,
     #[allow(dead_code)]
     byte_size: u64,
+    released: bool,
+}
+
+impl QuarantinedDdr {
+    fn release_now(&mut self) {
+        if !self.released {
+            let _ = self.device.free_ddr(self.phy_addr);
+            self.released = true;
+        }
+    }
+
+    fn disarm_keep_allocated(&mut self) {
+        self.released = true;
+    }
 }
 
 impl Drop for QuarantinedDdr {
     fn drop(&mut self) {
-        let _ = self.device.free_ddr(self.phy_addr);
+        if !self.released {
+            let _ = self.device.free_ddr(self.phy_addr);
+        }
     }
 }
 
 struct FaultGuardState {
     reason: String,
-    /// Retained leases drop before `quarantined_ddr` on full runtime teardown so DDR is never
-    /// freed while a core lease is still held.
+    /// `true` if a host<->device DMA fault occurred (no userspace DMA-drain ioctl exists).
+    dma_uncertain: bool,
+    /// `true` if a fault occurred on a caller-borrowed lease not owned by this guard.
+    unowned_fault: bool,
     leases: Vec<CoreLease>,
     quarantined_ddr: Vec<QuarantinedDdr>,
 }
 
+impl Drop for FaultGuardState {
+    fn drop(&mut self) {
+        // Unquiesced teardown: hardware/DMA completion has NOT been confirmed (and any core unlock
+        // could fail or leave an in-flight job referencing model DDR). Intentionally disarm both
+        // retained leases and quarantined DDR allocations rather than unlocking cores or calling
+        // `free_ddr` on memory the device may still own; on Linux the kernel driver cleans up all
+        // per-fd resources when `/dev/aries0` closes or the device is reset.
+        for lease in &mut self.leases {
+            lease.disarm_keep_locked();
+        }
+        for ddr in &mut self.quarantined_ddr {
+            ddr.disarm_keep_allocated();
+        }
+    }
+}
+
 /// Runtime-scoped quiescence guard retaining any `CoreLease` and model DDR allocations whose
 /// hardware/DMA completion became uncertain, preventing core unlock, DDR free, or reuse even
-/// across `LoadedModel` drop and reload until the `AriesRuntime` is torn down or reset.
+/// across `LoadedModel` drop, reload, and unquiesced `AriesRuntime` teardown until completion and
+/// unlock are explicitly confirmed (or the device fd closes / resets).
 #[derive(Default)]
 pub(crate) struct DeviceFaultGuard {
     state: Mutex<Option<FaultGuardState>>,
@@ -341,9 +376,20 @@ impl DeviceFaultGuard {
     }
 
     pub(crate) fn poison(&self, reason: String, lease: Option<CoreLease>) {
+        self.poison_inner(reason, lease, false);
+    }
+
+    pub(crate) fn poison_dma(&self, reason: String, lease: Option<CoreLease>) {
+        self.poison_inner(reason, lease, true);
+    }
+
+    fn poison_inner(&self, reason: String, lease: Option<CoreLease>, dma_uncertain: bool) {
+        let unowned = lease.is_none();
         let mut guard = self.state.lock().expect("device fault guard lock");
         match *guard {
             Some(ref mut st) => {
+                st.dma_uncertain |= dma_uncertain;
+                st.unowned_fault |= unowned;
                 if let Some(l) = lease {
                     st.leases.push(l);
                 }
@@ -355,11 +401,67 @@ impl DeviceFaultGuard {
                 }
                 *guard = Some(FaultGuardState {
                     reason,
+                    dma_uncertain,
+                    unowned_fault: unowned,
                     leases,
                     quarantined_ddr: Vec::new(),
                 });
             }
         }
+    }
+
+    /// Attempt to explicitly confirm hardware quiescence (`wait_done` + `unlock_cores`) for every
+    /// quarantined compute lease before releasing quarantined DDR allocations.
+    ///
+    /// Fails closed (retaining every lease and every DDR allocation) if a DMA fault occurred (no
+    /// userspace DMA-drain ioctl), if an unowned lease faulted, if any `wait_done` fails, or if
+    /// any `unlock_cores` fails.
+    pub(crate) fn try_quiesce(&self, timeout_ms: u64) -> Result<()> {
+        let mut guard = self.state.lock().expect("device fault guard lock");
+        let Some(ref mut st) = *guard else {
+            return Ok(());
+        };
+        if st.dma_uncertain {
+            return Err(RuntimeError::InvalidConfig(format!(
+                "cannot confirm DMA quiescence after fault ({}); keeping quarantined DDR and leases until fd close or device reset",
+                st.reason
+            )));
+        }
+        if st.unowned_fault {
+            return Err(RuntimeError::InvalidConfig(format!(
+                "cannot confirm quiescence for unowned lease fault ({}); keeping quarantined DDR until fd close or device reset",
+                st.reason
+            )));
+        }
+
+        let mut remaining = Vec::new();
+        let mut first_err: Option<RuntimeError> = None;
+        for mut lease in st.leases.drain(..) {
+            if first_err.is_some() {
+                remaining.push(lease);
+                continue;
+            }
+            if let Err(e) = lease.wait_done(timeout_ms) {
+                first_err = Some(RuntimeError::Ioctl(e));
+                remaining.push(lease);
+                continue;
+            }
+            if let Err(e) = lease.try_unlock() {
+                first_err = Some(RuntimeError::Ioctl(e));
+                remaining.push(lease);
+            }
+        }
+        st.leases = remaining;
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+
+        for ddr in &mut st.quarantined_ddr {
+            ddr.release_now();
+        }
+        st.quarantined_ddr.clear();
+        *guard = None;
+        Ok(())
     }
 
     /// If the runtime is currently poisoned, take ownership of `phy_addr` so `DdrAllocation::drop`
@@ -376,6 +478,7 @@ impl DeviceFaultGuard {
                 device,
                 phy_addr,
                 byte_size,
+                released: false,
             });
             true
         } else {

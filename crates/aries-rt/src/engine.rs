@@ -167,6 +167,15 @@ impl AriesRuntime {
         &self.dma_pool
     }
 
+    /// Attempt to confirm hardware quiescence (`wait_done` + `unlock_cores`) for every quarantined
+    /// compute lease before releasing quarantined DDR allocations.
+    ///
+    /// Fails closed (leaving all leases locked and all DDR allocations retained) if a DMA fault
+    /// occurred, if an unowned lease faulted, if `wait_done` fails, or if `unlock_cores` fails.
+    pub fn try_quiesce_quarantine(&self, timeout_ms: u64) -> Result<()> {
+        self.fault_guard.try_quiesce(timeout_ms)
+    }
+
     pub fn telemetry(&self) -> Result<DeviceTelemetry> {
         let driver = self.device.driver_info()?;
         let fast = self.device.fast_info()?;
@@ -1984,14 +1993,18 @@ impl LoadedModel {
         let dispatch = lease.dispatch_selection();
         let leased_cores = lease.selection();
 
+        let mut dma_fault = false;
         let run_res = (|| -> Result<Vec<u8>> {
-            self.memory_plan.ensure_imem_active(
+            if let Err(err) = self.memory_plan.ensure_imem_active(
                 self.device.as_ref(),
                 None,
                 core_seq,
                 self.model_uid,
                 &self.imem_tracker,
-            )?;
+            ) {
+                dma_fault = true;
+                return Err(err);
+            }
             {
                 let kind = if input_bytes.len() <= 65_536 {
                     DmaTransferKind::Polled
@@ -2000,10 +2013,14 @@ impl LoadedModel {
                 };
                 let _pg =
                     TraceGuard::dma_h2d(self.prof(), &self.model_name, input_bytes.len(), kind);
-                if input_bytes.len() <= 65_536 {
-                    self.device.dma_write_fast(in_addr, input_bytes, 20_000)?;
+                let wr = if input_bytes.len() <= 65_536 {
+                    self.device.dma_write_fast(in_addr, input_bytes, 20_000)
                 } else {
-                    self.device.dma_write(in_addr, input_bytes)?;
+                    self.device.dma_write(in_addr, input_bytes)
+                };
+                if let Err(err) = wr {
+                    dma_fault = true;
+                    return Err(err.into());
                 }
             }
             self.prepare_bar4_regs_for_lease(&lease, &[])?;
@@ -2025,10 +2042,14 @@ impl LoadedModel {
                     DmaTransferKind::PldaSg
                 };
                 let _pg = TraceGuard::dma_d2h(self.prof(), &self.model_name, out.len(), kind);
-                if out.len() <= 65_536 {
-                    self.device.dma_read_fast(out_addr, &mut out, 20_000)?;
+                let rd = if out.len() <= 65_536 {
+                    self.device.dma_read_fast(out_addr, &mut out, 20_000)
                 } else {
-                    self.device.dma_read(out_addr, &mut out)?;
+                    self.device.dma_read(out_addr, &mut out)
+                };
+                if let Err(err) = rd {
+                    dma_fault = true;
+                    return Err(err.into());
                 }
             }
             Ok(out)
@@ -2038,7 +2059,11 @@ impl LoadedModel {
             Ok(out) => Ok(out),
             Err(err) => {
                 self.imem_tracker.invalidate_rmi_for_selection(leased_cores);
-                self.fault_guard.poison(err.to_string(), Some(lease));
+                if dma_fault {
+                    self.fault_guard.poison_dma(err.to_string(), Some(lease));
+                } else {
+                    self.fault_guard.poison(err.to_string(), Some(lease));
+                }
                 Err(err)
             }
         }

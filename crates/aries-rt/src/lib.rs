@@ -1424,7 +1424,279 @@ mod tests {
             );
             assert!(rt.load_mxq(&tmp, Some(CoreMode::Single)).is_err());
             assert_eq!(mock.active_ddr_allocations(), active_ddr);
+            // Dropping the poisoned runtime without confirmed completion + unlock MUST ALSO keep
+            // both the locked core lease and the quarantined DDR allocated.
+            drop(rt);
+            assert_eq!(dev.unlocks.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                mock.active_ddr_allocations(),
+                active_ddr,
+                "unquiesced runtime teardown must never free quarantined DDR"
+            );
+            assert!(
+                mock.lock_cores(
+                    aries_ioctl::CoreSelection::all(),
+                    aries_ioctl::LockCoreMode::All
+                )
+                .is_err(),
+                "unquiesced runtime teardown must keep faulted cores locked"
+            );
         }
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn runtime_teardown_and_quiesce_never_free_ddr_when_wait_or_unlock_fails() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct TeardownFaultDevice {
+            inner: Arc<MockDevice>,
+            fail_post: AtomicBool,
+            fail_wait: AtomicBool,
+            fail_unlock: AtomicBool,
+            fail_input_dma: AtomicBool,
+            wait_calls: AtomicUsize,
+            unlock_calls: AtomicUsize,
+            free_calls: AtomicUsize,
+        }
+
+        impl AriesDevice for TeardownFaultDevice {
+            fn backend_name(&self) -> &'static str {
+                "teardown-fault-mock"
+            }
+            fn driver_info(&self) -> aries_ioctl::Result<aries_ioctl::DriverInfo> {
+                self.inner.driver_info()
+            }
+            fn fast_info(&self) -> aries_ioctl::Result<Option<aries_ioctl::FastInfo>> {
+                self.inner.fast_info()
+            }
+            fn telemetry(&self) -> aries_ioctl::Result<aries_ioctl::HardwareTelemetry> {
+                self.inner.telemetry()
+            }
+            fn alloc_ddr(
+                &self,
+                size: u64,
+                align_log2: u8,
+                fixed_addr: Option<u64>,
+            ) -> aries_ioctl::Result<u64> {
+                self.inner.alloc_ddr(size, align_log2, fixed_addr)
+            }
+            fn free_ddr(&self, addr: u64) -> aries_ioctl::Result<()> {
+                self.free_calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.free_ddr(addr)
+            }
+            fn lock_cores(
+                &self,
+                sel: aries_ioctl::CoreSelection,
+                mode: aries_ioctl::LockCoreMode,
+            ) -> aries_ioctl::Result<aries_ioctl::CoreLockGrant> {
+                self.inner.lock_cores(sel, mode)
+            }
+            fn unlock_cores(&self, sel: aries_ioctl::CoreSelection) -> aries_ioctl::Result<()> {
+                self.unlock_calls.fetch_add(1, Ordering::SeqCst);
+                if self.fail_unlock.load(Ordering::SeqCst) {
+                    return Err(aries_ioctl::IoctlError::Timeout { timeout_ms: 50 });
+                }
+                self.inner.unlock_cores(sel)
+            }
+            fn post_infer(&self, sel: aries_ioctl::CoreSelection) -> aries_ioctl::Result<()> {
+                self.inner.post_infer(sel)?;
+                if self.fail_post.load(Ordering::SeqCst) {
+                    return Err(aries_ioctl::IoctlError::Timeout { timeout_ms: 50 });
+                }
+                Ok(())
+            }
+            fn post_infer_cq(
+                &self,
+                sel: aries_ioctl::CoreSelection,
+                cq: u32,
+            ) -> aries_ioctl::Result<()> {
+                self.inner.post_infer_cq(sel, cq)
+            }
+            fn wait_done(
+                &self,
+                sel: aries_ioctl::CoreSelection,
+                timeout_ms: u64,
+            ) -> aries_ioctl::Result<()> {
+                self.wait_calls.fetch_add(1, Ordering::SeqCst);
+                if self.fail_wait.load(Ordering::SeqCst) {
+                    return Err(aries_ioctl::IoctlError::Timeout { timeout_ms });
+                }
+                self.inner.wait_done(sel, timeout_ms)
+            }
+            fn process_snapshots(&self) -> aries_ioctl::Result<Vec<aries_ioctl::ProcessInfo>> {
+                self.inner.process_snapshots()
+            }
+            fn dma_write(&self, addr: u64, data: &[u8]) -> aries_ioctl::Result<()> {
+                if self.fail_input_dma.load(Ordering::SeqCst) && data.len() == 8 * 8 * 3 {
+                    return Err(aries_ioctl::IoctlError::Timeout { timeout_ms: 50 });
+                }
+                self.inner.dma_write(addr, data)
+            }
+            fn dma_write_fast(
+                &self,
+                addr: u64,
+                data: &[u8],
+                timeout_us: u32,
+            ) -> aries_ioctl::Result<()> {
+                if self.fail_input_dma.load(Ordering::SeqCst) && data.len() == 8 * 8 * 3 {
+                    return Err(aries_ioctl::IoctlError::Timeout { timeout_ms: 50 });
+                }
+                self.inner.dma_write_fast(addr, data, timeout_us)
+            }
+            fn dma_read(&self, addr: u64, data: &mut [u8]) -> aries_ioctl::Result<()> {
+                self.inner.dma_read(addr, data)
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "aries_rt_test_teardown_quarantine_{}.mxq",
+            std::process::id()
+        ));
+        write_test_mxq(&tmp, 256);
+        let input = vec![1u8; 8 * 8 * 3];
+
+        // 1. Failed unlock during explicit quiescence + subsequent runtime teardown:
+        // DDR MUST remain allocated and cores MUST remain busy.
+        {
+            let mock = Arc::new(MockDevice::new());
+            let dev = Arc::new(TeardownFaultDevice {
+                inner: mock.clone(),
+                fail_post: AtomicBool::new(true),
+                fail_wait: AtomicBool::new(false),
+                fail_unlock: AtomicBool::new(true),
+                fail_input_dma: AtomicBool::new(false),
+                wait_calls: AtomicUsize::new(0),
+                unlock_calls: AtomicUsize::new(0),
+                free_calls: AtomicUsize::new(0),
+            });
+            let rt = AriesRuntime::from_device(dev.clone());
+            let model = rt.load_mxq(&tmp, Some(CoreMode::Single)).unwrap();
+            assert_eq!(mock.active_ddr_allocations(), 1);
+            assert!(model.infer_raw_with_timeout(&input, 50).is_err());
+            drop(model);
+            assert_eq!(mock.active_ddr_allocations(), 1);
+            assert_eq!(dev.free_calls.load(Ordering::SeqCst), 0);
+
+            assert!(
+                rt.try_quiesce_quarantine(50).is_err(),
+                "failed unlock_cores must fail quiescence and keep DDR quarantined"
+            );
+            assert_eq!(dev.wait_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(dev.unlock_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(dev.free_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(mock.active_ddr_allocations(), 1);
+            assert!(
+                mock.lock_cores(
+                    aries_ioctl::CoreSelection::all(),
+                    aries_ioctl::LockCoreMode::All
+                )
+                .is_err()
+            );
+
+            // Dropping the runtime after failed unlock must STILL not free quarantined DDR!
+            drop(rt);
+            assert_eq!(dev.free_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(mock.active_ddr_allocations(), 1);
+            assert!(
+                mock.lock_cores(
+                    aries_ioctl::CoreSelection::all(),
+                    aries_ioctl::LockCoreMode::All
+                )
+                .is_err()
+            );
+        }
+
+        // 2. Failed wait_done during explicit quiescence: never calls unlock_cores or free_ddr.
+        {
+            let mock = Arc::new(MockDevice::new());
+            let dev = Arc::new(TeardownFaultDevice {
+                inner: mock.clone(),
+                fail_post: AtomicBool::new(true),
+                fail_wait: AtomicBool::new(true),
+                fail_unlock: AtomicBool::new(false),
+                fail_input_dma: AtomicBool::new(false),
+                wait_calls: AtomicUsize::new(0),
+                unlock_calls: AtomicUsize::new(0),
+                free_calls: AtomicUsize::new(0),
+            });
+            let rt = AriesRuntime::from_device(dev.clone());
+            let model = rt.load_mxq(&tmp, Some(CoreMode::Single)).unwrap();
+            assert!(model.infer_raw_with_timeout(&input, 50).is_err());
+            drop(model);
+            assert!(rt.try_quiesce_quarantine(50).is_err());
+            assert_eq!(dev.wait_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(dev.unlock_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(dev.free_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(mock.active_ddr_allocations(), 1);
+            drop(rt);
+            assert_eq!(dev.free_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(mock.active_ddr_allocations(), 1);
+        }
+
+        // 3. Confirmed wait_done + clean unlock_cores releases quarantined DDR cleanly,
+        // and clean (unpoisoned) model + runtime teardown frees DDR normally.
+        {
+            let mock = Arc::new(MockDevice::new());
+            let dev = Arc::new(TeardownFaultDevice {
+                inner: mock.clone(),
+                fail_post: AtomicBool::new(true),
+                fail_wait: AtomicBool::new(false),
+                fail_unlock: AtomicBool::new(false),
+                fail_input_dma: AtomicBool::new(false),
+                wait_calls: AtomicUsize::new(0),
+                unlock_calls: AtomicUsize::new(0),
+                free_calls: AtomicUsize::new(0),
+            });
+            let rt = AriesRuntime::from_device(dev.clone());
+            let model = rt.load_mxq(&tmp, Some(CoreMode::Single)).unwrap();
+            assert!(model.infer_raw_with_timeout(&input, 50).is_err());
+            drop(model);
+            assert_eq!(mock.active_ddr_allocations(), 1);
+            rt.try_quiesce_quarantine(50)
+                .expect("confirmed wait_done + clean unlock must release quarantine");
+            assert_eq!(dev.wait_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(dev.unlock_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(dev.free_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(mock.active_ddr_allocations(), 0);
+
+            // Clean reload + clean drop releases DDR normally.
+            dev.fail_post.store(false, Ordering::SeqCst);
+            let model2 = rt.load_mxq(&tmp, Some(CoreMode::Single)).unwrap();
+            assert_eq!(mock.active_ddr_allocations(), 1);
+            assert!(model2.infer_raw_with_timeout(&input, 50).is_ok());
+            drop(model2);
+            assert_eq!(mock.active_ddr_allocations(), 0);
+            drop(rt);
+            assert_eq!(mock.active_ddr_allocations(), 0);
+        }
+
+        // 4. DMA timeout fault cannot be quiesced in userspace (no DMA-drain ioctl): keeps DDR
+        // allocated across both try_quiesce_quarantine and runtime drop.
+        {
+            let mock = Arc::new(MockDevice::new());
+            let dev = Arc::new(TeardownFaultDevice {
+                inner: mock.clone(),
+                fail_post: AtomicBool::new(false),
+                fail_wait: AtomicBool::new(false),
+                fail_unlock: AtomicBool::new(false),
+                fail_input_dma: AtomicBool::new(true),
+                wait_calls: AtomicUsize::new(0),
+                unlock_calls: AtomicUsize::new(0),
+                free_calls: AtomicUsize::new(0),
+            });
+            let rt = AriesRuntime::from_device(dev.clone());
+            let model = rt.load_mxq(&tmp, Some(CoreMode::Single)).unwrap();
+            assert!(model.infer_raw_with_timeout(&input, 50).is_err());
+            drop(model);
+            assert!(rt.try_quiesce_quarantine(50).is_err());
+            assert_eq!(dev.free_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(mock.active_ddr_allocations(), 1);
+            drop(rt);
+            assert_eq!(dev.free_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(mock.active_ddr_allocations(), 1);
+        }
+
         let _ = std::fs::remove_file(&tmp);
     }
 
