@@ -7,10 +7,11 @@ use std::process::Command;
 
 use aries_ext::{
     ArchFamily, BundleEntryMeta, CompressionKind, EntryKind, FEATURE_A16_S8S8_V1,
-    FLAG_HAS_A16_ACTIVATIONS, FLAG_HAS_STREAM_CHUNKS, FLAG_HAS_XYLO_EXT, MXQP_HEADER_SIZE,
-    MXQP_MAGIC, MXQP_VERSION, MXQP_VERSION_EXTENDED, MxqPackArchive, MxqPackManifest,
-    PAYLOAD_ALIGN, StreamChunkDesc, StreamChunkTable, TOC_ENTRY_SIZE, XyloArch, XyloDynParams,
-    XyloExt, crc32_hash, hex_encode, sha256_bytes,
+    FEATURE_BATCHED_GEMM_V1, FLAG_HAS_A16_ACTIVATIONS, FLAG_HAS_BATCHED_PREFILL,
+    FLAG_HAS_STREAM_CHUNKS, FLAG_HAS_XYLO_EXT, MXQP_HEADER_SIZE, MXQP_MAGIC, MXQP_VERSION,
+    MXQP_VERSION_EXTENDED, MxqPackArchive, MxqPackManifest, PAYLOAD_ALIGN, StreamChunkDesc,
+    StreamChunkTable, TOC_ENTRY_SIZE, XyloArch, XyloDynParams, XyloExt, crc32_hash, hex_encode,
+    sha256_bytes,
 };
 use aries_ioctl::ARIES_DRAM_BASE_ADDR;
 use aries_mxq::{MXQ_MAGIC, MXQ_SENTINEL, mxq_byte_sum};
@@ -341,5 +342,91 @@ fn bundle_run_mock_rejects_valid_a16_v2_pack() {
     assert!(!result.status.success());
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert!(stderr.contains(FEATURE_A16_S8S8_V1), "{stderr}");
+    assert!(stderr.contains("aries-rt pack-llm"), "{stderr}");
+}
+
+#[test]
+fn bundle_run_mock_rejects_batched_gemm_v1_v2_pack() {
+    let path =
+        std::env::temp_dir().join(format!("aries_cli_batched_{}.mxqpack", std::process::id()));
+    let mxq_bytes = build_min_mxq_with_ext(false);
+    let raw_crc = crc32_hash(&mxq_bytes);
+    let raw_sha = sha256_bytes(&mxq_bytes);
+    let manifest = MxqPackManifest {
+        format_version: MXQP_VERSION_EXTENDED,
+        bundle_name: "batched-bundle-run-test".into(),
+        default_chunk_bytes: 1024 * 1024,
+        xylo_ext: XyloExt::default(),
+        required_features: vec![FEATURE_BATCHED_GEMM_V1.into()],
+        entries: vec![BundleEntryMeta {
+            toc_index: 0,
+            name: "model.mxq".into(),
+            kind: EntryKind::MxqSubgraph,
+            dtype: None,
+            shape: vec![],
+            compression: CompressionKind::None,
+            raw_len: mxq_bytes.len() as u64,
+            stored_len: mxq_bytes.len() as u64,
+            crc32: raw_crc,
+            sha256: hex_encode(&raw_sha),
+            chunk_range: None,
+            npu_ddr_addr: None,
+        }],
+        stream_chunks: StreamChunkTable {
+            max_chunk_bytes: 1024 * 1024,
+            chunks: vec![],
+        },
+        expert_table: None,
+    };
+    let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+    let manifest_crc = crc32_hash(&manifest_bytes);
+    let manifest_offset = MXQP_HEADER_SIZE as u64;
+    let toc_offset = manifest_offset + manifest_bytes.len() as u64;
+    let payload_offset =
+        (toc_offset + TOC_ENTRY_SIZE as u64).div_ceil(PAYLOAD_ALIGN) * PAYLOAD_ALIGN;
+    let total_size = payload_offset + mxq_bytes.len() as u64;
+    let mut pack = vec![0u8; total_size as usize];
+    pack[manifest_offset as usize..manifest_offset as usize + manifest_bytes.len()]
+        .copy_from_slice(&manifest_bytes);
+    let t = toc_offset as usize;
+    pack[t..t + 4].copy_from_slice(&0u32.to_le_bytes());
+    pack[t + 4..t + 6].copy_from_slice(&0u16.to_le_bytes());
+    pack[t + 6..t + 8].copy_from_slice(&0u16.to_le_bytes());
+    pack[t + 8..t + 16].copy_from_slice(&payload_offset.to_le_bytes());
+    pack[t + 16..t + 24].copy_from_slice(&(mxq_bytes.len() as u64).to_le_bytes());
+    pack[t + 24..t + 32].copy_from_slice(&(mxq_bytes.len() as u64).to_le_bytes());
+    pack[t + 32..t + 36].copy_from_slice(&raw_crc.to_le_bytes());
+    pack[t + 36..t + 40].copy_from_slice(&raw_crc.to_le_bytes());
+    pack[t + 40..t + 72].copy_from_slice(&raw_sha);
+    pack[payload_offset as usize..payload_offset as usize + mxq_bytes.len()]
+        .copy_from_slice(&mxq_bytes);
+    let flags = FLAG_HAS_XYLO_EXT | FLAG_HAS_BATCHED_PREFILL;
+    let mut hdr = [0u8; MXQP_HEADER_SIZE];
+    hdr[0..4].copy_from_slice(&MXQP_MAGIC);
+    hdr[4..6].copy_from_slice(&MXQP_VERSION_EXTENDED.to_le_bytes());
+    hdr[6..8].copy_from_slice(&flags.to_le_bytes());
+    hdr[0x08..0x10].copy_from_slice(&manifest_offset.to_le_bytes());
+    hdr[0x10..0x18].copy_from_slice(&(manifest_bytes.len() as u64).to_le_bytes());
+    hdr[0x18..0x1C].copy_from_slice(&manifest_crc.to_le_bytes());
+    hdr[0x1C..0x20].copy_from_slice(&1u32.to_le_bytes());
+    hdr[0x20..0x28].copy_from_slice(&toc_offset.to_le_bytes());
+    hdr[0x28..0x30].copy_from_slice(&payload_offset.to_le_bytes());
+    hdr[0x30..0x38].copy_from_slice(&total_size.to_le_bytes());
+    let hcrc = crc32_hash(&hdr[0..0x3C]);
+    hdr[0x3C..0x40].copy_from_slice(&hcrc.to_le_bytes());
+    pack[0..MXQP_HEADER_SIZE].copy_from_slice(&hdr);
+
+    std::fs::write(&path, pack).unwrap();
+    let result = Command::new(aries_rt_bin())
+        .arg("bundle-run")
+        .arg(&path)
+        .arg("--mock")
+        .output();
+    std::fs::remove_file(&path).unwrap();
+
+    let result = result.expect("bundle-run");
+    assert!(!result.status.success());
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains(FEATURE_BATCHED_GEMM_V1), "{stderr}");
     assert!(stderr.contains("aries-rt pack-llm"), "{stderr}");
 }

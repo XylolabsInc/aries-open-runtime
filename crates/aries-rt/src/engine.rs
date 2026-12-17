@@ -1827,6 +1827,12 @@ impl LoadedModel {
 
     /// Execute a raw byte buffer directly against the primary input/output DDR slots.
     pub fn infer_raw(&self, input_bytes: &[u8]) -> Result<Vec<u8>> {
+        self.infer_raw_with_timeout(input_bytes, 10_000)
+    }
+
+    /// Execute a raw byte buffer directly against the primary input/output DDR slots with a
+    /// caller-specified `wait_done` timeout in milliseconds.
+    pub fn infer_raw_with_timeout(&self, input_bytes: &[u8], timeout_ms: u64) -> Result<Vec<u8>> {
         let in_desc = self
             .inputs
             .first()
@@ -1893,7 +1899,7 @@ impl LoadedModel {
             let _pg =
                 TraceGuard::npu_exec(self.prof(), &self.model_name, self.mode, core_seq, None);
             self.device.post_infer(dispatch)?;
-            self.device.wait_done(dispatch, 10_000)?;
+            self.device.wait_done(dispatch, timeout_ms)?;
             Ok(())
         })();
         self.imem_tracker.invalidate_cluster_locals_imem(dispatch);

@@ -286,6 +286,100 @@ impl<'a> MxqArchive<'a> {
         spans
     }
 
+    /// Compute tight per-bank resident DDR windows `[win_start, win_end)` (`0..=4 GiB` in-bank)
+    /// for `mode`, optionally omitting redirected I/O addresses (`skip_io_addrs`, e.g. kind 1/2
+    /// input/output regions served out of a shared I/O arena).
+    ///
+    /// When `skip_io_addrs` is non-empty, `win_start` is rounded down to a 4 KiB page boundary so
+    /// relocated static blobs and instructions preserve page alignment without allocating unused
+    /// I/O holes inside every resident projection. When `skip_io_addrs` is empty, every active
+    /// bank starts at `0`, matching `ddr_bank_spans`.
+    pub fn resident_bank_windows(
+        &self,
+        mode: CoreMode,
+        skip_io_addrs: &[u64],
+    ) -> [Option<(u64, u64)>; ARIES_MAX_DDR_BANKS] {
+        let mut mins = [u64::MAX; ARIES_MAX_DDR_BANKS];
+        let mut maxs = [0u64; ARIES_MAX_DDR_BANKS];
+        let compact = !skip_io_addrs.is_empty();
+
+        let mut track = |addr: u64, len: u64| {
+            if addr < ARIES_DRAM_BASE || len == 0 {
+                return;
+            }
+            let rel = addr - ARIES_DRAM_BASE;
+            let bank = (rel / ARIES_DRAM_BANK_BYTES) as usize;
+            if bank < ARIES_MAX_DDR_BANKS {
+                let in_bank_start = rel % ARIES_DRAM_BANK_BYTES;
+                let in_bank_end = in_bank_start.saturating_add(len);
+                mins[bank] = mins[bank].min(in_bank_start);
+                maxs[bank] = maxs[bank].max(in_bank_end);
+            }
+        };
+
+        let is_skipped_io_reg = |reg: &RelocRegion| {
+            (reg.kind == 1 || reg.kind == 2) && skip_io_addrs.contains(&reg.addr)
+        };
+
+        for b in &self.bundles {
+            for blob in b.static_blobs.iter().chain(b.instruction_blobs.iter()) {
+                let addrs = blob.addrs_for_mode(mode);
+                if addrs.is_empty() {
+                    continue;
+                }
+                for addr in addrs {
+                    track(addr, blob.data_len as u64);
+                }
+                if let Some(ref rg) = blob.inline_reloc {
+                    for reg in &rg.regions {
+                        if !is_skipped_io_reg(reg) {
+                            track(reg.addr, reg.size);
+                        }
+                    }
+                }
+            }
+            for t in b.inputs.iter().chain(b.outputs.iter()) {
+                let sz = t
+                    .checked_padded_elements()
+                    .zip(t.checked_logical_elements())
+                    .and_then(|(padded, logical)| padded.max(logical).checked_mul(t.elem_bytes()))
+                    .and_then(|size| u64::try_from(size).ok())
+                    .unwrap_or(u64::MAX)
+                    .max(4096);
+                for addr in t.addrs_for_mode(mode) {
+                    if !skip_io_addrs.contains(&addr) {
+                        track(addr, sz);
+                    }
+                }
+            }
+            for c in &b.kv_cache_buffers {
+                for loc in c
+                    .locations
+                    .iter()
+                    .filter(|loc| loc.core_mode() == Some(mode))
+                {
+                    track(loc.npu_addr, c.byte_size);
+                }
+            }
+            for r in &b.reloc_groups {
+                for reg in &r.regions {
+                    if !is_skipped_io_reg(reg) {
+                        track(reg.addr, reg.size);
+                    }
+                }
+            }
+        }
+
+        let mut out = [None; ARIES_MAX_DDR_BANKS];
+        for bank in 0..ARIES_MAX_DDR_BANKS {
+            if maxs[bank] > 0 && mins[bank] <= maxs[bank] {
+                let start = if compact { mins[bank] & !0xFFFu64 } else { 0 };
+                out[bank] = Some((start, maxs[bank]));
+            }
+        }
+        out
+    }
+
     /// Estimate the total NPU DDR span from `ARIES_DRAM_BASE` required by static blobs,
     /// instructions, I/O buffers, KV caches, and relocation regions for `mode`.
     pub fn ddr_required_bytes(&self, mode: CoreMode) -> u64 {
@@ -880,6 +974,147 @@ fn extract_graph_metadata(root: &MsgPackValue) -> Result<ModelGraphMetadata> {
     };
     let in_act_bits = act_bits("in_act_bits")?;
     let out_act_bits = act_bits("out_act_bits")?;
+    let gemm_variants = match sim.and_then(|sim| sim.get("gemm_variants_v1")) {
+        None => None,
+        Some(gv) => {
+            if gv.as_map().is_none() {
+                return Err(MxqError::InvalidFormat(
+                    "@MMA mxcc_sim.gemm_variants_v1 must be a map".into(),
+                ));
+            }
+            let max_rows_u64 = gv
+                .get("max_rows")
+                .and_then(MsgPackValue::as_u64)
+                .filter(|&r| (1..=4096).contains(&r))
+                .ok_or_else(|| {
+                    MxqError::InvalidFormat(
+                        "@MMA mxcc_sim.gemm_variants_v1.max_rows must be an integer in 1..=4096"
+                            .into(),
+                    )
+                })?;
+            let max_rows = max_rows_u64 as usize;
+            let k_super_lim = match gv.get("k_super_lim") {
+                None => 32usize,
+                Some(v) => v
+                    .as_u64()
+                    .filter(|&k| (2..=4096).contains(&k))
+                    .ok_or_else(|| {
+                        MxqError::InvalidFormat(
+                            "@MMA mxcc_sim.gemm_variants_v1.k_super_lim must be an integer in 2..=4096"
+                                .into(),
+                        )
+                    })? as usize,
+            };
+            let arr = gv
+                .get("variants")
+                .and_then(MsgPackValue::as_array)
+                .filter(|a| !a.is_empty())
+                .ok_or_else(|| {
+                    MxqError::InvalidFormat(
+                        "@MMA mxcc_sim.gemm_variants_v1.variants must be a non-empty array".into(),
+                    )
+                })?;
+            let mut variants = Vec::with_capacity(arr.len());
+            let mut seen_ids = BTreeSet::new();
+            let mut seen_rows = BTreeSet::new();
+            for item in arr {
+                if item.as_map().is_none() {
+                    return Err(MxqError::InvalidFormat(
+                        "@MMA mxcc_sim.gemm_variants_v1.variants[] entry must be a map".into(),
+                    ));
+                }
+                let id_u64 = item
+                    .get("id")
+                    .and_then(MsgPackValue::as_u64)
+                    .ok_or_else(|| {
+                        MxqError::InvalidFormat(
+                            "@MMA mxcc_sim.gemm_variants_v1.variants[].id must be a u32".into(),
+                        )
+                    })?;
+                let id = u32::try_from(id_u64).map_err(|_| {
+                    MxqError::InvalidFormat(
+                        "@MMA mxcc_sim.gemm_variants_v1.variants[].id out of u32 range".into(),
+                    )
+                })?;
+                let rows_u64 = item
+                    .get("rows")
+                    .and_then(MsgPackValue::as_u64)
+                    .filter(|&r| r >= 1 && r <= max_rows_u64)
+                    .ok_or_else(|| {
+                        MxqError::InvalidFormat(
+                            "@MMA mxcc_sim.gemm_variants_v1.variants[].rows must be in 1..=max_rows"
+                                .into(),
+                        )
+                    })?;
+                let rows = rows_u64 as usize;
+                let layout_str = item
+                    .get("input_layout")
+                    .and_then(MsgPackValue::as_str)
+                    .ok_or_else(|| {
+                        MxqError::InvalidFormat(
+                            "@MMA mxcc_sim.gemm_variants_v1.variants[].input_layout must be a string"
+                                .into(),
+                        )
+                    })?;
+                let input_layout = GemmInputLayout::from_str_name(layout_str).ok_or_else(|| {
+                    MxqError::InvalidFormat(format!(
+                        "@MMA mxcc_sim.gemm_variants_v1 unknown input_layout '{layout_str}'"
+                    ))
+                })?;
+                let output_layout = match item.get("output_layout") {
+                    None => GemmOutputLayout::RowMajor,
+                    Some(v) => {
+                        let s = v.as_str().ok_or_else(|| {
+                            MxqError::InvalidFormat(
+                                "@MMA mxcc_sim.gemm_variants_v1.variants[].output_layout must be a string"
+                                    .into(),
+                            )
+                        })?;
+                        GemmOutputLayout::from_str_name(s).ok_or_else(|| {
+                            MxqError::InvalidFormat(format!(
+                                "@MMA mxcc_sim.gemm_variants_v1 unknown output_layout '{s}'"
+                            ))
+                        })?
+                    }
+                };
+                let var_k_super_lim = match item.get("k_super_lim") {
+                    None => None,
+                    Some(v) => Some(
+                        v.as_u64()
+                            .filter(|&k| (2..=4096).contains(&k))
+                            .ok_or_else(|| {
+                                MxqError::InvalidFormat(
+                                    "@MMA mxcc_sim.gemm_variants_v1.variants[].k_super_lim must be an integer in 2..=4096"
+                                        .into(),
+                                )
+                            })? as usize,
+                    ),
+                };
+                if !seen_ids.insert(id) {
+                    return Err(MxqError::InvalidFormat(format!(
+                        "@MMA mxcc_sim.gemm_variants_v1 duplicate variant id {id}"
+                    )));
+                }
+                if !seen_rows.insert(rows) {
+                    return Err(MxqError::InvalidFormat(format!(
+                        "@MMA mxcc_sim.gemm_variants_v1 duplicate variant rows {rows}"
+                    )));
+                }
+                variants.push(GemmVariantMeta {
+                    id,
+                    rows,
+                    input_layout,
+                    output_layout,
+                    k_super_lim: var_k_super_lim,
+                });
+            }
+            Some(GemmVariantsMeta {
+                max_rows,
+                k_super_lim,
+                variants,
+            })
+        }
+    };
 
     let info = root.get("info");
     let source_framework = info
@@ -953,6 +1188,7 @@ fn extract_graph_metadata(root: &MsgPackValue) -> Result<ModelGraphMetadata> {
         raw_provenance,
         in_act_bits,
         out_act_bits,
+        gemm_variants,
     })
 }
 

@@ -1731,6 +1731,12 @@ fn cmd_bundle_run(
             "bundle requires a16_s8s8_v1 activations. Run it with `aries-rt pack-llm`.".into(),
         );
     }
+    if archive.has_required_feature(aries_ext::FEATURE_BATCHED_GEMM_V1) {
+        return Err(
+            "bundle requires batched_gemm_v1 prefill variants. Run it with `aries-rt pack-llm`."
+                .into(),
+        );
+    }
     let primary_name = archive
         .primary_mxq_name()
         .ok_or_else(|| "bundle contains no MxqSubgraph entry".to_owned())?

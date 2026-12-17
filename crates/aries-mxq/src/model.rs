@@ -119,6 +119,72 @@ pub struct SubgraphMeta {
     pub is_unsupported: bool,
 }
 
+/// Host DDR input activation packing layout for batched GEMM variants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GemmInputLayout {
+    RowMajor,
+    PlanarTileMajor,
+    ParityChunkRow,
+    TileMajor,
+}
+
+impl GemmInputLayout {
+    pub fn from_str_name(s: &str) -> Option<Self> {
+        match s {
+            "row_major" => Some(Self::RowMajor),
+            "planar_tile_major" => Some(Self::PlanarTileMajor),
+            "parity_chunk_row" => Some(Self::ParityChunkRow),
+            "tile_major" => Some(Self::TileMajor),
+            _ => None,
+        }
+    }
+}
+
+/// Host DDR output activation packing layout for batched GEMM variants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GemmOutputLayout {
+    #[default]
+    RowMajor,
+    PlanarPerOcTile,
+}
+
+impl GemmOutputLayout {
+    pub fn from_str_name(s: &str) -> Option<Self> {
+        match s {
+            "row_major" => Some(Self::RowMajor),
+            "planar_per_oc_tile" => Some(Self::PlanarPerOcTile),
+            _ => None,
+        }
+    }
+}
+
+/// Metadata for one `@IVG` GEMM batch-size variant inside `@MMA.mxcc_sim.gemm_variants_v1`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GemmVariantMeta {
+    pub id: u32,
+    pub rows: usize,
+    pub input_layout: GemmInputLayout,
+    #[serde(default)]
+    pub output_layout: GemmOutputLayout,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub k_super_lim: Option<usize>,
+}
+
+/// Optional multi-variant batched GEMM metadata emitted by `aries-open-compiler`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GemmVariantsMeta {
+    pub max_rows: usize,
+    #[serde(default = "default_k_super_lim")]
+    pub k_super_lim: usize,
+    pub variants: Vec<GemmVariantMeta>,
+}
+
+fn default_k_super_lim() -> usize {
+    32
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelGraphMetadata {
     pub source_framework: String,
@@ -134,6 +200,8 @@ pub struct ModelGraphMetadata {
     pub in_act_bits: u8,
     #[serde(default = "default_activation_bits")]
     pub out_act_bits: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gemm_variants: Option<GemmVariantsMeta>,
 }
 
 fn default_activation_bits() -> u8 {
@@ -300,13 +368,15 @@ impl TensorDesc {
     /// Validate a planar S8S8 tensor layout and return its padded byte length.
     /// The declared activation width comes from the graph metadata.
     pub fn checked_s8s8_bytes(&self) -> Option<usize> {
-        let [1, 1, channels] = self.logical_shape else {
+        let [rows, 1, channels] = self.logical_shape else {
             return None;
         };
-        if self.elem_bytes() != 1 || channels == 0 {
+        if self.elem_bytes() != 1 || rows == 0 || channels == 0 {
             return None;
         }
-        let expected = (channels as usize).div_ceil(64).checked_mul(128)?;
+        let expected = (rows as usize)
+            .checked_mul((channels as usize).div_ceil(64))?
+            .checked_mul(128)?;
         self.checked_padded_elements()
             .filter(|&size| size == expected)
     }
