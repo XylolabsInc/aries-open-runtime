@@ -219,6 +219,9 @@ enum Command {
         /// Wrap --prompt in the model family's chat template
         #[arg(long)]
         chat: bool,
+        /// Pin the date used by --chat for Llama 3 Instruct (e.g. "26 Jul 2024")
+        #[arg(long, value_name = "DATE")]
+        chat_date: Option<String>,
         /// Override thought-channel stub (`true`/`false`); default auto-selects per model (Gemma4 E2B/E4B=false, 12B=true; Qwen3/3.5=true; Qwen2.5/Llama3=false)
         #[arg(long)]
         thought_stub: Option<bool>,
@@ -1471,6 +1474,7 @@ fn main() -> ExitCode {
             audio,
             max_soft_tokens,
             chat,
+            chat_date,
             thought_stub,
             max_tokens,
             device,
@@ -1492,6 +1496,7 @@ fn main() -> ExitCode {
             audio.as_deref(),
             max_soft_tokens,
             chat,
+            chat_date.as_deref(),
             thought_stub,
             max_tokens,
             &device,
@@ -2133,6 +2138,7 @@ fn cmd_pack_llm(
     audio: Option<&Path>,
     max_soft_tokens: Option<usize>,
     chat: bool,
+    chat_date: Option<&str>,
     thought_stub: Option<bool>,
     max_tokens: usize,
     device: &Path,
@@ -2252,12 +2258,41 @@ fn cmd_pack_llm(
 
     let has_mm = image_embeds.is_some() || audio_embeds.is_some();
     let mut runner = aries_ext::PackLlmRunner::load(pack, opts).map_err(|e| e.to_string())?;
-    if let Some(pf) = prompts_file {
-        let items = load_batch_prompts(pf)?;
+    let batch = prompts_file.map(load_batch_prompts).transpose()?;
+    let uses_chat_template = chat
+        && batch
+            .as_ref()
+            .map_or(prompt_ids.is_none() && !has_mm, |items| !items.is_empty());
+    let resolved_chat_date =
+        (uses_chat_template && runner.uses_llama3_chat_template()).then(|| {
+            chat_date
+                .map(|date| date.trim().to_owned())
+                .unwrap_or_else(aries_ext::current_llama3_chat_date)
+        });
+    let print_json_report = |mut report: serde_json::Value| -> Result<(), String> {
+        if let Some(date) = &resolved_chat_date {
+            report["chat_date"] = serde_json::json!(date);
+        }
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
+        Ok(())
+    };
+    let print_chat_date = || {
+        if let Some(date) = &resolved_chat_date {
+            println!("Chat date: {date}");
+        }
+    };
+    if let Some(items) = batch {
         let mut results = Vec::with_capacity(items.len());
         for (id, p_text) in &items {
             let formatted = if chat {
-                runner.format_chat_prompt(p_text, thought_stub)
+                runner.format_chat_prompt_with_date(
+                    p_text,
+                    thought_stub,
+                    resolved_chat_date.as_deref(),
+                )
             } else {
                 p_text.clone()
             };
@@ -2296,7 +2331,7 @@ fn cmd_pack_llm(
         }
         if json {
             let (rt_ver, rt_sha) = aries_ext::runtime_build_info();
-            let out = serde_json::json!({
+            print_json_report(serde_json::json!({
                 "pack": pack.display().to_string(),
                 "runtime_version": rt_ver,
                 "runtime_commit": rt_sha,
@@ -2304,17 +2339,14 @@ fn cmd_pack_llm(
                 "load_ms": runner.load_ms(),
                 "ddr_mib": (runner.ddr_allocated_bytes() as f64) / (1024.0 * 1024.0),
                 "results": results,
-            });
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
-            );
+            }))?;
         } else {
             let (rt_ver, rt_sha) = aries_ext::runtime_build_info();
             println!(
                 "Runtime: aries-ext {rt_ver} ({rt_sha}) | Compiler: {}",
                 runner.pack_compiler()
             );
+            print_chat_date();
         }
         return Ok(());
     }
@@ -2342,7 +2374,7 @@ fn cmd_pack_llm(
             .tokenizer()
             .ok_or_else(|| "pack missing tokenizer.json; pass --prompt-ids".to_string())?;
         let text = if chat {
-            runner.format_chat_prompt(prompt, thought_stub)
+            runner.format_chat_prompt_with_date(prompt, thought_stub, resolved_chat_date.as_deref())
         } else {
             prompt.to_string()
         };
@@ -2363,16 +2395,12 @@ fn cmd_pack_llm(
         write_logits().map_err(|e| format!("writing logits to {}: {e}", path.display()))?;
         if max_tokens == 0 {
             if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "prompt_tokens": ids.len(),
-                        "logits_len": logits.len(),
-                        "eval_ms": eval_ms,
-                        "eval_logits_out": path.display().to_string(),
-                    }))
-                    .map_err(|e| e.to_string())?
-                );
+                print_json_report(serde_json::json!({
+                    "prompt_tokens": ids.len(),
+                    "logits_len": logits.len(),
+                    "eval_ms": eval_ms,
+                    "eval_logits_out": path.display().to_string(),
+                }))?;
             } else {
                 println!(
                     "Evaluated {} prompt tokens ({} logits) in {:.1} ms -> {}",
@@ -2381,6 +2409,7 @@ fn cmd_pack_llm(
                     eval_ms,
                     path.display()
                 );
+                print_chat_date();
             }
             return Ok(());
         }
@@ -2427,15 +2456,13 @@ fn cmd_pack_llm(
                 }
             }
         }
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?
-        );
+        print_json_report(val)?;
     } else {
         println!(
             "Model: {} ({}, backend={})",
             rep.model_name, rep.arch_family, rep.backend
         );
+        print_chat_date();
         if let Some(ms) = vision_ms {
             println!(
                 "Vision: {} soft tokens in {:.1} ms",

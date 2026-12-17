@@ -57,8 +57,8 @@ pub use pack_llm::{
 };
 pub use pack_mm::Gemma4MmEncoder;
 pub use pack_qwen::{
-    QwenLlamaPackRunner, format_llama3_chat_prompt, format_qwen_chat_prompt,
-    format_qwen25_chat_prompt,
+    QwenLlamaPackRunner, current_llama3_chat_date, format_llama3_chat_prompt,
+    format_llama3_chat_prompt_with_date, format_qwen_chat_prompt, format_qwen25_chat_prompt,
 };
 pub use schema::{
     ARIES_C0_DYN_PARAM_BASE, ARIES_C1_DYN_PARAM_BASE, ARIES_DEFAULT_CARD_DDR_BYTES,
