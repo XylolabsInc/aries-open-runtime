@@ -20,8 +20,9 @@ use serde::Deserialize;
 use crate::pack_llm::{
     BankAllocator, HostTable, PackBackend, PackLlmOptions, ShardedProj, SharedIoArena,
     extract_pack_compiler_info, fast_tanh_f32, fwht_blocks_inplace, gelu_pytorch_tanh,
-    load_sharded_proj, read_host_f32, read_host_f32_opt, read_host_table, rms_norm_add_into,
-    rms_norm_heads_inplace, rms_norm_into, run_sharded_proj, v_norm_heads_inplace,
+    load_sharded_proj, parse_hadamard_max_block, read_host_f32, read_host_f32_opt, read_host_table,
+    rms_norm_add_into, rms_norm_heads_inplace, rms_norm_into, run_sharded_proj,
+    v_norm_heads_inplace,
 };
 use crate::{ExtRuntimeError, MxqPackArchive, Result};
 
@@ -901,6 +902,7 @@ impl Gemma4MmEncoder {
             .get("mm_kind")
             .and_then(|v| v.as_str())
             .ok_or_else(|| ExtRuntimeError::Validation("missing mm_kind".into()))?;
+        let hadamard_blk = parse_hadamard_max_block(&reader)?;
 
         let dev: Option<Arc<dyn AriesDevice>> = match &opts.backend {
             PackBackend::Device(path) => {
@@ -930,19 +932,6 @@ impl Gemma4MmEncoder {
         } else {
             None
         };
-        let hadamard_blk = read_host_f32_opt(&reader, "hadamard_max_block")?
-            .and_then(|v| v.first().copied())
-            .map(|v| v.round() as usize)
-            .unwrap_or(0);
-        if reader.has_required_feature(crate::archive::FEATURE_HADAMARD_BLOCK_V1)
-            && hadamard_blk <= 1
-        {
-            return Err(ExtRuntimeError::Validation(
-                "MXQP v2 sidecar declares hadamard_block_v1 without valid hadamard_max_block > 1"
-                    .into(),
-            ));
-        }
-
         let model = match kind {
             "gemma4_vision" => {
                 let cfg: VisionMmConfig = serde_json::from_value(cfg_val)
