@@ -81,6 +81,7 @@ pub(crate) fn validate_subgraph_activations(
                 "{name}: gemm_variants_v1 requires @INB and @IVG sections"
             )));
         }
+        const MIN_IMEM_BOOT_BYTES: usize = 64;
         const MAX_IMEM_BOOT_BYTES: usize = 16 * 1024;
         for v in &gv.variants {
             let mut ivg_matches = 0usize;
@@ -127,7 +128,9 @@ pub(crate) fn validate_subgraph_activations(
                     has_inst = true;
                 }
                 if b.kind == BlobKind::ImemBootstrap {
-                    if b.data_len == 0 || (b.data_len & 3) != 0 || b.data_len > MAX_IMEM_BOOT_BYTES
+                    if b.data_len < MIN_IMEM_BOOT_BYTES
+                        || (b.data_len & 7) != 0
+                        || b.data_len > MAX_IMEM_BOOT_BYTES
                     {
                         return Err(ExtRuntimeError::Validation(format!(
                             "{name}: gemm_variants_v1 variant id={} has invalid IMEM bootstrap length {} B",

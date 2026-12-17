@@ -1951,9 +1951,304 @@ fn validate_imem_boots_for_mode(
     Ok(())
 }
 
+const MIN_IMEM_BOOT_BYTES: usize = 64;
+
+fn decode_dma_2d_word(hi: u32, lo: u32) -> Option<(u8, u8, u8, u8, u8, u8, u8)> {
+    if (hi >> 24) != 0x0c || (lo & 0x0001_0000) != 0 {
+        return None;
+    }
+    let bank_src = ((lo >> 8) & 0xf) as u8;
+    let bank_dst = (lo & 0xf) as u8;
+    if bank_src == 0 && bank_dst == 0 {
+        return None;
+    }
+    let unit = ((hi >> 21) & 0x7) as u8;
+    let src_reg = ((hi >> 15) & 0x3f) as u8;
+    let chunk_len_reg = ((hi >> 3) & 0x3f) as u8;
+    let num_lines_reg = (((hi & 0x7) << 3) | (lo >> 29)) as u8;
+    let dst_reg = ((lo >> 23) & 0x3f) as u8;
+    Some((
+        unit,
+        src_reg,
+        chunk_len_reg,
+        num_lines_reg,
+        dst_reg,
+        bank_src,
+        bank_dst,
+    ))
+}
+
+fn extract_bootstrap_target_isa(data: &[u8]) -> Option<(u64, u64)> {
+    if data.len() < MIN_IMEM_BOOT_BYTES || (data.len() & 7) != 0 {
+        return None;
+    }
+    let mut r = [0u32; 64];
+    r[1] = 1;
+    for chunk in data.as_chunks::<8>().0 {
+        let lo = u32::from_le_bytes(chunk[0..4].try_into().ok()?);
+        let hi = u32::from_le_bytes(chunk[4..8].try_into().ok()?);
+        match hi >> 24 {
+            0x20 => {
+                let rd = (hi & 0x3f) as usize;
+                if rd > 1 {
+                    r[rd] = lo;
+                }
+            }
+            0x24 => {
+                let r_hi = ((hi >> 6) & 0x3f) as usize;
+                let r_lo = (hi & 0x3f) as usize;
+                if r_hi > 1 {
+                    r[r_hi] = lo >> 16;
+                }
+                if r_lo > 1 {
+                    r[r_lo] = lo & 0xffff;
+                }
+            }
+            0x0c => {
+                if let Some((_, src_r, len_r, lines_r, dst_r, b_src, b_dst)) =
+                    decode_dma_2d_word(hi, lo)
+                    && b_src == 8
+                    && (b_dst == 0 || b_dst == 1)
+                {
+                    let dst = r[dst_r as usize];
+                    if dst == 0x0880_0000 || dst == 0x0080_0000 {
+                        let ddr_addr = ARIES_DRAM_BASE + u64::from(r[src_r as usize]);
+                        let load_bytes =
+                            u64::from(r[len_r as usize]) * u64::from(r[lines_r as usize]);
+                        return Some((ddr_addr, load_bytes));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn extract_controller_local_loads_isa(data: &[u8]) -> Option<[(u64, u64); 4]> {
+    if data.is_empty() || (data.len() & 7) != 0 {
+        return None;
+    }
+    let mut r = [0u32; 64];
+    r[1] = 1;
+    let mut slots: [Option<(u64, u64)>; 4] = [None; 4];
+    for chunk in data.as_chunks::<8>().0 {
+        let lo = u32::from_le_bytes(chunk[0..4].try_into().ok()?);
+        let hi = u32::from_le_bytes(chunk[4..8].try_into().ok()?);
+        match hi >> 24 {
+            0x20 => {
+                let rd = (hi & 0x3f) as usize;
+                if rd > 1 {
+                    r[rd] = lo;
+                }
+            }
+            0x24 => {
+                let r_hi = ((hi >> 6) & 0x3f) as usize;
+                let r_lo = (hi & 0x3f) as usize;
+                if r_hi > 1 {
+                    r[r_hi] = lo >> 16;
+                }
+                if r_lo > 1 {
+                    r[r_lo] = lo & 0xffff;
+                }
+            }
+            0x0c => {
+                if let Some((0, src_r, len_r, lines_r, dst_r, 8, 1)) = decode_dma_2d_word(hi, lo) {
+                    let dst = r[dst_r as usize];
+                    if (dst & 0x00ff_ffff) == 0x0080_0000 {
+                        let core = (dst >> 24) as usize;
+                        if core < 4 {
+                            let ddr_addr = ARIES_DRAM_BASE + u64::from(r[src_r as usize]);
+                            let load_bytes =
+                                u64::from(r[len_r as usize]) * u64::from(r[lines_r as usize]);
+                            slots[core] = Some((ddr_addr, load_bytes));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Some([slots[0]?, slots[1]?, slots[2]?, slots[3]?])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_local_gemm_stream_geometry(
+    name: &str,
+    variant_id: u32,
+    expected_rows: u64,
+    laddr: u64,
+    data: &[u8],
+    in_ddr_off: u64,
+    in_limit: u64,
+    out_ddr_off: u64,
+    out_limit: u64,
+) -> Result<u64> {
+    if data.len() <= 64 || (data.len() & 7) != 0 {
+        return Err(ExtRuntimeError::Validation(format!(
+            "{name}: variant id={variant_id} local stream 0x{laddr:010x} invalid length {} B",
+            data.len()
+        )));
+    }
+    let n_words = data.len() / 8;
+    let word_at = |pc: usize| -> (u32, u32) {
+        let off = pc * 8;
+        let lo = u32::from_le_bytes(data[off..off + 4].try_into().unwrap());
+        let hi = u32::from_le_bytes(data[off + 4..off + 8].try_into().unwrap());
+        (hi, lo)
+    };
+    let mut r = [0u32; 64];
+    r[1] = 1;
+    let mut pc = 8usize;
+    let mut mac_count = 0usize;
+    let mut in_loads = 0usize;
+    let mut out_stores = 0usize;
+    let mut out_stored_bytes = 0u64;
+    let mut halted = false;
+
+    const MAX_STEPS: usize = 200_000;
+    for _ in 0..MAX_STEPS {
+        if pc >= n_words {
+            return Err(ExtRuntimeError::Validation(format!(
+                "{name}: variant id={variant_id} local stream 0x{laddr:010x} fell past stream end"
+            )));
+        }
+        let (hi, lo) = word_at(pc);
+        let op = hi >> 24;
+        if (hi >> 26) == 0b00_0100 {
+            let flags = (lo & 0xff) as u8;
+            if flags != 0x20 {
+                let word = (u64::from(hi) << 32) | u64::from(lo);
+                let r1_idx = ((word >> 48) & 0x1f) as usize;
+                let m_exec = u64::from(r[r1_idx]);
+                if m_exec != expected_rows {
+                    return Err(ExtRuntimeError::Validation(format!(
+                        "{name}: variant id={variant_id} local stream 0x{laddr:010x} executes MAC_EXEC M={m_exec}, expected rows={expected_rows}"
+                    )));
+                }
+                mac_count += 1;
+            }
+            pc += 1;
+            continue;
+        }
+        match op {
+            0x20 => {
+                let rd = (hi & 0x3f) as usize;
+                if rd > 1 {
+                    r[rd] = lo;
+                }
+                pc += 1;
+            }
+            0x24 => {
+                let r_hi = ((hi >> 6) & 0x3f) as usize;
+                let r_lo = (hi & 0x3f) as usize;
+                if r_hi > 1 {
+                    r[r_hi] = lo >> 16;
+                }
+                if r_lo > 1 {
+                    r[r_lo] = lo & 0xffff;
+                }
+                pc += 1;
+            }
+            0x2e => {
+                let rd = (hi & 0x3f) as usize;
+                let rs = ((lo >> 26) & 0x3f) as usize;
+                if rd > 1 {
+                    r[rd] = r[rs];
+                }
+                pc += 1;
+            }
+            0x48 => {
+                let sub = (hi >> 16) & 0xff;
+                let rs = ((hi >> 6) & 0x3f) as usize;
+                let rd = (hi & 0x3f) as usize;
+                if rd > 1 {
+                    r[rd] = match sub {
+                        0x00 => r[rs].wrapping_add(lo),
+                        0x20 => r[rs].wrapping_shl(lo & 31),
+                        0x40 => r[rs].wrapping_shr(lo & 31),
+                        _ => r[rd],
+                    };
+                }
+                pc += 1;
+            }
+            0x68 => {
+                let target = (lo as usize) / 8;
+                if target >= n_words || (lo & 7) != 0 {
+                    return Err(ExtRuntimeError::Validation(format!(
+                        "{name}: variant id={variant_id} local stream 0x{laddr:010x} invalid BRANCH target 0x{lo:x}"
+                    )));
+                }
+                pc = target;
+            }
+            0x6a => {
+                let ra = ((hi >> 6) & 0x3f) as usize;
+                let rb = (hi & 0x3f) as usize;
+                if r[ra] == r[rb] {
+                    pc = (lo as usize) / 8;
+                } else {
+                    pc += 1;
+                }
+            }
+            0x6b => {
+                let ra = ((hi >> 6) & 0x3f) as usize;
+                let rb = (hi & 0x3f) as usize;
+                if r[ra] < r[rb] {
+                    pc = (lo as usize) / 8;
+                } else {
+                    pc += 1;
+                }
+            }
+            0x7c => {
+                halted = true;
+                break;
+            }
+            0x0c => {
+                if let Some((unit, src_r, len_r, lines_r, dst_r, b_src, b_dst)) =
+                    decode_dma_2d_word(hi, lo)
+                {
+                    let bytes = u64::from(r[len_r as usize]) * u64::from(r[lines_r as usize]);
+                    if unit == 0 && b_src == 8 && b_dst == 0 {
+                        let src = u64::from(r[src_r as usize]);
+                        let end = src.saturating_add(bytes);
+                        if src < in_ddr_off || end > in_ddr_off.saturating_add(in_limit) {
+                            return Err(ExtRuntimeError::Validation(format!(
+                                "{name}: variant id={variant_id} local stream 0x{laddr:010x} input DMA_LOAD [0x{src:x}..0x{end:x}) exceeds rows={expected_rows} window ({in_limit} B)"
+                            )));
+                        }
+                        in_loads += 1;
+                    } else if unit == 5 && b_src == 0 && b_dst == 8 {
+                        let dst = u64::from(r[dst_r as usize]);
+                        let end = dst.saturating_add(bytes);
+                        if dst < out_ddr_off || end > out_ddr_off.saturating_add(out_limit) {
+                            return Err(ExtRuntimeError::Validation(format!(
+                                "{name}: variant id={variant_id} local stream 0x{laddr:010x} output DMA_STORE [0x{dst:x}..0x{end:x}) exceeds rows={expected_rows} window ({out_limit} B)"
+                            )));
+                        }
+                        out_stores += 1;
+                        out_stored_bytes = out_stored_bytes.saturating_add(bytes);
+                    }
+                }
+                pc += 1;
+            }
+            _ => {
+                pc += 1;
+            }
+        }
+    }
+    if !halted || mac_count == 0 || in_loads == 0 || out_stores == 0 {
+        return Err(ExtRuntimeError::Validation(format!(
+            "{name}: variant id={variant_id} local stream 0x{laddr:010x} incomplete execution (halted={halted}, mac={mac_count}, in_dma={in_loads}, out_dma={out_stores})"
+        )));
+    }
+    Ok(out_stored_bytes)
+}
+
 /// Pre-load verification for MXQv8 `gemm_variants_v1` archives before allocating or writing DDR:
 /// enforces unique `@IVG` mode+row matching per variant ID, matching kind-1/kind-2 relocation
-/// coverage, non-empty/aligned/non-duplicate bootstraps, and disjoint resident DDR blob ranges.
+/// coverage, complete bootstrap -> controller -> local instruction chain with exact IMEM bases,
+/// executable `MAC_EXEC` row-count & `DMA_2D` bounds matching declared `rows`, and disjoint
+/// resident DDR blob ranges.
 #[allow(clippy::too_many_arguments)]
 fn validate_v8_variants_before_load(
     name: &str,
@@ -1969,6 +2264,63 @@ fn validate_v8_variants_before_load(
     let mut active_variant_ids: BTreeSet<u32> = BTreeSet::new();
     if let Some(vid) = selected_v8_variant {
         active_variant_ids.insert(vid);
+    }
+    if let Some(ref gv) = archive.graph.gemm_variants {
+        for v in &gv.variants {
+            active_variant_ids.insert(v.id);
+        }
+    }
+
+    // Verify all resident DDR blobs (static + all active @INB variants) occupy disjoint ranges.
+    let mut ddr_ranges: Vec<(usize, u64, u64)> = Vec::new();
+    for blob in &bundle.static_blobs {
+        if blob.data_len == 0 {
+            continue;
+        }
+        for addr in blob.addrs_for_mode(exec_mode) {
+            if addr >= ARIES_DRAM_BASE {
+                let rel = addr - ARIES_DRAM_BASE;
+                let bank = (rel / BANK_STRIDE) as usize;
+                let start = rel % BANK_STRIDE;
+                let end = start.checked_add(blob.data_len as u64).ok_or_else(|| {
+                    ExtRuntimeError::Validation(format!("{name}: DDR blob range overflow"))
+                })?;
+                ddr_ranges.push((bank, start, end));
+            }
+        }
+    }
+    for blob in &bundle.instruction_blobs {
+        if blob.data_len == 0 {
+            continue;
+        }
+        let selected = match blob.variant_id {
+            None => true,
+            Some(vid) => active_variant_ids.contains(&vid),
+        };
+        if !selected {
+            continue;
+        }
+        for addr in blob.addrs_for_mode(exec_mode) {
+            if addr >= ARIES_DRAM_BASE {
+                let rel = addr - ARIES_DRAM_BASE;
+                let bank = (rel / BANK_STRIDE) as usize;
+                let start = rel % BANK_STRIDE;
+                let end = start.checked_add(blob.data_len as u64).ok_or_else(|| {
+                    ExtRuntimeError::Validation(format!("{name}: @INB DDR blob range overflow"))
+                })?;
+                ddr_ranges.push((bank, start, end));
+            }
+        }
+    }
+    ddr_ranges.sort_unstable();
+    for pair in ddr_ranges.windows(2) {
+        let (b0, s0, e0) = pair[0];
+        let (b1, s1, e1) = pair[1];
+        if b0 == b1 && e0 > s1 {
+            return Err(ExtRuntimeError::Validation(format!(
+                "{name}: overlapping resident DDR blobs in bank {b0} ([0x{s0:x}..0x{e0:x}) vs [0x{s1:x}..0x{e1:x}))"
+            )));
+        }
     }
 
     if let Some(ref gv) = archive.graph.gemm_variants {
@@ -2059,6 +2411,8 @@ fn validate_v8_variants_before_load(
             })? as u64;
 
             let mut inst_blobs = 0usize;
+            let mut inst_by_addr: BTreeMap<u64, &aries_mxq::BlobDesc> = BTreeMap::new();
+            let mut boot_entries: Vec<(usize, &aries_mxq::BlobDesc)> = Vec::new();
             let mut boot_seqs: BTreeSet<usize> = BTreeSet::new();
             for blob in &bundle.instruction_blobs {
                 if blob.variant_id != Some(v.id) {
@@ -2070,13 +2424,21 @@ fn validate_v8_variants_before_load(
                 }
                 match blob.kind {
                     BlobKind::Instruction => {
-                        if blob.data_len == 0 {
+                        if blob.data_len == 0 || (blob.data_len & 7) != 0 {
                             return Err(ExtRuntimeError::Validation(format!(
-                                "{name}: variant id={} has empty instruction blob",
-                                v.id
+                                "{name}: variant id={} has invalid instruction blob length {} B",
+                                v.id, blob.data_len
                             )));
                         }
                         inst_blobs += 1;
+                        for addr in &addrs {
+                            if inst_by_addr.insert(*addr, blob).is_some() {
+                                return Err(ExtRuntimeError::Validation(format!(
+                                    "{name}: variant id={} has duplicate instruction DDR address 0x{addr:010x}",
+                                    v.id
+                                )));
+                            }
+                        }
                         let rg = blob.inline_reloc.as_ref().ok_or_else(|| {
                             ExtRuntimeError::Validation(format!(
                                 "{name}: variant id={} (rows={}) @INB instruction blob missing inline relocation group",
@@ -2099,8 +2461,8 @@ fn validate_v8_variants_before_load(
                         }
                     }
                     BlobKind::ImemBootstrap => {
-                        if blob.data_len == 0
-                            || (blob.data_len & 3) != 0
+                        if blob.data_len < MIN_IMEM_BOOT_BYTES
+                            || (blob.data_len & 7) != 0
                             || blob.data_len > ARIES_IMEM_WINDOW_BYTES
                         {
                             return Err(ExtRuntimeError::Validation(format!(
@@ -2121,99 +2483,164 @@ fn validate_v8_variants_before_load(
                                     v.id
                                 )));
                             }
+                            boot_entries.push((seq, blob));
                         }
                     }
                     _ => {}
                 }
             }
-            if inst_blobs == 0 {
+            let (expected_inst_count, is_global) = match exec_mode {
+                CoreMode::Single => {
+                    if boot_seqs.len() != 1
+                        || !matches!(boot_seqs.iter().next().copied(), Some(1..=4 | 6..=9))
+                    {
+                        return Err(ExtRuntimeError::Validation(format!(
+                            "{name}: variant id={} requires exactly 1 local Single IMEM bootstrap, got {boot_seqs:?}",
+                            v.id
+                        )));
+                    }
+                    (1usize, false)
+                }
+                CoreMode::Global4 => {
+                    if boot_seqs.len() != 1 || !boot_seqs.contains(&0) {
+                        return Err(ExtRuntimeError::Validation(format!(
+                            "{name}: variant id={} requires Global4 IMEM bootstrap {{0}}, got {boot_seqs:?}",
+                            v.id
+                        )));
+                    }
+                    (5usize, true)
+                }
+                CoreMode::Global8 => {
+                    if boot_seqs.len() != 2 || !boot_seqs.contains(&0) || !boot_seqs.contains(&5) {
+                        return Err(ExtRuntimeError::Validation(format!(
+                            "{name}: variant id={} requires Global8 IMEM bootstraps {{0, 5}}, got {boot_seqs:?}",
+                            v.id
+                        )));
+                    }
+                    (10usize, true)
+                }
+                _ => {
+                    return Err(ExtRuntimeError::Validation(format!(
+                        "{name}: gemm_variants_v1 unsupported execution mode {exec_mode:?}"
+                    )));
+                }
+            };
+            if inst_blobs != expected_inst_count {
                 return Err(ExtRuntimeError::Validation(format!(
-                    "{name}: variant id={} (rows={}) has no DDR instruction blobs for {exec_mode:?}",
+                    "{name}: variant id={} (rows={}) requires {expected_inst_count} instruction blobs for {exec_mode:?}, found {inst_blobs}",
                     v.id, v.rows
                 )));
             }
-            match exec_mode {
-                CoreMode::Single
-                    if boot_seqs.len() != 1
-                        || !matches!(boot_seqs.iter().next().copied(), Some(1..=4 | 6..=9)) =>
-                {
+
+            let mut local_blobs: Vec<(u64, &aries_mxq::BlobDesc)> = Vec::new();
+            let mut used_inst_addrs: BTreeSet<u64> = BTreeSet::new();
+            for (seq, boot) in &boot_entries {
+                let boot_data = archive.blob_bytes(boot);
+                let (target_ddr, load_bytes) =
+                    extract_bootstrap_target_isa(boot_data).ok_or_else(|| {
+                        ExtRuntimeError::Validation(format!(
+                            "{name}: variant id={} IMEM bootstrap seq {seq} has no valid DDR->IMEM load",
+                            v.id
+                        ))
+                    })?;
+                let target_blob = *inst_by_addr.get(&target_ddr).ok_or_else(|| {
+                    ExtRuntimeError::Validation(format!(
+                        "{name}: variant id={} IMEM bootstrap seq {seq} targets DDR 0x{target_ddr:010x} not owned by variant",
+                        v.id
+                    ))
+                })?;
+                if load_bytes < target_blob.data_len as u64 {
                     return Err(ExtRuntimeError::Validation(format!(
-                        "{name}: variant id={} requires exactly 1 local Single IMEM bootstrap, got {boot_seqs:?}",
+                        "{name}: variant id={} bootstrap seq {seq} loads {load_bytes} B < target {} B",
+                        v.id, target_blob.data_len
+                    )));
+                }
+                let has_boot_patch = boot
+                    .inline_reloc
+                    .as_ref()
+                    .is_some_and(|rg| rg.patches.iter().any(|p| p.base_addr == target_ddr));
+                if !has_boot_patch {
+                    return Err(ExtRuntimeError::Validation(format!(
+                        "{name}: variant id={} bootstrap seq {seq} missing relocation patch for 0x{target_ddr:010x}",
                         v.id
                     )));
                 }
-                CoreMode::Global4 if boot_seqs.len() != 1 || !boot_seqs.contains(&0) => {
-                    return Err(ExtRuntimeError::Validation(format!(
-                        "{name}: variant id={} requires Global4 IMEM bootstrap {{0}}, got {boot_seqs:?}",
-                        v.id
-                    )));
+                used_inst_addrs.insert(target_ddr);
+                if !is_global {
+                    local_blobs.push((target_ddr, target_blob));
+                } else {
+                    let ctrl_data = archive.blob_bytes(target_blob);
+                    let local_loads =
+                        extract_controller_local_loads_isa(ctrl_data).ok_or_else(|| {
+                            ExtRuntimeError::Validation(format!(
+                                "{name}: variant id={} controller 0x{target_ddr:010x} does not load all 4 local core IMEMs",
+                                v.id
+                            ))
+                        })?;
+                    for (c, (laddr, lbytes)) in local_loads.into_iter().enumerate() {
+                        let lblob = *inst_by_addr.get(&laddr).ok_or_else(|| {
+                            ExtRuntimeError::Validation(format!(
+                                "{name}: variant id={} controller seq {seq} local core {c} targets missing DDR 0x{laddr:010x}",
+                                v.id
+                            ))
+                        })?;
+                        if lbytes != lblob.data_len as u64 {
+                            return Err(ExtRuntimeError::Validation(format!(
+                                "{name}: variant id={} controller seq {seq} local core {c} load len {lbytes} B != blob {} B",
+                                v.id, lblob.data_len
+                            )));
+                        }
+                        if !used_inst_addrs.insert(laddr) {
+                            return Err(ExtRuntimeError::Validation(format!(
+                                "{name}: variant id={} controller seq {seq} reuses local DDR 0x{laddr:010x}",
+                                v.id
+                            )));
+                        }
+                        local_blobs.push((laddr, lblob));
+                    }
                 }
-                CoreMode::Global8
-                    if boot_seqs.len() != 2
-                        || !boot_seqs.contains(&0)
-                        || !boot_seqs.contains(&5) =>
-                {
-                    return Err(ExtRuntimeError::Validation(format!(
-                        "{name}: variant id={} requires Global8 IMEM bootstraps {{0, 5}}, got {boot_seqs:?}",
-                        v.id
-                    )));
-                }
-                _ => {}
+            }
+            if used_inst_addrs.len() != expected_inst_count {
+                return Err(ExtRuntimeError::Validation(format!(
+                    "{name}: variant id={} linked {} of {expected_inst_count} instruction blobs",
+                    v.id,
+                    used_inst_addrs.len()
+                )));
+            }
+
+            if in_compiled < ARIES_DRAM_BASE || out_compiled < ARIES_DRAM_BASE {
+                return Err(ExtRuntimeError::Validation(format!(
+                    "{name}: variant id={} I/O addresses outside DRAM window",
+                    v.id
+                )));
+            }
+            let in_ddr_off = in_compiled - ARIES_DRAM_BASE;
+            let out_ddr_off = out_compiled - ARIES_DRAM_BASE;
+            let mut total_out_stored = 0u64;
+            for (laddr, lblob) in &local_blobs {
+                let ldata = archive.blob_bytes(lblob);
+                let stored = verify_local_gemm_stream_geometry(
+                    name,
+                    v.id,
+                    v.rows as u64,
+                    *laddr,
+                    ldata,
+                    in_ddr_off,
+                    req_in,
+                    out_ddr_off,
+                    req_out,
+                )?;
+                total_out_stored = total_out_stored.saturating_add(stored);
+            }
+            if total_out_stored != req_out {
+                return Err(ExtRuntimeError::Validation(format!(
+                    "{name}: variant id={} (rows={}) executable output DMA_STORE total {total_out_stored} B != expected {req_out} B",
+                    v.id, v.rows
+                )));
             }
         }
     }
 
-    // Verify all resident DDR blobs (static + all active @INB variants) occupy disjoint ranges.
-    let mut ddr_ranges: Vec<(usize, u64, u64)> = Vec::new();
-    for blob in &bundle.static_blobs {
-        if blob.data_len == 0 {
-            continue;
-        }
-        for addr in blob.addrs_for_mode(exec_mode) {
-            if addr >= ARIES_DRAM_BASE {
-                let rel = addr - ARIES_DRAM_BASE;
-                let bank = (rel / BANK_STRIDE) as usize;
-                let start = rel % BANK_STRIDE;
-                let end = start.checked_add(blob.data_len as u64).ok_or_else(|| {
-                    ExtRuntimeError::Validation(format!("{name}: DDR blob range overflow"))
-                })?;
-                ddr_ranges.push((bank, start, end));
-            }
-        }
-    }
-    for blob in &bundle.instruction_blobs {
-        if blob.data_len == 0 {
-            continue;
-        }
-        let selected = match blob.variant_id {
-            None => true,
-            Some(vid) => active_variant_ids.contains(&vid),
-        };
-        if !selected {
-            continue;
-        }
-        for addr in blob.addrs_for_mode(exec_mode) {
-            if addr >= ARIES_DRAM_BASE {
-                let rel = addr - ARIES_DRAM_BASE;
-                let bank = (rel / BANK_STRIDE) as usize;
-                let start = rel % BANK_STRIDE;
-                let end = start.checked_add(blob.data_len as u64).ok_or_else(|| {
-                    ExtRuntimeError::Validation(format!("{name}: @INB DDR blob range overflow"))
-                })?;
-                ddr_ranges.push((bank, start, end));
-            }
-        }
-    }
-    ddr_ranges.sort_unstable();
-    for pair in ddr_ranges.windows(2) {
-        let (b0, s0, e0) = pair[0];
-        let (b1, s1, e1) = pair[1];
-        if b0 == b1 && e0 > s1 {
-            return Err(ExtRuntimeError::Validation(format!(
-                "{name}: overlapping resident DDR blobs in bank {b0} ([0x{s0:x}..0x{e0:x}) vs [0x{s1:x}..0x{e1:x}))"
-            )));
-        }
-    }
     Ok(())
 }
 
@@ -10071,8 +10498,7 @@ mod tests {
             ARIES_DRAM_BASE + 3 * BANK_STRIDE,
         ];
         let p_addr = ARIES_DRAM_BASE + io_hole_bytes + 0x4000;
-        let isa_m1_addr = ARIES_DRAM_BASE + io_hole_bytes + 0x6000;
-        let isa_mp_addr = ARIES_DRAM_BASE + io_hole_bytes + 0x8000;
+        let isa_base_addr = ARIES_DRAM_BASE + io_hole_bytes + 0x6000;
 
         let write_loc = |buf: &mut Vec<u8>, addr: u64| {
             buf.extend_from_slice(&1u32.to_le_bytes());
@@ -10153,72 +10579,190 @@ mod tests {
         out.extend_from_slice(&0u32.to_le_bytes());
         out.extend_from_slice(&MXQ_SENTINEL);
 
-        // @INB: 3 blobs for variant 0 (ISA + 2 bootstraps) + 3 blobs for variant 1 (ISA + 2 bootstraps)
-        out.extend_from_slice(b"@INB");
-        out.extend_from_slice(&6u32.to_le_bytes());
-        for (vid, isa_addr, marker) in [
-            (0u32, isa_m1_addr, 0xA001_0000u32),
-            (1u32, isa_mp_addr, 0xB002_0000u32),
-        ] {
-            let mut isa_bytes = Vec::with_capacity(64);
-            for (b, &wa) in w_addrs.iter().enumerate() {
-                isa_bytes.extend_from_slice(&((wa & 0xFFFF_FFFF) as u32).to_le_bytes());
-                isa_bytes.extend_from_slice(&0x2000_0022u32.to_le_bytes());
-                isa_bytes.extend_from_slice(&((8 + b as u32) << 8).to_le_bytes());
-                isa_bytes.extend_from_slice(&(0x0c20_0000u32 | (marker >> 16)).to_le_bytes());
-            }
-            write_blob_head(&mut out, 0xFF40, isa_addr, &isa_bytes);
-            // Inline reloc regions: in (kind 1), out (kind 2), 4 weights (kind 5), params (kind 6), isa (kind 3)
-            out.extend_from_slice(&8u32.to_le_bytes());
-            for (addr, sz, kind) in [
-                (in_addr, io_hole_bytes / 2, 1u32),
-                (out_addr, io_hole_bytes / 2, 2),
-            ] {
-                out.extend_from_slice(&addr.to_le_bytes());
-                out.extend_from_slice(&sz.to_le_bytes());
-                out.extend_from_slice(&kind.to_le_bytes());
-                out.extend_from_slice(&MXQ_SENTINEL);
-            }
-            for &wa in &w_addrs {
-                out.extend_from_slice(&wa.to_le_bytes());
-                out.extend_from_slice(&(bank_w as u64).to_le_bytes());
-                out.extend_from_slice(&5u32.to_le_bytes());
-                out.extend_from_slice(&MXQ_SENTINEL);
-            }
-            for (addr, sz, kind) in [(p_addr, 4096u64, 6u32), (isa_addr, 4096, 3)] {
-                out.extend_from_slice(&addr.to_le_bytes());
-                out.extend_from_slice(&sz.to_le_bytes());
-                out.extend_from_slice(&kind.to_le_bytes());
-                out.extend_from_slice(&MXQ_SENTINEL);
-            }
-            // Patches for the 4 weight banks
-            out.extend_from_slice(&4u32.to_le_bytes());
-            for (b, &wa) in w_addrs.iter().enumerate() {
-                out.extend_from_slice(&wa.to_le_bytes());
-                out.extend_from_slice(&1u32.to_le_bytes());
-                out.extend_from_slice(&((2 * b) as u32).to_le_bytes());
-                out.extend_from_slice(&1u32.to_le_bytes());
-                out.extend_from_slice(&((2 * b + 1) as u32).to_le_bytes());
-                out.extend_from_slice(&0u32.to_le_bytes());
-                out.extend_from_slice(&MXQ_SENTINEL);
-            }
-            out.extend_from_slice(&vid.to_le_bytes());
+        // Minimal 64-bit ISA encoders for valid synthetic Global8 @INB streams (10 instruction
+        // blobs + 2 128-byte bootstraps per variant).
+        let push_inst = |buf: &mut Vec<u8>, hi: u32, lo: u32| {
+            buf.extend_from_slice(&lo.to_le_bytes());
+            buf.extend_from_slice(&hi.to_le_bytes());
+        };
+        let enc_movi = |r: u8, imm: u32| (0x2000_0000u32 | (u32::from(r) & 0x3f), imm);
+        let enc_movi_pair = |rh: u8, rl: u8, ih: u16, il: u16| {
+            (
+                0x2400_0000u32 | ((u32::from(rh) & 0x3f) << 6) | (u32::from(rl) & 0x3f),
+                (u32::from(ih) << 16) | u32::from(il),
+            )
+        };
+        let enc_dma2d =
+            |u: u8, a: u8, b: u8, c: u8, d: u8, e: u8, f: u8, bs: u8, bd: u8| -> (u32, u32) {
+                let hi = 0x0c00_0000u32
+                    | ((u32::from(u) & 7) << 21)
+                    | ((u32::from(a) & 0x3f) << 15)
+                    | ((u32::from(b) & 0x3f) << 9)
+                    | ((u32::from(c) & 0x3f) << 3)
+                    | ((u32::from(d) & 0x3f) >> 3);
+                let lo = ((u32::from(d) & 7) << 29)
+                    | ((u32::from(e) & 0x3f) << 23)
+                    | ((u32::from(f) & 0x3f) << 17)
+                    | ((u32::from(bs) & 0xf) << 8)
+                    | (u32::from(bd) & 0xf);
+                (hi, lo)
+            };
+        let enc_mac_r21 = || -> (u32, u32) {
+            let word = (0b00_0100u64 << 58) | (21u64 << 48);
+            ((word >> 32) as u32, word as u32)
+        };
 
-            // Two global IMEM bootstraps (seq 0 & seq 5), each tagged with `marker` in word[0]
-            // and patched at word[1] (`isa_addr`).
-            for seq in [0usize, 5usize] {
-                let mut boot = vec![0u8; 72];
-                boot[0..4].copy_from_slice(&(marker | seq as u32).to_le_bytes());
-                boot[8..12].copy_from_slice(&((isa_addr & 0xFFFF_FFFF) as u32).to_le_bytes());
+        // @INB: 12 blobs per variant (8 local + 2 cluster controllers + 2 bootstraps) * 2 variants = 24
+        out.extend_from_slice(b"@INB");
+        out.extend_from_slice(&24u32.to_le_bytes());
+        let in_row_bytes = k * elem_mul;
+        let out_tile_bytes = 64 * elem_mul;
+        let mut cursor = isa_base_addr;
+        for (vid, rows) in [(0u32, 1u32), (1u32, m_prefill as u32)] {
+            let mut local_addrs = [0u64; 8];
+            let mut ctrl_addrs = [0u64; 2];
+            for (cl, ctrl_slot) in ctrl_addrs.iter_mut().enumerate() {
+                for c in 0..4usize {
+                    let gcore = cl * 4 + c;
+                    let laddr = cursor;
+                    cursor += 0x1000;
+                    local_addrs[gcore] = laddr;
+
+                    let mut lbytes = Vec::with_capacity(4096);
+                    // Warm entry words 0..8 -> jump to cold entry 0x40
+                    push_inst(&mut lbytes, 0x6800_0000, 0x40);
+                    for _ in 1..8 {
+                        push_inst(&mut lbytes, 0, 0);
+                    }
+                    // Cold entry word 8: MOVI r21=rows, input DMA u=0, MAC_EXEC(r21), output DMA u=5, HALT
+                    let (hi, lo) = enc_movi(21, rows);
+                    push_inst(&mut lbytes, hi, lo);
+                    let (hi, lo) = enc_movi(46, (in_addr - ARIES_DRAM_BASE) as u32);
+                    push_inst(&mut lbytes, hi, lo);
+                    let (hi, lo) = enc_movi(14, rows * in_row_bytes);
+                    push_inst(&mut lbytes, hi, lo);
+                    let (hi, lo) = enc_movi(15, 1);
+                    push_inst(&mut lbytes, hi, lo);
+                    let (hi, lo) = enc_dma2d(0, 46, 14, 14, 15, 43, 14, 8, 0);
+                    push_inst(&mut lbytes, hi, lo);
+                    let (hi, lo) = enc_mac_r21();
+                    push_inst(&mut lbytes, hi, lo);
+                    let out_off = (out_addr - ARIES_DRAM_BASE) as u32
+                        + (gcore as u32) * rows * out_tile_bytes;
+                    let (hi, lo) = enc_movi(33, out_off);
+                    push_inst(&mut lbytes, hi, lo);
+                    let (hi, lo) = enc_movi(19, rows * out_tile_bytes);
+                    push_inst(&mut lbytes, hi, lo);
+                    let (hi, lo) = enc_movi(27, 1);
+                    push_inst(&mut lbytes, hi, lo);
+                    let (hi, lo) = enc_dma2d(5, 36, 19, 19, 27, 33, 19, 0, 8);
+                    push_inst(&mut lbytes, hi, lo);
+                    push_inst(&mut lbytes, 0x7c00_0000, 0);
+                    lbytes.resize(4096, 0);
+
+                    write_blob_head(&mut out, 0xFF40, laddr, &lbytes);
+                    // Inline reloc regions: in (1), out (2), 4 weights (5), params (6), local isa (3)
+                    out.extend_from_slice(&8u32.to_le_bytes());
+                    for (addr, sz, kind) in [
+                        (in_addr, io_hole_bytes / 2, 1u32),
+                        (out_addr, io_hole_bytes / 2, 2),
+                    ] {
+                        out.extend_from_slice(&addr.to_le_bytes());
+                        out.extend_from_slice(&sz.to_le_bytes());
+                        out.extend_from_slice(&kind.to_le_bytes());
+                        out.extend_from_slice(&MXQ_SENTINEL);
+                    }
+                    for &wa in &w_addrs {
+                        out.extend_from_slice(&wa.to_le_bytes());
+                        out.extend_from_slice(&(bank_w as u64).to_le_bytes());
+                        out.extend_from_slice(&5u32.to_le_bytes());
+                        out.extend_from_slice(&MXQ_SENTINEL);
+                    }
+                    for (addr, sz, kind) in [(p_addr, 4096u64, 6u32), (laddr, 4096, 3)] {
+                        out.extend_from_slice(&addr.to_le_bytes());
+                        out.extend_from_slice(&sz.to_le_bytes());
+                        out.extend_from_slice(&kind.to_le_bytes());
+                        out.extend_from_slice(&MXQ_SENTINEL);
+                    }
+                    out.extend_from_slice(&0u32.to_le_bytes()); // 0 patches
+                    out.extend_from_slice(&vid.to_le_bytes());
+                }
+
+                // Cluster global controller loading the 4 local streams (4096 B each)
+                let gaddr = cursor;
+                cursor += 0x1000;
+                *ctrl_slot = gaddr;
+                let mut gbytes = Vec::with_capacity(256);
+                push_inst(&mut gbytes, 0x6800_0000, 0x40);
+                for _ in 1..8 {
+                    push_inst(&mut gbytes, 0, 0);
+                }
+                let (hi, lo) = enc_movi(5, 0x1000);
+                push_inst(&mut gbytes, hi, lo);
+                let (hi, lo) = enc_movi(4, 1);
+                push_inst(&mut gbytes, hi, lo);
+                for c in 0..4usize {
+                    let laddr = local_addrs[cl * 4 + c];
+                    let (hi, lo) = enc_movi(2, (laddr - ARIES_DRAM_BASE) as u32);
+                    push_inst(&mut gbytes, hi, lo);
+                    let (hi, lo) = enc_movi(3, 0x0080_0000 + ((c as u32) << 24));
+                    push_inst(&mut gbytes, hi, lo);
+                    let (hi, lo) = enc_dma2d(0, 2, 5, 5, 4, 3, 5, 8, 1);
+                    push_inst(&mut gbytes, hi, lo);
+                }
+                push_inst(&mut gbytes, 0x7c00_0000, 0);
+                write_blob_head(&mut out, 0xFF40, gaddr, &gbytes);
+                out.extend_from_slice(&8u32.to_le_bytes());
+                for (addr, sz, kind) in [
+                    (in_addr, io_hole_bytes / 2, 1u32),
+                    (out_addr, io_hole_bytes / 2, 2),
+                ] {
+                    out.extend_from_slice(&addr.to_le_bytes());
+                    out.extend_from_slice(&sz.to_le_bytes());
+                    out.extend_from_slice(&kind.to_le_bytes());
+                    out.extend_from_slice(&MXQ_SENTINEL);
+                }
+                for &wa in &w_addrs {
+                    out.extend_from_slice(&wa.to_le_bytes());
+                    out.extend_from_slice(&(bank_w as u64).to_le_bytes());
+                    out.extend_from_slice(&5u32.to_le_bytes());
+                    out.extend_from_slice(&MXQ_SENTINEL);
+                }
+                for (addr, sz, kind) in [(p_addr, 4096u64, 6u32), (gaddr, 4096, 3)] {
+                    out.extend_from_slice(&addr.to_le_bytes());
+                    out.extend_from_slice(&sz.to_le_bytes());
+                    out.extend_from_slice(&kind.to_le_bytes());
+                    out.extend_from_slice(&MXQ_SENTINEL);
+                }
+                out.extend_from_slice(&0u32.to_le_bytes());
+                out.extend_from_slice(&vid.to_le_bytes());
+
+                // 128-byte Global IMEM bootstrap (seq 0 or seq 5) loading `gaddr`
+                let seq = cl * 5;
+                let mut boot = Vec::with_capacity(128);
+                push_inst(&mut boot, 0x6800_0000, 0x40);
+                let (hi, lo) = enc_movi(4, (gaddr - ARIES_DRAM_BASE) as u32);
+                push_inst(&mut boot, hi, lo);
+                push_inst(&mut boot, 0, 0);
+                let (hi, lo) = enc_movi_pair(2, 3, 0x1000, 1);
+                push_inst(&mut boot, hi, lo);
+                let (hi, lo) = enc_movi(5, 0x0880_0000);
+                push_inst(&mut boot, hi, lo);
+                push_inst(&mut boot, 0x0400_0000, 0x0001_0000);
+                push_inst(&mut boot, 0x0c02_0410, 0x6284_0801);
+                push_inst(&mut boot, 0x6c00_0000, 0);
+                push_inst(&mut boot, 0x6800_0000, 0x08);
+                while boot.len() < 128 {
+                    push_inst(&mut boot, 0, 0);
+                }
                 write_blob_head(&mut out, 0xFF14, core_seq_to_imem_addr(seq).unwrap(), &boot);
-                // Inline reloc for boot -> isa_addr
                 out.extend_from_slice(&1u32.to_le_bytes());
-                out.extend_from_slice(&isa_addr.to_le_bytes());
+                out.extend_from_slice(&gaddr.to_le_bytes());
                 out.extend_from_slice(&4096u64.to_le_bytes());
                 out.extend_from_slice(&3u32.to_le_bytes());
                 out.extend_from_slice(&MXQ_SENTINEL);
                 out.extend_from_slice(&1u32.to_le_bytes());
-                out.extend_from_slice(&isa_addr.to_le_bytes());
+                out.extend_from_slice(&gaddr.to_le_bytes());
                 out.extend_from_slice(&1u32.to_le_bytes());
                 out.extend_from_slice(&1u32.to_le_bytes()); // movi word[1]
                 out.extend_from_slice(&0u32.to_le_bytes());
@@ -10424,9 +10968,9 @@ mod tests {
                 .unwrap(),
         );
         assert_ne!(decode_isa_lo, prefill_isa_lo);
-        assert_eq!(prefill_isa_lo.wrapping_sub(decode_isa_lo), 0x2000);
+        assert_eq!(prefill_isa_lo.wrapping_sub(decode_isa_lo), 0xa000);
 
-        // 4. Dispatch rows_valid = 5 (m_prefill=4 + 1-token tail) and verify boot markers + core mask.
+        // 4. Dispatch rows_valid = 5 (m_prefill=4 + 1-token tail) and verify relocated controller addr + core mask.
         let seen_dispatches = Arc::new(std::sync::Mutex::new(Vec::<(u32, u32)>::new()));
         let seen_cb = seen_dispatches.clone();
         mock.set_compute_hook(Arc::new(move |sel, _req, mem| {
@@ -10436,12 +10980,12 @@ mod tests {
                     mask |= 1u32 << i;
                 }
             }
-            let mut boot_head = [0u8; 4];
-            mem.read(core_seq_to_imem_addr(0).unwrap(), &mut boot_head);
+            let mut boot_target = [0u8; 4];
+            mem.read(core_seq_to_imem_addr(0).unwrap() + 8, &mut boot_target);
             seen_cb
                 .lock()
                 .unwrap()
-                .push((mask, u32::from_le_bytes(boot_head)));
+                .push((mask, u32::from_le_bytes(boot_target)));
         }));
         let x_rows: Vec<f32> = (0..5 * k).map(|i| ((i % 17) as f32 - 8.0) * 0.1).collect();
         let mut out_rows = vec![0.0f32; 5 * n];
@@ -10458,10 +11002,10 @@ mod tests {
             &mut npu_ns,
         )
         .unwrap();
-        // First dispatch: prefill_m4 (marker 0xB002_0000), second dispatch: decode_m1 tail (marker 0xA001_0000).
+        // First dispatch: prefill_m4, second dispatch: decode_m1 tail.
         assert_eq!(
             *seen_dispatches.lock().unwrap(),
-            vec![(0x21, 0xB002_0000), (0x21, 0xA001_0000)]
+            vec![(0x21, prefill_isa_lo), (0x21, decode_isa_lo)]
         );
 
         // 5. CpuSim batched execution matches M=1 row-by-row at 0 ULP.
@@ -11534,17 +12078,89 @@ mod tests {
 
         // 6. Resident allocation exceeding 56 MiB per bank (e.g. 224.5 MiB boundary) fails BEFORE alloc_ddr.
         let err_cap = load_mutated(&|a| {
-            // Place a bank-0 instruction blob at +56.5 MiB from bank-0 resident start.
-            let pre = a.bundles[0]
-                .instruction_blobs
+            // Place the bank-0 params static blob at +56.5 MiB from bank-0 resident start.
+            let params_blob = a.bundles[0]
+                .static_blobs
                 .iter_mut()
-                .find(|b| b.variant_id == Some(1) && b.kind == BlobKind::Instruction)
+                .find(|b| b.kind == BlobKind::Descriptor)
                 .unwrap();
-            pre.locations[0].npu_addr = ARIES_DRAM_BASE + 0x20000 + (56 * 1024 * 1024) + 0x80000;
+            params_blob.locations[0].npu_addr =
+                ARIES_DRAM_BASE + 0x20000 + (56 * 1024 * 1024) + 0x80000;
         })
         .err()
         .expect("resident span over 56 MiB/bank must fail before alloc_ddr");
         assert!(err_cap.to_string().contains("per-bank cap"), "{err_cap}");
+
+        // 7. Swapping @INB variant IDs (0 <-> 1) while leaving @IVG and gemm_variants_v1 intact
+        // must fail executable row-geometry binding before alloc_ddr.
+        let err_swap = load_mutated(&|a| {
+            for b in &mut a.bundles[0].instruction_blobs {
+                b.variant_id = match b.variant_id {
+                    Some(0) => Some(1),
+                    Some(1) => Some(0),
+                    other => other,
+                };
+            }
+        })
+        .err()
+        .expect("swapped @INB variant IDs must fail row-geometry check");
+        let err_swap_msg = err_swap.to_string();
+        assert!(
+            err_swap_msg.contains("exceeds rows=1 window") || err_swap_msg.contains("MAC_EXEC M="),
+            "expected row-geometry mismatch (input DMA window or MAC_EXEC M), got: {err_swap_msg}"
+        );
+
+        // 8. Removing one local instruction blob from a Global8 variant must fail.
+        let err_missing = load_mutated(&|a| {
+            let pos = a.bundles[0]
+                .instruction_blobs
+                .iter()
+                .position(|b| b.variant_id == Some(1) && b.kind == BlobKind::Instruction)
+                .unwrap();
+            a.bundles[0].instruction_blobs.remove(pos);
+        })
+        .err()
+        .expect("missing local instruction blob must fail");
+        assert!(
+            err_missing
+                .to_string()
+                .contains("requires 10 instruction blobs"),
+            "{err_missing}"
+        );
+
+        // 9. Shifting a bootstrap IMEM address by +1 byte must fail exact base check.
+        let err_shift = load_mutated(&|a| {
+            let boot = a.bundles[0]
+                .instruction_blobs
+                .iter_mut()
+                .find(|b| b.variant_id == Some(1) && b.kind == BlobKind::ImemBootstrap)
+                .unwrap();
+            boot.locations[0].npu_addr += 1;
+        })
+        .err()
+        .expect("1-byte shifted bootstrap IMEM address must fail");
+        assert!(
+            err_shift
+                .to_string()
+                .contains("unrecognized IMEM bootstrap"),
+            "{err_shift}"
+        );
+
+        // 10. Truncated 4-byte checksummed bootstrap must fail minimum bootstrap size check.
+        let err_short = load_mutated(&|a| {
+            let boot = a.bundles[0]
+                .instruction_blobs
+                .iter_mut()
+                .find(|b| b.variant_id == Some(1) && b.kind == BlobKind::ImemBootstrap)
+                .unwrap();
+            boot.data_len = 4;
+        })
+        .err()
+        .expect("4-byte bootstrap must fail");
+        assert!(
+            err_short.to_string().contains("invalid IMEM bootstrap"),
+            "{err_short}"
+        );
     }
 
     #[test]
