@@ -245,10 +245,15 @@ fn decode_a16_s8s8_lane(hi: i8, lo: i8) -> i32 {
     256 * i32::from(hi) + i32::from(lo)
 }
 
+/// Round `n / d` (`d > 0`) with ties toward positive infinity and clamp to signed 8-bit
+/// `[-128, +127]`, matching live MLA100 O8 post-MAC silicon (`g2_01..g2_04`, `g2_13`) and
+/// `mxcc-sim` (`AriesVm`). Note: differs from legacy magnitude-first rounding only on exact
+/// negative half-integer ties (e.g. `-1 / 2 -> 0` instead of `-1`).
 #[inline]
 fn rounded_i8(n: i128, d: i128) -> i8 {
-    let mag = (n.abs() + d / 2) / d;
-    (n.signum() * mag).clamp(-128, 127) as i8
+    debug_assert!(d > 0);
+    let q = n.div_euclid(d) + i128::from(n.rem_euclid(d) >= d - (d >> 1));
+    q.clamp(-128, 127) as i8
 }
 
 #[inline]
@@ -996,6 +1001,9 @@ fn align_up_4k(n: usize) -> Result<usize> {
 const MAX_EXACT_PIN_SLOTS: usize = 48;
 const MAX_EXACT_PIN_TOTAL_BYTES: usize = 32 * 1024 * 1024;
 const MAX_FAILED_EXACT_PINS: usize = 64;
+/// Per-bank whole-resident DDR cap (`56 MiB` per bank, `224 MiB` across 4 banks) enforced on
+/// resident subgraph allocations before allocating device DDR.
+const MAX_BANK_RESIDENT_BYTES: u64 = 56 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
 struct WaveRead {
@@ -1015,6 +1023,7 @@ pub(crate) struct SharedIoArena {
     out_pin: PinnedHostBuffer,
     in_exact_pins: BTreeMap<usize, PinnedHostBuffer>,
     out_exact_pins: BTreeMap<usize, PinnedHostBuffer>,
+    quarantined_pins: Vec<PinnedHostBuffer>,
     failed_exact_pins: BTreeSet<(bool, usize)>,
     exact_pin_bytes: usize,
     imem_pin: PinnedHostBuffer,
@@ -1066,6 +1075,7 @@ impl SharedIoArena {
             out_pin,
             in_exact_pins: BTreeMap::new(),
             out_exact_pins: BTreeMap::new(),
+            quarantined_pins: Vec::new(),
             failed_exact_pins: BTreeSet::new(),
             exact_pin_bytes: 0,
             imem_pin,
@@ -1075,54 +1085,147 @@ impl SharedIoArena {
         })
     }
 
-    fn in_buf_for_len(&mut self, len: usize) -> &mut PinnedHostBuffer {
+    fn in_buf_for_len(&mut self, len: usize) -> Result<&mut PinnedHostBuffer> {
         if len == 0 || len == self.in_pin.len() || !self.in_pin.is_pinned() {
-            return &mut self.in_pin;
+            return Ok(&mut self.in_pin);
         }
+        let page_len = align_up_4k(len)?;
         if !self.in_exact_pins.contains_key(&len)
             && !self.failed_exact_pins.contains(&(false, len))
             && self.in_exact_pins.len() + self.out_exact_pins.len() < MAX_EXACT_PIN_SLOTS
-            && self.exact_pin_bytes.saturating_add(len) <= MAX_EXACT_PIN_TOTAL_BYTES
+            && self.exact_pin_bytes.saturating_add(page_len) <= MAX_EXACT_PIN_TOTAL_BYTES
         {
-            match PinnedHostBuffer::new(self.dev.clone(), len, DmaDirection::ToDevice) {
+            match PinnedHostBuffer::new_or_retain(self.dev.clone(), len, DmaDirection::ToDevice) {
                 Ok(buf) if buf.is_pinned() => {
-                    self.exact_pin_bytes += len;
+                    self.exact_pin_bytes += page_len;
                     self.in_exact_pins.insert(len, buf);
                 }
-                _ => {
+                Ok(_) => {
                     if self.failed_exact_pins.len() < MAX_FAILED_EXACT_PINS {
                         self.failed_exact_pins.insert((false, len));
                     }
                 }
+                Err(boxed) => {
+                    let (quarantined, err) = *boxed;
+                    self.exact_pin_bytes = self.exact_pin_bytes.saturating_add(page_len);
+                    self.quarantined_pins.push(quarantined);
+                    let msg = format!(
+                        "input DMA pin rollback cleanup failed for {len} B (backing storage retained): {err}"
+                    );
+                    self.mark_aborted(msg.clone());
+                    return Err(ExtRuntimeError::Validation(msg));
+                }
             }
         }
-        self.in_exact_pins.get_mut(&len).unwrap_or(&mut self.in_pin)
+        Ok(self.in_exact_pins.get_mut(&len).unwrap_or(&mut self.in_pin))
     }
 
-    fn out_buf_for_len(&mut self, len: usize) -> (&mut PinnedHostBuffer, Option<usize>) {
+    fn out_buf_for_len(&mut self, len: usize) -> Result<(&mut PinnedHostBuffer, Option<usize>)> {
         if len == 0 || len == self.out_pin.len() || !self.out_pin.is_pinned() {
-            return (&mut self.out_pin, None);
+            return Ok((&mut self.out_pin, None));
         }
+        let page_len = align_up_4k(len)?;
         if !self.out_exact_pins.contains_key(&len)
             && !self.failed_exact_pins.contains(&(true, len))
             && self.in_exact_pins.len() + self.out_exact_pins.len() < MAX_EXACT_PIN_SLOTS
-            && self.exact_pin_bytes.saturating_add(len) <= MAX_EXACT_PIN_TOTAL_BYTES
+            && self.exact_pin_bytes.saturating_add(page_len) <= MAX_EXACT_PIN_TOTAL_BYTES
         {
-            match PinnedHostBuffer::new(self.dev.clone(), len, DmaDirection::FromDevice) {
+            match PinnedHostBuffer::new_or_retain(self.dev.clone(), len, DmaDirection::FromDevice) {
                 Ok(buf) if buf.is_pinned() => {
-                    self.exact_pin_bytes += len;
+                    self.exact_pin_bytes += page_len;
                     self.out_exact_pins.insert(len, buf);
                 }
-                _ => {
+                Ok(_) => {
                     if self.failed_exact_pins.len() < MAX_FAILED_EXACT_PINS {
                         self.failed_exact_pins.insert((true, len));
                     }
                 }
+                Err(boxed) => {
+                    let (quarantined, err) = *boxed;
+                    self.exact_pin_bytes = self.exact_pin_bytes.saturating_add(page_len);
+                    self.quarantined_pins.push(quarantined);
+                    let msg = format!(
+                        "output DMA pin rollback cleanup failed for {len} B (backing storage retained): {err}"
+                    );
+                    self.mark_aborted(msg.clone());
+                    return Err(ExtRuntimeError::Validation(msg));
+                }
             }
         }
-        match self.out_exact_pins.get_mut(&len) {
+        Ok(match self.out_exact_pins.get_mut(&len) {
             Some(buf) => (buf, Some(len)),
             None => (&mut self.out_pin, None),
+        })
+    }
+
+    /// Fallible shutdown path releasing every active and quarantined DMA pin registration.
+    ///
+    /// Returns `Ok(())` only after every registration has been confirmed unpinned; any buffer
+    /// whose `dma_unpin` still fails remains retained in the arena so its backing storage is never
+    /// freed while registered on the device.
+    pub(crate) fn shutdown(&mut self) -> Result<()> {
+        let mut first_err: Option<String> = None;
+        let mut record_err = |label: &str, err: aries_rt::RuntimeError| {
+            if first_err.is_none() {
+                first_err = Some(format!("{label}: {err}"));
+            }
+        };
+        if let Err(e) = self.in_pin.try_unpin() {
+            record_err("in_pin unpin failed", e);
+        }
+        if let Err(e) = self.out_pin.try_unpin() {
+            record_err("out_pin unpin failed", e);
+        }
+        if let Err(e) = self.imem_pin.try_unpin() {
+            record_err("imem_pin unpin failed", e);
+        }
+
+        let in_keys: Vec<usize> = self.in_exact_pins.keys().copied().collect();
+        for k in in_keys {
+            if let Some(buf) = self.in_exact_pins.get_mut(&k) {
+                if let Err(e) = buf.try_unpin() {
+                    record_err("cached input pin unpin failed", e);
+                } else {
+                    self.in_exact_pins.remove(&k);
+                    self.exact_pin_bytes = self
+                        .exact_pin_bytes
+                        .saturating_sub(align_up_4k(k).unwrap_or(k));
+                }
+            }
+        }
+        let out_keys: Vec<usize> = self.out_exact_pins.keys().copied().collect();
+        for k in out_keys {
+            if let Some(buf) = self.out_exact_pins.get_mut(&k) {
+                if let Err(e) = buf.try_unpin() {
+                    record_err("cached output pin unpin failed", e);
+                } else {
+                    self.out_exact_pins.remove(&k);
+                    self.exact_pin_bytes = self
+                        .exact_pin_bytes
+                        .saturating_sub(align_up_4k(k).unwrap_or(k));
+                }
+            }
+        }
+
+        let mut still_quarantined = Vec::new();
+        for mut buf in self.quarantined_pins.drain(..) {
+            if let Err(e) = buf.try_unpin() {
+                record_err("quarantined pin unpin failed", e);
+                still_quarantined.push(buf);
+            } else {
+                let len = buf.len();
+                self.exact_pin_bytes = self
+                    .exact_pin_bytes
+                    .saturating_sub(align_up_4k(len).unwrap_or(len));
+            }
+        }
+        self.quarantined_pins = still_quarantined;
+
+        if let Some(msg) = first_err {
+            self.mark_aborted(msg.clone());
+            Err(ExtRuntimeError::Validation(msg))
+        } else {
+            Ok(())
         }
     }
 
@@ -1152,8 +1255,16 @@ impl SharedIoArena {
                 ARIES_IMEM_WINDOW_BYTES
             )));
         }
-        if self.use_mmap_imem && dev.bar4_write_cached(imem_addr, bytes).unwrap_or(false) {
-            return Ok(());
+        if self.use_mmap_imem {
+            match dev.bar4_write_cached(imem_addr, bytes) {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(e) => {
+                    let msg = format!("BAR4 IMEM write at 0x{imem_addr:010x} failed: {e}");
+                    self.mark_aborted(msg.clone());
+                    return Err(ExtRuntimeError::Validation(msg));
+                }
+            }
         }
         let chunk_cap = self.imem_pin.len();
         if chunk_cap == 0 {
@@ -1167,7 +1278,11 @@ impl SharedIoArena {
                 ExtRuntimeError::Validation("IMEM upload destination address overflow".into())
             })?;
             self.imem_pin.as_mut_slice()[..chunk.len()].copy_from_slice(chunk);
-            self.imem_pin.write_to_npu(dst, chunk.len())?;
+            if let Err(e) = self.imem_pin.write_to_npu(dst, chunk.len()) {
+                let msg = format!("IMEM DMA upload at 0x{dst:010x} failed: {e}");
+                self.mark_aborted(msg.clone());
+                return Err(ExtRuntimeError::Validation(msg));
+            }
             offset = offset
                 .checked_add(chunk.len())
                 .ok_or_else(|| ExtRuntimeError::Validation("IMEM upload offset overflow".into()))?;
@@ -1177,43 +1292,34 @@ impl SharedIoArena {
 
     fn upload_imem_batch(&mut self, dev: &dyn AriesDevice, writes: &[(u64, &[u8])]) -> Result<()> {
         for &(_, bytes) in writes {
-            if bytes.len() > ARIES_IMEM_WINDOW_BYTES {
+            if bytes.is_empty() {
+                return Err(ExtRuntimeError::Validation(
+                    "empty IMEM bootstrap payload is not allowed".into(),
+                ));
+            }
+            if (bytes.len() & 3) != 0 || bytes.len() > ARIES_IMEM_WINDOW_BYTES {
                 return Err(ExtRuntimeError::Validation(format!(
-                    "IMEM bootstrap length {} exceeds {}-byte per-core IMEM window",
+                    "IMEM bootstrap length {} invalid (must be 4-byte aligned and <= {} B)",
                     bytes.len(),
                     ARIES_IMEM_WINDOW_BYTES
                 )));
             }
         }
-        let mut stack_buf: [(u64, &[u8]); 16] = [(0, &[]); 16];
-        let mut stack_len = 0usize;
-        let mut heap_buf: Vec<(u64, &[u8])> = Vec::new();
-        for &(addr, bytes) in writes {
-            if bytes.is_empty() {
-                continue;
-            }
-            if heap_buf.is_empty() && stack_len < stack_buf.len() {
-                stack_buf[stack_len] = (addr, bytes);
-                stack_len += 1;
-            } else {
-                if heap_buf.is_empty() {
-                    heap_buf.extend_from_slice(&stack_buf[..stack_len]);
+        if writes.is_empty() {
+            return Ok(());
+        }
+        if self.use_mmap_imem {
+            match dev.bar4_write_blocks_batch(writes) {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(e) => {
+                    let msg = format!("BAR4 batched IMEM write failed: {e}");
+                    self.mark_aborted(msg.clone());
+                    return Err(ExtRuntimeError::Validation(msg));
                 }
-                heap_buf.push((addr, bytes));
             }
         }
-        let active: &[(u64, &[u8])] = if heap_buf.is_empty() {
-            &stack_buf[..stack_len]
-        } else {
-            &heap_buf
-        };
-        if active.is_empty() {
-            return Ok(());
-        }
-        if self.use_mmap_imem && dev.bar4_write_blocks_batch(active).unwrap_or(false) {
-            return Ok(());
-        }
-        for &(imem_addr, bytes) in active {
+        for &(imem_addr, bytes) in writes {
             self.upload_imem(dev, imem_addr, bytes)?;
         }
         Ok(())
@@ -1251,20 +1357,32 @@ impl SharedIoArena {
             inv_ratios[idx] = if let Some(prev) = staged {
                 inv_ratios[prev]
             } else {
-                let in_buf = self.in_buf_for_len(shard.in_bytes);
-                let dst = &mut in_buf.as_mut_slice()[..shard.in_bytes];
-                let inv_ratio = if shard.in_is_16 {
-                    // Use one input and one accumulator guard for every shard reading this address.
-                    let max_w_l2 = wave[idx..]
+                let max_w_l2 = if shard.in_is_16 {
+                    wave[idx..]
                         .iter()
                         .filter(|p| p.in_ddr_addr == addr)
                         .map(|p| p.max_w_l2)
-                        .fold(0.0, f32::max);
-                    quantize_input_dynamic_a16(&input[..shard.k], shard.in_scale, max_w_l2, dst)
+                        .fold(0.0, f32::max)
                 } else {
-                    quantize_input_dynamic(input, shard.in_scale, dst)
+                    0.0
                 };
-                in_buf.write_to_npu(addr, shard.in_bytes)?;
+                let (inv_ratio, dma_res) = {
+                    let in_buf = self.in_buf_for_len(shard.in_bytes)?;
+                    let dst = &mut in_buf.as_mut_slice()[..shard.in_bytes];
+                    let inv_ratio = if shard.in_is_16 {
+                        // Use one input and one accumulator guard for every shard reading this address.
+                        quantize_input_dynamic_a16(&input[..shard.k], shard.in_scale, max_w_l2, dst)
+                    } else {
+                        quantize_input_dynamic(input, shard.in_scale, dst)
+                    };
+                    let res = in_buf.write_to_npu(addr, shard.in_bytes);
+                    (inv_ratio, res)
+                };
+                if let Err(e) = dma_res {
+                    let msg = format!("{}: input DMA write failed: {e}", shard.name);
+                    self.mark_aborted(msg.clone());
+                    return Err(ExtRuntimeError::Validation(msg));
+                }
                 inv_ratio
             };
             if matches!(shard.exec_mode, CoreMode::Global4 | CoreMode::Global8) {
@@ -1307,9 +1425,18 @@ impl SharedIoArena {
         if len > self.out_pin.len() {
             return Ok(None);
         }
-        let (buf, exact_len) = self.out_buf_for_len(len);
-        buf.read_from_npu(start, len)?;
-        Ok(Some(WaveRead { start, exact_len }))
+        let dma_res = {
+            let (buf, exact_len) = self.out_buf_for_len(len)?;
+            buf.read_from_npu(start, len).map(|()| exact_len)
+        };
+        match dma_res {
+            Ok(exact_len) => Ok(Some(WaveRead { start, exact_len })),
+            Err(e) => {
+                let msg = format!("{}: wave output DMA read failed: {e}", wave[0].name);
+                self.mark_aborted(msg.clone());
+                Err(ExtRuntimeError::Validation(msg))
+            }
+        }
     }
 
     fn read_shard_output(
@@ -1334,9 +1461,27 @@ impl SharedIoArena {
                 .and_then(|d| usize::try_from(d).ok())
                 .and_then(|off| slice.get(off..))
         } else if shard.out_bytes <= out_cap {
-            let (buf, _) = self.out_buf_for_len(shard.out_bytes);
-            buf.read_from_npu(shard.out_ddr_addr, shard.out_bytes)?;
-            Some(buf.as_slice())
+            let dma_res = {
+                let (buf, exact_len) = self.out_buf_for_len(shard.out_bytes)?;
+                buf.read_from_npu(shard.out_ddr_addr, shard.out_bytes)
+                    .map(|()| exact_len)
+            };
+            let exact_len = match dma_res {
+                Ok(el) => el,
+                Err(e) => {
+                    let msg = format!("{}: output DMA read failed: {e}", shard.name);
+                    self.mark_aborted(msg.clone());
+                    return Err(ExtRuntimeError::Validation(msg));
+                }
+            };
+            Some(match exact_len {
+                Some(len) => self
+                    .out_exact_pins
+                    .get(&len)
+                    .map(PinnedHostBuffer::as_slice)
+                    .unwrap_or_else(|| self.out_pin.as_slice()),
+                None => self.out_pin.as_slice(),
+            })
         } else {
             None
         };
@@ -1409,18 +1554,29 @@ impl SharedIoArena {
                 } else {
                     0.0
                 };
-                let in_buf = self.in_buf_for_len(var.in_bytes);
-                let dst = &mut in_buf.as_mut_slice()[..var.in_bytes];
-                let ratios = stage_batched_rows_into(
-                    shard,
-                    var,
-                    rows_valid,
-                    x_rows,
-                    max_w_l2,
-                    dst,
-                    &mut row_major_scratch,
-                );
-                in_buf.write_to_npu(addr, var.in_bytes)?;
+                let (ratios, dma_res) = {
+                    let in_buf = self.in_buf_for_len(var.in_bytes)?;
+                    let dst = &mut in_buf.as_mut_slice()[..var.in_bytes];
+                    let ratios = stage_batched_rows_into(
+                        shard,
+                        var,
+                        rows_valid,
+                        x_rows,
+                        max_w_l2,
+                        dst,
+                        &mut row_major_scratch,
+                    );
+                    let res = in_buf.write_to_npu(addr, var.in_bytes);
+                    (ratios, res)
+                };
+                if let Err(e) = dma_res {
+                    let msg = format!(
+                        "{}: batched(M={m_rows}) input DMA write failed: {e}",
+                        shard.name
+                    );
+                    self.mark_aborted(msg.clone());
+                    return Err(ExtRuntimeError::Validation(msg));
+                }
                 ratios
             };
             inv_ratios.push(ratios);
@@ -1471,9 +1627,21 @@ impl SharedIoArena {
         if len > self.out_pin.len() {
             return Ok(None);
         }
-        let (buf, exact_len) = self.out_buf_for_len(len);
-        buf.read_from_npu(start, len)?;
-        Ok(Some(WaveRead { start, exact_len }))
+        let dma_res = {
+            let (buf, exact_len) = self.out_buf_for_len(len)?;
+            buf.read_from_npu(start, len).map(|()| exact_len)
+        };
+        match dma_res {
+            Ok(exact_len) => Ok(Some(WaveRead { start, exact_len })),
+            Err(e) => {
+                let msg = format!(
+                    "{}: batched(M={m_rows}) wave output DMA read failed: {e}",
+                    wave[0].name
+                );
+                self.mark_aborted(msg.clone());
+                Err(ExtRuntimeError::Validation(msg))
+            }
+        }
     }
 
     fn read_shard_output_batched(
@@ -1498,9 +1666,27 @@ impl SharedIoArena {
                 .and_then(|d| usize::try_from(d).ok())
                 .and_then(|off| slice.get(off..))
         } else if var.out_bytes <= out_cap {
-            let (buf, _) = self.out_buf_for_len(var.out_bytes);
-            buf.read_from_npu(shard.out_ddr_addr, var.out_bytes)?;
-            Some(buf.as_slice())
+            let dma_res = {
+                let (buf, exact_len) = self.out_buf_for_len(var.out_bytes)?;
+                buf.read_from_npu(shard.out_ddr_addr, var.out_bytes)
+                    .map(|()| exact_len)
+            };
+            let exact_len = match dma_res {
+                Ok(el) => el,
+                Err(e) => {
+                    let msg = format!("{}: batched output DMA read failed: {e}", shard.name);
+                    self.mark_aborted(msg.clone());
+                    return Err(ExtRuntimeError::Validation(msg));
+                }
+            };
+            Some(match exact_len {
+                Some(len) => self
+                    .out_exact_pins
+                    .get(&len)
+                    .map(PinnedHostBuffer::as_slice)
+                    .unwrap_or_else(|| self.out_pin.as_slice()),
+                None => self.out_pin.as_slice(),
+            })
         } else {
             None
         };
@@ -1733,6 +1919,14 @@ fn validate_imem_boots_for_mode(
     exec_mode: CoreMode,
     imem_boots: &[(usize, Vec<u8>)],
 ) -> Result<()> {
+    for &(seq, ref boot) in imem_boots {
+        if boot.is_empty() || (boot.len() & 3) != 0 || boot.len() > ARIES_IMEM_WINDOW_BYTES {
+            return Err(ExtRuntimeError::Validation(format!(
+                "{name}: core seq {seq} IMEM bootstrap length {} B invalid (must be non-empty, 4-byte aligned, <= {ARIES_IMEM_WINDOW_BYTES} B)",
+                boot.len()
+            )));
+        }
+    }
     match exec_mode {
         CoreMode::Single if imem_boots.is_empty() => {
             return Err(ExtRuntimeError::Validation(format!(
@@ -1753,6 +1947,272 @@ fn validate_imem_boots_for_mode(
             )));
         }
         _ => {}
+    }
+    Ok(())
+}
+
+/// Pre-load verification for MXQv8 `gemm_variants_v1` archives before allocating or writing DDR:
+/// enforces unique `@IVG` mode+row matching per variant ID, matching kind-1/kind-2 relocation
+/// coverage, non-empty/aligned/non-duplicate bootstraps, and disjoint resident DDR blob ranges.
+#[allow(clippy::too_many_arguments)]
+fn validate_v8_variants_before_load(
+    name: &str,
+    archive: &MxqArchive,
+    bundle: &aries_mxq::SubgraphBundle,
+    exec_mode: CoreMode,
+    selected_v8_variant: Option<u32>,
+    in_compiled: u64,
+    out_compiled: u64,
+    in_row_padded: usize,
+    out_row_padded: usize,
+) -> Result<()> {
+    let mut active_variant_ids: BTreeSet<u32> = BTreeSet::new();
+    if let Some(vid) = selected_v8_variant {
+        active_variant_ids.insert(vid);
+    }
+
+    if let Some(ref gv) = archive.graph.gemm_variants {
+        let decode_var = gv.variants.iter().find(|v| v.rows == 1).ok_or_else(|| {
+            ExtRuntimeError::Validation(format!(
+                "{name}: gemm_variants_v1 missing decode (rows=1) variant"
+            ))
+        })?;
+        if selected_v8_variant != Some(decode_var.id) {
+            return Err(ExtRuntimeError::Validation(format!(
+                "{name}: @IVG decode variant {selected_v8_variant:?} does not match gemm_variants_v1 rows=1 id={}",
+                decode_var.id
+            )));
+        }
+        if decode_var.input_layout != GemmInputLayout::RowMajor
+            || decode_var.output_layout != GemmOutputLayout::RowMajor
+        {
+            return Err(ExtRuntimeError::Validation(format!(
+                "{name}: gemm_variants_v1 decode (rows=1) variant must use row_major input/output layouts"
+            )));
+        }
+
+        let mode_tables: Vec<&aries_mxq::ModeVariantTable> = bundle
+            .variant_tables
+            .iter()
+            .filter(|vt| vt.mode == Some(exec_mode))
+            .collect();
+        if mode_tables.is_empty() {
+            return Err(ExtRuntimeError::Validation(format!(
+                "{name}: @IVG missing mode table for {exec_mode:?}"
+            )));
+        }
+
+        for v in &gv.variants {
+            active_variant_ids.insert(v.id);
+            let mut matching_iv = Vec::new();
+            for vt in &mode_tables {
+                for iv in &vt.variants {
+                    if iv.variant_idx == v.id {
+                        matching_iv.push(iv);
+                    }
+                }
+            }
+            if matching_iv.len() != 1 {
+                return Err(ExtRuntimeError::Validation(format!(
+                    "{name}: expected unique @IVG entry for mode={exec_mode:?} variant id={} (rows={}), found {}",
+                    v.id,
+                    v.rows,
+                    matching_iv.len()
+                )));
+            }
+            let iv = matching_iv[0];
+            let has_exact_row = iv.conditions.iter().any(|c| {
+                c.cond_type == 3 && c.axis == 8193 && c.op == 5 && c.value == v.rows as u64
+            });
+            if !has_exact_row {
+                return Err(ExtRuntimeError::Validation(format!(
+                    "{name}: @IVG variant id={} lacks exact rows={} condition",
+                    v.id, v.rows
+                )));
+            }
+            let selected = archive
+                .select_variant(exec_mode, v.rows as u64, 0)
+                .ok_or_else(|| {
+                    ExtRuntimeError::Validation(format!(
+                        "{name}: @IVG fails to select variant for mode={exec_mode:?} rows={}",
+                        v.rows
+                    ))
+                })?;
+            if selected.variant_idx != v.id {
+                return Err(ExtRuntimeError::Validation(format!(
+                    "{name}: @IVG selected variant id={} for rows={}, expected id={}",
+                    selected.variant_idx, v.rows, v.id
+                )));
+            }
+
+            let req_in = v.rows.checked_mul(in_row_padded).ok_or_else(|| {
+                ExtRuntimeError::Validation(format!(
+                    "{name}: variant rows={} input overflow",
+                    v.rows
+                ))
+            })? as u64;
+            let req_out = v.rows.checked_mul(out_row_padded).ok_or_else(|| {
+                ExtRuntimeError::Validation(format!(
+                    "{name}: variant rows={} output overflow",
+                    v.rows
+                ))
+            })? as u64;
+
+            let mut inst_blobs = 0usize;
+            let mut boot_seqs: BTreeSet<usize> = BTreeSet::new();
+            for blob in &bundle.instruction_blobs {
+                if blob.variant_id != Some(v.id) {
+                    continue;
+                }
+                let addrs = blob.addrs_for_mode(exec_mode);
+                if addrs.is_empty() {
+                    continue;
+                }
+                match blob.kind {
+                    BlobKind::Instruction => {
+                        if blob.data_len == 0 {
+                            return Err(ExtRuntimeError::Validation(format!(
+                                "{name}: variant id={} has empty instruction blob",
+                                v.id
+                            )));
+                        }
+                        inst_blobs += 1;
+                        let rg = blob.inline_reloc.as_ref().ok_or_else(|| {
+                            ExtRuntimeError::Validation(format!(
+                                "{name}: variant id={} (rows={}) @INB instruction blob missing inline relocation group",
+                                v.id, v.rows
+                            ))
+                        })?;
+                        let has_in = rg
+                            .regions
+                            .iter()
+                            .any(|r| r.kind == 1 && r.addr == in_compiled && r.size >= req_in);
+                        let has_out = rg
+                            .regions
+                            .iter()
+                            .any(|r| r.kind == 2 && r.addr == out_compiled && r.size >= req_out);
+                        if !has_in || !has_out {
+                            return Err(ExtRuntimeError::Validation(format!(
+                                "{name}: variant id={} (rows={}) @INB relocation regions do not cover required I/O ({req_in} B in, {req_out} B out)",
+                                v.id, v.rows
+                            )));
+                        }
+                    }
+                    BlobKind::ImemBootstrap => {
+                        if blob.data_len == 0
+                            || (blob.data_len & 3) != 0
+                            || blob.data_len > ARIES_IMEM_WINDOW_BYTES
+                        {
+                            return Err(ExtRuntimeError::Validation(format!(
+                                "{name}: variant id={} has invalid IMEM bootstrap size {} B",
+                                v.id, blob.data_len
+                            )));
+                        }
+                        for addr in addrs {
+                            let seq = imem_addr_to_core_seq(addr).ok_or_else(|| {
+                                ExtRuntimeError::Validation(format!(
+                                    "{name}: variant id={} unrecognized IMEM bootstrap address 0x{addr:010x}",
+                                    v.id
+                                ))
+                            })?;
+                            if !boot_seqs.insert(seq) {
+                                return Err(ExtRuntimeError::Validation(format!(
+                                    "{name}: variant id={} has duplicate IMEM bootstrap for core seq {seq}",
+                                    v.id
+                                )));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if inst_blobs == 0 {
+                return Err(ExtRuntimeError::Validation(format!(
+                    "{name}: variant id={} (rows={}) has no DDR instruction blobs for {exec_mode:?}",
+                    v.id, v.rows
+                )));
+            }
+            match exec_mode {
+                CoreMode::Single
+                    if boot_seqs.len() != 1
+                        || !matches!(boot_seqs.iter().next().copied(), Some(1..=4 | 6..=9)) =>
+                {
+                    return Err(ExtRuntimeError::Validation(format!(
+                        "{name}: variant id={} requires exactly 1 local Single IMEM bootstrap, got {boot_seqs:?}",
+                        v.id
+                    )));
+                }
+                CoreMode::Global4 if boot_seqs.len() != 1 || !boot_seqs.contains(&0) => {
+                    return Err(ExtRuntimeError::Validation(format!(
+                        "{name}: variant id={} requires Global4 IMEM bootstrap {{0}}, got {boot_seqs:?}",
+                        v.id
+                    )));
+                }
+                CoreMode::Global8
+                    if boot_seqs.len() != 2
+                        || !boot_seqs.contains(&0)
+                        || !boot_seqs.contains(&5) =>
+                {
+                    return Err(ExtRuntimeError::Validation(format!(
+                        "{name}: variant id={} requires Global8 IMEM bootstraps {{0, 5}}, got {boot_seqs:?}",
+                        v.id
+                    )));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Verify all resident DDR blobs (static + all active @INB variants) occupy disjoint ranges.
+    let mut ddr_ranges: Vec<(usize, u64, u64)> = Vec::new();
+    for blob in &bundle.static_blobs {
+        if blob.data_len == 0 {
+            continue;
+        }
+        for addr in blob.addrs_for_mode(exec_mode) {
+            if addr >= ARIES_DRAM_BASE {
+                let rel = addr - ARIES_DRAM_BASE;
+                let bank = (rel / BANK_STRIDE) as usize;
+                let start = rel % BANK_STRIDE;
+                let end = start.checked_add(blob.data_len as u64).ok_or_else(|| {
+                    ExtRuntimeError::Validation(format!("{name}: DDR blob range overflow"))
+                })?;
+                ddr_ranges.push((bank, start, end));
+            }
+        }
+    }
+    for blob in &bundle.instruction_blobs {
+        if blob.data_len == 0 {
+            continue;
+        }
+        let selected = match blob.variant_id {
+            None => true,
+            Some(vid) => active_variant_ids.contains(&vid),
+        };
+        if !selected {
+            continue;
+        }
+        for addr in blob.addrs_for_mode(exec_mode) {
+            if addr >= ARIES_DRAM_BASE {
+                let rel = addr - ARIES_DRAM_BASE;
+                let bank = (rel / BANK_STRIDE) as usize;
+                let start = rel % BANK_STRIDE;
+                let end = start.checked_add(blob.data_len as u64).ok_or_else(|| {
+                    ExtRuntimeError::Validation(format!("{name}: @INB DDR blob range overflow"))
+                })?;
+                ddr_ranges.push((bank, start, end));
+            }
+        }
+    }
+    ddr_ranges.sort_unstable();
+    for pair in ddr_ranges.windows(2) {
+        let (b0, s0, e0) = pair[0];
+        let (b1, s1, e1) = pair[1];
+        if b0 == b1 && e0 > s1 {
+            return Err(ExtRuntimeError::Validation(format!(
+                "{name}: overlapping resident DDR blobs in bank {b0} ([0x{s0:x}..0x{e0:x}) vs [0x{s1:x}..0x{e1:x}))"
+            )));
+        }
     }
     Ok(())
 }
@@ -1879,6 +2339,34 @@ fn load_subgraph_archive(
         })
     };
 
+    let in_compiled = in_desc.addr_for_mode(exec_mode).unwrap_or(ARIES_DRAM_BASE);
+    let out_compiled = out_desc.addr_for_mode(exec_mode).unwrap_or(ARIES_DRAM_BASE);
+    let selected_v8_variant = if !bundle.instruction_blobs.is_empty() {
+        if !bundle.variant_tables.is_empty() {
+            let var = archive.select_variant(exec_mode, 1, 0).ok_or_else(|| {
+                ExtRuntimeError::Validation(format!(
+                    "{name}: MXQv8 @IVG has no matching variant for mode {exec_mode:?}"
+                ))
+            })?;
+            Some(var.variant_idx)
+        } else {
+            Some(0)
+        }
+    } else {
+        None
+    };
+    validate_v8_variants_before_load(
+        name,
+        archive,
+        bundle,
+        exec_mode,
+        selected_v8_variant,
+        in_compiled,
+        out_compiled,
+        in_row_padded,
+        out_row_padded,
+    )?;
+
     if matches!(backend, PackBackend::CpuSim) {
         let sim = CpuSimLinear::from_archive(archive, exec_mode, n, k, out_is_16)?;
         let mut prefill_variants = Vec::new();
@@ -1919,8 +2407,6 @@ fn load_subgraph_archive(
     }
 
     let dev = dev.expect("device required for Device/Mock");
-    let in_compiled = in_desc.addr_for_mode(exec_mode).unwrap_or(ARIES_DRAM_BASE);
-    let out_compiled = out_desc.addr_for_mode(exec_mode).unwrap_or(ARIES_DRAM_BASE);
     let in_redirect = shared_io.map(|(in_phy, _)| (in_compiled, in_phy));
     let out_redirect = shared_io.map(|(_, out_phy)| (out_compiled, out_phy));
     let skip_io = if shared_io.is_some() {
@@ -1928,6 +2414,42 @@ fn load_subgraph_archive(
     } else {
         Vec::new()
     };
+
+    // Enforce the whole-resident 56 MiB per-bank / 224 MiB 4-bank allocation cap (including
+    // weights, params, all variant instruction streams, and 64 KiB BankAllocator rounding) BEFORE
+    // allocating device DDR.
+    let resident_windows = archive.resident_bank_windows(exec_mode, &[in_compiled, out_compiled]);
+    let mut resident_active = 0u64;
+    let mut resident_total = 0u64;
+    for (b, win) in resident_windows.iter().enumerate() {
+        if let Some((start, end)) = *win {
+            let len = end.saturating_sub(start);
+            if len > 0 {
+                let aligned = BankAllocator::aligned_span(len)?;
+                if aligned > MAX_BANK_RESIDENT_BYTES {
+                    return Err(ExtRuntimeError::Validation(format!(
+                        "{name}: bank {b} resident DDR allocation ({aligned} B) exceeds {} MiB per-bank cap",
+                        MAX_BANK_RESIDENT_BYTES / (1024 * 1024)
+                    )));
+                }
+                resident_active += 1;
+                resident_total = resident_total.checked_add(aligned).ok_or_else(|| {
+                    ExtRuntimeError::Validation(format!("{name}: resident DDR total overflow"))
+                })?;
+            }
+        }
+    }
+    let resident_cap = if resident_active > 1 {
+        4 * MAX_BANK_RESIDENT_BYTES
+    } else {
+        MAX_BANK_RESIDENT_BYTES
+    };
+    if resident_total > resident_cap {
+        return Err(ExtRuntimeError::Validation(format!(
+            "{name}: aggregate resident DDR allocation ({resident_total} B) exceeds {} MiB cap",
+            resident_cap / (1024 * 1024)
+        )));
+    }
 
     let raw_windows = archive.resident_bank_windows(exec_mode, &skip_io);
     let active_banks: Vec<(usize, u64, u64)> = raw_windows
@@ -1962,38 +2484,6 @@ fn load_subgraph_archive(
         })
     });
     let needs_inst_reloc = any_bank_shifted || in_redirect.is_some() || out_redirect.is_some();
-
-    let selected_v8_variant = if !bundle.instruction_blobs.is_empty() {
-        if !bundle.variant_tables.is_empty() {
-            let var = archive.select_variant(exec_mode, 1, 0).ok_or_else(|| {
-                ExtRuntimeError::Validation(format!(
-                    "{name}: MXQv8 @IVG has no matching variant for mode {exec_mode:?}"
-                ))
-            })?;
-            Some(var.variant_idx)
-        } else {
-            Some(0)
-        }
-    } else {
-        None
-    };
-    if let Some(ref gv) = archive.graph.gemm_variants
-        && let Some(decode_var) = gv.variants.iter().find(|v| v.rows == 1)
-    {
-        if selected_v8_variant != Some(decode_var.id) {
-            return Err(ExtRuntimeError::Validation(format!(
-                "{name}: @IVG decode variant {selected_v8_variant:?} does not match gemm_variants_v1 rows=1 id={}",
-                decode_var.id
-            )));
-        }
-        if decode_var.input_layout != GemmInputLayout::RowMajor
-            || decode_var.output_layout != GemmOutputLayout::RowMajor
-        {
-            return Err(ExtRuntimeError::Validation(format!(
-                "{name}: gemm_variants_v1 decode (rows=1) variant must use row_major input/output layouts"
-            )));
-        }
-    }
 
     let process_blob = |blob: &aries_mxq::BlobDesc,
                         target_boots: &mut Vec<(usize, Vec<u8>)>|
@@ -2035,6 +2525,12 @@ fn load_subgraph_archive(
                     upload_ddr_init(dev.as_ref(), dst, raw)?;
                 }
             } else if blob.kind == BlobKind::ImemBootstrap {
+                if raw.is_empty() || (raw.len() & 3) != 0 || raw.len() > ARIES_IMEM_WINDOW_BYTES {
+                    return Err(ExtRuntimeError::Validation(format!(
+                        "{name}: invalid IMEM bootstrap size {} B at 0x{target_addr:010x} (must be non-empty, 4-byte aligned, <= {ARIES_IMEM_WINDOW_BYTES} B)",
+                        raw.len()
+                    )));
+                }
                 let mut patched = raw.to_vec();
                 if any_bank_shifted {
                     if let Some(ref rg) = blob.inline_reloc {
@@ -2062,11 +2558,12 @@ fn load_subgraph_archive(
                         "{name}: unrecognized IMEM bootstrap address 0x{target_addr:010x}"
                     ))
                 })?;
-                if let Some(existing) = target_boots.iter_mut().find(|(seq, _)| *seq == core_seq) {
-                    existing.1 = patched;
-                } else {
-                    target_boots.push((core_seq, patched));
+                if target_boots.iter().any(|(seq, _)| *seq == core_seq) {
+                    return Err(ExtRuntimeError::Validation(format!(
+                        "{name}: duplicate IMEM bootstrap for core seq {core_seq}"
+                    )));
                 }
+                target_boots.push((core_seq, patched));
             }
         }
         Ok(())
@@ -2572,10 +3069,18 @@ pub(crate) fn run_sharded_proj(
             timeout_ms,
         };
         let t_submit = Instant::now();
-        if let Err(e) = dev.submit_batch(&[op]) {
-            let msg = format!("{}: submit_batch: {e}", chunk[0].name);
-            io.mark_aborted(msg.clone());
-            return Err(ExtRuntimeError::Validation(msg));
+        match dev.submit_batch(&[op]) {
+            Ok(1) => {}
+            Ok(n) => {
+                let msg = format!("{}: submit_batch returned {n}, expected 1", chunk[0].name);
+                io.mark_aborted(msg.clone());
+                return Err(ExtRuntimeError::Validation(msg));
+            }
+            Err(e) => {
+                let msg = format!("{}: submit_batch: {e}", chunk[0].name);
+                io.mark_aborted(msg.clone());
+                return Err(ExtRuntimeError::Validation(msg));
+            }
         }
         *npu_ns += t_submit.elapsed().as_nanos() as u64;
 
@@ -2926,10 +3431,21 @@ pub(crate) fn run_sharded_proj_batched(
                 timeout_ms,
             };
             let t_submit = Instant::now();
-            if let Err(e) = dev_ref.submit_batch(&[op]) {
-                let msg = format!("{}: batched(M={m_var}) submit_batch: {e}", chunk[0].name);
-                io_ref.mark_aborted(msg.clone());
-                return Err(ExtRuntimeError::Validation(msg));
+            match dev_ref.submit_batch(&[op]) {
+                Ok(1) => {}
+                Ok(n) => {
+                    let msg = format!(
+                        "{}: batched(M={m_var}) submit_batch returned {n}, expected 1",
+                        chunk[0].name
+                    );
+                    io_ref.mark_aborted(msg.clone());
+                    return Err(ExtRuntimeError::Validation(msg));
+                }
+                Err(e) => {
+                    let msg = format!("{}: batched(M={m_var}) submit_batch: {e}", chunk[0].name);
+                    io_ref.mark_aborted(msg.clone());
+                    return Err(ExtRuntimeError::Validation(msg));
+                }
             }
             *npu_ns += t_submit.elapsed().as_nanos() as u64;
 
@@ -3091,10 +3607,18 @@ pub(crate) fn run_sharded_argmax(
             timeout_ms,
         };
         let t_submit = Instant::now();
-        if let Err(e) = dev.submit_batch(&[op]) {
-            let msg = format!("{}: submit_batch: {e}", chunk[0].name);
-            io.mark_aborted(msg.clone());
-            return Err(ExtRuntimeError::Validation(msg));
+        match dev.submit_batch(&[op]) {
+            Ok(1) => {}
+            Ok(n) => {
+                let msg = format!("{}: submit_batch returned {n}, expected 1", chunk[0].name);
+                io.mark_aborted(msg.clone());
+                return Err(ExtRuntimeError::Validation(msg));
+            }
+            Err(e) => {
+                let msg = format!("{}: submit_batch: {e}", chunk[0].name);
+                io.mark_aborted(msg.clone());
+                return Err(ExtRuntimeError::Validation(msg));
+            }
         }
         *npu_ns += t_submit.elapsed().as_nanos() as u64;
 
@@ -4343,6 +4867,14 @@ impl Gemma4PackRunner {
 
     pub fn ddr_allocated_bytes(&self) -> u64 {
         self.ddr_allocated_bytes
+    }
+
+    /// Explicitly release all pinned DMA registrations and report any kernel unpin failure.
+    pub fn shutdown(&mut self) -> Result<()> {
+        if let Some(ref mut io) = self.io {
+            io.shutdown()?;
+        }
+        Ok(())
     }
 
     /// Format a user turn using the native Gemma 4 IT template:
@@ -6057,6 +6589,14 @@ impl PackLlmRunner {
         match self {
             Self::Gemma4(r) => r.ddr_allocated_bytes(),
             Self::QwenLlama(r) => r.ddr_allocated_bytes(),
+        }
+    }
+
+    /// Explicitly release all pinned DMA registrations and report any kernel unpin failure.
+    pub fn shutdown(&mut self) -> Result<()> {
+        match self {
+            Self::Gemma4(r) => r.shutdown(),
+            Self::QwenLlama(r) => r.shutdown(),
         }
     }
 
@@ -10377,7 +10917,7 @@ mod tests {
         let irq_before = mock.stats().dma_irq_ops;
         let polled_before = mock.stats().dma_polled_ops;
         let out_phy = io.out_phy;
-        let (lm_buf, lm_exact) = io.out_buf_for_len(lm_len);
+        let (lm_buf, lm_exact) = io.out_buf_for_len(lm_len).unwrap();
         assert_eq!(lm_exact, Some(lm_len));
         lm_buf.read_from_npu(out_phy, lm_len).unwrap();
         assert_eq!(lm_buf.as_slice(), expected_lm.as_slice());
@@ -10387,15 +10927,16 @@ mod tests {
         assert_eq!(audit.exact_writes.load(Ordering::SeqCst), 3);
         assert_eq!(audit.exact_reads.load(Ordering::SeqCst), 11);
 
-        // 4. Pin failure (ENOMEM) falls back transparently to in_pin/out_pin and remembers failure.
+        // 4. Pin failure (ENOMEM) with clean rollback falls back transparently to in_pin/out_pin
+        // and remembers failure.
         audit.fail_pins.store(true, Ordering::SeqCst);
         let pins_before_fail = audit.pin_calls.load(Ordering::SeqCst);
         let fallback_len = 12_288usize;
-        let fb = io.in_buf_for_len(fallback_len);
+        let fb = io.in_buf_for_len(fallback_len).unwrap();
         assert_eq!(fb.len(), io.in_pin.len());
         let pins_after_fail = audit.pin_calls.load(Ordering::SeqCst);
         assert_eq!(pins_after_fail, pins_before_fail + 1);
-        let fb_again = io.in_buf_for_len(fallback_len);
+        let fb_again = io.in_buf_for_len(fallback_len).unwrap();
         assert_eq!(fb_again.len(), io.in_pin.len());
         assert_eq!(
             audit.pin_calls.load(Ordering::SeqCst),
@@ -10403,12 +10944,643 @@ mod tests {
             "failed exact-size pin must not retry dma_pin on every wave"
         );
 
-        // 5. Drop releases every pinned buffer cleanly.
+        // 5. Explicit shutdown + drop releases every pinned buffer cleanly.
+        io.shutdown().unwrap();
         drop(io);
         assert!(audit.active_pins.lock().unwrap().is_empty());
         assert_eq!(
             audit.pin_calls.load(Ordering::SeqCst) - 1, // exclude the 1 injected ENOMEM failure
             audit.unpin_calls.load(Ordering::SeqCst)
         );
+    }
+
+    #[test]
+    fn failed_unpin_retains_backing_storage_poisons_arena_and_cleans_up_on_shutdown() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct UnpinFaultDevice {
+            inner: Arc<MockDevice>,
+            active_pins: Mutex<BTreeMap<(u64, bool), u64>>,
+            pin_attempt: AtomicUsize,
+            fail_pin_on_attempt: AtomicUsize,
+            fail_unpin: AtomicBool,
+        }
+
+        impl AriesDevice for UnpinFaultDevice {
+            fn backend_name(&self) -> &'static str {
+                "unpin-fault-mock"
+            }
+            fn driver_info(&self) -> aries_ioctl::Result<aries_ioctl::DriverInfo> {
+                self.inner.driver_info()
+            }
+            fn fast_info(&self) -> aries_ioctl::Result<Option<aries_ioctl::FastInfo>> {
+                self.inner.fast_info()
+            }
+            fn telemetry(&self) -> aries_ioctl::Result<aries_ioctl::HardwareTelemetry> {
+                self.inner.telemetry()
+            }
+            fn alloc_ddr(&self, s: u64, a: u8, f: Option<u64>) -> aries_ioctl::Result<u64> {
+                self.inner.alloc_ddr(s, a, f)
+            }
+            fn free_ddr(&self, p: u64) -> aries_ioctl::Result<()> {
+                self.inner.free_ddr(p)
+            }
+            fn dma_write(&self, a: u64, d: &[u8]) -> aries_ioctl::Result<()> {
+                self.inner.dma_write(a, d)
+            }
+            fn dma_read(&self, a: u64, d: &mut [u8]) -> aries_ioctl::Result<()> {
+                self.inner.dma_read(a, d)
+            }
+            fn dma_pin(&self, p: u64, s: u64, dir: DmaDirection) -> aries_ioctl::Result<()> {
+                let n = self.pin_attempt.fetch_add(1, Ordering::SeqCst) + 1;
+                if self.fail_pin_on_attempt.load(Ordering::SeqCst) == n {
+                    return Err(aries_ioctl::IoctlError::InvalidArgument(
+                        "injected pin failure on chunk 3".into(),
+                    ));
+                }
+                self.inner.dma_pin(p, s, dir)?;
+                let is_out = matches!(dir, DmaDirection::FromDevice);
+                self.active_pins.lock().unwrap().insert((p, is_out), s);
+                Ok(())
+            }
+            fn dma_unpin(&self, p: u64, s: u64, dir: DmaDirection) -> aries_ioctl::Result<()> {
+                if self.fail_unpin.load(Ordering::SeqCst) {
+                    return Err(aries_ioctl::IoctlError::InvalidArgument(
+                        "injected rollback unpin failure".into(),
+                    ));
+                }
+                let is_out = matches!(dir, DmaDirection::FromDevice);
+                let prev = self.active_pins.lock().unwrap().remove(&(p, is_out));
+                assert_eq!(prev, Some(s));
+                self.inner.dma_unpin(p, s, dir)
+            }
+            fn lock_cores(
+                &self,
+                r: CoreSelection,
+                m: LockCoreMode,
+            ) -> aries_ioctl::Result<aries_ioctl::CoreLockGrant> {
+                self.inner.lock_cores(r, m)
+            }
+            fn unlock_cores(&self, s: CoreSelection) -> aries_ioctl::Result<()> {
+                self.inner.unlock_cores(s)
+            }
+            fn post_infer(&self, s: CoreSelection) -> aries_ioctl::Result<()> {
+                self.inner.post_infer(s)
+            }
+            fn post_infer_cq(&self, s: CoreSelection, c: u32) -> aries_ioctl::Result<()> {
+                self.inner.post_infer_cq(s, c)
+            }
+            fn wait_done(&self, s: CoreSelection, t: u64) -> aries_ioctl::Result<()> {
+                self.inner.wait_done(s, t)
+            }
+            fn process_snapshots(&self) -> aries_ioctl::Result<Vec<aries_ioctl::ProcessInfo>> {
+                self.inner.process_snapshots()
+            }
+        }
+
+        let mock = Arc::new(MockDevice::new());
+        let fault = Arc::new(UnpinFaultDevice {
+            inner: mock,
+            active_pins: Mutex::new(BTreeMap::new()),
+            pin_attempt: AtomicUsize::new(0),
+            fail_pin_on_attempt: AtomicUsize::new(0),
+            fail_unpin: AtomicBool::new(false),
+        });
+        let dev: Arc<dyn AriesDevice> = fault.clone();
+        let mut alloc = BankAllocator::new(4);
+        let mut io = SharedIoArena::new(&dev, &mut alloc, 4096, 524_288, false, true).unwrap();
+
+        let base_pins = fault.active_pins.lock().unwrap().len();
+        let base_attempts = fault.pin_attempt.load(Ordering::SeqCst);
+        // Fail chunk 3 of a 512 KiB (8-chunk) registration AND fail both rollback unpins.
+        fault
+            .fail_pin_on_attempt
+            .store(base_attempts + 3, Ordering::SeqCst);
+        fault.fail_unpin.store(true, Ordering::SeqCst);
+
+        let err = io.in_buf_for_len(524_288).err().expect("must fail closed");
+        assert!(err.to_string().contains("rollback cleanup failed"));
+        assert!(io.ensure_usable().is_err(), "arena must be poisoned");
+        assert_eq!(io.quarantined_pins.len(), 1);
+        assert_eq!(io.quarantined_pins[0].pinned_chunk_count(), 2);
+        assert_eq!(io.exact_pin_bytes, 524_288);
+        assert_eq!(
+            fault.active_pins.lock().unwrap().len(),
+            base_pins + 2,
+            "the 2 uncleaned registrations must remain tracked and backed"
+        );
+        // Shutdown while unpin still fails reports error and keeps quarantine intact.
+        assert!(io.shutdown().is_err());
+        assert_eq!(io.quarantined_pins.len(), 1);
+
+        // Once unpin succeeds, explicit shutdown cleanly releases all registrations including the 2 quarantined chunks.
+        fault.fail_unpin.store(false, Ordering::SeqCst);
+        io.shutdown()
+            .expect("shutdown succeeds once unpin recovers");
+        assert!(io.quarantined_pins.is_empty());
+        assert_eq!(io.exact_pin_bytes, 0);
+        assert!(fault.active_pins.lock().unwrap().is_empty());
+        drop(io);
+
+        // Page-rounded accounting test: 16 pairs of (1 MiB + 4096i + 64, 1 MiB - 4096i - 128)
+        // must never let page-rounded coverage exceed 32 MiB.
+        let mock2 = Arc::new(MockDevice::new());
+        let dev2: Arc<dyn AriesDevice> = mock2;
+        let mut alloc2 = BankAllocator::new(4);
+        let mut io2 =
+            SharedIoArena::new(&dev2, &mut alloc2, 2 * 1024 * 1024, 524_288, false, true).unwrap();
+        for i in 1..=16usize {
+            let a = (1024 * 1024) + 4096 * i + 64;
+            let b = (1024 * 1024) - 4096 * i - 128;
+            let _ = io2.in_buf_for_len(a).unwrap();
+            let _ = io2.in_buf_for_len(b).unwrap();
+        }
+        let page_covered: usize = io2
+            .in_exact_pins
+            .keys()
+            .chain(io2.out_exact_pins.keys())
+            .map(|&k| align_up_4k(k).unwrap())
+            .sum();
+        assert!(
+            page_covered <= MAX_EXACT_PIN_TOTAL_BYTES,
+            "page-rounded pin coverage {page_covered} exceeded 32 MiB cap"
+        );
+        io2.shutdown().unwrap();
+    }
+
+    #[test]
+    fn bar4_errors_zero_submit_count_and_dma_timeouts_fail_closed_and_poison_arena() {
+        use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+
+        #[derive(Clone, Copy)]
+        enum Bar4Mode {
+            ReturnFalse,
+            ReturnErr,
+        }
+
+        struct DispatchFaultDevice {
+            inner: Arc<MockDevice>,
+            bar4_batch_mode: std::sync::Mutex<Bar4Mode>,
+            bar4_single_mode: std::sync::Mutex<Bar4Mode>,
+            submit_return: AtomicU32,
+            fail_dma_write: AtomicBool,
+            fail_dma_read: AtomicBool,
+            dma_reads: AtomicUsize,
+            submits: AtomicUsize,
+        }
+
+        impl DispatchFaultDevice {
+            fn new(inner: Arc<MockDevice>) -> Self {
+                Self {
+                    inner,
+                    bar4_batch_mode: std::sync::Mutex::new(Bar4Mode::ReturnFalse),
+                    bar4_single_mode: std::sync::Mutex::new(Bar4Mode::ReturnFalse),
+                    submit_return: AtomicU32::new(1),
+                    fail_dma_write: AtomicBool::new(false),
+                    fail_dma_read: AtomicBool::new(false),
+                    dma_reads: AtomicUsize::new(0),
+                    submits: AtomicUsize::new(0),
+                }
+            }
+        }
+
+        impl AriesDevice for DispatchFaultDevice {
+            fn backend_name(&self) -> &'static str {
+                "dispatch-fault-mock"
+            }
+            fn driver_info(&self) -> aries_ioctl::Result<aries_ioctl::DriverInfo> {
+                self.inner.driver_info()
+            }
+            fn fast_info(&self) -> aries_ioctl::Result<Option<aries_ioctl::FastInfo>> {
+                self.inner.fast_info()
+            }
+            fn telemetry(&self) -> aries_ioctl::Result<aries_ioctl::HardwareTelemetry> {
+                self.inner.telemetry()
+            }
+            fn alloc_ddr(&self, s: u64, a: u8, f: Option<u64>) -> aries_ioctl::Result<u64> {
+                self.inner.alloc_ddr(s, a, f)
+            }
+            fn free_ddr(&self, p: u64) -> aries_ioctl::Result<()> {
+                self.inner.free_ddr(p)
+            }
+            fn dma_write(&self, a: u64, d: &[u8]) -> aries_ioctl::Result<()> {
+                if self.fail_dma_write.load(Ordering::SeqCst) {
+                    return Err(aries_ioctl::IoctlError::Timeout { timeout_ms: 50 });
+                }
+                self.inner.dma_write(a, d)
+            }
+            fn dma_read(&self, a: u64, d: &mut [u8]) -> aries_ioctl::Result<()> {
+                self.dma_reads.fetch_add(1, Ordering::SeqCst);
+                if self.fail_dma_read.load(Ordering::SeqCst) {
+                    return Err(aries_ioctl::IoctlError::Timeout { timeout_ms: 50 });
+                }
+                self.inner.dma_read(a, d)
+            }
+            fn dma_write_fast(&self, a: u64, d: &[u8], t: u32) -> aries_ioctl::Result<()> {
+                if self.fail_dma_write.load(Ordering::SeqCst) {
+                    return Err(aries_ioctl::IoctlError::Timeout { timeout_ms: 50 });
+                }
+                self.inner.dma_write_fast(a, d, t)
+            }
+            fn dma_read_fast(&self, a: u64, d: &mut [u8], t: u32) -> aries_ioctl::Result<()> {
+                self.dma_reads.fetch_add(1, Ordering::SeqCst);
+                if self.fail_dma_read.load(Ordering::SeqCst) {
+                    return Err(aries_ioctl::IoctlError::Timeout { timeout_ms: 50 });
+                }
+                self.inner.dma_read_fast(a, d, t)
+            }
+            fn lock_cores(
+                &self,
+                r: CoreSelection,
+                m: LockCoreMode,
+            ) -> aries_ioctl::Result<aries_ioctl::CoreLockGrant> {
+                self.inner.lock_cores(r, m)
+            }
+            fn unlock_cores(&self, s: CoreSelection) -> aries_ioctl::Result<()> {
+                self.inner.unlock_cores(s)
+            }
+            fn post_infer(&self, s: CoreSelection) -> aries_ioctl::Result<()> {
+                self.inner.post_infer(s)
+            }
+            fn post_infer_cq(&self, s: CoreSelection, c: u32) -> aries_ioctl::Result<()> {
+                self.inner.post_infer_cq(s, c)
+            }
+            fn wait_done(&self, s: CoreSelection, t: u64) -> aries_ioctl::Result<()> {
+                self.inner.wait_done(s, t)
+            }
+            fn submit_batch(&self, ops: &[CqBatchOp]) -> aries_ioctl::Result<u32> {
+                self.submits.fetch_add(1, Ordering::SeqCst);
+                let _ = self.inner.submit_batch(ops)?;
+                Ok(self.submit_return.load(Ordering::SeqCst))
+            }
+            fn process_snapshots(&self) -> aries_ioctl::Result<Vec<aries_ioctl::ProcessInfo>> {
+                self.inner.process_snapshots()
+            }
+            fn bar4_write_cached(&self, _p: u64, _d: &[u8]) -> aries_ioctl::Result<bool> {
+                match *self.bar4_single_mode.lock().unwrap() {
+                    Bar4Mode::ReturnFalse => Ok(false),
+                    Bar4Mode::ReturnErr => Err(aries_ioctl::IoctlError::InvalidArgument(
+                        "injected BAR4 single fault".into(),
+                    )),
+                }
+            }
+            fn bar4_write_blocks_batch(&self, _w: &[(u64, &[u8])]) -> aries_ioctl::Result<bool> {
+                match *self.bar4_batch_mode.lock().unwrap() {
+                    Bar4Mode::ReturnFalse => Ok(false),
+                    Bar4Mode::ReturnErr => Err(aries_ioctl::IoctlError::InvalidArgument(
+                        "injected BAR4 batch fault".into(),
+                    )),
+                }
+            }
+        }
+
+        let k = 64usize;
+        let n = 512usize;
+        let weights = vec![1u8; 8 * 4096];
+        let mut params = vec![0u8; 8 * 512];
+        for ob in 0..8 {
+            params[ob * 512 + 192..ob * 512 + 256].fill(1);
+            params[ob * 512 + 320..ob * 512 + 384].fill(1);
+            params[ob * 512 + 496] = 7;
+        }
+        let scales = vec![0.02f32; n];
+        let mxq = build_synthetic_dual_variant_global8_mxq(
+            &weights,
+            &params,
+            &scales,
+            4,
+            "planar_tile_major",
+            0x20000,
+            false,
+        );
+        let archive = MxqArchive::parse(&mxq).unwrap();
+
+        let make_env = || {
+            let mock = Arc::new(MockDevice::new());
+            let fdev = Arc::new(DispatchFaultDevice::new(mock));
+            let dev: Arc<dyn AriesDevice> = fdev.clone();
+            dev.lock_cores(CoreSelection::all(), LockCoreMode::All)
+                .unwrap();
+            let mut alloc = BankAllocator::new(4);
+            let io = SharedIoArena::new(&dev, &mut alloc, 4096, 8192, true, true).unwrap();
+            let sg = load_subgraph_archive(
+                "proj",
+                &archive,
+                false,
+                true,
+                &PackBackend::Mock,
+                Some(&dev),
+                &mut alloc,
+                Some((io.in_phy, io.out_phy)),
+            )
+            .unwrap();
+            let proj = ShardedProj {
+                shards: vec![sg],
+                shared_io: true,
+            };
+            (fdev, dev, io, proj)
+        };
+
+        let x4 = vec![0.25f32; 4 * k];
+        let mut out4 = vec![0.0f32; 4 * n];
+        let mut ns = 0u64;
+
+        // (a) BAR4 batch Err -> fail closed, 0 submits, arena poisoned.
+        {
+            let (fdev, dev, mut io, proj) = make_env();
+            *fdev.bar4_batch_mode.lock().unwrap() = Bar4Mode::ReturnErr;
+            let err = run_sharded_proj_batched(
+                &proj,
+                4,
+                &x4,
+                &PackBackend::Mock,
+                Some(&dev),
+                Some(&mut io),
+                1000,
+                &mut out4,
+                &mut ns,
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("BAR4 batched IMEM write failed"));
+            assert_eq!(fdev.submits.load(Ordering::SeqCst), 0);
+            assert!(io.ensure_usable().is_err());
+        }
+
+        // (b) BAR4 batch Ok(false) + BAR4 single Err -> fail closed, 0 submits, arena poisoned.
+        {
+            let (fdev, dev, mut io, proj) = make_env();
+            *fdev.bar4_single_mode.lock().unwrap() = Bar4Mode::ReturnErr;
+            let err = run_sharded_proj_batched(
+                &proj,
+                4,
+                &x4,
+                &PackBackend::Mock,
+                Some(&dev),
+                Some(&mut io),
+                1000,
+                &mut out4,
+                &mut ns,
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("BAR4 IMEM write"));
+            assert_eq!(fdev.submits.load(Ordering::SeqCst), 0);
+            assert!(io.ensure_usable().is_err());
+        }
+
+        // (c) submit_batch returns Ok(0) -> fail closed, 0 DDR reads, arena poisoned.
+        {
+            let (fdev, dev, mut io, proj) = make_env();
+            fdev.submit_return.store(0, Ordering::SeqCst);
+            let err = run_sharded_proj_batched(
+                &proj,
+                4,
+                &x4,
+                &PackBackend::Mock,
+                Some(&dev),
+                Some(&mut io),
+                1000,
+                &mut out4,
+                &mut ns,
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("returned 0, expected 1"));
+            assert_eq!(fdev.dma_reads.load(Ordering::SeqCst), 0);
+            assert!(io.ensure_usable().is_err());
+        }
+
+        // (d) Input DMA timeout poisons arena and blocks immediate retry.
+        {
+            let (fdev, dev, mut io, proj) = make_env();
+            fdev.fail_dma_write.store(true, Ordering::SeqCst);
+            let err1 = run_sharded_proj_batched(
+                &proj,
+                4,
+                &x4,
+                &PackBackend::Mock,
+                Some(&dev),
+                Some(&mut io),
+                1000,
+                &mut out4,
+                &mut ns,
+            )
+            .unwrap_err();
+            assert!(err1.to_string().contains("input DMA write failed"));
+            fdev.fail_dma_write.store(false, Ordering::SeqCst);
+            let err2 = run_sharded_proj_batched(
+                &proj,
+                4,
+                &x4,
+                &PackBackend::Mock,
+                Some(&dev),
+                Some(&mut io),
+                1000,
+                &mut out4,
+                &mut ns,
+            )
+            .unwrap_err();
+            assert!(err2.to_string().contains("poisoned"));
+        }
+
+        // (e) Output DMA timeout poisons arena and blocks immediate retry.
+        {
+            let (fdev, dev, mut io, proj) = make_env();
+            fdev.fail_dma_read.store(true, Ordering::SeqCst);
+            let err1 = run_sharded_proj_batched(
+                &proj,
+                4,
+                &x4,
+                &PackBackend::Mock,
+                Some(&dev),
+                Some(&mut io),
+                1000,
+                &mut out4,
+                &mut ns,
+            )
+            .unwrap_err();
+            assert!(err1.to_string().contains("output DMA read failed"));
+            fdev.fail_dma_read.store(false, Ordering::SeqCst);
+            let err2 = run_sharded_proj_batched(
+                &proj,
+                4,
+                &x4,
+                &PackBackend::Mock,
+                Some(&dev),
+                Some(&mut io),
+                1000,
+                &mut out4,
+                &mut ns,
+            )
+            .unwrap_err();
+            assert!(err2.to_string().contains("poisoned"));
+        }
+    }
+
+    #[test]
+    fn loader_rejects_mismatched_ivg_rows_empty_bootstraps_overlapping_ddr_and_over_cap_resident() {
+        let weights = vec![1u8; 8 * 4096];
+        let mut params = vec![0u8; 8 * 512];
+        for ob in 0..8 {
+            params[ob * 512 + 192..ob * 512 + 256].fill(1);
+            params[ob * 512 + 320..ob * 512 + 384].fill(1);
+            params[ob * 512 + 496] = 7;
+        }
+        let scales = vec![0.02f32; 512];
+        let base_bytes = build_synthetic_dual_variant_global8_mxq(
+            &weights,
+            &params,
+            &scales,
+            4,
+            "planar_tile_major",
+            0x20000,
+            false,
+        );
+
+        let load_mutated = |mutate: &dyn Fn(&mut MxqArchive)| -> Result<ResidentSubgraph> {
+            let mut archive = MxqArchive::parse(&base_bytes).unwrap();
+            mutate(&mut archive);
+            let mock = Arc::new(MockDevice::new());
+            let dev: Arc<dyn AriesDevice> = mock.clone();
+            let mut alloc = BankAllocator::new(4);
+            let res = load_subgraph_archive(
+                "mutated",
+                &archive,
+                false,
+                true,
+                &PackBackend::Mock,
+                Some(&dev),
+                &mut alloc,
+                Some((ARIES_DRAM_BASE, ARIES_DRAM_BASE + 0x10000)),
+            );
+            if res.is_err() {
+                assert_eq!(
+                    mock.active_ddr_allocations(),
+                    0,
+                    "failed pre-load validation must not leave DDR allocated"
+                );
+            }
+            res
+        };
+
+        // 1. Mismatched @IVG row condition vs gemm_variants_v1 metadata (swapped rows=4 vs 8).
+        let err_ivg = load_mutated(&|a| {
+            a.bundles[0].variant_tables[0].variants[1].conditions[0].value = 8;
+        })
+        .err()
+        .expect("mismatched @IVG row condition must fail");
+        assert!(err_ivg.to_string().contains("rows=4"), "{err_ivg}");
+
+        // 2. Zero-length IMEM bootstraps must fail before upload.
+        let err_boot = load_mutated(&|a| {
+            for b in &mut a.bundles[0].instruction_blobs {
+                if b.variant_id == Some(1) && b.kind == BlobKind::ImemBootstrap {
+                    b.data_len = 0;
+                }
+            }
+        })
+        .err()
+        .expect("zero-length IMEM bootstrap must fail");
+        assert!(
+            err_boot.to_string().contains("invalid IMEM bootstrap"),
+            "{err_boot}"
+        );
+
+        // 3. Duplicate IMEM bootstrap core_seq must fail instead of overwriting.
+        let err_dup = load_mutated(&|a| {
+            let extra = a.bundles[0]
+                .instruction_blobs
+                .iter()
+                .find(|b| b.variant_id == Some(1) && b.kind == BlobKind::ImemBootstrap)
+                .unwrap()
+                .clone();
+            a.bundles[0].instruction_blobs.push(extra);
+        })
+        .err()
+        .expect("duplicate IMEM bootstrap must fail");
+        assert!(
+            err_dup.to_string().contains("duplicate IMEM bootstrap"),
+            "{err_dup}"
+        );
+
+        // 4. Prefill instruction blob overlapping decode instruction blob DDR address must fail.
+        let err_ov = load_mutated(&|a| {
+            let dec_addr = a.bundles[0]
+                .instruction_blobs
+                .iter()
+                .find(|b| b.variant_id == Some(0) && b.kind == BlobKind::Instruction)
+                .unwrap()
+                .locations[0]
+                .npu_addr;
+            let pre = a.bundles[0]
+                .instruction_blobs
+                .iter_mut()
+                .find(|b| b.variant_id == Some(1) && b.kind == BlobKind::Instruction)
+                .unwrap();
+            pre.locations[0].npu_addr = dec_addr;
+        })
+        .err()
+        .expect("overlapping resident DDR instruction blobs must fail");
+        assert!(err_ov.to_string().contains("overlapping"), "{err_ov}");
+
+        // 5. Relocation region smaller than variant transfer size must fail.
+        let err_reloc = load_mutated(&|a| {
+            let pre = a.bundles[0]
+                .instruction_blobs
+                .iter_mut()
+                .find(|b| b.variant_id == Some(1) && b.kind == BlobKind::Instruction)
+                .unwrap();
+            if let Some(ref mut rg) = pre.inline_reloc {
+                for r in &mut rg.regions {
+                    if r.kind == 2 {
+                        r.size = 64; // far smaller than 4 * 512 = 2048 B
+                    }
+                }
+            }
+        })
+        .err()
+        .expect("undersized relocation region must fail");
+        assert!(err_reloc.to_string().contains("relocation"), "{err_reloc}");
+
+        // 6. Resident allocation exceeding 56 MiB per bank (e.g. 224.5 MiB boundary) fails BEFORE alloc_ddr.
+        let err_cap = load_mutated(&|a| {
+            // Place a bank-0 instruction blob at +56.5 MiB from bank-0 resident start.
+            let pre = a.bundles[0]
+                .instruction_blobs
+                .iter_mut()
+                .find(|b| b.variant_id == Some(1) && b.kind == BlobKind::Instruction)
+                .unwrap();
+            pre.locations[0].npu_addr = ARIES_DRAM_BASE + 0x20000 + (56 * 1024 * 1024) + 0x80000;
+        })
+        .err()
+        .expect("resident span over 56 MiB/bank must fail before alloc_ddr");
+        assert!(err_cap.to_string().contains("per-bank cap"), "{err_cap}");
+    }
+
+    #[test]
+    fn cpu_sim_o8_negative_half_ties_match_live_silicon_and_vm() {
+        // Exact G2 review reproducer: W8/A8/O8, accumulators [-1, -3, 1, 3] with scale 2 ->
+        // silicon round-half-up gives quantized [0, -1, 1, 2] and dequantized [0.0, -2.0, 2.0, 4.0].
+        let q: Vec<i8> = [-1i128, -3, 1, 3]
+            .into_iter()
+            .map(|n| rounded_i8(n, 2))
+            .collect();
+        assert_eq!(q, vec![0, -1, 1, 2]);
+        let deq: Vec<f32> = q.iter().map(|&v| f32::from(v) * 2.0).collect();
+        assert_eq!(deq, vec![0.0f32, -2.0, 2.0, 4.0]);
+
+        // Also check full requant_fixed path with mult=1, effective shift=1 (divisor=2).
+        let p = PostMacParam {
+            bias_i24: 0,
+            mult_pos: 1,
+            mult_neg: 1,
+            shift_lo: 0,
+            shift_hi: 0,
+            base_shift_hw: (ARIES_POST_MAC_SHIFT_OFFSET - 15) as u8, // 16 + (-15) = 1 -> d=2
+        };
+        let got: Vec<i8> = [-1i64, -3, 1, 3]
+            .into_iter()
+            .map(|acc| requant_fixed(acc, p))
+            .collect();
+        assert_eq!(got, vec![0, -1, 1, 2]);
     }
 }

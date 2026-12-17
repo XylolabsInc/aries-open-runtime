@@ -1338,6 +1338,14 @@ impl QwenLlamaPackRunner {
         self.ddr_allocated_bytes
     }
 
+    /// Explicitly release all pinned DMA registrations and report any kernel unpin failure.
+    pub fn shutdown(&mut self) -> Result<()> {
+        if let Some(ref mut io) = self.io {
+            io.shutdown()?;
+        }
+        Ok(())
+    }
+
     /// Use the model's chat template. Qwen3 and Qwen3.5 include an empty thought block by default.
     pub fn format_chat_prompt(&self, user_prompt: &str, thought_stub: Option<bool>) -> String {
         self.format_chat_prompt_with_date(user_prompt, thought_stub, None)
@@ -4105,8 +4113,10 @@ pub(crate) mod tests {
         for &v in &logits {
             fnv = (fnv ^ u64::from(v.to_bits())).wrapping_mul(0x0000_0100_0000_01b3);
         }
+        // Pinned cross-host FNV-1a (macOS arm64 == Linux x86-64) under the silicon O8
+        // round-half-up post-MAC rule.
         assert_eq!(
-            fnv, 0xc98b_8c6d_a7aa_3435,
+            fnv, 0xa9ce_9bd8_8f68_be07,
             "1024-token Qwen3.5 GDN logits drifted (nonzero={nonzero}, range=[{min_v:.3}, {max_v:.3}], fnv={fnv:#018x})"
         );
     }

@@ -579,11 +579,11 @@ mod imp {
                 byte_size,
                 direction: direction.as_u32(),
             };
-            let _ = self.ioctl_raw(
+            self.ioctl_raw(
                 ARIES_IOC_DMA_FREE,
                 (&dma_mem as *const AriesDmaMemory) as usize,
                 "ARIES_IOC_DMA_FREE",
-            );
+            )?;
             Ok(())
         }
 
