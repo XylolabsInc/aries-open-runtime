@@ -1722,6 +1722,31 @@ impl QwenLlamaPackRunner {
         Ok(logits)
     }
 
+    /// Prefill `prompt_ids` and compute logits only at the final token position, returning
+    /// `(last_logits, prefill_ms, prefill_npu_ms)`.
+    pub fn eval_last_logits(&mut self, prompt_ids: &[u32]) -> Result<(Vec<f32>, f64, f64)> {
+        if prompt_ids.is_empty() {
+            return Err(ExtRuntimeError::Validation("empty prompt_ids".into()));
+        }
+        if prompt_ids.len() > self.opts.max_seq_len {
+            return Err(ExtRuntimeError::Validation(format!(
+                "prompt length {} exceeds max_seq_len {}",
+                prompt_ids.len(),
+                self.opts.max_seq_len
+            )));
+        }
+        self.reset_state();
+        let mut npu_ns = 0u64;
+        let t0 = Instant::now();
+        for (pos, &id) in prompt_ids.iter().enumerate() {
+            self.forward_to_final_xn(id as usize, pos, &mut npu_ns)?;
+        }
+        self.compute_logits(&mut npu_ns)?;
+        let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let prefill_npu_ms = npu_ns as f64 / 1e6;
+        Ok((self.scratch.logits.clone(), prefill_ms, prefill_npu_ms))
+    }
+
     /// Fast zero-alloc greedy decode step using direct `i8` `lm_head` argmax.
     pub fn step_token_argmax(
         &mut self,
@@ -1766,6 +1791,8 @@ impl QwenLlamaPackRunner {
             }
         }
         let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
+        let prefill_npu_ms = prefill_npu_ns as f64 / 1e6;
+        let prefill_host_ms = (prefill_ms - prefill_npu_ms).max(0.0);
 
         let mut ranked: Vec<(usize, f32)> = last_logits.iter().copied().enumerate().collect();
         ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
@@ -1830,6 +1857,8 @@ impl QwenLlamaPackRunner {
             generated_text,
             load_ms: self.load_ms,
             prefill_ms,
+            prefill_npu_ms,
+            prefill_host_ms,
             decode_ms,
             decode_tok_s,
             host_ms_per_tok,
