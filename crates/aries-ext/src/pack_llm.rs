@@ -236,12 +236,6 @@ fn rounded_i8(n: i128, d: i128) -> i8 {
 }
 
 #[inline]
-fn rounded_o16(n: i128, d: i128) -> i32 {
-    let mag = (n.abs() + d / 2) / d;
-    (n.signum() * mag).clamp(i128::from(ARIES_A16_MIN), i128::from(ARIES_A16_MAX)) as i32
-}
-
-#[inline]
 fn requant_fixed(acc: i64, p: PostMacParam) -> i8 {
     let (mult, shift) = if acc < 0 {
         (p.mult_neg, p.shift_hi)
@@ -267,12 +261,18 @@ fn requant_fixed_o16(acc: i64, p: PostMacParam) -> i32 {
     };
     let bits = i32::from(p.base_shift_hw) + i32::from(shift)
         - (ARIES_POST_MAC_HW_Q7_OFFSET + ARIES_O16_SHIFT_DELTA);
-    let n = i128::from(acc) * i128::from(mult);
-    if bits > 0 {
-        rounded_o16(n, 1i128 << bits)
-    } else {
-        (n << (-bits)).clamp(i128::from(ARIES_A16_MIN), i128::from(ARIES_A16_MAX)) as i32
+    if bits >= 127 {
+        return 0;
     }
+    let n = i128::from(acc) * i128::from(mult);
+    let q = if bits > 0 {
+        // O16 adds half before the arithmetic shift, so ties round toward positive infinity.
+        (n + (1i128 << (bits - 1))) >> bits
+    } else {
+        // A 15-bit left shift already reaches an O16 bound for any nonzero product.
+        n << (-bits).min(15)
+    };
+    q.clamp(i128::from(ARIES_A16_MIN), i128::from(ARIES_A16_MAX)) as i32
 }
 
 /// Compute `max_o ||W_q[o, :]||_2` directly from a packed `@WEG` blob in one sequential pass
@@ -1542,19 +1542,32 @@ pub(crate) fn run_sharded_proj(
         };
         let mut x_q16 = Vec::new();
         let mut off = 0usize;
-        for sh in &proj.shards {
-            let sim = sh.cpu_sim.as_ref().expect("cpu_sim");
-            if sh.in_is_16 {
-                x_q16.resize(sh.k, 0);
-                let dyn_in =
-                    quantize_input_dynamic_a16_i32(&x_f32[..sh.k], sh.max_w_l2, &mut x_q16);
-                let inv_ratio = dyn_in / sh.in_scale.max(1e-12);
-                sim.run_a16_into(&x_q16, &sh.out_scales, inv_ratio, &mut dst[off..off + sh.n]);
-            } else {
-                let inv_ratio = dyn_in_8 / sh.in_scale.max(1e-12);
-                sim.run_i8_into(&x_q8, &sh.out_scales, inv_ratio, &mut dst[off..off + sh.n]);
+        for chunk in proj.shards.chunks(LOCAL_CORES.len()) {
+            for sh in chunk {
+                let sim = sh.cpu_sim.as_ref().expect("cpu_sim");
+                if sh.in_is_16 {
+                    // Match the accumulator guard for a shared input in the device wave.
+                    let wave_w_l2 = chunk
+                        .iter()
+                        .filter(|p| {
+                            p.in_is_16
+                                && p.k == sh.k
+                                && p.in_bytes == sh.in_bytes
+                                && p.in_scale.to_bits() == sh.in_scale.to_bits()
+                        })
+                        .map(|p| p.max_w_l2)
+                        .fold(0.0, f32::max);
+                    x_q16.resize(sh.k, 0);
+                    let dyn_in =
+                        quantize_input_dynamic_a16_i32(&x_f32[..sh.k], wave_w_l2, &mut x_q16);
+                    let inv_ratio = dyn_in / sh.in_scale.max(1e-12);
+                    sim.run_a16_into(&x_q16, &sh.out_scales, inv_ratio, &mut dst[off..off + sh.n]);
+                } else {
+                    let inv_ratio = dyn_in_8 / sh.in_scale.max(1e-12);
+                    sim.run_i8_into(&x_q8, &sh.out_scales, inv_ratio, &mut dst[off..off + sh.n]);
+                }
+                off += sh.n;
             }
-            off += sh.n;
         }
         *npu_ns += t0.elapsed().as_nanos() as u64;
         return Ok(());
@@ -5115,6 +5128,50 @@ mod tests {
         assert!((best_v - 31_000.0 * 0.02).abs() < 1e-3);
     }
 
+    #[test]
+    fn requant_fixed_o16_rounds_half_up_and_clamps() {
+        let quarter = PostMacParam {
+            bias_i24: 0,
+            mult_pos: 1,
+            mult_neg: 1,
+            shift_lo: 0,
+            shift_hi: 0,
+            base_shift_hw: 17,
+        };
+        for (acc, expected) in [
+            (-6, -1),
+            (-7, -2),
+            (-5, -1),
+            (6, 2),
+            (5, 1),
+            (-200_000, -32_768),
+            (200_000, 32_639),
+        ] {
+            assert_eq!(requant_fixed_o16(acc, quarter), expected, "acc={acc}");
+        }
+
+        for (base_shift_hw, acc, expected) in [
+            (15, -123, -123),
+            (14, 123, 246),
+            (0, i64::MIN, -32_768),
+            (0, i64::MAX, 32_639),
+            (0, 0, 0),
+            (142, i64::MIN, 0),
+            (142, i64::MAX, 0),
+            (u8::MAX, i64::MAX, 0),
+        ] {
+            let params = PostMacParam {
+                base_shift_hw,
+                ..quarter
+            };
+            assert_eq!(
+                requant_fixed_o16(acc, params),
+                expected,
+                "base_shift_hw={base_shift_hw}, acc={acc}"
+            );
+        }
+    }
+
     // A 64×64 identity projection with independently configurable I/O metadata and padding.
     fn make_a16_shard(
         in_act_bits: Option<u8>,
@@ -5364,6 +5421,63 @@ mod tests {
             out_mock, out_sim,
             "MockDevice A16->O16 must match CpuSim bit-exact"
         );
+    }
+
+    #[test]
+    fn a16_cpu_sim_matches_shared_wave_quantization() {
+        let dev: Arc<dyn AriesDevice> = Arc::new(MockDevice::new());
+        let mut alloc = BankAllocator::new(1);
+        let mut io = SharedIoArena::new(&dev, &mut alloc, 128, 256, false, true).unwrap();
+        let shard = make_a16_shard(Some(16), Some(16), 128, 128);
+        let archive = build_synthetic_mxqpack_entries(
+            &[("p_s0.mxq", shard.clone()), ("p_s1.mxq", shard)],
+            true,
+        );
+        let [sim, mock] = [
+            (PackBackend::CpuSim, None, None),
+            (PackBackend::Mock, Some(&dev), Some(&io)),
+        ]
+        .map(|(backend, dev, io)| {
+            let mut proj = load_sharded_proj(&archive, "p", &backend, dev, &mut alloc, io).unwrap();
+            // Raise the second shard's guard bound while keeping both projections as identities.
+            proj.shards[1].max_w_l2 = 65_536.0;
+            for shard in &mut proj.shards {
+                shard.in_scale = 1.0;
+                shard.out_scales.fill(1.0);
+            }
+            proj
+        });
+
+        let mut input = [1.0; 64];
+        input[0] = 0.001;
+        let addr = mock.shards[0].in_ddr_addr;
+        assert_eq!(addr, mock.shards[1].in_ddr_addr);
+        let (_, ratios) = io.stage_wave(dev.as_ref(), &mock.shards, &input).unwrap();
+        assert!(ratios[0] > 1.0 / ARIES_A16_MAX as f32);
+        assert_eq!(ratios[0].to_bits(), ratios[1].to_bits());
+        let mut packed = [0; 128];
+        dev.dma_read(addr, &mut packed).unwrap();
+        let mut expected = [0.0; 64];
+        dequant_o16_into(&packed, expected.len(), &[1.0], ratios[0], &mut expected);
+        // The first lane quantizes to one, so its identity output exposes dyn_in directly.
+        assert_eq!(expected[0].to_bits(), ratios[0].to_bits());
+
+        let mut output = [0.0; 128];
+        run_sharded_proj(
+            &sim,
+            &input,
+            &PackBackend::CpuSim,
+            None,
+            None,
+            1000,
+            &mut output,
+            &mut 0,
+        )
+        .unwrap();
+        let expected = expected.map(f32::to_bits);
+        let output = output.map(f32::to_bits);
+        assert_eq!(output[..64], expected);
+        assert_eq!(output[64..], expected);
     }
 
     fn assert_shard_rejected(archive: &MxqPackArchive, reason: &str) {
