@@ -265,6 +265,9 @@ enum Command {
         /// Batched prefill: overlap one prompt chunk's host work with the next chunk's NPU dispatch (bit-identical logits)
         #[arg(long)]
         prefill_overlap: bool,
+        /// Add a per-phase breakdown of host time around NPU dispatches (dispatch count, quantization, DMA and IMEM uploads, dequantization) to the report
+        #[arg(long)]
+        dispatch_stats: bool,
         /// With --prefill-overlap: NPU phases the earlier chunk runs ahead of the later one (selects which host work overlaps which projection)
         #[arg(
             long,
@@ -1522,6 +1525,7 @@ fn main() -> ExitCode {
             cpu_sim,
             prefill_overlap,
             prefill_overlap_lag,
+            dispatch_stats,
             banks,
             max_seq_len,
             json,
@@ -1550,6 +1554,7 @@ fn main() -> ExitCode {
             cpu_sim,
             prefill_overlap,
             prefill_overlap_lag,
+            dispatch_stats,
             banks,
             max_seq_len,
             json,
@@ -2563,6 +2568,7 @@ fn cmd_pack_llm(
     cpu_sim: bool,
     prefill_overlap: bool,
     prefill_overlap_lag: usize,
+    dispatch_stats: bool,
     banks: usize,
     max_seq_len: usize,
     json: bool,
@@ -2582,6 +2588,7 @@ fn cmd_pack_llm(
         verbose,
         prefill_overlap,
         prefill_overlap_lag,
+        dispatch_stats,
         mock_exec_us: mock_npu_us,
         ..PackLlmOptions::default()
     };
@@ -2939,7 +2946,7 @@ fn cmd_pack_llm(
                     rep.generated_text.replace('\n', " ")
                 );
             }
-            results.push(serde_json::json!({
+            let mut result = serde_json::json!({
                 "id": id,
                 "prompt": p_text,
                 "prompt_tokens": rep.prompt_tokens,
@@ -2953,21 +2960,31 @@ fn cmd_pack_llm(
                 "decode_tok_s": rep.decode_tok_s,
                 "npu_ms_per_tok": rep.npu_ms_per_tok,
                 "host_ms_per_tok": rep.host_ms_per_tok,
-                "dispatch": rep.dispatch,
-            }));
+            });
+            if let (Some(dispatch), Some(obj)) = (&rep.dispatch, result.as_object_mut()) {
+                obj.insert("dispatch".into(), serde_json::json!(dispatch));
+            }
+            results.push(result);
         }
         if json {
             let (rt_ver, rt_sha) = aries_ext::runtime_build_info();
-            print_json_report(serde_json::json!({
+            let mut report = serde_json::json!({
                 "pack": pack.display().to_string(),
                 "runtime_version": rt_ver,
                 "runtime_commit": rt_sha,
                 "pack_compiler": runner.pack_compiler(),
                 "load_ms": runner.load_ms(),
                 "ddr_mib": (runner.ddr_allocated_bytes() as f64) / (1024.0 * 1024.0),
-                "prefill_overlap": prefill_overlap,
                 "results": results,
-            }))?;
+            });
+            if prefill_overlap && let Some(obj) = report.as_object_mut() {
+                obj.insert("prefill_overlap".into(), serde_json::json!(true));
+                obj.insert(
+                    "prefill_overlap_lag".into(),
+                    serde_json::json!(prefill_overlap_lag),
+                );
+            }
+            print_json_report(report)?;
         } else {
             let (rt_ver, rt_sha) = aries_ext::runtime_build_info();
             println!(

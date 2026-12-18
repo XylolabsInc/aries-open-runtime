@@ -141,6 +141,8 @@ pub struct PackLlmOptions {
     /// With `prefill_overlap`: how many NPU phases the earlier chunk runs ahead of the later one,
     /// which selects which host phase overlaps which projection (results are identical).
     pub prefill_overlap_lag: usize,
+    /// Add the per-phase dispatch host-time breakdown to generation reports.
+    pub dispatch_stats: bool,
     /// `Mock` backend only: simulated execution time of every NPU dispatch in microseconds
     /// (`0` = dispatches complete instantly). Used to measure host/NPU overlap off-device.
     pub mock_exec_us: u32,
@@ -158,6 +160,7 @@ impl Default for PackLlmOptions {
             verbose: false,
             prefill_overlap: false,
             prefill_overlap_lag: 0,
+            dispatch_stats: false,
             mock_exec_us: 0,
         }
     }
@@ -290,9 +293,10 @@ pub struct PackGenReport {
     pub npu_ms_per_tok: f64,
     pub ddr_allocated_mib: f64,
     pub last_logits_top5: Vec<(usize, f32)>,
-    /// Host time around NPU dispatches during prefill and decode (zero on `CpuSim`).
-    #[serde(default)]
-    pub dispatch: DispatchReport,
+    /// Host time around NPU dispatches during prefill and decode, reported only with
+    /// `PackLlmOptions::dispatch_stats` (zero on `CpuSim`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch: Option<DispatchReport>,
 }
 
 // ============================================================================
@@ -8206,10 +8210,10 @@ impl Gemma4PackRunner {
             npu_ms_per_tok,
             ddr_allocated_mib: self.ddr_allocated_bytes as f64 / (1024.0 * 1024.0),
             last_logits_top5,
-            dispatch: DispatchReport {
+            dispatch: self.opts.dispatch_stats.then(|| DispatchReport {
                 prefill: dispatch_prefill.since(dispatch_start),
                 decode: self.dispatch_totals().since(dispatch_prefill),
-            },
+            }),
         })
     }
 }
@@ -13019,6 +13023,15 @@ mod tests {
         out.extend_from_slice(&MXQ_SENTINEL);
         out.extend_from_slice(&MXQ_SENTINEL);
         out
+    }
+
+    /// The runners stay `Send + Sync`, so callers can keep sharing them across threads.
+    #[test]
+    fn runners_are_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<PackLlmRunner>();
+        assert_send_sync::<Gemma4PackRunner>();
+        assert_send_sync::<crate::pack_qwen::QwenLlamaPackRunner>();
     }
 
     #[test]

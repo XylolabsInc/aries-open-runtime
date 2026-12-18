@@ -6,7 +6,6 @@
 //! DeltaNet `conv1d` + recurrent delta rule + gated full attention + partial RoPE), and `Llama3`
 //! across `Device`, `Mock`, and `CpuSim` backends.
 
-use std::cell::RefCell;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
@@ -814,9 +813,6 @@ struct FullAttnBlock {
     k_norm: Option<Vec<f32>>,
     o_proj: ShardedProj,
     o_smooth_inv: Option<Vec<f32>>,
-    /// Interior mutability lets overlapped prefill update one chunk's cache while another chunk's
-    /// projection of the same layer is in flight; sequential paths use `get_mut` (no runtime check).
-    kv_cache: RefCell<FlatKvCache>,
 }
 
 struct GdnBlock {
@@ -830,7 +826,6 @@ struct GdnBlock {
     gdn_norm: Vec<f32>,  // [dv]
     out_proj: ShardedProj,
     o_smooth_inv: Option<Vec<f32>>,
-    rec: RefCell<GdnRecurrent>,
 }
 
 /// Mutable Gated DeltaNet recurrence carried across tokens.
@@ -839,18 +834,43 @@ struct GdnRecurrent {
     state: Vec<f32>,     // [hv * dk * dv]
 }
 
-impl GdnBlock {
+impl GdnRecurrent {
     fn reset(&mut self) {
-        let rec = self.rec.get_mut();
-        rec.conv_hist.fill(0.0);
-        rec.state.fill(0.0);
+        self.conv_hist.fill(0.0);
+        self.state.fill(0.0);
+    }
+}
+
+/// Mutable per-layer sequence state, kept apart from the layer weights so a prefill host phase can
+/// update one chunk's state while a projection of the same layer runs for another chunk.
+enum LayerState {
+    Attn(FlatKvCache),
+    Gdn(GdnRecurrent),
+}
+
+impl LayerState {
+    fn kv(&mut self) -> &mut FlatKvCache {
+        match self {
+            Self::Attn(kv) => kv,
+            Self::Gdn(_) => unreachable!("full-attention layer without a KV cache"),
+        }
     }
 
+    fn gdn(&mut self) -> &mut GdnRecurrent {
+        match self {
+            Self::Gdn(rec) => rec,
+            Self::Attn(_) => unreachable!("Gated DeltaNet layer without recurrent state"),
+        }
+    }
+}
+
+impl GdnBlock {
     /// Execute one incremental Gated DeltaNet token step in float32, matching HF
     /// `Qwen3_5GatedDeltaNet` (`conv1d` k + SiLU -> L2-normed recurrent delta rule -> gated RMSNorm).
     #[allow(clippy::too_many_arguments)]
     fn step_into(
         &self,
+        rec: &mut GdnRecurrent,
         xn_raw: &[f32],
         raw_qkv: &[f32],
         z_vec: &[f32],
@@ -875,11 +895,10 @@ impl GdnBlock {
         } = self.cfg;
         let q_scale = (dk as f32).sqrt().recip();
         let hist_slots = conv_k - 1;
-        let mut rec = self.rec.borrow_mut();
         let GdnRecurrent {
             conv_hist,
             state: rec_state,
-        } = &mut *rec;
+        } = rec;
 
         // 1. Causal depthwise conv1d + SiLU, then shift history buffer
         for c in 0..conv_dim {
@@ -1016,6 +1035,7 @@ pub struct QwenLlamaPackRunner {
     embed_tokens: HostTable,
     hadamard_blk: usize,
     layers: Vec<QwenLlamaLayer>,
+    states: Vec<LayerState>,
     final_norm: Vec<f32>,
     lm_head: ShardedProj,
     rope: PartialRopeTable,
@@ -1170,12 +1190,17 @@ impl QwenLlamaPackRunner {
         };
 
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
+        let mut states = Vec::with_capacity(cfg.num_hidden_layers);
         for l in 0..cfg.num_hidden_layers {
             let prefix = format!("layer_{l:02}");
             let name = |suffix: &str| format!("{prefix}_{suffix}");
             let in_ln = tensor(&name("input_layernorm"), h)?;
             let post_ln = tensor(&name("post_attention_layernorm"), h)?;
             let mixer = if let Some(gdn) = cfg.gdn.filter(|_| cfg.is_linear_attn_layer(l)) {
+                states.push(LayerState::Gdn(GdnRecurrent {
+                    conv_hist: zeroed_f32(gdn.conv_hist_len, "GDN convolution history")?,
+                    state: zeroed_f32(gdn.state_len, "GDN state")?,
+                }));
                 let gdn_in_name = name("gdn_in_proj");
                 let in_proj = if has_proj_entry(&reader, &gdn_in_name) {
                     GdnInProj::Fused(proj(&gdn_in_name, h, gdn.in_proj_dim)?)
@@ -1196,12 +1221,13 @@ impl QwenLlamaPackRunner {
                     gdn_norm: tensor(&name("gdn_norm"), gdn.value_head_dim)?,
                     out_proj: proj(&name("gdn_out_proj"), gdn.val_dim, h)?,
                     o_smooth_inv: optional_tensor(&name("o_in_smooth_inv"), gdn.val_dim)?,
-                    rec: RefCell::new(GdnRecurrent {
-                        conv_hist: zeroed_f32(gdn.conv_hist_len, "GDN convolution history")?,
-                        state: zeroed_f32(gdn.state_len, "GDN state")?,
-                    }),
                 })
             } else {
+                states.push(LayerState::Attn(FlatKvCache::new(
+                    opts.max_seq_len,
+                    cfg.num_key_value_heads,
+                    cfg.head_dim,
+                )?));
                 let qkv_name = name("qkv_proj");
                 let qkv = if has_proj_entry(&reader, &qkv_name) {
                     QkvProj::Fused(proj(&qkv_name, h, cfg.qkv_proj_dim)?)
@@ -1221,11 +1247,6 @@ impl QwenLlamaPackRunner {
                     k_norm: optional_tensor(&name("k_norm"), cfg.head_dim)?,
                     o_proj: proj(&name("o_proj"), q_dim, h)?,
                     o_smooth_inv: optional_tensor(&name("o_in_smooth_inv"), q_dim)?,
-                    kv_cache: RefCell::new(FlatKvCache::new(
-                        opts.max_seq_len,
-                        cfg.num_key_value_heads,
-                        cfg.head_dim,
-                    )?),
                 })
             };
 
@@ -1302,6 +1323,7 @@ impl QwenLlamaPackRunner {
             embed_tokens,
             hadamard_blk,
             layers,
+            states,
             final_norm,
             lm_head,
             rope,
@@ -1398,9 +1420,9 @@ impl QwenLlamaPackRunner {
 
     /// Reset all recurrent GDN state (conv1d history and recurrent matrices) before a new sequence.
     pub fn reset_state(&mut self) {
-        for layer in &mut self.layers {
-            if let MixerBlock::Gdn(ref mut gdn) = layer.mixer {
-                gdn.reset();
+        for state in &mut self.states {
+            if let LayerState::Gdn(rec) = state {
+                rec.reset();
             }
         }
     }
@@ -1434,7 +1456,7 @@ impl QwenLlamaPackRunner {
         self.embed_tokens
             .decode_row_scaled(token_id, 1.0, &mut sc.hidden);
 
-        for layer in &mut self.layers {
+        for (layer, state) in self.layers.iter_mut().zip(self.states.iter_mut()) {
             rms_norm_into(&sc.hidden, &layer.in_ln, eps, &mut sc.xn_raw);
             sc.xn_rot.copy_from_slice(&sc.xn_raw);
             if hblk > 1 {
@@ -1487,6 +1509,7 @@ impl QwenLlamaPackRunner {
                     }
                     let (raw_qkv, z_vec) = sc.qkv_buf[..in_proj_dim].split_at(conv_dim);
                     gdn.step_into(
+                        state.gdn(),
                         &sc.xn_raw,
                         raw_qkv,
                         z_vec,
@@ -1590,8 +1613,8 @@ impl QwenLlamaPackRunner {
                     }
                     self.rope.apply_inplace(q_slice, pos);
                     self.rope.apply_inplace(k_part, pos);
-                    attn.kv_cache.get_mut().write_pos(pos, k_part, v_part);
-                    attn.kv_cache.get_mut().attend_into(
+                    state.kv().write_pos(pos, k_part, v_part);
+                    state.kv().attend_into(
                         q_slice,
                         pos + 1,
                         n_heads,
@@ -1847,7 +1870,7 @@ impl QwenLlamaPackRunner {
             }
 
             let sc = &mut self.scratch;
-            for layer in &mut self.layers {
+            for (layer, state) in self.layers.iter_mut().zip(self.states.iter_mut()) {
                 for r in 0..c {
                     let h_r = &h_rows[r * h..(r + 1) * h];
                     let raw_r = &mut xn_raw_rows[r * h..(r + 1) * h];
@@ -1887,6 +1910,7 @@ impl QwenLlamaPackRunner {
                                         [r * in_proj_dim..(r + 1) * in_proj_dim]
                                         .split_at(conv_dim);
                                     gdn.step_into(
+                                        state.gdn(),
                                         &xn_raw_rows[r * h..(r + 1) * h],
                                         raw_qkv,
                                         z_vec,
@@ -1928,6 +1952,7 @@ impl QwenLlamaPackRunner {
                                 )?;
                                 for r in 0..c {
                                     gdn.step_into(
+                                        state.gdn(),
                                         &xn_raw_rows[r * h..(r + 1) * h],
                                         &qkv_rows[r * conv_dim..(r + 1) * conv_dim],
                                         &z_rows[r * z_dim..(r + 1) * z_dim],
@@ -2078,10 +2103,10 @@ impl QwenLlamaPackRunner {
                             }
                             self.rope.apply_inplace(q_slice, pos);
                             self.rope.apply_inplace(k_part, pos);
-                            attn.kv_cache.get_mut().write_pos(pos, k_part, v_part);
+                            state.kv().write_pos(pos, k_part, v_part);
                         }
                         if attn_output_gate {
-                            attn.kv_cache.get_mut().attend_batch_into(
+                            state.kv().attend_batch_into(
                                 chunk_start,
                                 c,
                                 &q_split_rows,
@@ -2092,7 +2117,7 @@ impl QwenLlamaPackRunner {
                                 &mut attn_rows,
                             );
                         } else if is_fused {
-                            attn.kv_cache.get_mut().attend_batch_into(
+                            state.kv().attend_batch_into(
                                 chunk_start,
                                 c,
                                 &qkv_rows_fused,
@@ -2103,7 +2128,7 @@ impl QwenLlamaPackRunner {
                                 &mut attn_rows,
                             );
                         } else {
-                            attn.kv_cache.get_mut().attend_batch_into(
+                            state.kv().attend_batch_into(
                                 chunk_start,
                                 c,
                                 &q_rows_sep,
@@ -2343,6 +2368,7 @@ impl QwenLlamaPackRunner {
             embed_tokens,
             hadamard_blk,
             layers,
+            states,
             final_norm,
             rope,
             scratch,
@@ -2370,7 +2396,7 @@ impl QwenLlamaPackRunner {
         let has_device = npu.has_device();
         let lag = opts.prefill_overlap_lag;
         let mut host = |st: &mut QwenPrefillChunk, k: usize| {
-            host_ctx.phase(st, k, prompt_ids, scratch, &mut all_xns)
+            host_ctx.phase(st, k, prompt_ids, states, scratch, &mut all_xns)
         };
         let mut stage = |st: &mut QwenPrefillChunk, k: usize| {
             prefill_stage(has_device, &qwen_prefill_jobs(layers, k), st);
@@ -2573,10 +2599,10 @@ impl QwenLlamaPackRunner {
             npu_ms_per_tok,
             ddr_allocated_mib: self.ddr_allocated_bytes as f64 / (1024.0 * 1024.0),
             last_logits_top5,
-            dispatch: DispatchReport {
+            dispatch: self.opts.dispatch_stats.then(|| DispatchReport {
                 prefill: dispatch_prefill.since(dispatch_start),
                 decode: self.dispatch_totals().since(dispatch_prefill),
-            },
+            }),
         })
     }
 }
@@ -2722,6 +2748,7 @@ impl QwenPrefillHost<'_> {
         st: &mut QwenPrefillChunk,
         k: usize,
         prompt_ids: &[u32],
+        states: &mut [LayerState],
         sc: &mut QwenLlamaScratch,
         all_xns: &mut Vec<Vec<f32>>,
     ) -> Result<()> {
@@ -2744,7 +2771,7 @@ impl QwenPrefillHost<'_> {
         let l = done / QWEN_PREFILL_NPU_PHASES;
         let layer = &self.layers[l];
         match done % QWEN_PREFILL_NPU_PHASES {
-            0 => self.mixer(st, layer, sc),
+            0 => self.mixer(st, layer, &mut states[l], sc),
             1 => {
                 let eps = self.cfg.rms_norm_eps;
                 crate::host_simd::add_inplace(&mut st.h_rows, &st.o_rows);
@@ -2788,7 +2815,13 @@ impl QwenPrefillHost<'_> {
         }
     }
 
-    fn mixer(&self, st: &mut QwenPrefillChunk, layer: &QwenLlamaLayer, sc: &mut QwenLlamaScratch) {
+    fn mixer(
+        &self,
+        st: &mut QwenPrefillChunk,
+        layer: &QwenLlamaLayer,
+        state: &mut LayerState,
+        sc: &mut QwenLlamaScratch,
+    ) {
         let cfg = self.cfg;
         let h = cfg.hidden_size;
         let eps = cfg.rms_norm_eps;
@@ -2816,6 +2849,7 @@ impl QwenPrefillHost<'_> {
                         }
                     };
                     gdn.step_into(
+                        state.gdn(),
                         &st.xn_raw_rows[r * h..(r + 1) * h],
                         raw_qkv,
                         z_vec,
@@ -2850,7 +2884,7 @@ impl QwenPrefillHost<'_> {
                     zeroed_rows(&mut st.q_split_rows, c * q_dim);
                     zeroed_rows(&mut st.q_gate_rows, c * q_dim);
                 }
-                let mut kv = attn.kv_cache.borrow_mut();
+                let kv = state.kv();
                 for r in 0..c {
                     let pos = st.start + r;
                     let (q_raw, k_part, v_part): (&mut [f32], &mut [f32], &mut [f32]) = if is_fused
@@ -2904,7 +2938,6 @@ impl QwenPrefillHost<'_> {
                 kv.attend_batch_into(
                     st.start, c, q_src, q_stride, n_heads, attn_scale, None, attn_rows,
                 );
-                drop(kv);
                 for r in 0..c {
                     let attn_r = &mut attn_rows[r * q_dim..(r + 1) * q_dim];
                     if gated {
@@ -4332,10 +4365,10 @@ pub(crate) mod tests {
             gdn_norm,
             out_proj: ShardedProj::empty_for_test(),
             o_smooth_inv: None,
-            rec: RefCell::new(GdnRecurrent {
-                conv_hist: vec![0.0f32; (conv_k - 1) * conv_dim],
-                state: vec![0.0f32; hv * dk * dv],
-            }),
+        };
+        let mut rec = GdnRecurrent {
+            conv_hist: vec![0.0f32; (conv_k - 1) * conv_dim],
+            state: vec![0.0f32; hv * dk * dv],
         };
         let mut mixed = vec![0.0f32; conv_dim];
         let mut qn = vec![0.0f32; dk];
@@ -4346,6 +4379,7 @@ pub(crate) mod tests {
 
         for t in 0..seq_len {
             block.step_into(
+                &mut rec,
                 &xns[t],
                 &raw_qkvs[t],
                 &zs[t],
