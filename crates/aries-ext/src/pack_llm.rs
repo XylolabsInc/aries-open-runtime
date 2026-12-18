@@ -27,8 +27,8 @@ use aries_mxq::{
 };
 use aries_rt::quant::unpack_f16_to_f32_into;
 use aries_rt::{
-    AriesRuntime, DdrAllocation, PinnedHostBuffer, SimpleTokenizer, core_seq_to_imem_addr,
-    core_seq_to_rmi_base, imem_addr_to_core_seq,
+    AriesRuntime, DdrAllocation, DdrKeepSwitch, PinnedHostBuffer, SimpleTokenizer,
+    core_seq_to_imem_addr, core_seq_to_rmi_base, imem_addr_to_core_seq,
 };
 use serde::{Deserialize, Serialize};
 
@@ -873,6 +873,9 @@ pub(crate) struct BankAllocator {
     cursors: Vec<u64>,
     rr: usize,
     pub(crate) total_allocated: u64,
+    /// Attached to every allocation; a runner sets it when teardown cannot confirm that the
+    /// device stopped using its DDR.
+    keep_switch: DdrKeepSwitch,
 }
 
 impl BankAllocator {
@@ -883,7 +886,24 @@ impl BankAllocator {
             cursors: vec![0u64; nb],
             rr: 0,
             total_allocated: 0,
+            keep_switch: DdrKeepSwitch::new(),
         }
+    }
+
+    /// The switch attached to every allocation made by this allocator.
+    pub(crate) fn keep_switch(&self) -> DdrKeepSwitch {
+        self.keep_switch.clone()
+    }
+
+    fn alloc_ddr(
+        &self,
+        dev: &Arc<dyn AriesDevice>,
+        aligned: u64,
+        fixed: Option<u64>,
+    ) -> Result<DdrAllocation> {
+        let mut a = DdrAllocation::alloc(dev.clone(), aligned, 16, fixed)?;
+        a.attach_keep_switch(self.keep_switch.clone());
+        Ok(a)
     }
 
     fn aligned_span(span: u64) -> Result<u64> {
@@ -907,7 +927,7 @@ impl BankAllocator {
             .is_some_and(|end| end <= BANK_STRIDE - (64 * 1024 * 1024))
         {
             let fixed = ARIES_DRAM_BASE + (bank as u64) * BANK_STRIDE + cur;
-            if let Ok(a) = DdrAllocation::alloc(dev.clone(), aligned, 16, Some(fixed)) {
+            if let Ok(a) = self.alloc_ddr(dev, aligned, Some(fixed)) {
                 self.cursors[bank] = cur + aligned;
                 self.total_allocated += aligned;
                 return Ok(a);
@@ -930,7 +950,7 @@ impl BankAllocator {
                 .is_some_and(|end| end <= BANK_STRIDE - (64 * 1024 * 1024))
             {
                 let fixed = ARIES_DRAM_BASE + (bank as u64) * BANK_STRIDE + cur;
-                if let Ok(a) = DdrAllocation::alloc(dev.clone(), aligned, 16, Some(fixed)) {
+                if let Ok(a) = self.alloc_ddr(dev, aligned, Some(fixed)) {
                     self.cursors[bank] = cur + aligned;
                     self.rr = (bank + 1) % self.num_banks;
                     self.total_allocated += aligned;
@@ -938,7 +958,7 @@ impl BankAllocator {
                 }
             }
         }
-        let a = DdrAllocation::alloc(dev.clone(), aligned, 16, None)?;
+        let a = self.alloc_ddr(dev, aligned, None)?;
         let base = a.phy_addr();
         let end = base.checked_add(aligned - 1).ok_or_else(|| {
             ExtRuntimeError::Validation(format!("DDR span at 0x{base:010x} overflows"))
@@ -2096,8 +2116,8 @@ impl ShardedProj {
         self.common_prefill_rows().into_iter().max().unwrap_or(1)
     }
 
-    /// A projection with no resident shards.
-    pub(crate) fn empty() -> Self {
+    #[cfg(test)]
+    pub(crate) fn empty_for_test() -> Self {
         Self {
             shards: Vec::new(),
             shared_io: true,
@@ -5952,6 +5972,8 @@ pub struct Gemma4PackRunner {
     kv_caches: HashMap<usize, FlatKvCache>,
     scratch: Gemma4Scratch,
     ddr_allocated_bytes: u64,
+    /// Set at teardown when a dispatch is unconfirmed: the DDR stays allocated (see `Drop`).
+    ddr_keep: DdrKeepSwitch,
     load_ms: f64,
     pack_compiler: String,
 }
@@ -5970,13 +5992,10 @@ impl Drop for Gemma4PackRunner {
             let _ = dev.unlock_cores(CoreSelection::all());
             return;
         }
-        // A dispatch may still be running: keep the cores locked and leak every DDR allocation it
-        // may reference instead of freeing them. They are released when the process closes the
-        // device or the device is reset.
-        std::mem::forget(std::mem::take(&mut self.layers));
-        std::mem::forget(self.ple_model_proj.take());
-        std::mem::forget(std::mem::replace(&mut self.lm_head, ShardedProj::empty()));
-        std::mem::forget(self.io.take());
+        // A dispatch may still be running: skip the core unlock and every `free_ddr`, but drop
+        // the device references, so the device closes once its last user is gone and the driver
+        // releases the locked cores and the DDR then (or at a device reset).
+        self.ddr_keep.keep_allocated();
     }
 }
 
@@ -6434,6 +6453,7 @@ impl Gemma4PackRunner {
             kv_caches,
             scratch,
             ddr_allocated_bytes: alloc.total_allocated,
+            ddr_keep: alloc.keep_switch(),
             load_ms,
             pack_compiler,
         })
@@ -13533,8 +13553,8 @@ mod tests {
     }
 
     /// A dispatch whose completion cannot be confirmed keeps its cores locked and its DDR
-    /// allocated through runner teardown; once a later wait confirms completion, teardown
-    /// releases them as usual.
+    /// allocated through runner teardown, which still drops every device reference so the device
+    /// can close; once a later wait confirms completion, teardown releases them as usual.
     #[test]
     fn unconfirmed_dispatch_quarantines_cores_and_ddr_at_teardown() {
         let pack = synthetic_mxqv8_qwen3_pack(&[4, 8]);
@@ -13579,6 +13599,9 @@ mod tests {
             );
             // Teardown always tried to confirm completion before deciding.
             assert_eq!(fault.events.lock().unwrap().last(), Some(&"wait"));
+            // Either way the runner holds no device reference, so the device can close and the
+            // driver can reclaim the cores and DDR.
+            assert_eq!(Arc::strong_count(&fault), 1);
         }
     }
 
@@ -13612,6 +13635,7 @@ mod tests {
             let freed = FaultDevice::count(&fault.free_calls) > frees_after_load;
             assert_eq!((unlocked, freed), (released, released), "{failed_waits}");
             assert_eq!(fault.events.lock().unwrap().last(), Some(&"wait"));
+            assert_eq!(Arc::strong_count(&fault), 1);
         }
     }
 

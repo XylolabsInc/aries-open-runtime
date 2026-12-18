@@ -37,10 +37,11 @@ pub use llm::{
     GenerationParams, KvCacheState, KvRegion, LlmGenerationResult, LlmRunner, LlmStepTrace,
 };
 pub use memory::{
-    AddressMap, DdrAllocation, DmaBufferPool, LoadedMemoryStats, MxqMemoryPlan, PingPongArena,
-    PingPongLease, PingPongPool, PinnedBufferGuard, PinnedBufferPool, PinnedHostBuffer,
-    PinnedImemBlob, ReplicaArena, ScheduleTopology, StageProfile, StageProfileSnapshot, UnitTicket,
-    core_seq_to_imem_addr, core_seq_to_rmi_base, imem_addr_to_core_seq, stage_profiling_enabled,
+    AddressMap, DdrAllocation, DdrKeepSwitch, DmaBufferPool, LoadedMemoryStats, MxqMemoryPlan,
+    PingPongArena, PingPongLease, PingPongPool, PinnedBufferGuard, PinnedBufferPool,
+    PinnedHostBuffer, PinnedImemBlob, ReplicaArena, ScheduleTopology, StageProfile,
+    StageProfileSnapshot, UnitTicket, core_seq_to_imem_addr, core_seq_to_rmi_base,
+    imem_addr_to_core_seq, stage_profiling_enabled,
 };
 pub use qwen3_vl::{
     MRoPECache, Qwen3VlImageFeatures, Qwen3VlMropePlan, Qwen3VlRunner,

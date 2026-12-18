@@ -1054,13 +1054,38 @@ impl Drop for PinnedBufferGuard {
     }
 }
 
+/// Shared switch for `DdrAllocation`s that unconfirmed device work may still use.
+///
+/// Once [`DdrKeepSwitch::keep_allocated`] is called, every attached allocation skips `free_ddr`
+/// when it drops but still releases its device reference, so the region stays allocated until the
+/// device fd closes or the device is reset, and the driver reclaims it then.
+#[derive(Clone, Default)]
+pub struct DdrKeepSwitch(Arc<AtomicBool>);
+
+impl DdrKeepSwitch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Keep every attached allocation allocated when it drops.
+    pub fn keep_allocated(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_set(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
 /// RAII handle for an on-card NPU DDR region allocated via `ARIES_IOC_ALLOC_NPU_DDR`
-/// (freed automatically on Drop unless quarantined by an active `DeviceFaultGuard`).
+/// (freed automatically on Drop unless quarantined by an active `DeviceFaultGuard` or kept by a
+/// set `DdrKeepSwitch`).
 pub struct DdrAllocation {
     device: Arc<dyn AriesDevice>,
     phy_addr: u64,
     byte_size: u64,
     fault_guard: Option<Arc<DeviceFaultGuard>>,
+    keep_switch: Option<DdrKeepSwitch>,
 }
 
 impl DdrAllocation {
@@ -1076,11 +1101,17 @@ impl DdrAllocation {
             phy_addr,
             byte_size,
             fault_guard: None,
+            keep_switch: None,
         })
     }
 
     pub(crate) fn attach_fault_guard(&mut self, fault_guard: Arc<DeviceFaultGuard>) {
         self.fault_guard = Some(fault_guard);
+    }
+
+    /// Skip `free_ddr` on drop once `switch` is set (see [`DdrKeepSwitch`]).
+    pub fn attach_keep_switch(&mut self, switch: DdrKeepSwitch) {
+        self.keep_switch = Some(switch);
     }
 
     pub fn phy_addr(&self) -> u64 {
@@ -1094,6 +1125,9 @@ impl DdrAllocation {
 
 impl Drop for DdrAllocation {
     fn drop(&mut self) {
+        if self.keep_switch.as_ref().is_some_and(DdrKeepSwitch::is_set) {
+            return;
+        }
         if let Some(fg) = self.fault_guard.take()
             && fg.quarantine_ddr_if_poisoned(self.device.clone(), self.phy_addr, self.byte_size)
         {
@@ -3291,4 +3325,29 @@ fn apply_reloc_group(blob: &mut [u8], rg: &RelocGroup, addr_map: &AddressMap) ->
         }
     }
     applied
+}
+
+#[cfg(test)]
+mod keep_switch_tests {
+    use super::*;
+    use aries_ioctl::MockDevice;
+
+    #[test]
+    fn set_keep_switch_skips_free_and_releases_the_device() {
+        let mock = Arc::new(MockDevice::new());
+        let dev: Arc<dyn AriesDevice> = mock.clone();
+        let switch = DdrKeepSwitch::new();
+        let mut freed = DdrAllocation::alloc(dev.clone(), 1 << 16, 16, None).unwrap();
+        freed.attach_keep_switch(switch.clone());
+        let mut kept = DdrAllocation::alloc(dev.clone(), 1 << 16, 16, None).unwrap();
+        kept.attach_keep_switch(switch.clone());
+        let (freed_addr, kept_addr) = (freed.phy_addr(), kept.phy_addr());
+        drop(freed);
+        switch.keep_allocated();
+        drop(kept);
+        assert!(dev.alloc_ddr(1 << 16, 16, Some(kept_addr)).is_err());
+        assert!(dev.alloc_ddr(1 << 16, 16, Some(freed_addr)).is_ok());
+        drop(dev);
+        assert_eq!(Arc::strong_count(&mock), 1);
+    }
 }
