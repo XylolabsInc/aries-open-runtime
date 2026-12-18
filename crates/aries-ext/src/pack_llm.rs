@@ -13625,7 +13625,8 @@ mod tests {
     }
 
     /// Host work that panics while an overlapped dispatch runs still waits for the dispatch before
-    /// unwinding, poisons the arena, and leaves no unconfirmed dispatch behind.
+    /// unwinding and poisons the arena. The dispatch counts as confirmed only if that wait
+    /// succeeds; otherwise it stays recorded, so teardown keeps the cores and DDR.
     #[test]
     fn panicking_overlap_work_waits_for_the_dispatch_and_poisons_the_arena() {
         let pack = synthetic_mxqv8_qwen3_pack(&[4, 8]);
@@ -13652,8 +13653,9 @@ mod tests {
         let x = vec![0.25f32; 8 * 512];
         let mut out = vec![0.0f32; 8 * 512];
         let mut npu_ns = 0u64;
-        for staged in [false, true] {
+        for (staged, wait_fails) in [(false, false), (true, false), (false, true), (true, true)] {
             fault.events.lock().unwrap().clear();
+            *fault.fail_waits.lock().unwrap() = usize::from(wait_fails);
             let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut panicking = || -> Result<()> { panic!("host work") };
                 if staged {
@@ -13682,12 +13684,13 @@ mod tests {
                     );
                 }
             }));
-            assert!(unwound.is_err(), "staged={staged}");
+            assert!(unwound.is_err(), "staged={staged} wait_fails={wait_fails}");
             let events = fault.events.lock().unwrap().clone();
             let submit = events.iter().rposition(|e| *e == "submit").unwrap();
             assert_eq!(&events[submit..], &["submit", "wait"], "staged={staged}");
             assert!(io.ensure_usable().is_err());
-            assert_eq!(io.inflight, 0);
+            assert_eq!(io.inflight != 0, wait_fails, "staged={staged}");
+            io.inflight = 0;
             io.aborted_reason = None;
         }
     }
