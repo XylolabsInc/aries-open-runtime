@@ -2732,6 +2732,15 @@ pub(crate) mod tests {
                 data,
             }
         }
+
+        pub(crate) fn tokenizer(data: Vec<u8>) -> Self {
+            Self {
+                name: "tokenizer.json".into(),
+                kind: EntryKind::Tokenizer,
+                meta: None,
+                data,
+            }
+        }
     }
 
     struct RawPayload {

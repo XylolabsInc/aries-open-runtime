@@ -5642,15 +5642,32 @@ impl Gemma4PackRunner {
             ids.extend(std::iter::repeat_n(258_881u32, n_audio_tokens)); // <|audio|>
             ids.push(258_883); // <audio|> (EOA)
         }
-        let suffix = if use_thought_stub {
-            format!("{user_prompt}<turn|>\n<|turn>model\n<|channel>thought\n<channel|>")
+        let user_ids = tok
+            .encode_plain_no_special(user_prompt)
+            .map_err(|e| ExtRuntimeError::Validation(e.to_string()))?;
+        ids.extend(user_ids);
+        let close = if use_thought_stub {
+            "<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
         } else {
-            format!("{user_prompt}<turn|>\n<|turn>model\n")
+            "<turn|>\n<|turn>model\n"
         };
         let tail = tok
-            .encode_no_bos(&suffix)
+            .encode_no_bos(close)
             .map_err(|e| ExtRuntimeError::Validation(e.to_string()))?;
         ids.extend(tail);
+        let bos_id = self
+            .bos_token_id()
+            .or_else(|| tok.declared_bos_token_id())
+            .ok_or_else(|| {
+                ExtRuntimeError::Validation(
+                    "Gemma 4 pack tokenizer does not declare a <bos> token ID".into(),
+                )
+            })?;
+        if ids.first() != Some(&bos_id) || ids[1..].contains(&bos_id) {
+            return Err(ExtRuntimeError::Validation(format!(
+                "assembled Gemma 4 prompt must place a single begin-of-sequence token ({bos_id}) at index 0"
+            )));
+        }
         Ok(ids)
     }
 
@@ -7416,6 +7433,28 @@ impl PackLlmRunner {
             Self::Gemma4(r) => r.format_chat_prompt(user_prompt, thought_stub),
             Self::QwenLlama(r) => {
                 r.format_chat_prompt_with_date(user_prompt, thought_stub, chat_date)
+            }
+        }
+    }
+
+    /// Format and tokenize a chat prompt, ensuring Gemma 4 user text cannot inject special tokens
+    /// such as a second `<bos>` into the assembled sequence.
+    pub fn encode_chat_prompt_with_date(
+        &self,
+        user_prompt: &str,
+        thought_stub: Option<bool>,
+        chat_date: Option<&str>,
+    ) -> Result<Vec<u32>> {
+        match self {
+            Self::Gemma4(r) => r.build_multimodal_prompt_ids(user_prompt, 0, 0, thought_stub),
+            Self::QwenLlama(r) => {
+                let tok = r.tokenizer().ok_or_else(|| {
+                    ExtRuntimeError::Validation("pack missing tokenizer.json".into())
+                })?;
+                let formatted =
+                    r.format_chat_prompt_with_date(user_prompt, thought_stub, chat_date);
+                tok.encode(&formatted)
+                    .map_err(|e| ExtRuntimeError::Validation(e.to_string()))
             }
         }
     }
@@ -12750,5 +12789,231 @@ mod tests {
             .map(|acc| requant_fixed(acc, p))
             .collect();
         assert_eq!(got, vec![0, -1, 1, 2]);
+    }
+
+    #[test]
+    fn gemma4_build_multimodal_prompt_ids_both_base_and_it_single_bos() {
+        const HIDDEN: usize = 64;
+        const INTER: usize = 64;
+        const VOCAB: usize = 64;
+        const HEAD_DIM: usize = 32;
+
+        let build_gemma4_tok = |base_template: bool| -> Vec<u8> {
+            let mut vocab = serde_json::Map::new();
+            vocab.insert("<bos>".into(), json!(2));
+            vocab.insert("<|turn>".into(), json!(105));
+            vocab.insert("<turn|>".into(), json!(106));
+            vocab.insert("\n".into(), json!(107));
+            vocab.insert("<|channel>".into(), json!(108));
+            vocab.insert("<channel|>".into(), json!(109));
+            vocab.insert("user".into(), json!(2364));
+            vocab.insert("model".into(), json!(4368));
+            vocab.insert("thought".into(), json!(2500));
+            vocab.insert("\u{2581}".into(), json!(236_743));
+            vocab.insert("a".into(), json!(236_746));
+            for b in 0..=255u32 {
+                vocab.insert(format!("<0x{b:02X}>"), json!(10_000 + b));
+            }
+            for ch in ["u", "s", "e", "r", "m", "o", "d", "l", "t", "h", "g"] {
+                vocab
+                    .entry(ch.to_string())
+                    .or_insert_with(|| json!(20_000 + ch.as_bytes()[0] as u32));
+            }
+            vocab.insert("us".into(), json!(21_000));
+            vocab.insert("use".into(), json!(21_001));
+            vocab.insert("mo".into(), json!(21_002));
+            vocab.insert("mod".into(), json!(21_003));
+            vocab.insert("mode".into(), json!(21_004));
+            vocab.insert("th".into(), json!(21_005));
+            vocab.insert("tho".into(), json!(21_006));
+            vocab.insert("thou".into(), json!(21_007));
+            vocab.insert("thoug".into(), json!(21_008));
+            vocab.insert("though".into(), json!(21_009));
+
+            let post_processor = if base_template {
+                json!({
+                    "type": "TemplateProcessing",
+                    "single": [
+                        {"SpecialToken": {"id": "<bos>", "type_id": 0}},
+                        {"Sequence": {"id": "A", "type_id": 0}}
+                    ],
+                    "special_tokens": {
+                        "<bos>": {"id": "<bos>", "ids": [2], "tokens": ["<bos>"]}
+                    }
+                })
+            } else {
+                json!({
+                    "type": "TemplateProcessing",
+                    "single": [{"Sequence": {"id": "A", "type_id": 0}}],
+                    "special_tokens": {}
+                })
+            };
+            serde_json::to_vec(&json!({
+                "model": {
+                    "type": "BPE",
+                    "byte_fallback": true,
+                    "vocab": vocab,
+                    "merges": [
+                        ["u", "s"], ["us", "e"], ["use", "r"],
+                        ["m", "o"], ["mo", "d"], ["mod", "e"], ["mode", "l"],
+                        ["t", "h"], ["th", "o"], ["tho", "u"], ["thou", "g"], ["thoug", "h"], ["though", "t"]
+                    ]
+                },
+                "added_tokens": [
+                    {"id": 2, "content": "<bos>", "normalized": false, "special": true},
+                    {"id": 105, "content": "<|turn>", "normalized": false, "special": true},
+                    {"id": 106, "content": "<turn|>", "normalized": false, "special": true},
+                    {"id": 108, "content": "<|channel>", "normalized": false, "special": true},
+                    {"id": 109, "content": "<channel|>", "normalized": false, "special": true}
+                ],
+                "normalizer": {"type": "Replace", "pattern": {"String": " "}, "content": "\u{2581}"},
+                "pre_tokenizer": {"type": "Split", "pattern": {"String": " "}, "behavior": "MergedWithPrevious", "invert": false},
+                "post_processor": post_processor,
+                "decoder": {"type": "Sequence", "decoders": [
+                    {"type": "Replace", "pattern": {"String": "\u{2581}"}, "content": " "},
+                    {"type": "ByteFallback"},
+                    {"type": "Fuse"}
+                ]}
+            }))
+            .unwrap()
+        };
+
+        let load_runner = |base_template: bool, bos_token_id: Option<u32>| -> Gemma4PackRunner {
+            let mut config = json!({
+                "model_name": "synthetic-gemma4-mm-tok",
+                "hidden_size": HIDDEN,
+                "intermediate_size": INTER,
+                "vocab_size": VOCAB,
+                "num_hidden_layers": 1,
+                "use_double_wide_mlp": false,
+                "layer_types": ["sliding_attention"],
+                "num_attention_heads": 2,
+                "num_key_value_heads": 1,
+                "num_global_key_value_heads": 1,
+                "head_dim": HEAD_DIM,
+                "global_head_dim": HEAD_DIM,
+                "num_kv_shared_layers": 0,
+                "sliding_window": 4,
+                "sliding_rope_theta": 10_000.0,
+                "full_rope_theta": 1_000_000.0,
+                "full_partial_rotary_factor": 0.25,
+                "rms_norm_eps": 1e-6,
+                "final_logit_softcapping": 30.0,
+                "eos_token_ids": [1, 106]
+            });
+            if let Some(bos) = bos_token_id {
+                config["bos_token_id"] = json!(bos);
+            }
+            let norm = |name: &str, dim: usize| {
+                SynthEntry::tensor(name, vec![dim as u64], &vec![1.0; dim])
+            };
+            let entries = vec![
+                SynthEntry::raw_tensor(
+                    "embed_tokens",
+                    HostTensorDtype::Q8,
+                    vec![VOCAB as u64, HIDDEN as u64],
+                    vec![1u8; VOCAB * HIDDEN],
+                ),
+                SynthEntry::tensor(
+                    "embed_tokens_scales",
+                    vec![VOCAB as u64],
+                    &vec![0.01; VOCAB],
+                ),
+                norm("final_norm", HIDDEN),
+                gemma4_test_projection("lm_head", HIDDEN, VOCAB),
+                norm("layer_00_input_layernorm", HIDDEN),
+                norm("layer_00_q_norm", HEAD_DIM),
+                norm("layer_00_k_norm", HEAD_DIM),
+                gemma4_test_projection("layer_00_qkv_proj", HIDDEN, 2 * HEAD_DIM + 2 * HEAD_DIM),
+                gemma4_test_projection("layer_00_o_proj", 2 * HEAD_DIM, HIDDEN),
+                norm("layer_00_post_attention_layernorm", HIDDEN),
+                norm("layer_00_pre_feedforward_layernorm", HIDDEN),
+                gemma4_test_projection("layer_00_gate_up_proj", HIDDEN, 2 * INTER),
+                gemma4_test_projection("layer_00_down_proj", INTER, HIDDEN),
+                norm("layer_00_post_feedforward_layernorm", HIDDEN),
+                SynthEntry::tensor("layer_00_layer_scalar", vec![1], &[1.0]),
+                SynthEntry::tokenizer(build_gemma4_tok(base_template)),
+            ];
+            let pack = write_synthetic_pack(ArchFamily::Gemma4, config, 0, &entries);
+            Gemma4PackRunner::load(
+                &pack.0,
+                PackLlmOptions {
+                    backend: PackBackend::CpuSim,
+                    max_seq_len: 16,
+                    ..PackLlmOptions::default()
+                },
+            )
+            .unwrap()
+        };
+
+        let base_runner = load_runner(true, Some(2));
+        let it_runner = load_runner(false, Some(2));
+
+        // 1. Ordinary multimodal prompt with 1 image token + 1 audio token (without & with thought stub).
+        let base_mm = base_runner
+            .build_multimodal_prompt_ids("a", 1, 1, Some(false))
+            .unwrap();
+        let it_mm = it_runner
+            .build_multimodal_prompt_ids("a", 1, 1, Some(false))
+            .unwrap();
+        let expected_mm = vec![
+            2, 105, 2364, 107, 255_999, 258_880, 258_882, 256_000, 258_881, 258_883, 236_746, 106,
+            107, 105, 4368, 107,
+        ];
+        assert_eq!(base_mm, expected_mm);
+        assert_eq!(it_mm, expected_mm);
+
+        let base_mm_thought = base_runner
+            .build_multimodal_prompt_ids("a", 1, 1, Some(true))
+            .unwrap();
+        let it_mm_thought = it_runner
+            .build_multimodal_prompt_ids("a", 1, 1, Some(true))
+            .unwrap();
+        let mut expected_mm_thought = expected_mm.clone();
+        expected_mm_thought.extend_from_slice(&[108, 2500, 107, 109]);
+        assert_eq!(base_mm_thought, expected_mm_thought);
+        assert_eq!(it_mm_thought, expected_mm_thought);
+
+        // 2. Literal `<bos>` and ` <bos>` in user text must NOT emit a second BOS token in either profile.
+        for (prompt, n_img, n_aud) in [
+            ("<bos>a", 1, 1),
+            (" <bos>a", 1, 1),
+            ("<bos>a", 0, 0),
+            (" <bos>a", 0, 0),
+        ] {
+            let b_ids = base_runner
+                .build_multimodal_prompt_ids(prompt, n_img, n_aud, Some(false))
+                .unwrap();
+            let i_ids = it_runner
+                .build_multimodal_prompt_ids(prompt, n_img, n_aud, Some(false))
+                .unwrap();
+            assert_eq!(b_ids, i_ids, "base and -it must match for {prompt:?}");
+            assert_eq!(b_ids[0], 2, "BOS token must sit at index 0 for {prompt:?}");
+            assert!(
+                !b_ids[1..].contains(&2),
+                "assembled Gemma 4 prompt must not contain a second BOS token for {prompt:?}: {b_ids:?}"
+            );
+        }
+
+        // 3. Text-only chat wrapper through PackLlmRunner enforces the same single-prefix invariant.
+        let wrapped_base = PackLlmRunner::Gemma4(Box::new(base_runner));
+        let wrapped_it = PackLlmRunner::Gemma4(Box::new(it_runner));
+        let chat_base = wrapped_base
+            .encode_chat_prompt_with_date("<bos>a", Some(false), None)
+            .unwrap();
+        let chat_it = wrapped_it
+            .encode_chat_prompt_with_date("<bos>a", Some(false), None)
+            .unwrap();
+        assert_eq!(chat_base, chat_it);
+        assert_eq!(chat_base[0], 2);
+        assert!(!chat_base[1..].contains(&2));
+
+        // 4. Mismatched pack bos_token_id vs tokenizer `<bos>` must fail closed.
+        let bad_bos_runner = load_runner(true, Some(999));
+        assert!(
+            bad_bos_runner
+                .build_multimodal_prompt_ids("a", 0, 0, Some(false))
+                .is_err()
+        );
     }
 }

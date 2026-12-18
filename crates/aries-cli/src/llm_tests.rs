@@ -821,27 +821,66 @@ fn pack_llm_mmlu_continuation_scoring_and_pinned_manifest_provenance() {
         "frozen Gemma 4 row must also preserve tokenizer <bos> when runner bos_token_id is None"
     );
 
-    // Gemma 4 base checkpoints declare a top-level TemplateProcessing prepending <bos>=2.
-    let mut g_base_tok_json = g_tok_json.clone();
-    g_base_tok_json["post_processor"] = serde_json::json!({
-        "type": "TemplateProcessing",
-        "single": [
-            {"SpecialToken": {"id": "<bos>", "type_id": 0}},
-            {"Sequence": {"id": "A", "type_id": 0}}
-        ],
-        "special_tokens": {
-            "<bos>": {"id": "<bos>", "ids": [2], "tokens": ["<bos>"]}
-        }
+    // Gemma 4 base checkpoints use SentencePieceBpe with top-level TemplateProcessing `[<bos>, A]`.
+    let mut sp_vocab = serde_json::Map::new();
+    sp_vocab.insert("<bos>".into(), serde_json::json!(2u32));
+    for b in 0u32..=255u32 {
+        sp_vocab.insert(format!("<0x{b:02X}>"), serde_json::json!(1000u32 + b));
+    }
+    for b in 33u8..=126u8 {
+        sp_vocab.insert((b as char).to_string(), serde_json::json!(b as u32));
+    }
+    sp_vocab.insert("\u{2581}".into(), serde_json::json!(32u32));
+    sp_vocab.insert("\n".into(), serde_json::json!(10u32));
+    sp_vocab.insert("\u{2581}A".into(), serde_json::json!(562u32));
+    sp_vocab.insert("\u{2581}B".into(), serde_json::json!(603u32));
+    sp_vocab.insert("\u{2581}C".into(), serde_json::json!(565u32));
+    sp_vocab.insert("\u{2581}D".into(), serde_json::json!(622u32));
+    let g_base_tok_json = serde_json::json!({
+        "normalizer": {"type": "Replace", "pattern": {"String": " "}, "content": "\u{2581}"},
+        "pre_tokenizer": {
+            "type": "Split",
+            "pattern": {"String": " "},
+            "behavior": "MergedWithPrevious",
+            "invert": false
+        },
+        "post_processor": {
+            "type": "TemplateProcessing",
+            "single": [
+                {"SpecialToken": {"id": "<bos>", "type_id": 0}},
+                {"Sequence": {"id": "A", "type_id": 0}}
+            ],
+            "special_tokens": {
+                "<bos>": {"id": "<bos>", "ids": [2], "tokens": ["<bos>"]}
+            }
+        },
+        "decoder": {
+            "type": "Sequence",
+            "decoders": [
+                {"type": "Replace", "pattern": {"String": "\u{2581}"}, "content": " "},
+                {"type": "ByteFallback"},
+                {"type": "Fuse"}
+            ]
+        },
+        "model": {
+            "type": "BPE",
+            "vocab": sp_vocab,
+            "merges": [["\u{2581}", "A"], ["\u{2581}", "B"], ["\u{2581}", "C"], ["\u{2581}", "D"]],
+            "byte_fallback": true
+        },
+        "added_tokens": [
+            { "id": 2, "content": "<bos>", "special": true, "normalized": false }
+        ]
     });
     let g_base_tok = aries_rt::SimpleTokenizer::from_hf_bytes(
         serde_json::to_vec(&g_base_tok_json).unwrap().as_slice(),
     )
-    .expect("build gemma4-base tokenizer");
+    .expect("build gemma4-base SentencePieceBpe tokenizer");
     assert_eq!(
         resolve_mmlu_prompt_and_options(&q_gemma_frozen, Some(&g_base_tok), Some(2), &manifest)
             .unwrap(),
         (g_with_bos.clone(), [562, 603, 565, 622]),
-        "frozen Gemma 4 row must match Gemma 4 base TemplateProcessing <bos> prefix"
+        "frozen Gemma 4 row must match Gemma 4 base SentencePieceBpe TemplateProcessing <bos> prefix"
     );
 
     // Reject bare-letter option_token_ids on a mixed row (Codex counterexample).
