@@ -173,6 +173,9 @@ thread_local! {
     /// Device that `open_mock_device` returns instead of a new `MockDevice` (tests only).
     pub(crate) static TEST_MOCK_DEVICE: std::cell::RefCell<Option<Arc<dyn AriesDevice>>> =
         const { std::cell::RefCell::new(None) };
+    /// Pause added to the IMEM write preparation of a staged launch (tests only).
+    pub(crate) static TEST_IMEM_PREP_PAUSE: std::cell::Cell<std::time::Duration> =
+        const { std::cell::Cell::new(std::time::Duration::ZERO) };
 }
 
 /// Create the `Mock` backend device, applying the optional simulated dispatch time.
@@ -4356,6 +4359,8 @@ impl PrefillNpu<'_> {
         let t_imem = counters.dma_in_since(t_io);
         let mut imem_writes = Vec::with_capacity(2);
         let core_mask = batched_wave_imem_writes(&proj.shards, m_rows, &mut imem_writes);
+        #[cfg(test)]
+        std::thread::sleep(TEST_IMEM_PREP_PAUSE.with(std::cell::Cell::get));
         io.upload_imem_batch(dev.as_ref(), &imem_writes)?;
         counters.imem_since(t_imem);
         let op = CqBatchOp {
@@ -13811,12 +13816,12 @@ mod tests {
 
     /// Every DDR DMA transfer and IMEM upload is charged exactly once, to its own part of `io_ms`,
     /// on the staged, regular batched, and blocking M=1 paths, with the shared I/O arena on and
-    /// off. Each transfer sleeps `DELAY_MS`, so a missed interval or a double count moves a part
-    /// by at least that much.
+    /// off. Each transfer, and the staged IMEM preparation, sleeps `DELAY_MS`: a missed interval
+    /// leaves a part below its floor, and a double count pushes `io_ms` past the wall time of the
+    /// call. Neither bound depends on how quickly the thread is scheduled.
     #[test]
     fn dispatch_io_split_charges_each_transfer_once() {
         const DELAY_MS: u64 = 20;
-        const HOST_SLACK_MS: f64 = 15.0;
         let pack = synthetic_mxqv8_qwen3_pack(&[4, 8]);
         let reader = MxqPackArchive::open(&pack.0).unwrap();
         for shared_io in [true, false] {
@@ -13847,6 +13852,13 @@ mod tests {
             for path in ["staged", "batched", "m1"] {
                 let before = io.counters().totals();
                 let (w0, r0, i0) = fault.transfer_counts();
+                let prep_pause = if path == "staged" {
+                    std::time::Duration::from_millis(DELAY_MS)
+                } else {
+                    std::time::Duration::ZERO
+                };
+                TEST_IMEM_PREP_PAUSE.with(|p| p.set(prep_pause));
+                let t_call = Instant::now();
                 match path {
                     "staged" => {
                         let mut npu = PrefillNpu {
@@ -13885,24 +13897,34 @@ mod tests {
                     )
                     .unwrap(),
                 }
+                let wall_ms = t_call.elapsed().as_secs_f64() * 1e3;
+                TEST_IMEM_PREP_PAUSE.with(|p| p.set(std::time::Duration::ZERO));
                 let report = io.counters().totals().since(before);
                 let (w, r, i) = fault.transfer_counts();
                 assert!(w > w0 && r > r0 && i > i0, "{path} shared_io={shared_io}");
-                for (part, ms, n) in [
-                    ("dma_in", report.dma_in_ms, w - w0),
-                    ("imem", report.imem_ms, i - i0),
-                    ("dma_out", report.dma_out_ms, r - r0),
+                let prep_ms = prep_pause.as_secs_f64() * 1e3;
+                for (part, ms, n, extra_ms) in [
+                    ("dma_in", report.dma_in_ms, w - w0, 0.0),
+                    ("imem", report.imem_ms, i - i0, prep_ms),
+                    ("dma_out", report.dma_out_ms, r - r0, 0.0),
                 ] {
                     let ms = ms.unwrap();
-                    let floor = (n as u64 * DELAY_MS) as f64;
+                    let floor = (n as u64 * DELAY_MS) as f64 + extra_ms;
                     assert!(
-                        ms >= floor && ms < floor + HOST_SLACK_MS,
-                        "{path} shared_io={shared_io} {part}: {ms} ms for {n} transfers"
+                        ms >= floor,
+                        "{path} shared_io={shared_io} {part}: {ms} ms, below {floor} ms"
                     );
                 }
                 let parts = [report.dma_in_ms, report.imem_ms, report.dma_out_ms];
                 let sum: f64 = parts.iter().map(|ms| ms.unwrap()).sum();
                 assert!((report.io_ms - sum).abs() < 1e-9);
+                // The parts are disjoint intervals inside the call, so they cannot add up to more
+                // than its wall time unless one is counted twice.
+                assert!(
+                    report.io_ms <= wall_ms,
+                    "{path} shared_io={shared_io}: io {} ms > call {wall_ms} ms",
+                    report.io_ms
+                );
             }
         }
     }
