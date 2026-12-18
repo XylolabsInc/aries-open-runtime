@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! End-to-end CLI tests for `aries-rt ext-inspect`, `bundle-inspect`, and `bundle-run`.
+//! End-to-end CLI tests for the `aries-rt` extension commands.
 
 use std::process::Command;
 
@@ -320,6 +320,39 @@ fn cli_ext_inspect_bundle_inspect_and_bundle_run_mock() {
     assert!(stdout.contains("bar4_writes=8"), "stdout: {stdout}");
 
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn pack_llm_rejects_existing_trace_before_multimodal_setup() {
+    let prompts = std::env::temp_dir().join(format!(
+        "aries_cli_trace_prompts_{}.txt",
+        std::process::id()
+    ));
+    let input = "Keep this prompt.\n";
+    std::fs::write(&prompts, input).unwrap();
+    let output = Command::new(aries_rt_bin())
+        .arg("pack-llm")
+        .arg(prompts.with_extension("mxqpack"))
+        .args(["--mock", "--prompts-file"])
+        .arg(&prompts)
+        .arg("--dispatch-trace")
+        .arg(&prompts)
+        .arg("--vision-pack")
+        .arg(prompts.with_extension("vision.mxqpack"))
+        .arg("--image")
+        .arg(prompts.with_extension("ppm"))
+        .output()
+        .unwrap();
+    let after = std::fs::read_to_string(&prompts).unwrap();
+    std::fs::remove_file(&prompts).unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("cannot create new dispatch trace"),
+        "{stderr}"
+    );
+    assert!(stderr.contains(&prompts.display().to_string()), "{stderr}");
+    assert_eq!(after, input);
 }
 
 #[test]

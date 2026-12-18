@@ -40,7 +40,7 @@ use crate::error::{ExtRuntimeError, Result};
 use crate::schema::ArchFamily;
 
 mod dispatch_trace;
-pub(crate) use dispatch_trace::DispatchPhase;
+pub(crate) use dispatch_trace::{DispatchPhase, DispatchTraceFile};
 use dispatch_trace::{DispatchRecorder, DispatchTrace, TraceContext, TracedDispatch};
 
 // Specialize the dispatch body for either a trace recorder or a no-op recorder. This keeps a
@@ -163,7 +163,7 @@ pub struct PackLlmOptions {
     pub prefill_overlap_lag: Option<usize>,
     /// Add the per-phase dispatch host-time breakdown to generation reports.
     pub dispatch_stats: bool,
-    /// Write per-dispatch JSONL timing records for Device and Mock runs.
+    /// Write per-dispatch JSONL timing records to a new file for Device and Mock runs.
     pub dispatch_trace: Option<PathBuf>,
     /// `Mock` backend only: simulated execution time of every NPU dispatch in microseconds
     /// (`0` = dispatches complete instantly). Used to measure host/NPU overlap off-device.
@@ -205,6 +205,19 @@ impl Default for PackLlmOptions {
             prefill_slots: 1,
             prefill_slot_defer: false,
         }
+    }
+}
+
+impl PackLlmOptions {
+    pub(crate) fn create_dispatch_trace_file(&self) -> Result<Option<DispatchTraceFile>> {
+        if matches!(self.backend, PackBackend::CpuSim) {
+            return Ok(None);
+        }
+        Ok(self
+            .dispatch_trace
+            .as_deref()
+            .map(DispatchTraceFile::create)
+            .transpose()?)
     }
 }
 
@@ -1926,12 +1939,12 @@ impl SharedIoArena {
 
     /// Submit `op`. `dispatch_ranges`, when given, are recorded in the slot ledger between
     /// beginning the dispatch and submitting it (see [`Self::note_dispatch_ranges`]).
-    fn submit_dispatch<L: std::fmt::Display>(
+    fn submit_dispatch(
         &mut self,
         dev: &dyn AriesDevice,
         op: CqBatchOp,
         dispatch_ranges: Option<[(u64, u64); 2]>,
-        label: impl FnOnce() -> L,
+        submit_label: impl FnOnce() -> String,
         npu_ns: &mut u64,
         trace: &mut impl DispatchRecorder,
     ) -> Result<()> {
@@ -1942,11 +1955,11 @@ impl SharedIoArena {
         }
         let msg = match guard_device_call(self, "submit_batch", || dev.submit_batch(&[op])) {
             Ok(1) => {
-                let t_submit_ret = Instant::now();
                 let blocking = op.flags & ARIES_OPEN_OP_WAIT_DONE != 0;
                 if blocking {
                     self.end_dispatch();
                 }
+                let t_submit_ret = Instant::now();
                 *npu_ns += t_submit_ret.duration_since(t_submit).as_nanos() as u64;
                 self.counters.dispatch();
                 trace.submitted(op.core_mask, t_submit, t_submit_ret, blocking);
@@ -1954,11 +1967,11 @@ impl SharedIoArena {
             }
             Ok(n) => {
                 trace.submit_failed(op.core_mask, t_submit);
-                format!("{}: submit_batch returned {n}, expected 1", label())
+                format!("{} returned {n}, expected 1", submit_label())
             }
             Err(e) => {
                 trace.submit_failed(op.core_mask, t_submit);
-                format!("{}: submit_batch: {e}", label())
+                format!("{}: {e}", submit_label())
             }
         };
         self.mark_aborted(msg.clone());
@@ -1990,19 +2003,23 @@ impl SharedIoArena {
         self.counters.clone()
     }
 
-    pub(crate) fn with_dispatch_trace(mut self, path: Option<&Path>, load_start: Instant) -> Self {
-        if let Some(path) = path {
+    pub(crate) fn with_dispatch_trace(
+        mut self,
+        file: Option<DispatchTraceFile>,
+        load_start: Instant,
+    ) -> Self {
+        if let Some(file) = file {
             self.counters = Arc::new(DispatchCounters {
-                trace: Some(DispatchTrace::new(path, load_start)),
+                trace: Some(DispatchTrace::new(file, load_start)),
                 ..DispatchCounters::default()
             });
         }
         self
     }
 
-    pub(crate) fn open_dispatch_trace(&self, pack: &Path) {
+    pub(crate) fn write_dispatch_trace_header(&self, pack: &Path) {
         if let Some(trace) = &self.counters.trace {
-            trace.open(pack);
+            trace.write_header(pack);
         }
     }
 
@@ -2757,6 +2774,7 @@ struct BatchedVariant {
 
 struct ResidentSubgraph {
     name: String,
+    one_row_variant_name: Option<String>,
     exec_mode: CoreMode,
     k: usize,
     n: usize,
@@ -4312,19 +4330,17 @@ fn load_subgraph_archive(
 
     let in_compiled = in_desc.addr_for_mode(exec_mode).unwrap_or(ARIES_DRAM_BASE);
     let out_compiled = out_desc.addr_for_mode(exec_mode).unwrap_or(ARIES_DRAM_BASE);
-    let selected_v8_variant = if !bundle.instruction_blobs.is_empty() {
-        if !bundle.variant_tables.is_empty() {
-            let var = archive.select_variant(exec_mode, 1, 0).ok_or_else(|| {
-                ExtRuntimeError::Validation(format!(
-                    "{name}: MXQv8 @IVG has no matching variant for mode {exec_mode:?}"
-                ))
-            })?;
-            Some(var.variant_idx)
-        } else {
-            Some(0)
-        }
+    let (selected_v8_variant, one_row_variant_name) = if bundle.instruction_blobs.is_empty() {
+        (None, None)
+    } else if bundle.variant_tables.is_empty() {
+        (Some(0), None)
     } else {
-        None
+        let var = archive.select_variant(exec_mode, 1, 0).ok_or_else(|| {
+            ExtRuntimeError::Validation(format!(
+                "{name}: MXQv8 @IVG has no matching variant for mode {exec_mode:?}"
+            ))
+        })?;
+        (Some(var.variant_idx), Some(var.name.clone()))
     };
     validate_v8_variants_before_load(
         name,
@@ -4357,6 +4373,7 @@ fn load_subgraph_archive(
         }
         return Ok(ResidentSubgraph {
             name: name.to_string(),
+            one_row_variant_name,
             exec_mode,
             k,
             n,
@@ -4601,6 +4618,7 @@ fn load_subgraph_archive(
 
     Ok(ResidentSubgraph {
         name: name.to_string(),
+        one_row_variant_name,
         exec_mode,
         k,
         n,
@@ -5687,7 +5705,7 @@ fn run_sharded_proj_at_offset(
                     dev.as_ref(),
                     op,
                     None,
-                    || &chunk[0].name,
+                    || format!("{}: submit_batch", chunk[0].name),
                     npu_ns,
                     &mut trace,
                 )?;
@@ -6803,7 +6821,7 @@ impl PrefillNpu<'_> {
             dev.as_ref(),
             op,
             dispatch_ranges,
-            || format!("{}: batched(M={m_rows})", shard.name),
+            || format!("{}: batched(M={m_rows}) submit_batch", shard.name),
             self.npu_ns,
             trace,
         )?;
@@ -6873,7 +6891,7 @@ impl PrefillNpu<'_> {
         let t_copy = Instant::now();
         let bytes = raw.to_vec();
         let t_end = counters.dma_out_since(t_copy);
-        trace.dma_out(t_copy, t_end, 0);
+        trace.host_copy(t_copy, t_end);
         Ok(RawRows {
             m_rows,
             rows: staged.rows,
@@ -7476,22 +7494,22 @@ fn run_sharded_proj_batched_impl(
                         },
                         timeout_ms,
                     };
-                    let label = || format!("{}: batched(M={m_var})", chunk[0].name);
                     io_ref.submit_dispatch(
                         dev_ref.as_ref(),
                         op,
                         None,
-                        label,
+                        || format!("{}: batched(M={m_var}) submit_batch", chunk[0].name),
                         npu_ns,
                         &mut trace,
                     )?;
                     if let Some(f) = host_work {
+                        let label = format!("{}: batched(M={m_var})", chunk[0].name);
                         overlap_then_wait(
                             dev_ref.as_ref(),
                             io_ref,
                             core_mask,
                             timeout_ms,
-                            &label(),
+                            &label,
                             npu_ns,
                             f,
                             &mut trace,
@@ -7689,7 +7707,7 @@ pub(crate) fn run_sharded_argmax(
                     dev.as_ref(),
                     op,
                     None,
-                    || &chunk[0].name,
+                    || format!("{}: submit_batch", chunk[0].name),
                     npu_ns,
                     &mut trace,
                 )?;
@@ -9115,6 +9133,15 @@ impl Drop for Gemma4PackRunner {
 
 impl Gemma4PackRunner {
     pub fn load(pack_path: &Path, opts: PackLlmOptions) -> Result<Self> {
+        let trace_file = opts.create_dispatch_trace_file()?;
+        Self::load_with_trace_file(pack_path, opts, trace_file)
+    }
+
+    fn load_with_trace_file(
+        pack_path: &Path,
+        opts: PackLlmOptions,
+        trace_file: Option<DispatchTraceFile>,
+    ) -> Result<Self> {
         if opts.prefill_slots >= 2 {
             eprintln!(
                 "  [pack-llm] Gemma 4 packs take no second prefill I/O slot yet; prefill uses one slot"
@@ -9220,7 +9247,7 @@ impl Gemma4PackRunner {
                     opts.use_mmap_imem,
                     opts.shared_io,
                 )?
-                .with_dispatch_trace(opts.dispatch_trace.as_deref(), t_load),
+                .with_dispatch_trace(trace_file, t_load),
             )
         } else {
             None
@@ -9549,7 +9576,7 @@ impl Gemma4PackRunner {
         let pack_compiler = extract_pack_compiler_info(&reader, lm_head.first_header());
         let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
         if let Some(io) = &io {
-            io.open_dispatch_trace(pack_path);
+            io.write_dispatch_trace_header(pack_path);
         }
         if opts.verbose {
             let (rt_ver, rt_sha) = runtime_build_info();
@@ -12235,18 +12262,40 @@ impl PackLlmRunner {
 
     /// Inspect `xylo_arch.family` in `pack_path` and load the matching architecture runner.
     pub fn load(pack_path: &Path, opts: PackLlmOptions) -> Result<Self> {
+        Self::load_with_prepare(pack_path, opts, |_| Ok(()))
+    }
+
+    /// Run `prepare` after creating the requested trace file and before loading the LLM.
+    /// This lets callers validate the trace destination before preparing device-backed sidecars.
+    pub fn load_with_prepare(
+        pack_path: &Path,
+        opts: PackLlmOptions,
+        prepare: impl FnOnce(&PackLlmOptions) -> Result<()>,
+    ) -> Result<Self> {
+        let trace_file = opts.create_dispatch_trace_file()?;
+        prepare(&opts)?;
+        Self::load_with_trace_file(pack_path, opts, trace_file)
+    }
+
+    fn load_with_trace_file(
+        pack_path: &Path,
+        opts: PackLlmOptions,
+        trace_file: Option<DispatchTraceFile>,
+    ) -> Result<Self> {
         let family = {
             let reader = MxqPackArchive::open(pack_path)?;
             reader.xylo_ext().xylo_arch.as_ref().map(|a| a.family)
         };
         match family {
-            Some(ArchFamily::Gemma4) => Ok(Self::Gemma4(Box::new(Gemma4PackRunner::load(
-                pack_path, opts,
-            )?))),
+            Some(ArchFamily::Gemma4) => Ok(Self::Gemma4(Box::new(
+                Gemma4PackRunner::load_with_trace_file(pack_path, opts, trace_file)?,
+            ))),
             Some(
                 ArchFamily::Qwen2_5 | ArchFamily::Qwen3 | ArchFamily::Qwen3_5 | ArchFamily::Llama3,
             ) => Ok(Self::QwenLlama(Box::new(
-                crate::pack_qwen::QwenLlamaPackRunner::load(pack_path, opts)?,
+                crate::pack_qwen::QwenLlamaPackRunner::load_with_trace_file(
+                    pack_path, opts, trace_file,
+                )?,
             ))),
             other => Err(ExtRuntimeError::Validation(format!(
                 "unsupported pack-llm ArchFamily {other:?} in {} (expected Gemma4, Qwen2_5, Qwen3, Qwen3_5, or Llama3)",
@@ -16000,11 +16049,22 @@ pub(crate) mod tests {
         assert!(rep.prefill_ms >= 0.0 && rep.prefill_npu_ms == 0.0 && rep.prefill_host_ms >= 0.0);
     }
 
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "snake_case")]
+    enum DeviceEvent {
+        DmaWrite(u64, usize),
+        DmaRead(u64, usize),
+        ImemBatch(Vec<(u64, usize)>),
+        Submit(Vec<CqBatchOp>),
+        Wait(u32, u64),
+    }
+
     struct FaultDevice {
         inner: Arc<MockDevice>,
         fail_bar4_regs_batch: std::sync::atomic::AtomicBool,
         fail_reg_write_at: Option<u64>,
         fail_submit_timeout: std::sync::atomic::AtomicBool,
+        submit_count_override: Option<u32>,
         bar4_block_delay_ms: u64,
         submit_calls: std::sync::atomic::AtomicUsize,
         imem_write_calls: std::sync::atomic::AtomicUsize,
@@ -16013,10 +16073,11 @@ pub(crate) mod tests {
         /// Submit to the device, then report a timeout: the dispatch runs but the caller cannot
         /// know.
         fail_submit_after_post: std::sync::atomic::AtomicBool,
+        lock_calls: std::sync::atomic::AtomicUsize,
         unlock_calls: std::sync::atomic::AtomicUsize,
         free_calls: std::sync::atomic::AtomicUsize,
-        /// Ordered log of submits, waits, and DMA transfers.
-        events: std::sync::Mutex<Vec<&'static str>>,
+        /// Ordered log of submits, waits, and DMA and IMEM transfers.
+        events: std::sync::Mutex<Vec<DeviceEvent>>,
         /// Delay added to every DDR DMA transfer (IMEM writes use `bar4_block_delay_ms`).
         dma_delay_ms: u64,
         ddr_writes: std::sync::atomic::AtomicUsize,
@@ -16030,11 +16091,13 @@ pub(crate) mod tests {
                 fail_bar4_regs_batch: std::sync::atomic::AtomicBool::new(false),
                 fail_reg_write_at: None,
                 fail_submit_timeout: std::sync::atomic::AtomicBool::new(false),
+                submit_count_override: None,
                 bar4_block_delay_ms: 0,
                 submit_calls: std::sync::atomic::AtomicUsize::new(0),
                 imem_write_calls: std::sync::atomic::AtomicUsize::new(0),
                 fail_waits: std::sync::Mutex::new(0),
                 fail_submit_after_post: std::sync::atomic::AtomicBool::new(false),
+                lock_calls: std::sync::atomic::AtomicUsize::new(0),
                 unlock_calls: std::sync::atomic::AtomicUsize::new(0),
                 free_calls: std::sync::atomic::AtomicUsize::new(0),
                 events: std::sync::Mutex::new(Vec::new()),
@@ -16060,7 +16123,7 @@ pub(crate) mod tests {
             }
         }
 
-        fn log(&self, event: &'static str) {
+        fn log(&self, event: DeviceEvent) {
             self.events.lock().unwrap().push(event);
         }
 
@@ -16096,7 +16159,7 @@ pub(crate) mod tests {
             self.inner.free_ddr(phy_addr)
         }
         fn dma_write(&self, npu_phy_addr: u64, src: &[u8]) -> aries_ioctl::Result<()> {
-            self.log("dma_write");
+            self.log(DeviceEvent::DmaWrite(npu_phy_addr, src.len()));
             if npu_phy_addr < ARIES_DRAM_BASE {
                 self.imem_write_calls
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -16109,7 +16172,7 @@ pub(crate) mod tests {
             self.inner.dma_write(npu_phy_addr, src)
         }
         fn dma_read(&self, npu_phy_addr: u64, dst: &mut [u8]) -> aries_ioctl::Result<()> {
-            self.log("dma_read");
+            self.log(DeviceEvent::DmaRead(npu_phy_addr, dst.len()));
             self.ddr_transfer(&self.ddr_reads);
             self.inner.dma_read(npu_phy_addr, dst)
         }
@@ -16118,6 +16181,8 @@ pub(crate) mod tests {
             requested: CoreSelection,
             mode: LockCoreMode,
         ) -> aries_ioctl::Result<aries_ioctl::CoreLockGrant> {
+            self.lock_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.inner.lock_cores(requested, mode)
         }
         fn unlock_cores(&self, selection: CoreSelection) -> aries_ioctl::Result<()> {
@@ -16136,7 +16201,7 @@ pub(crate) mod tests {
             self.inner.post_infer_cq(selection, cq_value)
         }
         fn wait_done(&self, selection: CoreSelection, timeout_ms: u64) -> aries_ioctl::Result<()> {
-            self.log("wait");
+            self.log(DeviceEvent::Wait(selection.to_bitmask(), timeout_ms));
             let failing = {
                 let mut left = self.fail_waits.lock().unwrap();
                 let failing = *left > 0;
@@ -16149,7 +16214,7 @@ pub(crate) mod tests {
             self.inner.wait_done(selection, timeout_ms)
         }
         fn submit_batch(&self, ops: &[CqBatchOp]) -> aries_ioctl::Result<u32> {
-            self.log("submit");
+            self.log(DeviceEvent::Submit(ops.to_vec()));
             self.submit_calls
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if self
@@ -16157,6 +16222,9 @@ pub(crate) mod tests {
                 .load(std::sync::atomic::Ordering::SeqCst)
             {
                 return Err(aries_ioctl::IoctlError::Timeout { timeout_ms: 1000 });
+            }
+            if let Some(count) = self.submit_count_override {
+                return Ok(count);
             }
             let posted = self.inner.submit_batch(ops);
             if self
@@ -16191,6 +16259,12 @@ pub(crate) mod tests {
             self.inner.bar4_write_regs_batch(writes)
         }
         fn bar4_write_blocks_batch(&self, writes: &[(u64, &[u8])]) -> aries_ioctl::Result<bool> {
+            self.log(DeviceEvent::ImemBatch(
+                writes
+                    .iter()
+                    .map(|(addr, bytes)| (*addr, bytes.len()))
+                    .collect(),
+            ));
             for (addr, _) in writes {
                 if *addr < ARIES_DRAM_BASE {
                     self.imem_write_calls
@@ -16869,13 +16943,14 @@ pub(crate) mod tests {
             params,
             out_scales,
             &[m_prefill],
+            "decode_m1",
             layout_tag,
             io_hole_bytes,
             a16,
         )
     }
 
-    /// Synthetic 4-bank Global8 MXQv8 GEMM (`K x N`, `N` a multiple of 512) with a `decode_m1`
+    /// Synthetic 4-bank Global8 MXQv8 GEMM (`K x N`, `N` a multiple of 512) with a named one-row
     /// variant plus one `prefill_m{M}` variant per entry of `prefill_rows` (ascending).
     #[allow(clippy::too_many_arguments)]
     fn build_synthetic_gemm_variants_global8_mxq(
@@ -16885,6 +16960,7 @@ pub(crate) mod tests {
         params: &[u8],
         out_scales: &[f32],
         prefill_rows: &[usize],
+        one_row_name: &str,
         layout_tag: &str,
         io_hole_bytes: u64,
         a16: bool,
@@ -17325,14 +17401,14 @@ pub(crate) mod tests {
         }
         out.extend_from_slice(&MXQ_SENTINEL);
 
-        // @IVG: 1 mode (Global8 = 0x84): decode_m1 (id 0), then prefill_m{M} variants by rows
+        // @IVG: 1 mode (Global8 = 0x84), the one-row variant (id 0), then prefill variants by rows.
         out.extend_from_slice(b"@IVG");
         out.extend_from_slice(&1u32.to_le_bytes());
         out.extend_from_slice(&0x84u32.to_le_bytes());
         out.extend_from_slice(&(variants.len() as u32).to_le_bytes());
         for (vname, vid, rows) in variants.iter().map(|&(vid, rows)| {
             let name = if vid == 0 {
-                "decode_m1".to_string()
+                one_row_name.to_owned()
             } else {
                 format!("prefill_m{rows}")
             };
@@ -17506,12 +17582,13 @@ pub(crate) mod tests {
 
     /// [`synthetic_mxqv8_qwen3_pack`]; `shard_gate_up = false` makes every projection one shard.
     fn synthetic_mxqv8_qwen3_pack_with(prefill_rows: &[usize], shard_gate_up: bool) -> TempPack {
-        synthetic_mxqv8_llm_pack(ArchFamily::Qwen3, prefill_rows, shard_gate_up)
+        synthetic_mxqv8_llm_pack(ArchFamily::Qwen3, prefill_rows, "decode_m1", shard_gate_up)
     }
 
     fn synthetic_mxqv8_llm_pack(
         family: ArchFamily,
         prefill_rows: &[usize],
+        one_row_name: &str,
         shard_gate_up: bool,
     ) -> TempPack {
         use crate::archive::{FLAG_HAS_A16_ACTIVATIONS, FLAG_HAS_BATCHED_PREFILL};
@@ -17560,6 +17637,7 @@ pub(crate) mod tests {
                 &params,
                 &vec![0.002f32; n],
                 prefill_rows,
+                one_row_name,
                 "planar_tile_major",
                 0x10_0000,
                 true,
@@ -17659,6 +17737,31 @@ pub(crate) mod tests {
         runner
     }
 
+    fn capture_dispatch_run(
+        pack: &TempPack,
+        opts: PackLlmOptions,
+    ) -> (Vec<f32>, Vec<u32>, Vec<String>) {
+        let mock = Arc::new(MockDevice::new());
+        let fault = Arc::new(FaultDevice::new(mock.clone()));
+        let mut runner = load_on_device_with_options(pack, &mock, fault.clone(), opts);
+        // Two full chunks and a one-row tail for a pack with an M=2 variant.
+        let prompt = [1, 2, 3, 4, 5];
+        let logits = runner.eval_prompt_logits(&prompt).unwrap();
+        let ids = runner
+            .generate_ids(&prompt, 2, false)
+            .unwrap()
+            .generated_ids;
+        drop(runner);
+        let events = fault
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|event| serde_json::to_string(event).unwrap())
+            .collect();
+        (logits, ids, events)
+    }
+
     fn read_dispatch_trace(path: &Path) -> Vec<serde_json::Value> {
         std::fs::read_to_string(path)
             .unwrap()
@@ -17668,7 +17771,87 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn default_dispatch_events_match_main_and_tracing_preserves_outputs() {
+        let pack = synthetic_mxqv8_qwen3_pack(&[2]);
+        let defaults = PackLlmOptions::default();
+        assert!(defaults.dispatch_trace.is_none());
+        let (logits, ids, events) = capture_dispatch_run(&pack, defaults);
+
+        // Captured with capture_dispatch_run on QuietBox at d9037c0009625f995c647cf092cc99e6c66a788a.
+        let expected = include_str!("pack_llm/fixtures/dispatch-main-d9037c0.jsonl");
+        assert_eq!(events.len(), expected.lines().count());
+        for (i, (actual, expected)) in events.iter().zip(expected.lines()).enumerate() {
+            assert_eq!(actual, expected, "device event {i}");
+        }
+        assert_eq!(logits.len(), 5 * 512);
+        assert!(logits.iter().all(|logit| logit.is_finite()));
+        assert!(logits.windows(2).any(|pair| pair[0] != pair[1]));
+        assert_eq!(ids.len(), 2);
+
+        let trace = TempPack(pack.0.with_extension("trace.jsonl"));
+        let (traced_logits, traced_ids, traced_events) = capture_dispatch_run(
+            &pack,
+            PackLlmOptions {
+                dispatch_trace: Some(trace.0.clone()),
+                ..PackLlmOptions::default()
+            },
+        );
+        assert!(read_dispatch_trace(&trace.0).len() > 1);
+        assert_f32_bits(&traced_logits, &logits);
+        assert_eq!(traced_ids, ids);
+        assert_eq!(traced_events, events);
+    }
+
+    #[test]
+    fn batched_submit_faults_keep_main_diagnostics() {
+        let pack = synthetic_mxqv8_qwen3_pack(&[4]);
+        let prompt = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+        for overlap in [false, true] {
+            for unexpected_count in [false, true] {
+                for traced in [false, true] {
+                    let trace = TempPack(pack.0.with_extension("trace.jsonl"));
+                    let mock = Arc::new(MockDevice::new());
+                    let mut fault = FaultDevice::new(mock.clone());
+                    fault.submit_count_override = unexpected_count.then_some(0);
+                    fault
+                        .fail_submit_timeout
+                        .store(!unexpected_count, std::sync::atomic::Ordering::SeqCst);
+                    let mut runner = load_on_device_with_options(
+                        &pack,
+                        &mock,
+                        Arc::new(fault),
+                        PackLlmOptions {
+                            dispatch_trace: traced.then(|| trace.0.clone()),
+                            prefill_overlap: overlap,
+                            prefill_overlap_lag: Some(0),
+                            ..PackLlmOptions::default()
+                        },
+                    );
+                    let expected = if unexpected_count {
+                        "validation error: layer_00_qkv_proj.mxq: batched(M=4) submit_batch returned 0, expected 1"
+                    } else {
+                        "validation error: layer_00_qkv_proj.mxq: batched(M=4) submit_batch: operation timed out after 1000 ms"
+                    };
+                    let err = runner.generate_ids(&prompt, 2, false).unwrap_err();
+                    assert_eq!(
+                        err.to_string(),
+                        expected,
+                        "overlap={overlap} trace={traced}"
+                    );
+                    drop(runner);
+                    if traced {
+                        let lines = read_dispatch_trace(&trace.0);
+                        assert_eq!(lines.len(), 2);
+                        assert_eq!(lines[1]["site"], if overlap { "staged" } else { "batched" });
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn mock_dispatch_trace_matches_submit_calls_and_io_stats() {
+        let one_row_name = "one_token_projection";
         let prompt: Vec<_> = (1..=17).collect();
         let timestamp = |line: &serde_json::Value, key: &str| line[key].as_f64().unwrap();
         let interval_us = |line: &serde_json::Value, part: &str| -> f64 {
@@ -17683,7 +17866,7 @@ pub(crate) mod tests {
             }
         };
         for family in [ArchFamily::Qwen3, ArchFamily::Gemma4] {
-            let pack = synthetic_mxqv8_llm_pack(family, &[4, 8], true);
+            let pack = synthetic_mxqv8_llm_pack(family, &[4, 8], one_row_name, true);
             for overlap in [false, true] {
                 let trace = TempPack(pack.0.with_extension("trace.jsonl"));
                 let mock = Arc::new(MockDevice::new());
@@ -17705,6 +17888,7 @@ pub(crate) mod tests {
                     .dispatch
                     .unwrap();
                 // Reading while the runner is still live checks the end-of-run flush.
+                assert!(std::fs::metadata(&trace.0).unwrap().is_file());
                 let lines = read_dispatch_trace(&trace.0);
                 assert_eq!(lines[0]["kind"], "header");
                 assert_eq!(lines[0]["runtime_commit"], runtime_build_info().1);
@@ -17733,7 +17917,7 @@ pub(crate) mod tests {
                         assert_eq!(line["phase"], "prefill");
                     } else {
                         assert_eq!(rows, 1);
-                        assert_eq!(line["variant"], "decode_m1");
+                        assert_eq!(line["variant"], one_row_name);
                         if line["phase"] == "decode" {
                             assert!(matches!(line["token"].as_u64().unwrap(), 17 | 18));
                         } else {
@@ -17756,7 +17940,10 @@ pub(crate) mod tests {
                         keys.push("t_wait_start");
                     }
                     if site == "staged" {
-                        assert_eq!(line["dma_out_intervals"].as_array().unwrap().len(), 2);
+                        assert!(line.get("dma_out_intervals").is_none(), "{line}");
+                        assert!(timestamp(line, "host_copy_us") >= 0.0, "{line}");
+                    } else {
+                        assert!(line.get("host_copy_us").is_none(), "{line}");
                     }
                     keys.extend(["t_done", "t_dma_out_start", "t_dma_out_end"]);
                     assert!(
@@ -17779,8 +17966,14 @@ pub(crate) mod tests {
                         ("imem", stats.imem_ms),
                         ("dma_out", stats.dma_out_ms),
                     ] {
-                        let trace_us: f64 =
+                        let mut trace_us: f64 =
                             records.iter().map(|line| interval_us(line, part)).sum();
+                        if part == "dma_out" {
+                            trace_us += records
+                                .iter()
+                                .filter_map(|line| line["host_copy_us"].as_f64())
+                                .sum::<f64>();
+                        }
                         assert!(
                             (trace_us - 1000.0 * ms.unwrap()).abs() <= records.len() as f64,
                             "{family:?} {overlap} {phase} {part}"
@@ -17808,24 +18001,158 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn dispatch_trace_failure_leaves_mock_generation_usable() {
-        let pack = synthetic_mxqv8_qwen3_pack(&[4]);
-        let paths = [pack.0.join("unwritable.jsonl")]
-            .into_iter()
-            .chain(cfg!(target_os = "linux").then(|| PathBuf::from("/dev/full")));
-        for path in paths {
-            let mut runner = PackLlmRunner::load(
-                &pack.0,
-                PackLlmOptions {
-                    backend: PackBackend::Mock,
-                    dispatch_trace: Some(path),
-                    ..PackLlmOptions::default()
-                },
-            )
-            .unwrap();
-            let report = runner.generate_ids(&[1, 2, 3, 4, 5], 3, false).unwrap();
-            assert_eq!(report.generated_tokens, 3);
+    fn legacy_dispatch_trace_uses_null_variant_for_m1_and_argmax() {
+        let (pack, ..) = gemma4_ple_test_pack();
+        let trace = TempPack(pack.0.with_extension("trace.jsonl"));
+        let mut runner = PackLlmRunner::load(
+            &pack.0,
+            PackLlmOptions {
+                backend: PackBackend::Mock,
+                dispatch_trace: Some(trace.0.clone()),
+                ..PackLlmOptions::default()
+            },
+        )
+        .unwrap();
+        runner.generate_ids(&[2, 19, 5], 2, false).unwrap();
+        let lines = read_dispatch_trace(&trace.0);
+        let mut sites = BTreeSet::new();
+        for line in &lines[1..] {
+            sites.insert(line["site"].as_str().unwrap());
+            assert_eq!(line["m_rows"], 1);
+            assert_eq!(line.get("variant"), Some(&serde_json::Value::Null));
         }
+        assert_eq!(sites, BTreeSet::from(["m1", "argmax"]));
+    }
+
+    #[cfg(unix)]
+    fn assert_existing_trace_rejected(pack: &Path, path: &Path) {
+        let fault = Arc::new(FaultDevice::new(Arc::new(MockDevice::new())));
+        TEST_MOCK_DEVICE.with(|d| *d.borrow_mut() = Some(fault.clone()));
+        let result = PackLlmRunner::load(
+            pack,
+            PackLlmOptions {
+                backend: PackBackend::Mock,
+                dispatch_trace: Some(path.to_owned()),
+                ..PackLlmOptions::default()
+            },
+        );
+        TEST_MOCK_DEVICE.with(|d| *d.borrow_mut() = None);
+        let err = result.err().expect("existing trace must be rejected");
+        assert!(
+            matches!(&err, ExtRuntimeError::Io(err) if err.kind() == std::io::ErrorKind::AlreadyExists)
+        );
+        assert!(err.to_string().contains(&path.display().to_string()));
+        assert_eq!(FaultDevice::count(&fault.lock_calls), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dispatch_trace_rejects_existing_files_and_input_aliases() {
+        let pack = synthetic_mxqv8_qwen3_pack(&[4]);
+        let symlink = TempPack(pack.0.with_extension("symlink.jsonl"));
+        let hard_link = TempPack(pack.0.with_extension("hardlink.jsonl"));
+        std::os::unix::fs::symlink(&pack.0, &symlink.0).unwrap();
+        std::fs::hard_link(&pack.0, &hard_link.0).unwrap();
+        let before = std::fs::read(&pack.0).unwrap();
+        for path in [&pack.0, &symlink.0, &hard_link.0] {
+            assert_existing_trace_rejected(&pack.0, path);
+        }
+        assert_eq!(std::fs::read(&pack.0).unwrap(), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dispatch_trace_rejects_a_fifo_without_a_reader() {
+        let pack = synthetic_mxqv8_qwen3_pack(&[4]);
+        let fifo = TempPack(pack.0.with_extension("fifo"));
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo.0)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let (done, result) = std::sync::mpsc::channel();
+        let check = std::thread::spawn(move || {
+            assert_existing_trace_rejected(&pack.0, &fifo.0);
+            done.send(()).unwrap();
+        });
+        result
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("trace creation must reject a FIFO without waiting for a reader");
+        check.join().unwrap();
+    }
+
+    #[test]
+    fn dispatch_trace_failure_after_first_record_disables_tracing() {
+        #[derive(Default)]
+        struct SinkState {
+            accepted: Vec<u8>,
+            failures: usize,
+        }
+
+        struct FailingWriter(Arc<std::sync::Mutex<SinkState>>);
+
+        impl std::io::Write for FailingWriter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                let mut state = self.0.lock().unwrap();
+                let remaining = 2 - state.accepted.iter().filter(|&&byte| byte == b'\n').count();
+                if remaining == 0 {
+                    state.failures += 1;
+                    return Err(std::io::Error::other(
+                        "injected dispatch trace write failure",
+                    ));
+                }
+                let len = bytes
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &byte)| byte == b'\n')
+                    .nth(remaining - 1)
+                    .map_or(bytes.len(), |(index, _)| index + 1);
+                state.accepted.extend_from_slice(&bytes[..len]);
+                Ok(len)
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let pack = synthetic_mxqv8_llm_pack(ArchFamily::Gemma4, &[4], "decode_m1", true);
+        let state = Arc::new(std::sync::Mutex::new(SinkState::default()));
+        let writer = DispatchTraceFile::with_writer(
+            pack.0.with_extension("trace.jsonl"),
+            FailingWriter(state.clone()),
+        );
+        let mut runner = Gemma4PackRunner::load_with_trace_file(
+            &pack.0,
+            PackLlmOptions {
+                backend: PackBackend::Mock,
+                ..PackLlmOptions::default()
+            },
+            Some(writer),
+        )
+        .unwrap();
+        let counters = runner.io.as_ref().unwrap().counters();
+        let trace = counters.trace.as_ref().unwrap();
+        assert!(trace.is_enabled());
+        assert_eq!(state.lock().unwrap().failures, 0);
+        let report = runner.generate_ids(&[1, 2, 3, 4, 5], 3, false).unwrap();
+        assert_eq!(report.generated_tokens, 3);
+        assert!(!trace.is_enabled());
+        drop(runner);
+
+        let state = state.lock().unwrap();
+        assert_eq!(state.failures, 1);
+        let lines: Vec<serde_json::Value> = std::str::from_utf8(&state.accepted)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["kind"], "header");
+        assert_eq!(lines[1]["kind"], "dispatch");
+        assert_eq!(lines[1]["seq"], 0);
     }
 
     /// Full-vocabulary logits for every prompt position and greedy tokens from fresh runners agree
@@ -18386,7 +18713,10 @@ pub(crate) mod tests {
                 "overlap={overlap} extra_failed_waits={extra_failed_waits}"
             );
             // Teardown always tried to confirm completion before deciding.
-            assert_eq!(fault.events.lock().unwrap().last(), Some(&"wait"));
+            assert!(matches!(
+                fault.events.lock().unwrap().last(),
+                Some(DeviceEvent::Wait(..))
+            ));
             // Either way the runner holds no device reference, so the device can close and the
             // driver can reclaim the cores and DDR.
             assert_eq!(Arc::strong_count(&fault), 1);
@@ -18422,7 +18752,10 @@ pub(crate) mod tests {
             let unlocked = FaultDevice::count(&fault.unlock_calls) > 0;
             let freed = FaultDevice::count(&fault.free_calls) > frees_after_load;
             assert_eq!((unlocked, freed), (released, released), "{failed_waits}");
-            assert_eq!(fault.events.lock().unwrap().last(), Some(&"wait"));
+            assert!(matches!(
+                fault.events.lock().unwrap().last(),
+                Some(DeviceEvent::Wait(..))
+            ));
             assert_eq!(Arc::strong_count(&fault), 1);
         }
     }
@@ -18818,9 +19151,14 @@ pub(crate) mod tests {
                 }
             }));
             assert!(unwound.is_err(), "staged={staged} wait_fails={wait_fails}");
-            let events = fault.events.lock().unwrap().clone();
-            let submit = events.iter().rposition(|e| *e == "submit").unwrap();
-            assert_eq!(&events[submit..], &["submit", "wait"], "staged={staged}");
+            let events = fault.events.lock().unwrap();
+            assert!(
+                matches!(
+                    events.as_slice(),
+                    [.., DeviceEvent::Submit(_), DeviceEvent::Wait(..)]
+                ),
+                "staged={staged}"
+            );
             assert!(io.ensure_usable().is_err());
             assert_eq!(io.inflight != 0, wait_fails, "staged={staged}");
             io.inflight = 0;

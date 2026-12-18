@@ -329,7 +329,7 @@ enum Command {
         /// Add a per-phase breakdown of host time around NPU dispatches (dispatch count, quantization, DMA and IMEM uploads, dequantization) to the report; with --prompts-file --json, also the prefill overlap settings
         #[arg(long)]
         dispatch_stats: bool,
-        /// Write one JSONL timing record per NPU dispatch. With --cpu-sim, no trace file is written.
+        /// Write one JSONL timing record per NPU dispatch to a new regular file. An existing path fails before device setup. Ignored with --cpu-sim.
         #[arg(long, value_name = "FILE.jsonl")]
         dispatch_trace: Option<PathBuf>,
         /// NPU phases the earlier prompt chunk runs ahead of the later one with the overlap on (selects which host work overlaps which projection; default 1 for Qwen/Llama packs, 0 for Gemma 4)
@@ -2734,8 +2734,6 @@ fn cmd_pack_llm(
         return Err("--audio requires --audio-pack <path>".into());
     }
 
-    // Encode vision/audio sidecars BEFORE loading the LLM so peak NPU DDR is max(mm, llm)
-    // and core locks are released cleanly between phases.
     let mut image_embeds: Option<Vec<Vec<f32>>> = None;
     let mut vision_ms: Option<f64> = None;
     let mut vision_compiler: Option<String> = None;
@@ -2743,84 +2741,84 @@ fn cmd_pack_llm(
     let mut audio_ms: Option<f64> = None;
     let mut audio_compiler: Option<String> = None;
 
-    let same_mm_pack = matches!((vision_pack, audio_pack), (Some(vp), Some(ap)) if vp == ap);
-    if same_mm_pack && let Some(mp) = vision_pack {
-        let mut enc = Gemma4MmEncoder::load(mp, opts.clone()).map_err(|e| e.to_string())?;
-        let mm_compiler = enc.pack_compiler().to_owned();
-        if let Some(img_path) = image {
-            let (embs, ms) = enc
-                .encode_image_file(img_path, max_soft_tokens)
-                .map_err(|e| e.to_string())?;
-            if verbose && !json {
-                eprintln!(
-                    "  [pack-mm] vision: {} soft tokens in {:.1} ms (load {:.1} ms, DDR {:.2} MiB, compiler={mm_compiler})",
-                    embs.len(),
-                    ms,
-                    enc.load_ms(),
-                    enc.ddr_allocated_bytes() as f64 / (1024.0 * 1024.0),
-                );
-            }
-            image_embeds = Some(embs);
-            vision_ms = Some(ms);
-            vision_compiler = Some(mm_compiler.clone());
-        }
-        if let Some(aud_path) = audio {
-            let (embs, ms) = enc.encode_audio_file(aud_path).map_err(|e| e.to_string())?;
-            if verbose && !json {
-                eprintln!(
-                    "  [pack-mm] audio: {} soft tokens in {:.1} ms (compiler={mm_compiler})",
-                    embs.len(),
-                    ms
-                );
-            }
-            audio_embeds = Some(embs);
-            audio_ms = Some(ms);
-            audio_compiler = Some(mm_compiler);
-        }
-        drop(enc);
-    } else {
-        if let (Some(vp), Some(img_path)) = (vision_pack, image) {
-            let mut enc = Gemma4MmEncoder::load(vp, opts.clone()).map_err(|e| e.to_string())?;
+    let mut runner = aries_ext::PackLlmRunner::load_with_prepare(pack, opts, |opts| {
+        // Encode vision/audio sidecars BEFORE loading the LLM so peak NPU DDR is max(mm, llm)
+        // and core locks are released cleanly between phases.
+        let same_mm_pack = matches!((vision_pack, audio_pack), (Some(vp), Some(ap)) if vp == ap);
+        if same_mm_pack && let Some(mp) = vision_pack {
+            let mut enc = Gemma4MmEncoder::load(mp, opts.clone())?;
             let mm_compiler = enc.pack_compiler().to_owned();
-            let (embs, ms) = enc
-                .encode_image_file(img_path, max_soft_tokens)
-                .map_err(|e| e.to_string())?;
-            if verbose && !json {
-                eprintln!(
-                    "  [pack-mm] vision: {} soft tokens in {:.1} ms (load {:.1} ms, DDR {:.2} MiB, compiler={mm_compiler})",
-                    embs.len(),
-                    ms,
-                    enc.load_ms(),
-                    enc.ddr_allocated_bytes() as f64 / (1024.0 * 1024.0),
-                );
+            if let Some(img_path) = image {
+                let (embs, ms) = enc.encode_image_file(img_path, max_soft_tokens)?;
+                if verbose && !json {
+                    eprintln!(
+                        "  [pack-mm] vision: {} soft tokens in {:.1} ms (load {:.1} ms, DDR {:.2} MiB, compiler={mm_compiler})",
+                        embs.len(),
+                        ms,
+                        enc.load_ms(),
+                        enc.ddr_allocated_bytes() as f64 / (1024.0 * 1024.0),
+                    );
+                }
+                image_embeds = Some(embs);
+                vision_ms = Some(ms);
+                vision_compiler = Some(mm_compiler.clone());
             }
-            image_embeds = Some(embs);
-            vision_ms = Some(ms);
-            vision_compiler = Some(mm_compiler);
-            drop(enc);
-        }
-        if let (Some(ap), Some(aud_path)) = (audio_pack, audio) {
-            let mut enc = Gemma4MmEncoder::load(ap, opts.clone()).map_err(|e| e.to_string())?;
-            let mm_compiler = enc.pack_compiler().to_owned();
-            let (embs, ms) = enc.encode_audio_file(aud_path).map_err(|e| e.to_string())?;
-            if verbose && !json {
-                eprintln!(
-                    "  [pack-mm] audio: {} soft tokens in {:.1} ms (load {:.1} ms, DDR {:.2} MiB, compiler={mm_compiler})",
-                    embs.len(),
-                    ms,
-                    enc.load_ms(),
-                    enc.ddr_allocated_bytes() as f64 / (1024.0 * 1024.0),
-                );
+            if let Some(aud_path) = audio {
+                let (embs, ms) = enc.encode_audio_file(aud_path)?;
+                if verbose && !json {
+                    eprintln!(
+                        "  [pack-mm] audio: {} soft tokens in {:.1} ms (compiler={mm_compiler})",
+                        embs.len(),
+                        ms
+                    );
+                }
+                audio_embeds = Some(embs);
+                audio_ms = Some(ms);
+                audio_compiler = Some(mm_compiler);
             }
-            audio_embeds = Some(embs);
-            audio_ms = Some(ms);
-            audio_compiler = Some(mm_compiler);
             drop(enc);
+        } else {
+            if let (Some(vp), Some(img_path)) = (vision_pack, image) {
+                let mut enc = Gemma4MmEncoder::load(vp, opts.clone())?;
+                let mm_compiler = enc.pack_compiler().to_owned();
+                let (embs, ms) = enc.encode_image_file(img_path, max_soft_tokens)?;
+                if verbose && !json {
+                    eprintln!(
+                        "  [pack-mm] vision: {} soft tokens in {:.1} ms (load {:.1} ms, DDR {:.2} MiB, compiler={mm_compiler})",
+                        embs.len(),
+                        ms,
+                        enc.load_ms(),
+                        enc.ddr_allocated_bytes() as f64 / (1024.0 * 1024.0),
+                    );
+                }
+                image_embeds = Some(embs);
+                vision_ms = Some(ms);
+                vision_compiler = Some(mm_compiler);
+                drop(enc);
+            }
+            if let (Some(ap), Some(aud_path)) = (audio_pack, audio) {
+                let mut enc = Gemma4MmEncoder::load(ap, opts.clone())?;
+                let mm_compiler = enc.pack_compiler().to_owned();
+                let (embs, ms) = enc.encode_audio_file(aud_path)?;
+                if verbose && !json {
+                    eprintln!(
+                        "  [pack-mm] audio: {} soft tokens in {:.1} ms (load {:.1} ms, DDR {:.2} MiB, compiler={mm_compiler})",
+                        embs.len(),
+                        ms,
+                        enc.load_ms(),
+                        enc.ddr_allocated_bytes() as f64 / (1024.0 * 1024.0),
+                    );
+                }
+                audio_embeds = Some(embs);
+                audio_ms = Some(ms);
+                audio_compiler = Some(mm_compiler);
+                drop(enc);
+            }
         }
-    }
-
+        Ok(())
+    })
+    .map_err(|e| e.to_string())?;
     let has_mm = image_embeds.is_some() || audio_embeds.is_some();
-    let mut runner = aries_ext::PackLlmRunner::load(pack, opts).map_err(|e| e.to_string())?;
     let batch = prompts_file.map(load_batch_prompts).transpose()?;
     let uses_chat_template = chat
         && batch

@@ -18,16 +18,16 @@ use serde_json::Value;
 use crate::archive::{FEATURE_A16_S8S8_V1, MxqPackArchive};
 use crate::error::{ExtRuntimeError, Result};
 use crate::pack_llm::{
-    BankAllocator, DispatchCounters, DispatchPhase, DispatchReport, FlatKvCache, HostTable,
-    MlpGateUp, OverlapFn, PackBackend, PackGenReport, PackLlmOptions, PrefillChunk, PrefillJob,
-    PrefillNpu, RawRows, ShardedProj, SharedIoArena, SlotDma, StagedRows, apply_prep_inplace,
-    checked_arena_bytes, checked_dimension, extract_pack_compiler_info, fwht_blocks_inplace,
-    has_proj_entry, load_sharded_proj, pack_batched_arena_requirements, parse_hadamard_max_block,
-    prefill_chunk_bounds, prefill_dispatch, prefill_finish, prefill_flush, prefill_stage_slots,
-    prefill_upload, prompt_logits_buffer, read_host_f32, read_host_table, rms_norm_heads_inplace,
-    rms_norm_into, run_prefill_pair, run_sharded_argmax, run_sharded_proj,
-    run_sharded_proj_batched, runtime_build_info, split_rows, validate_length, zeroed_f32,
-    zeroed_rows,
+    BankAllocator, DispatchCounters, DispatchPhase, DispatchReport, DispatchTraceFile, FlatKvCache,
+    HostTable, MlpGateUp, OverlapFn, PackBackend, PackGenReport, PackLlmOptions, PrefillChunk,
+    PrefillJob, PrefillNpu, RawRows, ShardedProj, SharedIoArena, SlotDma, StagedRows,
+    apply_prep_inplace, checked_arena_bytes, checked_dimension, extract_pack_compiler_info,
+    fwht_blocks_inplace, has_proj_entry, load_sharded_proj, pack_batched_arena_requirements,
+    parse_hadamard_max_block, prefill_chunk_bounds, prefill_dispatch, prefill_finish,
+    prefill_flush, prefill_stage_slots, prefill_upload, prompt_logits_buffer, read_host_f32,
+    read_host_table, rms_norm_heads_inplace, rms_norm_into, run_prefill_pair, run_sharded_argmax,
+    run_sharded_proj, run_sharded_proj_batched, runtime_build_info, split_rows, validate_length,
+    zeroed_f32, zeroed_rows,
 };
 use crate::schema::{ArchFamily, XyloArch};
 
@@ -1138,6 +1138,15 @@ impl QwenLlamaPackRunner {
     }
 
     pub fn load(pack_path: &Path, opts: PackLlmOptions) -> Result<Self> {
+        let trace_file = opts.create_dispatch_trace_file()?;
+        Self::load_with_trace_file(pack_path, opts, trace_file)
+    }
+
+    pub(crate) fn load_with_trace_file(
+        pack_path: &Path,
+        opts: PackLlmOptions,
+        trace_file: Option<DispatchTraceFile>,
+    ) -> Result<Self> {
         if opts.max_seq_len == 0 {
             return Err(ExtRuntimeError::Validation(
                 "max_seq_len must be positive".into(),
@@ -1255,7 +1264,7 @@ impl QwenLlamaPackRunner {
                     opts.use_mmap_imem,
                     opts.shared_io,
                 )?
-                .with_dispatch_trace(opts.dispatch_trace.as_deref(), t_load),
+                .with_dispatch_trace(trace_file, t_load),
             )
         } else {
             None
@@ -1456,7 +1465,7 @@ impl QwenLlamaPackRunner {
         let pack_compiler = extract_pack_compiler_info(&reader, lm_head.first_header());
         let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
         if let Some(io) = &io {
-            io.open_dispatch_trace(pack_path);
+            io.write_dispatch_trace_header(pack_path);
         }
         if opts.verbose {
             let (rt_ver, rt_sha) = runtime_build_info();
