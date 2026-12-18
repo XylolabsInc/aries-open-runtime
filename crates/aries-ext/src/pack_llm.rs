@@ -39,6 +39,24 @@ use crate::archive::{
 use crate::error::{ExtRuntimeError, Result};
 use crate::schema::ArchFamily;
 
+mod dispatch_trace;
+pub(crate) use dispatch_trace::DispatchPhase;
+use dispatch_trace::{DispatchRecorder, DispatchTrace, TraceContext, TracedDispatch};
+
+// Specialize the dispatch body for either a trace recorder or a no-op recorder. This keeps a
+// single opt-in check per dispatch and no trace bookkeeping or extra clock reads when disabled.
+macro_rules! trace_dispatch {
+    ($counters:expr, $context:expr, $site:literal, $shard:expr, $rows:expr, |$trace:ident| $body:block) => {{
+        if let Some(sink) = $counters.trace.as_ref().filter(|sink| sink.is_enabled()) {
+            let mut $trace = TracedDispatch::new(sink, $context, $site, $shard, $rows);
+            $body
+        } else {
+            let mut $trace = ();
+            $body
+        }
+    }};
+}
+
 // Interleave Cluster 0 (1..=4) and Cluster 1 (6..=9) local cores to spread memory/NoC traffic.
 const LOCAL_CORES: [usize; 8] = [1, 6, 2, 7, 3, 8, 4, 9];
 pub(crate) const BANK_STRIDE: u64 = 0x1_0000_0000; // 4 GiB per LPDDR4X bank
@@ -145,6 +163,8 @@ pub struct PackLlmOptions {
     pub prefill_overlap_lag: Option<usize>,
     /// Add the per-phase dispatch host-time breakdown to generation reports.
     pub dispatch_stats: bool,
+    /// Write per-dispatch JSONL timing records for Device and Mock runs.
+    pub dispatch_trace: Option<PathBuf>,
     /// `Mock` backend only: simulated execution time of every NPU dispatch in microseconds
     /// (`0` = dispatches complete instantly). Used to measure host/NPU overlap off-device.
     pub mock_exec_us: u32,
@@ -179,6 +199,7 @@ impl Default for PackLlmOptions {
             prefill_overlap: true,
             prefill_overlap_lag: None,
             dispatch_stats: false,
+            dispatch_trace: None,
             mock_exec_us: 0,
             kv_compact: false,
             prefill_slots: 1,
@@ -261,6 +282,7 @@ pub(crate) struct DispatchCounters {
     dma_out_ns: std::sync::atomic::AtomicU64,
     dequant_ns: std::sync::atomic::AtomicU64,
     host_phase_ns: [std::sync::atomic::AtomicU64; 4],
+    trace: Option<DispatchTrace>,
 }
 
 /// Snapshot of [`DispatchCounters`].
@@ -1637,6 +1659,7 @@ pub(crate) struct SharedIoArena {
     shared_io_enabled: bool,
     aborted_reason: Option<String>,
     counters: Arc<DispatchCounters>,
+    trace_context: TraceContext,
     /// Core mask of dispatches whose completion has not been confirmed (`0` = none).
     inflight: u32,
     /// Exact-size pins above the polled-DMA threshold are registered as this many page-aligned
@@ -1746,6 +1769,7 @@ impl SharedIoArena {
             shared_io_enabled,
             aborted_reason: None,
             counters: Arc::default(),
+            trace_context: TraceContext::default(),
             inflight: 0,
             pin_parts: io_pin_parts_from(std::env::var("ARIES_IO_PIN_PARTS").ok().as_deref()),
             poll_threshold: dev
@@ -1900,6 +1924,47 @@ impl SharedIoArena {
         self.clear_ledger();
     }
 
+    /// Submit `op`. `dispatch_ranges`, when given, are recorded in the slot ledger between
+    /// beginning the dispatch and submitting it (see [`Self::note_dispatch_ranges`]).
+    fn submit_dispatch<L: std::fmt::Display>(
+        &mut self,
+        dev: &dyn AriesDevice,
+        op: CqBatchOp,
+        dispatch_ranges: Option<[(u64, u64); 2]>,
+        label: impl FnOnce() -> L,
+        npu_ns: &mut u64,
+        trace: &mut impl DispatchRecorder,
+    ) -> Result<()> {
+        let t_submit = Instant::now();
+        self.begin_dispatch(op.core_mask);
+        if let Some(ranges) = dispatch_ranges {
+            self.note_dispatch_ranges(op.core_mask, ranges);
+        }
+        let msg = match guard_device_call(self, "submit_batch", || dev.submit_batch(&[op])) {
+            Ok(1) => {
+                let t_submit_ret = Instant::now();
+                let blocking = op.flags & ARIES_OPEN_OP_WAIT_DONE != 0;
+                if blocking {
+                    self.end_dispatch();
+                }
+                *npu_ns += t_submit_ret.duration_since(t_submit).as_nanos() as u64;
+                self.counters.dispatch();
+                trace.submitted(op.core_mask, t_submit, t_submit_ret, blocking);
+                return Ok(());
+            }
+            Ok(n) => {
+                trace.submit_failed(op.core_mask, t_submit);
+                format!("{}: submit_batch returned {n}, expected 1", label())
+            }
+            Err(e) => {
+                trace.submit_failed(op.core_mask, t_submit);
+                format!("{}: submit_batch: {e}", label())
+            }
+        };
+        self.mark_aborted(msg.clone());
+        Err(ExtRuntimeError::Validation(msg))
+    }
+
     /// Wait for any dispatch whose completion is still unconfirmed and report whether the cores
     /// are idle. Teardown may unlock cores and free DDR only when this returns `true`.
     pub(crate) fn confirm_idle(&mut self, dev: &dyn AriesDevice, timeout_ms: u32) -> bool {
@@ -1923,6 +1988,36 @@ impl SharedIoArena {
 
     pub(crate) fn counters(&self) -> Arc<DispatchCounters> {
         self.counters.clone()
+    }
+
+    pub(crate) fn with_dispatch_trace(mut self, path: Option<&Path>, load_start: Instant) -> Self {
+        if let Some(path) = path {
+            self.counters = Arc::new(DispatchCounters {
+                trace: Some(DispatchTrace::new(path, load_start)),
+                ..DispatchCounters::default()
+            });
+        }
+        self
+    }
+
+    pub(crate) fn open_dispatch_trace(&self, pack: &Path) {
+        if let Some(trace) = &self.counters.trace {
+            trace.open(pack);
+        }
+    }
+
+    pub(crate) fn flush_dispatch_trace(&self) {
+        if let Some(trace) = &self.counters.trace {
+            trace.flush();
+        }
+    }
+
+    pub(crate) fn set_dispatch_context(&mut self, phase: DispatchPhase, token: usize) {
+        self.trace_context = TraceContext { phase, token };
+    }
+
+    pub(crate) fn set_dispatch_token(&mut self, token: usize) {
+        self.trace_context.token = token;
     }
 
     fn in_buf_for_len(&mut self, len: usize) -> Result<&mut PinnedHostBuffer> {
@@ -2214,6 +2309,7 @@ impl SharedIoArena {
         dev: &dyn AriesDevice,
         wave: &[ResidentSubgraph],
         input: &[f32],
+        trace: &mut impl DispatchRecorder,
     ) -> Result<(u32, [f32; LOCAL_CORES.len()])> {
         let counters = self.counters.clone();
         let mut core_mask = 0;
@@ -2248,7 +2344,8 @@ impl SharedIoArena {
                     counters.quant_since(t_quant);
                     let t_io = Instant::now();
                     let res = arena_write(in_buf, addr, shard.in_bytes, threads);
-                    counters.dma_in_since(t_io);
+                    let t_end = counters.dma_in_since(t_io);
+                    trace.dma_in(t_io, t_end, shard.in_bytes);
                     (inv_ratio, res)
                 };
                 if let Err(e) = dma_res {
@@ -2276,11 +2373,16 @@ impl SharedIoArena {
         }
         let t_io = Instant::now();
         self.upload_imem_batch(dev, &imem_writes)?;
-        counters.imem_since(t_io);
+        let t_end = counters.imem_since(t_io);
+        trace.imem(t_io, t_end);
         Ok((core_mask, inv_ratios))
     }
 
-    fn read_wave_output(&mut self, wave: &[ResidentSubgraph]) -> Result<Option<WaveRead>> {
+    fn read_wave_output(
+        &mut self,
+        wave: &[ResidentSubgraph],
+        trace: &mut impl DispatchRecorder,
+    ) -> Result<Option<WaveRead>> {
         if !self.shared_io_enabled {
             return Ok(None);
         }
@@ -2307,7 +2409,8 @@ impl SharedIoArena {
             let (buf, exact_len) = self.out_buf_for_len(len)?;
             arena_read(buf, start, len, threads).map(|()| exact_len)
         };
-        self.counters.dma_out_since(t_io);
+        let t_end = self.counters.dma_out_since(t_io);
+        trace.dma_out(t_io, t_end, len);
         match dma_res {
             Ok(exact_len) => Ok(Some(WaveRead { start, exact_len })),
             Err(e) => {
@@ -2323,6 +2426,7 @@ impl SharedIoArena {
         &mut self,
         shard: &ResidentSubgraph,
         wave_read: Option<WaveRead>,
+        trace: &mut impl DispatchRecorder,
     ) -> Result<&[u8]> {
         let out_cap = self.out_pin.len();
         let data = if let Some(wr) = wave_read {
@@ -2347,7 +2451,8 @@ impl SharedIoArena {
                 let (buf, exact_len) = self.out_buf_for_len(shard.out_bytes)?;
                 arena_read(buf, shard.out_ddr_addr, shard.out_bytes, threads).map(|()| exact_len)
             };
-            self.counters.dma_out_since(t_io);
+            let t_end = self.counters.dma_out_since(t_io);
+            trace.dma_out(t_io, t_end, shard.out_bytes);
             let exact_len = match dma_res {
                 Ok(el) => el,
                 Err(e) => {
@@ -2411,6 +2516,7 @@ impl SharedIoArena {
         m_rows: usize,
         rows_valid: usize,
         x_rows: &[f32],
+        trace: &mut impl DispatchRecorder,
     ) -> Result<(u32, Vec<Vec<f32>>)> {
         let counters = self.counters.clone();
         let mut inv_ratios: Vec<Vec<f32>> = Vec::with_capacity(wave.len());
@@ -2454,7 +2560,8 @@ impl SharedIoArena {
                     counters.quant_since(t_quant);
                     let t_io = Instant::now();
                     let res = arena_write(in_buf, addr, var.in_bytes, threads);
-                    counters.dma_in_since(t_io);
+                    let t_end = counters.dma_in_since(t_io);
+                    trace.dma_in(t_io, t_end, var.in_bytes);
                     (ratios, res)
                 };
                 if let Err(e) = dma_res {
@@ -2473,7 +2580,8 @@ impl SharedIoArena {
         let core_mask = batched_wave_imem_writes(wave, m_rows, 0, &mut imem_writes)?;
         let t_io = Instant::now();
         self.upload_imem_batch(dev, &imem_writes)?;
-        counters.imem_since(t_io);
+        let t_end = counters.imem_since(t_io);
+        trace.imem(t_io, t_end);
         Ok((core_mask, inv_ratios))
     }
 
@@ -2481,6 +2589,7 @@ impl SharedIoArena {
         &mut self,
         wave: &[ResidentSubgraph],
         m_rows: usize,
+        trace: &mut impl DispatchRecorder,
     ) -> Result<Option<WaveRead>> {
         if !self.shared_io_enabled {
             return Ok(None);
@@ -2511,7 +2620,8 @@ impl SharedIoArena {
             let (buf, exact_len) = self.out_buf_for_len(len)?;
             arena_read(buf, start, len, threads).map(|()| exact_len)
         };
-        self.counters.dma_out_since(t_io);
+        let t_end = self.counters.dma_out_since(t_io);
+        trace.dma_out(t_io, t_end, len);
         match dma_res {
             Ok(exact_len) => Ok(Some(WaveRead { start, exact_len })),
             Err(e) => {
@@ -2531,6 +2641,7 @@ impl SharedIoArena {
         shard: &ResidentSubgraph,
         var: &BatchedVariant,
         wave_read: Option<WaveRead>,
+        trace: &mut impl DispatchRecorder,
     ) -> Result<&[u8]> {
         let out_cap = self.out_pin.len();
         let data = if let Some(wr) = wave_read {
@@ -2554,7 +2665,8 @@ impl SharedIoArena {
                 let (buf, exact_len) = self.out_buf_for_len(var.out_bytes)?;
                 arena_read(buf, shard.out_ddr_addr, var.out_bytes, threads).map(|()| exact_len)
             };
-            self.counters.dma_out_since(t_io);
+            let t_end = self.counters.dma_out_since(t_io);
+            trace.dma_out(t_io, t_end, var.out_bytes);
             let exact_len = match dma_res {
                 Ok(el) => el,
                 Err(e) => {
@@ -2628,6 +2740,7 @@ fn batched_wave_imem_writes<'a>(
 }
 
 struct BatchedVariant {
+    name: Option<String>,
     rows: usize,
     input_layout: GemmInputLayout,
     output_layout: GemmOutputLayout,
@@ -4181,6 +4294,9 @@ fn load_subgraph_archive(
             ))
         })?;
         Ok(BatchedVariant {
+            name: archive
+                .select_variant(exec_mode, rows as u64, 0)
+                .map(|var| var.name.clone()),
             rows,
             input_layout,
             output_layout,
@@ -5232,6 +5348,9 @@ fn load_sharded_proj_inner(
             alloc,
             shared_base,
         )?;
+        if let Some(trace) = io.and_then(|arena| arena.counters.trace.as_ref()) {
+            trace.note_mode(sg.exec_mode);
+        }
         if let Some(arena) = active_arena {
             let max_in = sg.max_in_bytes();
             let max_out = sg.max_out_bytes();
@@ -5291,6 +5410,9 @@ fn load_sharded_proj_inner(
             alloc,
             sio,
         )?;
+        if let Some(trace) = io.and_then(|arena| arena.counters.trace.as_ref()) {
+            trace.note_mode(sg.exec_mode);
+        }
         let stride = align_up_4k(sg.max_out_bytes())?;
         let next_off = wave_out_off.checked_add(stride).ok_or_else(|| {
             ExtRuntimeError::Validation(format!("{name}: shared_io wave offset overflow"))
@@ -5470,6 +5592,21 @@ pub(crate) fn run_sharded_proj(
     dst: &mut [f32],
     npu_ns: &mut u64,
 ) -> Result<()> {
+    run_sharded_proj_at_offset(proj, x_f32, backend, dev, io, timeout_ms, dst, npu_ns, 0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_sharded_proj_at_offset(
+    proj: &ShardedProj,
+    x_f32: &[f32],
+    backend: &PackBackend,
+    dev: Option<&Arc<dyn AriesDevice>>,
+    io: Option<&mut SharedIoArena>,
+    timeout_ms: u32,
+    dst: &mut [f32],
+    npu_ns: &mut u64,
+    token_offset: usize,
+) -> Result<()> {
     proj.validate_buffers(x_f32.len(), dst.len())?;
     if matches!(backend, PackBackend::CpuSim) {
         let any_a8 = proj.shards.iter().any(|sh| !sh.in_is_16);
@@ -5531,51 +5668,51 @@ pub(crate) fn run_sharded_proj(
     let mut global_off = 0usize;
 
     for chunk in proj.shards.chunks(proj.wave_size()) {
-        let (core_mask, inv_ratios) = io.stage_wave(dev.as_ref(), chunk, x_f32)?;
+        trace_dispatch!(
+            counters,
+            io.trace_context.at_offset(token_offset),
+            "m1",
+            &chunk[0],
+            1,
+            |trace| {
+                let (core_mask, inv_ratios) =
+                    io.stage_wave(dev.as_ref(), chunk, x_f32, &mut trace)?;
+                let op = CqBatchOp {
+                    core_mask,
+                    cq_value: 0,
+                    flags: ARIES_OPEN_OP_WAIT_DONE,
+                    timeout_ms,
+                };
+                io.submit_dispatch(
+                    dev.as_ref(),
+                    op,
+                    None,
+                    || &chunk[0].name,
+                    npu_ns,
+                    &mut trace,
+                )?;
 
-        let op = CqBatchOp {
-            core_mask,
-            cq_value: 0,
-            flags: ARIES_OPEN_OP_WAIT_DONE,
-            timeout_ms,
-        };
-        let t_submit = Instant::now();
-        io.begin_dispatch(core_mask);
-        match guard_device_call(io, "submit_batch", || dev.submit_batch(&[op])) {
-            Ok(1) => io.end_dispatch(),
-            Ok(n) => {
-                let msg = format!("{}: submit_batch returned {n}, expected 1", chunk[0].name);
-                io.mark_aborted(msg.clone());
-                return Err(ExtRuntimeError::Validation(msg));
+                let wave_start = io.read_wave_output(chunk, &mut trace)?;
+                for (idx, p) in chunk.iter().enumerate() {
+                    let end = checked_dimension(global_off.checked_add(p.n), &p.name)?;
+                    let output = dst.get_mut(global_off..end).ok_or_else(|| {
+                        ExtRuntimeError::Validation(format!(
+                            "{}: output range {global_off}..{end} exceeds projection output capacity",
+                            p.name
+                        ))
+                    })?;
+                    let raw = io.read_shard_output(p, wave_start, &mut trace)?;
+                    let t_dequant = Instant::now();
+                    if p.out_is_16 {
+                        dequant_o16_into(raw, p.n, &p.out_scales, inv_ratios[idx], output);
+                    } else {
+                        dequant_into(raw, &p.out_scales, inv_ratios[idx], output);
+                    }
+                    counters.dequant_since(t_dequant);
+                    global_off = end;
+                }
             }
-            Err(e) => {
-                let msg = format!("{}: submit_batch: {e}", chunk[0].name);
-                io.mark_aborted(msg.clone());
-                return Err(ExtRuntimeError::Validation(msg));
-            }
-        }
-        *npu_ns += t_submit.elapsed().as_nanos() as u64;
-        counters.dispatch();
-
-        let wave_start = io.read_wave_output(chunk)?;
-        for (idx, p) in chunk.iter().enumerate() {
-            let end = checked_dimension(global_off.checked_add(p.n), &p.name)?;
-            let output = dst.get_mut(global_off..end).ok_or_else(|| {
-                ExtRuntimeError::Validation(format!(
-                    "{}: output range {global_off}..{end} exceeds projection output capacity",
-                    p.name
-                ))
-            })?;
-            let raw = io.read_shard_output(p, wave_start)?;
-            let t_dequant = Instant::now();
-            if p.out_is_16 {
-                dequant_o16_into(raw, p.n, &p.out_scales, inv_ratios[idx], output);
-            } else {
-                dequant_into(raw, &p.out_scales, inv_ratios[idx], output);
-            }
-            counters.dequant_since(t_dequant);
-            global_off = end;
-        }
+        );
     }
     Ok(())
 }
@@ -6571,8 +6708,35 @@ impl PrefillNpu<'_> {
         }
     }
 
+    fn run_staged(
+        &mut self,
+        proj: &ShardedProj,
+        staged: StagedRows,
+        host_work: Option<OverlapFn<'_>>,
+    ) -> Result<RawRows> {
+        let io = self.io.as_deref().expect("SharedIoArena required");
+        let counters = io.counters();
+        trace_dispatch!(
+            counters,
+            io.trace_context,
+            "staged",
+            &proj.shards[0],
+            staged.m_rows,
+            |trace| {
+                let core_mask = self.launch(proj, &staged, &counters, &mut trace)?;
+                self.complete(proj, staged, core_mask, host_work, &counters, &mut trace)
+            }
+        )
+    }
+
     /// Upload a staged input and submit its dispatch without waiting; returns the core mask.
-    fn launch(&mut self, proj: &ShardedProj, staged: &StagedRows) -> Result<u32> {
+    fn launch(
+        &mut self,
+        proj: &ShardedProj,
+        staged: &StagedRows,
+        counters: &DispatchCounters,
+        trace: &mut impl DispatchRecorder,
+    ) -> Result<u32> {
         let dev = self
             .dev
             .ok_or_else(|| ExtRuntimeError::Validation("no device".into()))?;
@@ -6591,7 +6755,6 @@ impl PrefillNpu<'_> {
             ExtRuntimeError::Validation("no batched variant for these rows".into())
         })?;
         let (in_addr, out_addr) = proj.slot_io(staged.slot, m_rows)?;
-        let counters = io.counters();
         counters.quant(staged.quant_ns);
         let t_io = Instant::now();
         let dma = if staged.uploaded {
@@ -6619,44 +6782,31 @@ impl PrefillNpu<'_> {
         #[cfg(test)]
         std::thread::sleep(TEST_IMEM_PREP_PAUSE.with(std::cell::Cell::get));
         io.upload_imem_batch(dev.as_ref(), &imem_writes)?;
-        counters.imem_since(t_imem);
+        let t_imem_end = counters.imem_since(t_imem);
+        trace.dma_in(t_io, t_imem, var.in_bytes);
+        trace.imem(t_imem, t_imem_end);
         let op = CqBatchOp {
             core_mask,
             cq_value: 0,
             flags: 0,
             timeout_ms: self.timeout_ms,
         };
-        let t_submit = Instant::now();
-        io.begin_dispatch(core_mask);
         // The whole slot, not just this variant's bytes, so a device write past them is covered.
         // Only a second slot keeps a ledger; the one-slot path records nothing.
-        if io.ledger.is_some() {
-            io.note_dispatch_ranges(
-                core_mask,
-                [
-                    (in_addr, in_addr.saturating_add(io.in_ddr_size as u64)),
-                    (out_addr, out_addr.saturating_add(io.out_ddr_size as u64)),
-                ],
-            );
-        }
-        match guard_device_call(io, "submit_batch", || dev.submit_batch(&[op])) {
-            Ok(1) => {}
-            Ok(n) => {
-                let msg = format!(
-                    "{}: batched(M={m_rows}) submit_batch returned {n}, expected 1",
-                    shard.name
-                );
-                io.mark_aborted(msg.clone());
-                return Err(ExtRuntimeError::Validation(msg));
-            }
-            Err(e) => {
-                let msg = format!("{}: batched(M={m_rows}) submit_batch: {e}", shard.name);
-                io.mark_aborted(msg.clone());
-                return Err(ExtRuntimeError::Validation(msg));
-            }
-        }
-        *self.npu_ns += t_submit.elapsed().as_nanos() as u64;
-        counters.dispatch();
+        let dispatch_ranges = io.ledger.is_some().then(|| {
+            [
+                (in_addr, in_addr.saturating_add(io.in_ddr_size as u64)),
+                (out_addr, out_addr.saturating_add(io.out_ddr_size as u64)),
+            ]
+        });
+        io.submit_dispatch(
+            dev.as_ref(),
+            op,
+            dispatch_ranges,
+            || format!("{}: batched(M={m_rows})", shard.name),
+            self.npu_ns,
+            trace,
+        )?;
         Ok(core_mask)
     }
 
@@ -6668,6 +6818,8 @@ impl PrefillNpu<'_> {
         staged: StagedRows,
         core_mask: u32,
         host_work: Option<OverlapFn<'_>>,
+        counters: &DispatchCounters,
+        trace: &mut impl DispatchRecorder,
     ) -> Result<RawRows> {
         let dev = self
             .dev
@@ -6688,6 +6840,7 @@ impl PrefillNpu<'_> {
             &label,
             self.npu_ns,
             host_work.unwrap_or(&mut no_work),
+            trace,
         )?;
         let var = shard.variant_for_rows(m_rows).ok_or_else(|| {
             ExtRuntimeError::Validation("no batched variant for these rows".into())
@@ -6713,14 +6866,14 @@ impl PrefillNpu<'_> {
                 in_slot: None,
             });
         }
-        let counters = io.counters();
-        let wave_start = io.read_wave_output_batched(&proj.shards, m_rows)?;
+        let wave_start = io.read_wave_output_batched(&proj.shards, m_rows, trace)?;
         // `read_shard_output_batched` charges any DMA it performs itself; only the copy out of
         // the arena is charged here.
-        let raw = io.read_shard_output_batched(shard, var, wave_start)?;
+        let raw = io.read_shard_output_batched(shard, var, wave_start, trace)?;
         let t_copy = Instant::now();
         let bytes = raw.to_vec();
-        counters.dma_out_since(t_copy);
+        let t_end = counters.dma_out_since(t_copy);
+        trace.dma_out(t_copy, t_end, 0);
         Ok(RawRows {
             m_rows,
             rows: staged.rows,
@@ -6868,15 +7021,9 @@ pub(crate) fn prefill_dispatch<B: Copy, S: PrefillChunk<B>>(
         out.clear();
         out.resize(rows * job.proj.total_n(), 0.0);
         let res = match staged {
-            Some(staged) => {
-                let core_mask = npu.launch(job.proj, &staged);
-                match core_mask {
-                    Ok(core_mask) => npu
-                        .complete(job.proj, staged, core_mask, overlap.take())
-                        .map(|raw| pending.push((i, raw))),
-                    Err(e) => Err(e),
-                }
-            }
+            Some(staged) => npu
+                .run_staged(job.proj, staged, overlap.take())
+                .map(|raw| pending.push((i, raw))),
             None => {
                 let x = std::mem::take(st.buf(job.input));
                 let r = npu.run(job.proj, rows, &x, &mut out, &mut overlap);
@@ -7042,6 +7189,7 @@ fn wait_dispatch(
     timeout_ms: u32,
     label: &str,
     npu_ns: &mut u64,
+    trace: &mut impl DispatchRecorder,
 ) -> Result<()> {
     let t_wait = Instant::now();
     let waited = guard_device_call(io, "wait_done", || {
@@ -7050,7 +7198,9 @@ fn wait_dispatch(
             wait_timeout_ms(timeout_ms),
         )
     });
-    *npu_ns += t_wait.elapsed().as_nanos() as u64;
+    let t_done = Instant::now();
+    *npu_ns += t_done.duration_since(t_wait).as_nanos() as u64;
+    trace.waited(t_wait, t_done, waited.is_ok());
     match waited {
         Ok(()) => {
             io.end_dispatch();
@@ -7077,6 +7227,7 @@ fn device_error(e: ExtRuntimeError) -> ExtRuntimeError {
 /// the host work returned, failed, or panicked. A device failure or a panic poisons the arena (a
 /// panic resumes after the wait), so no caller can reuse the arena after host work went wrong
 /// beside a running wave.
+#[allow(clippy::too_many_arguments)]
 fn overlap_then_wait(
     dev: &dyn AriesDevice,
     io: &mut SharedIoArena,
@@ -7085,9 +7236,10 @@ fn overlap_then_wait(
     label: &str,
     npu_ns: &mut u64,
     host_work: OverlapFn<'_>,
+    trace: &mut impl DispatchRecorder,
 ) -> Result<()> {
     let host = std::panic::catch_unwind(std::panic::AssertUnwindSafe(host_work));
-    let waited = wait_dispatch(dev, io, core_mask, timeout_ms, label, npu_ns);
+    let waited = wait_dispatch(dev, io, core_mask, timeout_ms, label, npu_ns, trace);
     match host {
         Ok(host_res) => {
             if let Err(w) = waited {
@@ -7244,7 +7396,7 @@ fn run_sharded_proj_batched_impl(
     let batched = proj.common_prefill_rows_iter().next().is_some();
     if rows_valid == 1 || !batched || matches!(backend, PackBackend::CpuSim) {
         for r in 0..rows_valid {
-            run_sharded_proj(
+            run_sharded_proj_at_offset(
                 proj,
                 &x_rows[r * k..(r + 1) * k],
                 backend,
@@ -7253,6 +7405,7 @@ fn run_sharded_proj_batched_impl(
                 timeout_ms,
                 &mut dst_rows[r * total_n..(r + 1) * total_n],
                 npu_ns,
+                r,
             )?;
         }
         return Ok(());
@@ -7267,7 +7420,7 @@ fn run_sharded_proj_batched_impl(
     while row_off < rows_valid {
         let rem = rows_valid - row_off;
         if rem == 1 {
-            run_sharded_proj(
+            run_sharded_proj_at_offset(
                 proj,
                 &x_rows[row_off * k..(row_off + 1) * k],
                 backend,
@@ -7276,6 +7429,7 @@ fn run_sharded_proj_batched_impl(
                 timeout_ms,
                 &mut dst_rows[row_off * total_n..(row_off + 1) * total_n],
                 npu_ns,
+                row_off,
             )?;
             row_off += 1;
             continue;
@@ -7296,75 +7450,79 @@ fn run_sharded_proj_batched_impl(
         let chunk_x = &x_rows[row_off * k..(row_off + take) * k];
         let mut global_off = 0usize;
         for chunk in proj.shards.chunks(proj.wave_size()) {
-            let (core_mask, inv_ratios) =
-                io_ref.stage_wave_batched(dev_ref.as_ref(), chunk, m_var, take, chunk_x)?;
-            let host_work = overlap.take();
-            let op = CqBatchOp {
-                core_mask,
-                cq_value: 0,
-                flags: if host_work.is_some() {
-                    0
-                } else {
-                    ARIES_OPEN_OP_WAIT_DONE
-                },
-                timeout_ms,
-            };
-            let t_submit = Instant::now();
-            io_ref.begin_dispatch(core_mask);
-            match guard_device_call(io_ref, "submit_batch", || dev_ref.submit_batch(&[op])) {
-                Ok(1) if host_work.is_none() => io_ref.end_dispatch(),
-                Ok(1) => {}
-                Ok(n) => {
-                    let msg = format!(
-                        "{}: batched(M={m_var}) submit_batch returned {n}, expected 1",
-                        chunk[0].name
-                    );
-                    io_ref.mark_aborted(msg.clone());
-                    return Err(ExtRuntimeError::Validation(msg));
-                }
-                Err(e) => {
-                    let msg = format!("{}: batched(M={m_var}) submit_batch: {e}", chunk[0].name);
-                    io_ref.mark_aborted(msg.clone());
-                    return Err(ExtRuntimeError::Validation(msg));
-                }
-            }
-            *npu_ns += t_submit.elapsed().as_nanos() as u64;
-            counters.dispatch();
-            if let Some(f) = host_work {
-                let label = format!("{}: batched(M={m_var})", chunk[0].name);
-                overlap_then_wait(
-                    dev_ref.as_ref(),
-                    io_ref,
-                    core_mask,
-                    timeout_ms,
-                    &label,
-                    npu_ns,
-                    f,
-                )?;
-            }
+            trace_dispatch!(
+                counters,
+                io_ref.trace_context.at_offset(row_off),
+                "batched",
+                &chunk[0],
+                m_var,
+                |trace| {
+                    let (core_mask, inv_ratios) = io_ref.stage_wave_batched(
+                        dev_ref.as_ref(),
+                        chunk,
+                        m_var,
+                        take,
+                        chunk_x,
+                        &mut trace,
+                    )?;
+                    let host_work = overlap.take();
+                    let op = CqBatchOp {
+                        core_mask,
+                        cq_value: 0,
+                        flags: if host_work.is_some() {
+                            0
+                        } else {
+                            ARIES_OPEN_OP_WAIT_DONE
+                        },
+                        timeout_ms,
+                    };
+                    let label = || format!("{}: batched(M={m_var})", chunk[0].name);
+                    io_ref.submit_dispatch(
+                        dev_ref.as_ref(),
+                        op,
+                        None,
+                        label,
+                        npu_ns,
+                        &mut trace,
+                    )?;
+                    if let Some(f) = host_work {
+                        overlap_then_wait(
+                            dev_ref.as_ref(),
+                            io_ref,
+                            core_mask,
+                            timeout_ms,
+                            &label(),
+                            npu_ns,
+                            f,
+                            &mut trace,
+                        )?;
+                    }
 
-            let wave_start = io_ref.read_wave_output_batched(chunk, m_var)?;
-            for (idx, p) in chunk.iter().enumerate() {
-                let var = p.variant_for_rows(m_var).ok_or_else(|| {
-                    ExtRuntimeError::Validation("no batched variant for these rows".into())
-                })?;
-                let end = checked_dimension(global_off.checked_add(p.n), &p.name)?;
-                let raw = io_ref.read_shard_output_batched(p, var, wave_start)?;
-                let t_dequant = Instant::now();
-                dequant_batched_shard_into(
-                    p,
-                    var,
-                    raw,
-                    &inv_ratios[idx],
-                    take,
-                    row_off,
-                    total_n,
-                    global_off,
-                    dst_rows,
-                );
-                counters.dequant_since(t_dequant);
-                global_off = end;
-            }
+                    let wave_start = io_ref.read_wave_output_batched(chunk, m_var, &mut trace)?;
+                    for (idx, p) in chunk.iter().enumerate() {
+                        let var = p.variant_for_rows(m_var).ok_or_else(|| {
+                            ExtRuntimeError::Validation("no batched variant for these rows".into())
+                        })?;
+                        let end = checked_dimension(global_off.checked_add(p.n), &p.name)?;
+                        let raw =
+                            io_ref.read_shard_output_batched(p, var, wave_start, &mut trace)?;
+                        let t_dequant = Instant::now();
+                        dequant_batched_shard_into(
+                            p,
+                            var,
+                            raw,
+                            &inv_ratios[idx],
+                            take,
+                            row_off,
+                            total_n,
+                            global_off,
+                            dst_rows,
+                        );
+                        counters.dequant_since(t_dequant);
+                        global_off = end;
+                    }
+                }
+            );
         }
         row_off += take;
     }
@@ -7512,47 +7670,47 @@ pub(crate) fn run_sharded_argmax(
     let mut best = (0usize, f32::NEG_INFINITY);
 
     for chunk in proj.shards.chunks(proj.wave_size()) {
-        let (core_mask, inv_ratios) = io.stage_wave(dev.as_ref(), chunk, x_f32)?;
+        trace_dispatch!(
+            counters,
+            io.trace_context,
+            "argmax",
+            &chunk[0],
+            1,
+            |trace| {
+                let (core_mask, inv_ratios) =
+                    io.stage_wave(dev.as_ref(), chunk, x_f32, &mut trace)?;
+                let op = CqBatchOp {
+                    core_mask,
+                    cq_value: 0,
+                    flags: ARIES_OPEN_OP_WAIT_DONE,
+                    timeout_ms,
+                };
+                io.submit_dispatch(
+                    dev.as_ref(),
+                    op,
+                    None,
+                    || &chunk[0].name,
+                    npu_ns,
+                    &mut trace,
+                )?;
 
-        let op = CqBatchOp {
-            core_mask,
-            cq_value: 0,
-            flags: ARIES_OPEN_OP_WAIT_DONE,
-            timeout_ms,
-        };
-        let t_submit = Instant::now();
-        io.begin_dispatch(core_mask);
-        match guard_device_call(io, "submit_batch", || dev.submit_batch(&[op])) {
-            Ok(1) => io.end_dispatch(),
-            Ok(n) => {
-                let msg = format!("{}: submit_batch returned {n}, expected 1", chunk[0].name);
-                io.mark_aborted(msg.clone());
-                return Err(ExtRuntimeError::Validation(msg));
+                let wave_start = io.read_wave_output(chunk, &mut trace)?;
+                for (idx, p) in chunk.iter().enumerate() {
+                    let raw = io.read_shard_output(p, wave_start, &mut trace)?;
+                    let t_dequant = Instant::now();
+                    let (li, lv) = if p.out_is_16 {
+                        argmax_raw_o16_bytes(raw, p.n, &p.out_scales, inv_ratios[idx])
+                    } else {
+                        argmax_raw_bytes(raw, &p.out_scales, inv_ratios[idx])
+                    };
+                    counters.dequant_since(t_dequant);
+                    if lv > best.1 {
+                        best = (global_off + li, lv);
+                    }
+                    global_off += p.n;
+                }
             }
-            Err(e) => {
-                let msg = format!("{}: submit_batch: {e}", chunk[0].name);
-                io.mark_aborted(msg.clone());
-                return Err(ExtRuntimeError::Validation(msg));
-            }
-        }
-        *npu_ns += t_submit.elapsed().as_nanos() as u64;
-        counters.dispatch();
-
-        let wave_start = io.read_wave_output(chunk)?;
-        for (idx, p) in chunk.iter().enumerate() {
-            let raw = io.read_shard_output(p, wave_start)?;
-            let t_dequant = Instant::now();
-            let (li, lv) = if p.out_is_16 {
-                argmax_raw_o16_bytes(raw, p.n, &p.out_scales, inv_ratios[idx])
-            } else {
-                argmax_raw_bytes(raw, &p.out_scales, inv_ratios[idx])
-            };
-            counters.dequant_since(t_dequant);
-            if lv > best.1 {
-                best = (global_off + li, lv);
-            }
-            global_off += p.n;
-        }
+        );
     }
     Ok(best.0 as u32)
 }
@@ -9053,14 +9211,17 @@ impl Gemma4PackRunner {
 
         let mut alloc = BankAllocator::new(opts.num_banks);
         let io = if let Some(ref d) = dev {
-            Some(SharedIoArena::new(
-                d,
-                &mut alloc,
-                max_in,
-                max_out,
-                opts.use_mmap_imem,
-                opts.shared_io,
-            )?)
+            Some(
+                SharedIoArena::new(
+                    d,
+                    &mut alloc,
+                    max_in,
+                    max_out,
+                    opts.use_mmap_imem,
+                    opts.shared_io,
+                )?
+                .with_dispatch_trace(opts.dispatch_trace.as_deref(), t_load),
+            )
         } else {
             None
         };
@@ -9387,6 +9548,9 @@ impl Gemma4PackRunner {
 
         let pack_compiler = extract_pack_compiler_info(&reader, lm_head.first_header());
         let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+        if let Some(io) = &io {
+            io.open_dispatch_trace(pack_path);
+        }
         if opts.verbose {
             let (rt_ver, rt_sha) = runtime_build_info();
             eprintln!(
@@ -9978,6 +10142,9 @@ impl Gemma4PackRunner {
         compute_logits: bool,
         npu_ns: &mut u64,
     ) -> Result<Option<Vec<f32>>> {
+        if let Some(io) = &mut self.io {
+            io.set_dispatch_context(DispatchPhase::Prefill, pos);
+        }
         self.forward_to_final_xn(token_id, pos, npu_ns, false)?;
         if !compute_logits {
             return Ok(None);
@@ -10094,6 +10261,9 @@ impl Gemma4PackRunner {
 
         let mut chunk_start = 0usize;
         while chunk_start < prompt_ids.len() {
+            if let Some(io) = &mut self.io {
+                io.set_dispatch_token(chunk_start);
+            }
             let chunk_end = (chunk_start + chunk_cap).min(prompt_ids.len());
             let chunk_ids = &prompt_ids[chunk_start..chunk_end];
             let c = chunk_ids.len();
@@ -10787,6 +10957,9 @@ impl Gemma4PackRunner {
         };
         let mut npu_phase =
             |st: &mut Gemma4PrefillChunk, k: usize, overlap: Option<OverlapFn<'_>>| {
+                if let Some(io) = npu.io.as_deref_mut() {
+                    io.set_dispatch_token(st.start);
+                }
                 prefill_dispatch(&mut npu, &plan.jobs(k), st, overlap)
             };
         for pair in bounds.chunks(2) {
@@ -10809,20 +10982,32 @@ impl Gemma4PackRunner {
     pub fn eval_prompt_logits(&mut self, prompt_ids: &[u32]) -> Result<Vec<f32>> {
         let mut logits =
             prompt_logits_buffer(prompt_ids.len(), self.cfg.vocab_size, self.opts.max_seq_len)?;
+        if let Some(io) = &mut self.io {
+            io.set_dispatch_context(DispatchPhase::Eval, 0);
+        }
         let mut npu_ns = 0;
         if prompt_ids.len() > 1 && self.batched_prefill_chunk_size() > 1 {
             let xns = self.forward_prompt_batched(prompt_ids, true, &mut npu_ns)?;
-            for xn in xns {
+            for (pos, xn) in xns.into_iter().enumerate() {
+                if let Some(io) = &mut self.io {
+                    io.set_dispatch_token(pos);
+                }
                 self.scratch.xn.copy_from_slice(&xn);
                 self.compute_logits(&mut npu_ns)?;
                 logits.extend_from_slice(&self.scratch.logits);
             }
-            return Ok(logits);
+        } else {
+            for (pos, &id) in prompt_ids.iter().enumerate() {
+                if let Some(io) = &mut self.io {
+                    io.set_dispatch_token(pos);
+                }
+                self.forward_to_final_xn(id as usize, pos, &mut npu_ns, false)?;
+                self.compute_logits(&mut npu_ns)?;
+                logits.extend_from_slice(&self.scratch.logits);
+            }
         }
-        for (pos, &id) in prompt_ids.iter().enumerate() {
-            self.forward_to_final_xn(id as usize, pos, &mut npu_ns, false)?;
-            self.compute_logits(&mut npu_ns)?;
-            logits.extend_from_slice(&self.scratch.logits);
+        if let Some(io) = &self.io {
+            io.flush_dispatch_trace();
         }
         Ok(logits)
     }
@@ -10840,18 +11025,30 @@ impl Gemma4PackRunner {
                 self.opts.max_seq_len
             )));
         }
+        if let Some(io) = &mut self.io {
+            io.set_dispatch_context(DispatchPhase::Eval, 0);
+        }
         let mut npu_ns = 0u64;
         let t0 = Instant::now();
         if prompt_ids.len() > 1 && self.batched_prefill_chunk_size() > 1 {
             self.forward_prompt_batched(prompt_ids, false, &mut npu_ns)?;
         } else {
             for (pos, &id) in prompt_ids.iter().enumerate() {
+                if let Some(io) = &mut self.io {
+                    io.set_dispatch_token(pos);
+                }
                 self.forward_to_final_xn(id as usize, pos, &mut npu_ns, false)?;
             }
+        }
+        if let Some(io) = &mut self.io {
+            io.set_dispatch_token(prompt_ids.len() - 1);
         }
         self.compute_logits(&mut npu_ns)?;
         let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let prefill_npu_ms = npu_ns as f64 / 1e6;
+        if let Some(io) = &self.io {
+            io.flush_dispatch_trace();
+        }
         Ok((self.scratch.logits.clone(), prefill_ms, prefill_npu_ms))
     }
 
@@ -10862,6 +11059,9 @@ impl Gemma4PackRunner {
         pos: usize,
         npu_ns: &mut u64,
     ) -> Result<u32> {
+        if let Some(io) = &mut self.io {
+            io.set_dispatch_context(DispatchPhase::Decode, pos);
+        }
         self.forward_to_final_xn(token_id, pos, npu_ns, true)?;
         run_sharded_argmax(
             &self.lm_head,
@@ -10922,6 +11122,9 @@ impl Gemma4PackRunner {
             // Pass A: Q/K/V projections for all tokens in the image span + populate KV cache
             let mut qs_span = Vec::with_capacity(span);
             for (i, hs) in h_states.iter().enumerate() {
+                if let Some(io) = &mut self.io {
+                    io.set_dispatch_token(start_pos + i);
+                }
                 let pos = start_pos + i;
                 rms_norm_into(hs, &layer.in_ln, eps, &mut sc.xn);
                 if hblk > 1 {
@@ -11072,6 +11275,9 @@ impl Gemma4PackRunner {
                 l_idx
             };
             for (i, hs) in h_states.iter_mut().enumerate() {
+                if let Some(io) = &mut self.io {
+                    io.set_dispatch_token(start_pos + i);
+                }
                 let kv = &self.kv_caches[&kv_src];
                 kv.attend_into(
                     &qs_span[i],
@@ -11192,6 +11398,9 @@ impl Gemma4PackRunner {
         if prompt_ids.is_empty() {
             return Err(ExtRuntimeError::Validation("empty prompt_ids".into()));
         }
+        if let Some(io) = &mut self.io {
+            io.set_dispatch_context(DispatchPhase::Prefill, 0);
+        }
         let stats = self.opts.dispatch_stats;
         let dispatch_start = if stats {
             self.dispatch_totals()
@@ -11212,12 +11421,18 @@ impl Gemma4PackRunner {
             && self.batched_prefill_chunk_size() > 1
         {
             self.forward_prompt_batched(prompt_ids, false, &mut prefill_npu_ns)?;
+            if let Some(io) = &mut self.io {
+                io.set_dispatch_token(prompt_ids.len() - 1);
+            }
             self.compute_logits(&mut prefill_npu_ns)?;
             last_logits = self.scratch.logits.clone();
             pos = prompt_ids.len();
         }
 
         while pos < prompt_ids.len() {
+            if let Some(io) = &mut self.io {
+                io.set_dispatch_token(pos);
+            }
             let tid = prompt_ids[pos];
             // Contiguous image span on 12B uses bidirectional attention
             if tid == 258_880
@@ -11332,6 +11547,9 @@ impl Gemma4PackRunner {
         };
 
         let (runtime_version, runtime_commit) = runtime_build_info();
+        if let Some(io) = &self.io {
+            io.flush_dispatch_trace();
+        }
         Ok(PackGenReport {
             model_name: self.cfg.model_name.clone(),
             arch_family: "Gemma4".to_string(),
@@ -14581,7 +14799,9 @@ pub(crate) mod tests {
         input[0] = 0.001;
         let addr = mock.shards[0].in_ddr_addr;
         assert_eq!(addr, mock.shards[1].in_ddr_addr);
-        let (_, ratios) = io.stage_wave(dev.as_ref(), &mock.shards, &input).unwrap();
+        let (_, ratios) = io
+            .stage_wave(dev.as_ref(), &mock.shards, &input, &mut ())
+            .unwrap();
         assert!(ratios[0] > 1.0 / ARIES_A16_MAX as f32);
         assert_eq!(ratios[0].to_bits(), ratios[1].to_bits());
         let mut packed = [0; 128];
@@ -14642,7 +14862,9 @@ pub(crate) mod tests {
 
         let mut input = [1.0; 64];
         input[0] = 0.001;
-        let (_, ratios) = io.stage_wave(dev.as_ref(), &mock.shards, &input).unwrap();
+        let (_, ratios) = io
+            .stage_wave(dev.as_ref(), &mock.shards, &input, &mut ())
+            .unwrap();
         assert!(ratios[0] < ratios[1]);
         assert_ne!(ratios[0].to_bits(), ratios[1].to_bits());
 
@@ -14905,7 +15127,7 @@ pub(crate) mod tests {
         let mut expected = [0; 128];
         let expected_ratio =
             quantize_input_dynamic_a16(&input, wave[0].in_scale, wave[2].max_w_l2, &mut expected);
-        let (_, ratios) = io.stage_wave(dev.as_ref(), &wave, &input).unwrap();
+        let (_, ratios) = io.stage_wave(dev.as_ref(), &wave, &input, &mut ()).unwrap();
         assert_eq!(ratios[0], expected_ratio);
         assert_eq!(ratios[2], expected_ratio);
         assert!(ratios[1] < expected_ratio);
@@ -17284,22 +17506,43 @@ pub(crate) mod tests {
 
     /// [`synthetic_mxqv8_qwen3_pack`]; `shard_gate_up = false` makes every projection one shard.
     fn synthetic_mxqv8_qwen3_pack_with(prefill_rows: &[usize], shard_gate_up: bool) -> TempPack {
+        synthetic_mxqv8_llm_pack(ArchFamily::Qwen3, prefill_rows, shard_gate_up)
+    }
+
+    fn synthetic_mxqv8_llm_pack(
+        family: ArchFamily,
+        prefill_rows: &[usize],
+        shard_gate_up: bool,
+    ) -> TempPack {
         use crate::archive::{FLAG_HAS_A16_ACTIVATIONS, FLAG_HAS_BATCHED_PREFILL};
         use crate::pack_qwen::tests::write_synthetic_pack_full;
         let (h, inter, vocab, heads, kv_heads, hd) = (512usize, 512usize, 512usize, 4, 2, 128);
-        let cfg = json!({
-            "model_type": "qwen3",
-            "hidden_size": h,
-            "intermediate_size": inter,
-            "num_hidden_layers": 2,
-            "num_attention_heads": heads,
-            "num_key_value_heads": kv_heads,
-            "head_dim": hd,
-            "vocab_size": vocab,
-            "rope_theta": 1000000.0,
-            "rms_norm_eps": 1e-6,
-            "eos_token_id": [vocab - 1]
-        });
+        let cfg = if family == ArchFamily::Gemma4 {
+            json!({
+                "model_name": "synthetic-gemma4-mxqv8",
+                "hidden_size": h, "intermediate_size": inter, "vocab_size": vocab,
+                "num_hidden_layers": 2, "layer_types": ["sliding_attention", "full_attention"],
+                "num_attention_heads": heads, "num_key_value_heads": kv_heads,
+                "num_global_key_value_heads": kv_heads, "head_dim": hd, "global_head_dim": hd,
+                "sliding_window": 8, "sliding_rope_theta": 10_000.0,
+                "full_rope_theta": 1_000_000.0, "full_partial_rotary_factor": 0.25,
+                "rms_norm_eps": 1e-6, "final_logit_softcapping": 30.0, "eos_token_ids": [vocab - 1],
+            })
+        } else {
+            json!({
+                "model_type": "qwen3",
+                "hidden_size": h,
+                "intermediate_size": inter,
+                "num_hidden_layers": 2,
+                "num_attention_heads": heads,
+                "num_key_value_heads": kv_heads,
+                "head_dim": hd,
+                "vocab_size": vocab,
+                "rope_theta": 1000000.0,
+                "rms_norm_eps": 1e-6,
+                "eos_token_id": [vocab - 1]
+            })
+        };
         let gemm = |name: String, k: usize, n: usize| {
             let weights: Vec<u8> = (0..(n / 64) * (k / 64) * 4096)
                 .map(|i| ((i * 7 + n) % 251) as u8)
@@ -17343,6 +17586,17 @@ pub(crate) mod tests {
                 gemm(name("o_proj.mxq"), heads * hd, h),
                 gemm(name("down_proj.mxq"), inter, h),
             ]);
+            if family == ArchFamily::Gemma4 {
+                entries.extend([
+                    SynthEntry::tensor(name("pre_feedforward_layernorm"), vec![h as u64], &ones(h)),
+                    SynthEntry::tensor(
+                        name("post_feedforward_layernorm"),
+                        vec![h as u64],
+                        &ones(h),
+                    ),
+                    SynthEntry::tensor(name("layer_scalar"), vec![1], &[1.0]),
+                ]);
+            }
             if l == 0 && shard_gate_up {
                 entries.push(gemm(name("gate_up_proj_s0.mxq"), h, inter));
                 entries.push(gemm(name("gate_up_proj_s1.mxq"), h, inter));
@@ -17351,7 +17605,7 @@ pub(crate) mod tests {
             }
         }
         write_synthetic_pack_full(
-            ArchFamily::Qwen3,
+            family,
             cfg,
             false,
             None,
@@ -17370,23 +17624,208 @@ pub(crate) mod tests {
         overlap: bool,
         lag: usize,
     ) -> PackLlmRunner {
+        load_on_device_with_options(
+            pack,
+            mock,
+            dev,
+            PackLlmOptions {
+                prefill_overlap: overlap,
+                prefill_overlap_lag: Some(lag),
+                ..PackLlmOptions::default()
+            },
+        )
+    }
+
+    fn load_on_device_with_options(
+        pack: &TempPack,
+        mock: &MockDevice,
+        dev: Arc<dyn AriesDevice>,
+        opts: PackLlmOptions,
+    ) -> PackLlmRunner {
         TEST_MOCK_DEVICE.with(|d| *d.borrow_mut() = Some(dev));
         let runner = PackLlmRunner::load(
             &pack.0,
             PackLlmOptions {
                 backend: PackBackend::Mock,
                 max_seq_len: 32,
-                prefill_overlap: overlap,
-                prefill_overlap_lag: Some(lag),
                 dispatch_stats: true,
                 timeout_ms: 1000,
-                ..PackLlmOptions::default()
+                ..opts
             },
         );
         TEST_MOCK_DEVICE.with(|d| *d.borrow_mut() = None);
         let runner = runner.unwrap();
         mock.set_compute_hook(synthetic_gemm_hook(runner.io_phys().unwrap()));
         runner
+    }
+
+    fn read_dispatch_trace(path: &Path) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn mock_dispatch_trace_matches_submit_calls_and_io_stats() {
+        let prompt: Vec<_> = (1..=17).collect();
+        let timestamp = |line: &serde_json::Value, key: &str| line[key].as_f64().unwrap();
+        let interval_us = |line: &serde_json::Value, part: &str| -> f64 {
+            if let Some(intervals) = line[format!("{part}_intervals")].as_array() {
+                intervals
+                    .iter()
+                    .map(|pair| pair[1].as_f64().unwrap() - pair[0].as_f64().unwrap())
+                    .sum()
+            } else {
+                timestamp(line, &format!("t_{part}_end"))
+                    - timestamp(line, &format!("t_{part}_start"))
+            }
+        };
+        for family in [ArchFamily::Qwen3, ArchFamily::Gemma4] {
+            let pack = synthetic_mxqv8_llm_pack(family, &[4, 8], true);
+            for overlap in [false, true] {
+                let trace = TempPack(pack.0.with_extension("trace.jsonl"));
+                let mock = Arc::new(MockDevice::new());
+                mock.set_exec_model(std::time::Duration::from_micros(50), true);
+                let fault = Arc::new(FaultDevice::new(mock.clone()));
+                let mut runner = load_on_device_with_options(
+                    &pack,
+                    &mock,
+                    fault.clone(),
+                    PackLlmOptions {
+                        dispatch_trace: Some(trace.0.clone()),
+                        prefill_overlap: overlap,
+                        ..PackLlmOptions::default()
+                    },
+                );
+                let report = runner
+                    .generate_ids(&prompt, 3, false)
+                    .unwrap()
+                    .dispatch
+                    .unwrap();
+                // Reading while the runner is still live checks the end-of-run flush.
+                let lines = read_dispatch_trace(&trace.0);
+                assert_eq!(lines[0]["kind"], "header");
+                assert_eq!(lines[0]["runtime_commit"], runtime_build_info().1);
+                assert_eq!(lines[0]["pack"], pack.0.to_string_lossy().as_ref());
+                assert_eq!(lines[0]["exec_mode"], "global8");
+                assert_eq!(lines[0]["clock"], "monotonic_us_since_load");
+                let dispatches = &lines[1..];
+                assert_eq!(dispatches.len(), FaultDevice::count(&fault.submit_calls));
+
+                let mut sites = BTreeSet::new();
+                for (seq, line) in dispatches.iter().enumerate() {
+                    assert_eq!(line["kind"], "dispatch");
+                    assert_eq!(line["seq"], seq);
+                    assert_eq!(line["mode"], "global8");
+                    assert_eq!(line["core_mask"], 0x21);
+                    assert!(line["name"].as_str().unwrap().ends_with(".mxq"));
+                    let rows = line["m_rows"].as_u64().unwrap();
+                    assert!(line["in_bytes"].as_u64().unwrap() > 0);
+                    assert!(line["out_bytes"].as_u64().unwrap() > 0);
+                    let site = line["site"].as_str().unwrap();
+                    sites.insert(site);
+                    if matches!(site, "staged" | "batched") {
+                        assert!(matches!(rows, 4 | 8));
+                        assert_eq!(line["variant"], format!("prefill_m{rows}"));
+                        assert!(matches!(line["token"].as_u64().unwrap(), 0 | 8));
+                        assert_eq!(line["phase"], "prefill");
+                    } else {
+                        assert_eq!(rows, 1);
+                        assert_eq!(line["variant"], "decode_m1");
+                        if line["phase"] == "decode" {
+                            assert!(matches!(line["token"].as_u64().unwrap(), 17 | 18));
+                        } else {
+                            assert_eq!(line["token"], 16);
+                        }
+                    }
+                    let mut keys = vec![
+                        "t_dma_in_start",
+                        "t_dma_in_end",
+                        "t_imem_start",
+                        "t_imem_end",
+                        "t_submit",
+                        "t_submit_ret",
+                    ];
+                    if line["t_wait_start"].is_null() {
+                        assert_ne!(site, "staged");
+                        assert_eq!(line["t_submit_ret"], line["t_done"]);
+                    } else {
+                        assert!(overlap && matches!(site, "staged" | "batched"));
+                        keys.push("t_wait_start");
+                    }
+                    if site == "staged" {
+                        assert_eq!(line["dma_out_intervals"].as_array().unwrap().len(), 2);
+                    }
+                    keys.extend(["t_done", "t_dma_out_start", "t_dma_out_end"]);
+                    assert!(
+                        keys.windows(2)
+                            .all(|w| timestamp(line, w[0]) <= timestamp(line, w[1])),
+                        "{line}"
+                    );
+                }
+                assert!(sites.is_superset(&BTreeSet::from(["m1", "batched", "argmax"])));
+                assert_eq!(sites.contains("staged"), overlap);
+
+                for (phase, stats) in [("prefill", report.prefill), ("decode", report.decode)] {
+                    let records: Vec<_> = dispatches
+                        .iter()
+                        .filter(|line| line["phase"] == phase)
+                        .collect();
+                    assert_eq!(records.len() as u64, stats.dispatches);
+                    for (part, ms) in [
+                        ("dma_in", stats.dma_in_ms),
+                        ("imem", stats.imem_ms),
+                        ("dma_out", stats.dma_out_ms),
+                    ] {
+                        let trace_us: f64 =
+                            records.iter().map(|line| interval_us(line, part)).sum();
+                        assert!(
+                            (trace_us - 1000.0 * ms.unwrap()).abs() <= records.len() as f64,
+                            "{family:?} {overlap} {phase} {part}"
+                        );
+                    }
+                }
+
+                runner.eval_prompt_logits(&prompt).unwrap();
+                runner.eval_last_logits(&prompt).unwrap();
+                let after_eval = read_dispatch_trace(&trace.0);
+                assert_eq!(
+                    after_eval.len() - 1,
+                    FaultDevice::count(&fault.submit_calls)
+                );
+                let eval_records = &after_eval[lines.len()..];
+                assert!(eval_records.iter().all(|line| line["phase"] == "eval"));
+                let lm_tokens: Vec<_> = eval_records
+                    .iter()
+                    .filter(|line| line["name"] == "lm_head.mxq")
+                    .map(|line| line["token"].as_u64().unwrap())
+                    .collect();
+                assert_eq!(lm_tokens, (0..17).chain([16]).collect::<Vec<_>>());
+            }
+        }
+    }
+
+    #[test]
+    fn dispatch_trace_failure_leaves_mock_generation_usable() {
+        let pack = synthetic_mxqv8_qwen3_pack(&[4]);
+        let paths = [pack.0.join("unwritable.jsonl")]
+            .into_iter()
+            .chain(cfg!(target_os = "linux").then(|| PathBuf::from("/dev/full")));
+        for path in paths {
+            let mut runner = PackLlmRunner::load(
+                &pack.0,
+                PackLlmOptions {
+                    backend: PackBackend::Mock,
+                    dispatch_trace: Some(path),
+                    ..PackLlmOptions::default()
+                },
+            )
+            .unwrap();
+            let report = runner.generate_ids(&[1, 2, 3, 4, 5], 3, false).unwrap();
+            assert_eq!(report.generated_tokens, 3);
+        }
     }
 
     /// Full-vocabulary logits for every prompt position and greedy tokens from fresh runners agree
@@ -17900,7 +18339,18 @@ pub(crate) mod tests {
         ] {
             let mock = Arc::new(MockDevice::new());
             let fault = Arc::new(FaultDevice::new(mock.clone()));
-            let mut runner = load_on_device(&pack, &mock, fault.clone(), overlap, 0);
+            let trace = TempPack(pack.0.with_extension("trace.jsonl"));
+            let mut runner = load_on_device_with_options(
+                &pack,
+                &mock,
+                fault.clone(),
+                PackLlmOptions {
+                    prefill_overlap: overlap,
+                    prefill_overlap_lag: Some(0),
+                    dispatch_trace: Some(trace.0.clone()),
+                    ..PackLlmOptions::default()
+                },
+            );
             let frees_after_load = FaultDevice::count(&fault.free_calls);
             if overlap {
                 // The first wait (an overlapped prefill dispatch) fails.
@@ -17923,6 +18373,11 @@ pub(crate) mod tests {
             assert!(runner.generate_ids(&prompt, 2, false).is_err());
             assert_eq!(fault.events.lock().unwrap().len(), events_before);
             drop(runner);
+            let lines = read_dispatch_trace(&trace.0);
+            assert_eq!(lines.len() - 1, FaultDevice::count(&fault.submit_calls));
+            let failed = lines.last().unwrap();
+            assert!(failed["t_done"].is_null() && failed["t_dma_out_start"].is_null());
+            assert_eq!(failed["t_wait_start"].is_number(), overlap);
             let unlocked = FaultDevice::count(&fault.unlock_calls) > 0;
             let freed = FaultDevice::count(&fault.free_calls) > frees_after_load;
             assert_eq!(
@@ -18027,8 +18482,7 @@ pub(crate) mod tests {
                             npu_ns: &mut npu_ns,
                         };
                         let staged = stage_single_dispatch(&proj, 8, &x).unwrap();
-                        let mask = npu.launch(&proj, &staged).unwrap();
-                        npu.complete(&proj, staged, mask, None).unwrap();
+                        npu.run_staged(&proj, staged, None).unwrap();
                     }
                     "batched" => run_sharded_proj_batched_overlap(
                         &proj,
@@ -18347,8 +18801,7 @@ pub(crate) mod tests {
                         npu_ns: &mut npu_ns,
                     };
                     let staged = stage_single_dispatch(&proj, 8, &x).unwrap();
-                    let mask = npu.launch(&proj, &staged).unwrap();
-                    let _ = npu.complete(&proj, staged, mask, Some(&mut panicking));
+                    let _ = npu.run_staged(&proj, staged, Some(&mut panicking));
                 } else {
                     let _ = run_sharded_proj_batched_overlap(
                         &proj,
@@ -19170,16 +19623,20 @@ pub(crate) mod tests {
         // 1. Decode wave (64 B in, 512 B out) + repeated wave: 100% exact-size pins, reused on 2nd call,
         // and 1 batched BAR4 IMEM call per wave (2 Global8 blocks), 0 single BAR4 calls.
         let input = vec![0.5f32; k];
-        let (mask1, _) = io.stage_wave(dev.as_ref(), &shards, &input).unwrap();
+        let (mask1, _) = io
+            .stage_wave(dev.as_ref(), &shards, &input, &mut ())
+            .unwrap();
         assert_eq!(mask1, (1 << 0) | (1 << 5));
-        let wr1 = io.read_wave_output(&shards).unwrap();
+        let wr1 = io.read_wave_output(&shards, &mut ()).unwrap();
         assert_eq!(wr1.unwrap().exact_len, Some(512));
-        let _ = io.read_shard_output(&shards[0], wr1).unwrap();
+        let _ = io.read_shard_output(&shards[0], wr1, &mut ()).unwrap();
         let pins_after_first = audit.pin_calls.load(Ordering::SeqCst);
 
-        let _ = io.stage_wave(dev.as_ref(), &shards, &input).unwrap();
-        let wr2 = io.read_wave_output(&shards).unwrap();
-        let _ = io.read_shard_output(&shards[0], wr2).unwrap();
+        let _ = io
+            .stage_wave(dev.as_ref(), &shards, &input, &mut ())
+            .unwrap();
+        let wr2 = io.read_wave_output(&shards, &mut ()).unwrap();
+        let _ = io.read_shard_output(&shards[0], wr2, &mut ()).unwrap();
         assert_eq!(
             audit.pin_calls.load(Ordering::SeqCst),
             pins_after_first,
@@ -19193,10 +19650,10 @@ pub(crate) mod tests {
         // 2. Batched wave (rows=4: 256 B in, 2048 B out) uses exact-size pins + batched BAR4 IMEM.
         let x4 = vec![0.25f32; 4 * k];
         let (mask_b, _) = io
-            .stage_wave_batched(dev.as_ref(), &shards, 4, 4, &x4)
+            .stage_wave_batched(dev.as_ref(), &shards, 4, 4, &x4, &mut ())
             .unwrap();
         assert_eq!(mask_b, (1 << 0) | (1 << 5));
-        let wr_b = io.read_wave_output_batched(&shards, 4).unwrap();
+        let wr_b = io.read_wave_output_batched(&shards, 4, &mut ()).unwrap();
         assert_eq!(wr_b.unwrap().exact_len, Some(2048));
         assert_eq!(audit.mismatched_pinned_ops.load(Ordering::SeqCst), 0);
         assert_eq!(audit.bar4_batch_calls.load(Ordering::SeqCst), 3);
