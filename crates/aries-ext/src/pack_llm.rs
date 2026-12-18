@@ -232,6 +232,7 @@ fn decode_post_mac_params(bytes: &[u8], oc: usize) -> Vec<PostMacParam> {
     out
 }
 
+#[cfg(test)]
 #[inline]
 fn encode_a16_s8s8_lane(v: i32) -> (i8, i8) {
     let vc = v.clamp(ARIES_A16_MIN, ARIES_A16_MAX);
@@ -240,6 +241,7 @@ fn encode_a16_s8s8_lane(v: i32) -> (i8, i8) {
     (hi, lo)
 }
 
+#[cfg(test)]
 #[inline]
 fn decode_a16_s8s8_lane(hi: i8, lo: i8) -> i32 {
     256 * i32::from(hi) + i32::from(lo)
@@ -3424,12 +3426,7 @@ fn quantize_input_dynamic(x_f32: &[f32], in_scale: f32, dst_u8: &mut [u8]) -> f3
 
 #[inline]
 fn quantize_input_dynamic_a16_i32(x_f32: &[f32], max_w_l2: f32, dst_i32: &mut [i32]) -> f32 {
-    let mut amax = 0.0f32;
-    let mut sum_sq = 0.0f64;
-    for &v in x_f32 {
-        amax = amax.max(v.abs());
-        sum_sq += f64::from(v) * f64::from(v);
-    }
+    let (amax, sum_sq) = crate::host_simd::amax_and_sum_sq_f64(x_f32);
     let l2 = sum_sq.sqrt() as f32;
     let guard_min = if max_w_l2 > 0.0 {
         (l2 * max_w_l2) / ARIES_ACC_I30_GUARD_MAX
@@ -3455,12 +3452,7 @@ fn quantize_input_dynamic_a16(
     max_w_l2: f32,
     dst_u8: &mut [u8],
 ) -> f32 {
-    let mut amax = 0.0f32;
-    let mut sum_sq = 0.0f64;
-    for &v in x_f32 {
-        amax = amax.max(v.abs());
-        sum_sq += f64::from(v) * f64::from(v);
-    }
+    let (amax, sum_sq) = crate::host_simd::amax_and_sum_sq_f64(x_f32);
     let l2 = sum_sq.sqrt() as f32;
     let guard_min = if max_w_l2 > 0.0 {
         (l2 * max_w_l2) / ARIES_ACC_I30_GUARD_MAX
@@ -3469,27 +3461,7 @@ fn quantize_input_dynamic_a16(
     };
     let dyn_in = (amax / (ARIES_A16_MAX as f32)).max(guard_min).max(1e-9);
     let inv_dyn = 1.0 / dyn_in;
-    let tiles = x_f32.len().div_ceil(ARIES_TILE_IC);
-    debug_assert!(dst_u8.len() >= tiles * 128);
-    for t in 0..tiles {
-        let base = t * 128;
-        let x0 = t * ARIES_TILE_IC;
-        for c in 0..ARIES_TILE_IC {
-            let idx = x0 + c;
-            if idx < x_f32.len() {
-                let q = (x_f32[idx] * inv_dyn)
-                    .round()
-                    .clamp(ARIES_A16_MIN as f32, ARIES_A16_MAX as f32)
-                    as i32;
-                let (hi, lo) = encode_a16_s8s8_lane(q);
-                dst_u8[base + c] = hi as u8;
-                dst_u8[base + ARIES_TILE_IC + c] = lo as u8;
-            } else {
-                dst_u8[base + c] = 0;
-                dst_u8[base + ARIES_TILE_IC + c] = 0;
-            }
-        }
-    }
+    crate::host_simd::quantize_a16_tiles_into(x_f32, inv_dyn, dst_u8);
     dyn_in / in_scale.max(1e-12)
 }
 
@@ -3516,15 +3488,20 @@ fn dequant_o16_into(raw: &[u8], n: usize, out_scales: &[f32], inv_ratio: f32, ds
         let base = t * 128;
         let o0 = t * ARIES_TILE_OC;
         let lim = ARIES_TILE_OC.min(n - o0);
-        for c in 0..lim {
-            let v = decode_a16_s8s8_lane(raw[base + c] as i8, raw[base + ARIES_TILE_OC + c] as i8);
-            let sc = if per_ch {
-                out_scales[o0 + c] * inv_ratio
-            } else {
-                fallback
-            };
-            dst[o0 + c] = (v as f32) * sc;
-        }
+        let sc_slice = if per_ch {
+            &out_scales[o0..o0 + lim]
+        } else {
+            &[]
+        };
+        crate::host_simd::dequant_o16_tile_into(
+            &raw[base..base + lim],
+            &raw[base + ARIES_TILE_OC..base + ARIES_TILE_OC + lim],
+            sc_slice,
+            fallback,
+            per_ch,
+            inv_ratio,
+            &mut dst[o0..o0 + lim],
+        );
     }
 }
 
@@ -3749,44 +3726,77 @@ fn dequant_planar_per_oc_tile_into(
     let oc_stride = m_rows * tile_bytes;
     let per_ch = out_scales.len() >= n;
     let fallback_scale = out_scales.first().copied().unwrap_or(1.0);
-    for t in 0..oc_tiles {
-        let base = t * oc_stride;
-        let o0 = t * ARIES_TILE_OC;
-        let lim = ARIES_TILE_OC.min(n - o0);
-        if out_is_16 {
-            let lo_base = base + m_rows * 64;
-            for (r, &inv_ratio) in inv_ratios.iter().enumerate().take(rows_valid) {
-                let hi_row = &raw[base + r * 64..base + r * 64 + lim];
-                let lo_row = &raw[lo_base + r * 64..lo_base + r * 64 + lim];
-                let out_base = (row_off + r) * total_n + global_off + o0;
-                let dst = &mut dst_rows[out_base..out_base + lim];
-                let fallback = fallback_scale * inv_ratio;
-                for c in 0..lim {
-                    let v = decode_a16_s8s8_lane(hi_row[c] as i8, lo_row[c] as i8);
-                    let sc = if per_ch {
-                        out_scales[o0 + c] * inv_ratio
-                    } else {
-                        fallback
-                    };
-                    dst[c] = (v as f32) * sc;
+    let dequant_rows = |r_start: usize, row_dst: &mut [f32]| {
+        let count = row_dst.len() / total_n;
+        for t in 0..oc_tiles {
+            let base = t * oc_stride;
+            let o0 = t * ARIES_TILE_OC;
+            let lim = ARIES_TILE_OC.min(n - o0);
+            let sc_slice = if per_ch {
+                &out_scales[o0..o0 + lim]
+            } else {
+                &[]
+            };
+            if out_is_16 {
+                let lo_base = base + m_rows * 64;
+                for local_r in 0..count {
+                    let r = r_start + local_r;
+                    let inv_ratio = inv_ratios[r];
+                    let hi_row = &raw[base + r * 64..base + r * 64 + lim];
+                    let lo_row = &raw[lo_base + r * 64..lo_base + r * 64 + lim];
+                    let out_base = local_r * total_n + global_off + o0;
+                    crate::host_simd::dequant_o16_tile_into(
+                        hi_row,
+                        lo_row,
+                        sc_slice,
+                        fallback_scale * inv_ratio,
+                        per_ch,
+                        inv_ratio,
+                        &mut row_dst[out_base..out_base + lim],
+                    );
                 }
-            }
-        } else {
-            for (r, &inv_ratio) in inv_ratios.iter().enumerate().take(rows_valid) {
-                let row_raw = &raw[base + r * 64..base + r * 64 + lim];
-                let out_base = (row_off + r) * total_n + global_off + o0;
-                let dst = &mut dst_rows[out_base..out_base + lim];
-                let fallback = fallback_scale * inv_ratio;
-                for c in 0..lim {
-                    let sc = if per_ch {
-                        out_scales[o0 + c] * inv_ratio
-                    } else {
-                        fallback
-                    };
-                    dst[c] = f32::from(row_raw[c] as i8) * sc;
+            } else {
+                for local_r in 0..count {
+                    let r = r_start + local_r;
+                    let inv_ratio = inv_ratios[r];
+                    let row_raw = &raw[base + r * 64..base + r * 64 + lim];
+                    let out_base = local_r * total_n + global_off + o0;
+                    let dst = &mut row_dst[out_base..out_base + lim];
+                    let fallback = fallback_scale * inv_ratio;
+                    for c in 0..lim {
+                        let sc = if per_ch {
+                            out_scales[o0 + c] * inv_ratio
+                        } else {
+                            fallback
+                        };
+                        dst[c] = f32::from(row_raw[c] as i8) * sc;
+                    }
                 }
             }
         }
+    };
+
+    let out_slice = &mut dst_rows[row_off * total_n..(row_off + rows_valid) * total_n];
+    let n_threads = crate::host_simd::host_thread_cap().min(rows_valid);
+    if rows_valid >= 16 && rows_valid.saturating_mul(n) >= 65_536 && n_threads > 1 {
+        let rows_per_chunk = rows_valid.div_ceil(n_threads);
+        let mut chunk_lens = Vec::with_capacity(n_threads);
+        let mut r_starts = Vec::with_capacity(n_threads);
+        let mut r = 0usize;
+        while r < rows_valid {
+            let take = rows_per_chunk.min(rows_valid - r);
+            r_starts.push(r);
+            chunk_lens.push(take * total_n);
+            r += take;
+        }
+        crate::host_simd::parallel_for_chunks_mut(
+            out_slice,
+            &chunk_lens,
+            n_threads,
+            |ci, chunk| dequant_rows(r_starts[ci], chunk),
+        );
+    } else {
+        dequant_rows(0, out_slice);
     }
 }
 
@@ -3806,7 +3816,7 @@ fn stage_batched_rows_into(
         var.input_layout,
         GemmInputLayout::PlanarTileMajor | GemmInputLayout::ParityChunkRow
     );
-    let mut inv_ratios = Vec::with_capacity(rows_valid);
+    let mut inv_ratios = vec![0.0f32; rows_valid];
     {
         let target: &mut [u8] = if needs_repack {
             row_major_scratch.resize(var.in_bytes, 0);
@@ -3814,19 +3824,49 @@ fn stage_batched_rows_into(
         } else {
             dst
         };
-        for r in 0..rows_valid {
-            let x_row = &x_rows[r * k..(r + 1) * k];
-            let row_dst = &mut target[r * row_bytes..(r + 1) * row_bytes];
-            let ratio = if shard.in_is_16 {
-                quantize_input_dynamic_a16(x_row, shard.in_scale, max_w_l2, row_dst)
-            } else {
-                let ratio = quantize_input_dynamic(x_row, shard.in_scale, &mut row_dst[..k]);
-                if row_bytes > k {
-                    row_dst[k..].fill(0);
-                }
-                ratio
-            };
-            inv_ratios.push(ratio);
+        let in_is_16 = shard.in_is_16;
+        let in_scale = shard.in_scale;
+        let quant_chunk = |r_start: usize, dst_chunk: &mut [u8], ratio_chunk: &mut [f32]| {
+            for (local_r, ratio_out) in ratio_chunk.iter_mut().enumerate() {
+                let r = r_start + local_r;
+                let x_row = &x_rows[r * k..(r + 1) * k];
+                let row_dst = &mut dst_chunk[local_r * row_bytes..(local_r + 1) * row_bytes];
+                *ratio_out = if in_is_16 {
+                    quantize_input_dynamic_a16(x_row, in_scale, max_w_l2, row_dst)
+                } else {
+                    let ratio = quantize_input_dynamic(x_row, in_scale, &mut row_dst[..k]);
+                    if row_bytes > k {
+                        row_dst[k..].fill(0);
+                    }
+                    ratio
+                };
+            }
+        };
+        let valid_target = &mut target[..rows_valid * row_bytes];
+        let n_threads = crate::host_simd::host_thread_cap().min(rows_valid);
+        if rows_valid >= 16 && rows_valid.saturating_mul(k) >= 65_536 && n_threads > 1 {
+            let rows_per_chunk = rows_valid.div_ceil(n_threads);
+            let mut dst_lens = Vec::with_capacity(n_threads);
+            let mut rat_lens = Vec::with_capacity(n_threads);
+            let mut r_starts = Vec::with_capacity(n_threads);
+            let mut r = 0usize;
+            while r < rows_valid {
+                let take = rows_per_chunk.min(rows_valid - r);
+                r_starts.push(r);
+                dst_lens.push(take * row_bytes);
+                rat_lens.push(take);
+                r += take;
+            }
+            crate::host_simd::parallel_for_chunks_mut2(
+                valid_target,
+                &dst_lens,
+                &mut inv_ratios,
+                &rat_lens,
+                n_threads,
+                |ci, dst_c, rat_c| quant_chunk(r_starts[ci], dst_c, rat_c),
+            );
+        } else {
+            quant_chunk(0, valid_target, &mut inv_ratios);
         }
         if rows_valid < m_rows {
             target[rows_valid * row_bytes..m_rows * row_bytes].fill(0);
@@ -4070,30 +4110,7 @@ fn argmax_raw_bytes(raw: &[u8], out_scales: &[f32], inv_ratio: f32) -> (usize, f
 
 #[inline]
 fn argmax_raw_o16_bytes(raw: &[u8], n: usize, out_scales: &[f32], inv_ratio: f32) -> (usize, f32) {
-    let mut best_i = 0usize;
-    let mut best_v = f32::NEG_INFINITY;
-    let per_ch = out_scales.len() >= n;
-    let fallback = out_scales.first().copied().unwrap_or(1.0) * inv_ratio;
-    let tiles = n.div_ceil(ARIES_TILE_OC);
-    for t in 0..tiles {
-        let base = t * 128;
-        let o0 = t * ARIES_TILE_OC;
-        let lim = ARIES_TILE_OC.min(n - o0);
-        for c in 0..lim {
-            let q = decode_a16_s8s8_lane(raw[base + c] as i8, raw[base + ARIES_TILE_OC + c] as i8);
-            let sc = if per_ch {
-                out_scales[o0 + c] * inv_ratio
-            } else {
-                fallback
-            };
-            let v = (q as f32) * sc;
-            if v > best_v {
-                best_v = v;
-                best_i = o0 + c;
-            }
-        }
-    }
-    (best_i, best_v)
+    crate::host_simd::argmax_o16_into(raw, n, out_scales, inv_ratio)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4245,9 +4262,7 @@ impl HostTable {
         match &self.data {
             HostTableData::Q8(data, scales) => {
                 let scale = scales[row_idx] * scale_mul;
-                for (&b, d) in data[start..end].iter().zip(dst) {
-                    *d = f32::from(b as i8) * scale;
-                }
+                crate::host_simd::decode_q8_row_scaled(&data[start..end], scale, dst);
             }
             HostTableData::Q4(data, scales) => {
                 let scale = scales[row_idx] * scale_mul;
@@ -4468,43 +4483,22 @@ pub(crate) fn fwht_blocks_inplace(x: &mut [f32], max_block: usize) {
 
 #[inline]
 pub(crate) fn rms_norm_into(x: &[f32], gamma: &[f32], eps: f32, dst: &mut [f32]) {
-    let ms = x.iter().map(|&v| v * v).sum::<f32>() / (x.len() as f32);
-    let inv = 1.0 / (ms + eps).sqrt();
-    for ((&xv, &gv), d) in x.iter().zip(gamma.iter()).zip(dst.iter_mut()) {
-        *d = xv * inv * gv;
-    }
+    crate::host_simd::rms_norm_into(x, gamma, eps, dst);
 }
 
 #[inline]
 pub(crate) fn rms_norm_add_into(x: &[f32], gamma: &[f32], eps: f32, acc: &mut [f32]) {
-    let ms = x.iter().map(|&v| v * v).sum::<f32>() / (x.len() as f32);
-    let inv = 1.0 / (ms + eps).sqrt();
-    for ((&xv, &gv), a) in x.iter().zip(gamma.iter()).zip(acc.iter_mut()) {
-        *a += xv * inv * gv;
-    }
+    crate::host_simd::rms_norm_add_into(x, gamma, eps, acc);
 }
 
 #[inline]
 pub(crate) fn rms_norm_heads_inplace(x: &mut [f32], gamma: &[f32], eps: f32) {
-    let hd = gamma.len();
-    for head in x.chunks_exact_mut(hd) {
-        let ms = head.iter().map(|&v| v * v).sum::<f32>() / (hd as f32);
-        let inv = 1.0 / (ms + eps).sqrt();
-        for (v, &g) in head.iter_mut().zip(gamma.iter()) {
-            *v = *v * inv * g;
-        }
-    }
+    crate::host_simd::rms_norm_heads_inplace(x, gamma, eps);
 }
 
 #[inline]
 pub(crate) fn v_norm_heads_inplace(x: &mut [f32], head_dim: usize, eps: f32) {
-    for head in x.chunks_exact_mut(head_dim) {
-        let ms = head.iter().map(|&v| v * v).sum::<f32>() / (head_dim as f32);
-        let inv = 1.0 / (ms + eps).sqrt();
-        for v in head.iter_mut() {
-            *v *= inv;
-        }
-    }
+    crate::host_simd::v_norm_heads_inplace(x, head_dim, eps);
 }
 
 #[inline]
@@ -4590,14 +4584,7 @@ impl RopeTable {
         let rp = self.rot_pairs;
         let cs = &self.cos[pos * rp..(pos + 1) * rp];
         let sn = &self.sin[pos * rp..(pos + 1) * rp];
-        for head in x.chunks_exact_mut(hd) {
-            for d in 0..rp {
-                let a = head[d];
-                let b = head[half + d];
-                head[d] = a * cs[d] - b * sn[d];
-                head[half + d] = b * cs[d] + a * sn[d];
-            }
-        }
+        crate::host_simd::rope_apply_inplace(x, hd, half, rp, cs, sn);
     }
 }
 
@@ -4640,6 +4627,93 @@ impl FlatKvCache {
 
     #[inline]
     #[allow(clippy::too_many_arguments)]
+    fn attend_head_into(
+        &self,
+        h: usize,
+        gqa: usize,
+        t_start: usize,
+        seq_len: usize,
+        scale: f32,
+        qh: &[f32],
+        scores_buf: &mut [f32],
+        dst: &mut [f32],
+    ) {
+        let hd = self.head_dim;
+        let win_len = seq_len - t_start;
+        let kv_h = h / gqa;
+        let k_head_base = kv_h * self.max_seq * hd;
+        let v_head_base = kv_h * self.max_seq * hd;
+
+        let mut max_s = f32::NEG_INFINITY;
+        let mut wi = 0usize;
+        while wi + 4 <= win_len {
+            let t0 = t_start + wi;
+            let k0 = &self.k[k_head_base + t0 * hd..k_head_base + (t0 + 1) * hd];
+            let k1 = &self.k[k_head_base + (t0 + 1) * hd..k_head_base + (t0 + 2) * hd];
+            let k2 = &self.k[k_head_base + (t0 + 2) * hd..k_head_base + (t0 + 3) * hd];
+            let k3 = &self.k[k_head_base + (t0 + 3) * hd..k_head_base + (t0 + 4) * hd];
+            let dots = crate::host_simd::dot4_f32(qh, k0, k1, k2, k3);
+            for j in 0..4 {
+                let s = dots[j] * scale;
+                scores_buf[wi + j] = s;
+                if s > max_s {
+                    max_s = s;
+                }
+            }
+            wi += 4;
+        }
+        while wi < win_len {
+            let t = t_start + wi;
+            let kh = &self.k[k_head_base + t * hd..k_head_base + (t + 1) * hd];
+            let s = crate::host_simd::dot_f32(qh, kh) * scale;
+            scores_buf[wi] = s;
+            if s > max_s {
+                max_s = s;
+            }
+            wi += 1;
+        }
+        let scores = &mut scores_buf[..win_len];
+        let sum = crate::host_simd::softmax_exp_sum_inplace(scores, max_s);
+        let inv = (1.0f64 / sum.max(1e-30)) as f32;
+        crate::host_simd::scale_inplace(scores, inv);
+        let v_slice = &self.v[v_head_base + t_start * hd..v_head_base + seq_len * hd];
+        crate::host_simd::axpy_pv_into(scores, v_slice, hd, dst);
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn attend_row_inline(
+        &self,
+        q: &[f32],
+        seq_len: usize,
+        n_heads: usize,
+        scale: f32,
+        sliding_window: Option<usize>,
+        scores_buf: &mut [f32],
+        out: &mut [f32],
+    ) {
+        let hd = self.head_dim;
+        let gqa = (n_heads / self.n_kv_heads.max(1)).max(1);
+        let t_start = match sliding_window {
+            Some(w) if w > 0 => seq_len.saturating_sub(w),
+            _ => 0,
+        };
+        for h in 0..n_heads {
+            self.attend_head_into(
+                h,
+                gqa,
+                t_start,
+                seq_len,
+                scale,
+                &q[h * hd..(h + 1) * hd],
+                scores_buf,
+                &mut out[h * hd..(h + 1) * hd],
+            );
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn attend_into(
         &self,
         q: &[f32],
@@ -4657,43 +4731,162 @@ impl FlatKvCache {
             _ => 0,
         };
         let win_len = seq_len - t_start;
+        let total_macs = win_len.saturating_mul(n_heads).saturating_mul(hd);
+        let n_threads = crate::host_simd::host_thread_cap().min(n_heads);
 
-        for h in 0..n_heads {
-            let kv_h = h / gqa;
-            let qh = &q[h * hd..(h + 1) * hd];
-            let k_head_base = kv_h * self.max_seq * hd;
-            let v_head_base = kv_h * self.max_seq * hd;
+        if n_heads > 1 && n_threads > 1 && total_macs >= 262_144 {
+            let heads_per = n_heads.div_ceil(n_threads);
+            let mut chunk_lens = Vec::with_capacity(n_threads);
+            let mut h_starts = Vec::with_capacity(n_threads);
+            let mut h = 0usize;
+            while h < n_heads {
+                let take = heads_per.min(n_heads - h);
+                h_starts.push(h);
+                chunk_lens.push(take * hd);
+                h += take;
+            }
+            crate::host_simd::parallel_for_chunks_mut(
+                &mut out[..n_heads * hd],
+                &chunk_lens,
+                n_threads,
+                |ci, out_chunk| {
+                    let h0 = h_starts[ci];
+                    let count = out_chunk.len() / hd;
+                    let mut local_scores = vec![0.0f32; win_len];
+                    for lh in 0..count {
+                        let head_idx = h0 + lh;
+                        self.attend_head_into(
+                            head_idx,
+                            gqa,
+                            t_start,
+                            seq_len,
+                            scale,
+                            &q[head_idx * hd..(head_idx + 1) * hd],
+                            &mut local_scores,
+                            &mut out_chunk[lh * hd..(lh + 1) * hd],
+                        );
+                    }
+                },
+            );
+            return;
+        }
+        self.attend_row_inline(q, seq_len, n_heads, scale, sliding_window, scores_buf, out);
+    }
 
-            let mut max_s = f32::NEG_INFINITY;
-            for (wi, t) in (t_start..seq_len).enumerate() {
-                let kh = &self.k[k_head_base + t * hd..k_head_base + (t + 1) * hd];
-                let mut dot = 0.0f32;
-                for d in 0..hd {
-                    dot += qh[d] * kh[d];
-                }
-                let s = dot * scale;
-                scores_buf[wi] = s;
-                if s > max_s {
-                    max_s = s;
-                }
+    /// Causal batched prefill attention over `rows` contiguous query tokens starting at `chunk_start`.
+    ///
+    /// Expects `K`/`V` for `chunk_start..chunk_start + rows` to already be written into the cache.
+    /// Partitions work across local CPU cores via the persistent host pool by cumulative causal
+    /// window length so triangular prefill chunks balance cleanly while remaining 0-ULP bit-exact
+    /// to sequential `attend_into`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn attend_batch_into(
+        &self,
+        chunk_start: usize,
+        rows: usize,
+        q_rows: &[f32],
+        q_stride: usize,
+        n_heads: usize,
+        scale: f32,
+        sliding_window: Option<usize>,
+        out_rows: &mut [f32],
+    ) {
+        if rows == 0 {
+            return;
+        }
+        let q_dim = n_heads.checked_mul(self.head_dim).expect("q_dim overflow");
+        assert!(
+            rows.checked_mul(q_dim)
+                .is_some_and(|need| out_rows.len() >= need)
+        );
+        assert!(
+            q_stride >= q_dim
+                && (rows - 1)
+                    .checked_mul(q_stride)
+                    .and_then(|v| v.checked_add(q_dim))
+                    .is_some_and(|need| q_rows.len() >= need)
+        );
+
+        let win_for = |r: usize| -> usize {
+            let seq_len = chunk_start + r + 1;
+            match sliding_window {
+                Some(w) if w > 0 => seq_len.min(w),
+                _ => seq_len,
             }
-            let mut sum = 0.0f64;
-            for sc in &mut scores_buf[..win_len] {
-                let e = crate::portable_math::portable_exp_f64(f64::from(*sc - max_s));
-                *sc = e as f32;
-                sum += e;
+        };
+        let total_win: usize = (0..rows).map(win_for).sum();
+        let total_macs = total_win.saturating_mul(q_dim);
+        let n_threads = crate::host_simd::host_thread_cap().min(rows);
+
+        if rows == 1 || n_threads <= 1 || total_macs < 262_144 {
+            let max_win = win_for(rows - 1);
+            let mut scores_buf = vec![0.0f32; max_win];
+            for r in 0..rows {
+                let q_r = &q_rows[r * q_stride..r * q_stride + q_dim];
+                let out_r = &mut out_rows[r * q_dim..(r + 1) * q_dim];
+                self.attend_row_inline(
+                    q_r,
+                    chunk_start + r + 1,
+                    n_heads,
+                    scale,
+                    sliding_window,
+                    &mut scores_buf,
+                    out_r,
+                );
             }
-            let inv = (1.0f64 / sum.max(1e-30)) as f32;
-            let dst = &mut out[h * hd..(h + 1) * hd];
-            dst.fill(0.0);
-            for (wi, t) in (t_start..seq_len).enumerate() {
-                let w = scores_buf[wi] * inv;
-                let vh = &self.v[v_head_base + t * hd..v_head_base + (t + 1) * hd];
-                for d in 0..hd {
-                    dst[d] += w * vh[d];
-                }
+            return;
+        }
+
+        // Work-balanced contiguous row splits using cumulative causal window length.
+        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(n_threads);
+        let mut chunk_lens: Vec<usize> = Vec::with_capacity(n_threads);
+        let mut cur_start = 0usize;
+        let mut cum = 0usize;
+        for tid in 0..n_threads {
+            let target = (tid + 1).saturating_mul(total_win) / n_threads;
+            let mut r = cur_start;
+            while r < rows && (r == cur_start || cum < target) {
+                cum += win_for(r);
+                r += 1;
+            }
+            if tid + 1 == n_threads {
+                r = rows;
+            }
+            if r > cur_start {
+                ranges.push((cur_start, r));
+                chunk_lens.push((r - cur_start) * q_dim);
+                cur_start = r;
+            }
+            if cur_start >= rows {
+                break;
             }
         }
+
+        crate::host_simd::parallel_for_chunks_mut(
+            &mut out_rows[..rows * q_dim],
+            &chunk_lens,
+            n_threads,
+            |ci, slice_out| {
+                let (r_start, r_end) = ranges[ci];
+                let count = r_end - r_start;
+                let max_win = win_for(r_end - 1);
+                let mut scores_buf = vec![0.0f32; max_win];
+                for local_r in 0..count {
+                    let r = r_start + local_r;
+                    let q_r = &q_rows[r * q_stride..r * q_stride + q_dim];
+                    let out_r = &mut slice_out[local_r * q_dim..(local_r + 1) * q_dim];
+                    self.attend_row_inline(
+                        q_r,
+                        chunk_start + r + 1,
+                        n_heads,
+                        scale,
+                        sliding_window,
+                        &mut scores_buf,
+                        out_r,
+                    );
+                }
+            },
+        );
     }
 }
 
@@ -5809,9 +6002,11 @@ impl Gemma4PackRunner {
                     )?;
                 }
             }
-            for i in 0..inter {
-                sc.act_buf[i] = gelu_pytorch_tanh(sc.gu_buf[i]) * sc.gu_buf[inter + i];
-            }
+            crate::host_simd::gelu_mul_into(
+                &sc.gu_buf[..inter],
+                &sc.gu_buf[inter..2 * inter],
+                &mut sc.act_buf[..inter],
+            );
             apply_prep_inplace(
                 &mut sc.act_buf[..inter],
                 hblk,
@@ -5843,9 +6038,7 @@ impl Gemma4PackRunner {
                     npu_ns,
                 )?;
                 let ple_slice = &sc.tok_ple[l_idx * ple_dim..(l_idx + 1) * ple_dim];
-                for d in 0..ple_dim {
-                    sc.pg_buf[d] = gelu_pytorch_tanh(sc.pg_buf[d]) * ple_slice[d];
-                }
+                crate::host_simd::gelu_mul_inplace(&mut sc.pg_buf[..ple_dim], ple_slice);
                 apply_prep_inplace(
                     &mut sc.pg_buf[..ple_dim],
                     hblk,
@@ -5870,9 +6063,7 @@ impl Gemma4PackRunner {
             }
 
             let ls = layer.layer_scalar;
-            for v in &mut sc.hidden {
-                *v *= ls;
-            }
+            crate::host_simd::scale_inplace(&mut sc.hidden, ls);
         }
 
         rms_norm_into(&sc.hidden, &self.final_norm, eps, &mut sc.xn);
@@ -6113,16 +6304,17 @@ impl Gemma4PackRunner {
                             let q_part = &mut q_rows[r * q_dim..(r + 1) * q_dim];
                             rms_norm_heads_inplace(q_part, &layer.q_norm, eps);
                             rope.apply_inplace(q_part, pos);
-                            kv.attend_into(
-                                q_part,
-                                pos + 1,
-                                self.cfg.num_attention_heads,
-                                1.0,
-                                sw,
-                                &mut self.scratch.scores_buf,
-                                &mut attn_rows[r * q_dim..(r + 1) * q_dim],
-                            );
                         }
+                        kv.attend_batch_into(
+                            chunk_start,
+                            c,
+                            &q_rows,
+                            q_dim,
+                            self.cfg.num_attention_heads,
+                            1.0,
+                            sw,
+                            &mut attn_rows,
+                        );
                     }
                     AttnProj::FusedQk(qkp) => {
                         let stride = q_dim + kv_dim;
@@ -6151,16 +6343,17 @@ impl Gemma4PackRunner {
                             rope.apply_inplace(k_part, pos);
                             v_norm_heads_inplace(&mut v_part, hd, eps);
                             kv.write_pos(pos, k_part, &v_part);
-                            kv.attend_into(
-                                q_part,
-                                pos + 1,
-                                self.cfg.num_attention_heads,
-                                1.0,
-                                sw,
-                                &mut self.scratch.scores_buf,
-                                &mut attn_rows[r * q_dim..(r + 1) * q_dim],
-                            );
                         }
+                        kv.attend_batch_into(
+                            chunk_start,
+                            c,
+                            &qk_rows,
+                            stride,
+                            self.cfg.num_attention_heads,
+                            1.0,
+                            sw,
+                            &mut attn_rows,
+                        );
                     }
                     AttnProj::FusedQkv(qkvp) => {
                         let stride = q_dim + 2 * kv_dim;
@@ -6188,16 +6381,17 @@ impl Gemma4PackRunner {
                             rope.apply_inplace(k_part, pos);
                             v_norm_heads_inplace(v_part, hd, eps);
                             kv.write_pos(pos, k_part, v_part);
-                            kv.attend_into(
-                                q_part,
-                                pos + 1,
-                                self.cfg.num_attention_heads,
-                                1.0,
-                                sw,
-                                &mut self.scratch.scores_buf,
-                                &mut attn_rows[r * q_dim..(r + 1) * q_dim],
-                            );
                         }
+                        kv.attend_batch_into(
+                            chunk_start,
+                            c,
+                            &qkv_rows,
+                            stride,
+                            self.cfg.num_attention_heads,
+                            1.0,
+                            sw,
+                            &mut attn_rows,
+                        );
                     }
                     AttnProj::SeparateQk { q, k } => {
                         let mut q_rows = vec![0.0f32; c * q_dim];
@@ -6237,16 +6431,17 @@ impl Gemma4PackRunner {
                             rope.apply_inplace(k_part, pos);
                             v_norm_heads_inplace(&mut v_part, hd, eps);
                             kv.write_pos(pos, k_part, &v_part);
-                            kv.attend_into(
-                                q_part,
-                                pos + 1,
-                                self.cfg.num_attention_heads,
-                                1.0,
-                                sw,
-                                &mut self.scratch.scores_buf,
-                                &mut attn_rows[r * q_dim..(r + 1) * q_dim],
-                            );
                         }
+                        kv.attend_batch_into(
+                            chunk_start,
+                            c,
+                            &q_rows,
+                            q_dim,
+                            self.cfg.num_attention_heads,
+                            1.0,
+                            sw,
+                            &mut attn_rows,
+                        );
                     }
                     AttnProj::SeparateQkv { q, k, v } => {
                         let mut q_rows = vec![0.0f32; c * q_dim];
@@ -6297,16 +6492,17 @@ impl Gemma4PackRunner {
                             rope.apply_inplace(k_part, pos);
                             v_norm_heads_inplace(v_part, hd, eps);
                             kv.write_pos(pos, k_part, v_part);
-                            kv.attend_into(
-                                q_part,
-                                pos + 1,
-                                self.cfg.num_attention_heads,
-                                1.0,
-                                sw,
-                                &mut self.scratch.scores_buf,
-                                &mut attn_rows[r * q_dim..(r + 1) * q_dim],
-                            );
                         }
+                        kv.attend_batch_into(
+                            chunk_start,
+                            c,
+                            &q_rows,
+                            q_dim,
+                            self.cfg.num_attention_heads,
+                            1.0,
+                            sw,
+                            &mut attn_rows,
+                        );
                     }
                 }
 
@@ -6357,11 +6553,47 @@ impl Gemma4PackRunner {
                             &mut gu_rows,
                             npu_ns,
                         )?;
-                        for r in 0..c {
-                            let gu_r = &gu_rows[r * 2 * inter..(r + 1) * 2 * inter];
-                            let act_r = &mut act_rows[r * inter..(r + 1) * inter];
-                            for i in 0..inter {
-                                act_r[i] = gelu_pytorch_tanh(gu_r[i]) * gu_r[inter + i];
+                        let n_threads = crate::host_simd::host_thread_cap().min(c);
+                        if c >= 16 && c.saturating_mul(inter) >= 65_536 && n_threads > 1 {
+                            let rows_per = c.div_ceil(n_threads);
+                            let mut chunk_lens = Vec::with_capacity(n_threads);
+                            let mut r_starts = Vec::with_capacity(n_threads);
+                            let mut r = 0usize;
+                            while r < c {
+                                let take = rows_per.min(c - r);
+                                r_starts.push(r);
+                                chunk_lens.push(take * inter);
+                                r += take;
+                            }
+                            crate::host_simd::parallel_for_chunks_mut(
+                                &mut act_rows,
+                                &chunk_lens,
+                                n_threads,
+                                |ci, act_c| {
+                                    let r0 = r_starts[ci];
+                                    let count = act_c.len() / inter;
+                                    let gu_c = &gu_rows[r0 * 2 * inter..(r0 + count) * 2 * inter];
+                                    for (gu_r, act_r) in gu_c
+                                        .chunks_exact(2 * inter)
+                                        .zip(act_c.chunks_exact_mut(inter))
+                                    {
+                                        crate::host_simd::gelu_mul_into(
+                                            &gu_r[..inter],
+                                            &gu_r[inter..2 * inter],
+                                            act_r,
+                                        );
+                                    }
+                                },
+                            );
+                        } else {
+                            for r in 0..c {
+                                let gu_r = &gu_rows[r * 2 * inter..(r + 1) * 2 * inter];
+                                let act_r = &mut act_rows[r * inter..(r + 1) * inter];
+                                crate::host_simd::gelu_mul_into(
+                                    &gu_r[..inter],
+                                    &gu_r[inter..2 * inter],
+                                    act_r,
+                                );
                             }
                         }
                     }
@@ -6390,13 +6622,34 @@ impl Gemma4PackRunner {
                             &mut u_rows,
                             npu_ns,
                         )?;
-                        for r in 0..c {
-                            let g_r = &g_rows[r * inter..(r + 1) * inter];
-                            let u_r = &u_rows[r * inter..(r + 1) * inter];
-                            let act_r = &mut act_rows[r * inter..(r + 1) * inter];
-                            for i in 0..inter {
-                                act_r[i] = gelu_pytorch_tanh(g_r[i]) * u_r[i];
+                        let n_threads = crate::host_simd::host_thread_cap().min(c);
+                        if c >= 16 && c.saturating_mul(inter) >= 65_536 && n_threads > 1 {
+                            let rows_per = c.div_ceil(n_threads);
+                            let mut chunk_lens = Vec::with_capacity(n_threads);
+                            let mut r_starts = Vec::with_capacity(n_threads);
+                            let mut r = 0usize;
+                            while r < c {
+                                let take = rows_per.min(c - r);
+                                r_starts.push(r);
+                                chunk_lens.push(take * inter);
+                                r += take;
                             }
+                            crate::host_simd::parallel_for_chunks_mut(
+                                &mut act_rows,
+                                &chunk_lens,
+                                n_threads,
+                                |ci, act_c| {
+                                    let off = r_starts[ci] * inter;
+                                    let len = act_c.len();
+                                    crate::host_simd::gelu_mul_into(
+                                        &g_rows[off..off + len],
+                                        &u_rows[off..off + len],
+                                        act_c,
+                                    );
+                                },
+                            );
+                        } else {
+                            crate::host_simd::gelu_mul_into(&g_rows, &u_rows, &mut act_rows);
                         }
                     }
                 }
@@ -6448,9 +6701,7 @@ impl Gemma4PackRunner {
                         let pg_r = &mut pg_rows[r * ple_dim..(r + 1) * ple_dim];
                         let ple_slice = &tok_ple_rows[r * total_ple + l_idx * ple_dim
                             ..r * total_ple + (l_idx + 1) * ple_dim];
-                        for d in 0..ple_dim {
-                            pg_r[d] = gelu_pytorch_tanh(pg_r[d]) * ple_slice[d];
-                        }
+                        crate::host_simd::gelu_mul_inplace(pg_r, ple_slice);
                         apply_prep_inplace(pg_r, hblk, layer.ple_proj_smooth_inv.as_deref());
                     }
                     run_sharded_proj_batched(
@@ -6476,9 +6727,7 @@ impl Gemma4PackRunner {
                 }
 
                 let ls = layer.layer_scalar;
-                for v in &mut h_rows {
-                    *v *= ls;
-                }
+                crate::host_simd::scale_inplace(&mut h_rows, ls);
             }
 
             let _ = &mut tok_ple_rows;
@@ -6846,9 +7095,11 @@ impl Gemma4PackRunner {
                         )?;
                     }
                 }
-                for j in 0..inter {
-                    sc.act_buf[j] = gelu_pytorch_tanh(sc.gu_buf[j]) * sc.gu_buf[inter + j];
-                }
+                crate::host_simd::gelu_mul_into(
+                    &sc.gu_buf[..inter],
+                    &sc.gu_buf[inter..2 * inter],
+                    &mut sc.act_buf[..inter],
+                );
                 apply_prep_inplace(
                     &mut sc.act_buf[..inter],
                     hblk,
@@ -6867,9 +7118,7 @@ impl Gemma4PackRunner {
                 rms_norm_add_into(&sc.down_buf[..h], &layer.post_ff_ln, eps, hs);
 
                 let ls = layer.layer_scalar;
-                for v in hs.iter_mut() {
-                    *v *= ls;
-                }
+                crate::host_simd::scale_inplace(hs, ls);
             }
         }
         Ok(())
@@ -9108,6 +9357,104 @@ mod tests {
             out[0]
         );
         assert!(out[1..].iter().all(|&x| x.to_bits() == 0));
+    }
+
+    #[test]
+    fn flat_kv_cache_attend_batch_and_parallel_heads_match_sequential_bit_exact() {
+        let mut seed = 0xfeed_face_cafe_beefu64;
+        let mut next_f32 = |scale: f32| -> f32 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (((seed >> 33) as i32) as f32 / (i32::MAX as f32)) * scale
+        };
+
+        for &(n_heads, n_kv_heads, hd, sliding) in &[
+            (16usize, 8usize, 128usize, None),
+            (8, 2, 256, Some(64)),
+            (8, 1, 512, None),
+        ] {
+            let max_seq = 160usize;
+            let mut kv = FlatKvCache::new(max_seq, n_kv_heads, hd).unwrap();
+            let q_dim = n_heads * hd;
+            let kv_dim = n_kv_heads * hd;
+            for pos in 0..max_seq {
+                let k: Vec<f32> = (0..kv_dim).map(|_| next_f32(1.5)).collect();
+                let v: Vec<f32> = (0..kv_dim).map(|_| next_f32(1.5)).collect();
+                kv.write_pos(pos, &k, &v);
+            }
+
+            // 1. Batched prefill (chunk_start=0 and chunk_start=96, rows=64, strided QKV layout)
+            //    must match sequential row-by-row `attend_row_inline` at 0 ULP.
+            let q_stride = q_dim + 2 * kv_dim;
+            let scale = (hd as f32).sqrt().recip();
+            for &(chunk_start, rows) in &[(0usize, 64usize), (96, 64), (13, 19)] {
+                let q_rows: Vec<f32> = (0..rows * q_stride).map(|_| next_f32(1.5)).collect();
+                let mut out_batch = vec![0.0f32; rows * q_dim];
+                kv.attend_batch_into(
+                    chunk_start,
+                    rows,
+                    &q_rows,
+                    q_stride,
+                    n_heads,
+                    scale,
+                    sliding,
+                    &mut out_batch,
+                );
+                let mut out_seq = vec![0.0f32; rows * q_dim];
+                let mut scores_buf = vec![0.0f32; max_seq];
+                for r in 0..rows {
+                    kv.attend_row_inline(
+                        &q_rows[r * q_stride..r * q_stride + q_dim],
+                        chunk_start + r + 1,
+                        n_heads,
+                        scale,
+                        sliding,
+                        &mut scores_buf,
+                        &mut out_seq[r * q_dim..(r + 1) * q_dim],
+                    );
+                }
+                for (i, (&a, &b)) in out_batch.iter().zip(out_seq.iter()).enumerate() {
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "batch mismatch (heads={n_heads}, hd={hd}, start={chunk_start}, rows={rows})[{i}]"
+                    );
+                }
+            }
+
+            // 2. Single-token head-parallel `attend_into` at seq_len=max_seq matches inline 0 ULP.
+            let q_one: Vec<f32> = (0..q_dim).map(|_| next_f32(1.5)).collect();
+            let mut out_par = vec![0.0f32; q_dim];
+            let mut out_ref = vec![0.0f32; q_dim];
+            let mut scores_a = vec![0.0f32; max_seq];
+            let mut scores_b = vec![0.0f32; max_seq];
+            kv.attend_into(
+                &q_one,
+                max_seq,
+                n_heads,
+                scale,
+                sliding,
+                &mut scores_a,
+                &mut out_par,
+            );
+            kv.attend_row_inline(
+                &q_one,
+                max_seq,
+                n_heads,
+                scale,
+                sliding,
+                &mut scores_b,
+                &mut out_ref,
+            );
+            for (i, (&a, &b)) in out_par.iter().zip(out_ref.iter()).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "parallel head mismatch (heads={n_heads}, hd={hd})[{i}]"
+                );
+            }
+        }
     }
 
     /// Build a synthetic 4-bank striped Global8 MXQv7 container (`K=64, N=512`, 8 OC tiles split

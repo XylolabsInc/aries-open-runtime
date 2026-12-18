@@ -55,9 +55,7 @@ fn softplus_f32(x: f32) -> f32 {
 #[inline]
 fn add_bias_inplace(x: &mut [f32], bias: Option<&[f32]>) {
     if let Some(b) = bias {
-        for (xi, &bi) in x.iter_mut().zip(b.iter()) {
-            *xi += bi;
-        }
+        crate::host_simd::add_inplace(x, b);
     }
 }
 
@@ -243,14 +241,7 @@ impl PartialRopeTable {
         }
         let cs = &self.cos[pos * half..(pos + 1) * half];
         let sn = &self.sin[pos * half..(pos + 1) * half];
-        for head in x.chunks_exact_mut(hd) {
-            for i in 0..half {
-                let x1 = head[i];
-                let x2 = head[i + half];
-                head[i] = x1 * cs[i] - x2 * sn[i];
-                head[i + half] = x2 * cs[i] + x1 * sn[i];
-            }
-        }
+        crate::host_simd::rope_apply_inplace(x, hd, half, half, cs, sn);
     }
 }
 
@@ -931,11 +922,7 @@ impl GdnBlock {
             kv_mem[..dv].fill(0.0);
             for (i, &ki) in k_normed[..dk].iter().enumerate() {
                 let row = &mut state[i * dv..(i + 1) * dv];
-                for j in 0..dv {
-                    let s = row[j] * decay;
-                    row[j] = s;
-                    kv_mem[j] += s * ki;
-                }
+                crate::host_simd::gdn_decay_read_row(row, decay, ki, &mut kv_mem[..dv]);
             }
             for j in 0..dv {
                 kv_mem[j] = (v_raw[j] - kv_mem[j]) * beta;
@@ -944,11 +931,7 @@ impl GdnBlock {
             y_head[..dv].fill(0.0);
             for (i, (&ki, &qi)) in k_normed[..dk].iter().zip(q_normed[..dk].iter()).enumerate() {
                 let row = &mut state[i * dv..(i + 1) * dv];
-                for j in 0..dv {
-                    let s = row[j] + ki * kv_mem[j];
-                    row[j] = s;
-                    y_head[j] += s * qi;
-                }
+                crate::host_simd::gdn_delta_read_row(row, ki, qi, &kv_mem[..dv], &mut y_head[..dv]);
             }
 
             let y_ms: f64 = y_head[..dv]
@@ -1614,9 +1597,7 @@ impl QwenLlamaPackRunner {
                 }
             }
 
-            for i in 0..h {
-                sc.hidden[i] += sc.o_buf[i];
-            }
+            crate::host_simd::add_inplace(&mut sc.hidden[..h], &sc.o_buf[..h]);
 
             // MLP (SwiGLU)
             rms_norm_into(&sc.hidden, &layer.post_ln, eps, &mut sc.xn_rot);
@@ -1659,9 +1640,11 @@ impl QwenLlamaPackRunner {
                     )?;
                 }
             }
-            for i in 0..inter {
-                sc.act_buf[i] = silu_f32(sc.gu_buf[i]) * sc.gu_buf[inter + i];
-            }
+            crate::host_simd::silu_mul_into(
+                &sc.gu_buf[..inter],
+                &sc.gu_buf[inter..2 * inter],
+                &mut sc.act_buf[..inter],
+            );
             apply_prep_inplace(
                 &mut sc.act_buf[..inter],
                 hblk,
@@ -1677,9 +1660,7 @@ impl QwenLlamaPackRunner {
                 &mut sc.down_buf,
                 npu_ns,
             )?;
-            for i in 0..h {
-                sc.hidden[i] += sc.down_buf[i];
-            }
+            crate::host_simd::add_inplace(&mut sc.hidden[..h], &sc.down_buf[..h]);
         }
 
         rms_norm_into(&sc.hidden, &self.final_norm, eps, &mut sc.xn_rot);
@@ -2002,6 +1983,16 @@ impl QwenLlamaPackRunner {
                             }
                         };
 
+                        let mut q_gate_rows = if attn_output_gate {
+                            vec![0.0f32; c * q_dim]
+                        } else {
+                            Vec::new()
+                        };
+                        let mut q_split_rows = if attn_output_gate {
+                            vec![0.0f32; c * q_dim]
+                        } else {
+                            Vec::new()
+                        };
                         for r in 0..c {
                             let pos = chunk_start + r;
                             let (q_raw, k_part, v_part): (&mut [f32], &mut [f32], &mut [f32]) =
@@ -2023,15 +2014,16 @@ impl QwenLlamaPackRunner {
                             add_bias_inplace(v_part, attn.v_bias.as_deref());
 
                             let q_slice: &mut [f32] = if attn_output_gate {
+                                let qs = &mut q_split_rows[r * q_dim..(r + 1) * q_dim];
+                                let qg = &mut q_gate_rows[r * q_dim..(r + 1) * q_dim];
                                 for h_idx in 0..n_heads {
                                     let src = h_idx * 2 * hd;
                                     let dst = h_idx * hd;
-                                    sc.q_split[dst..dst + hd]
-                                        .copy_from_slice(&q_raw[src..src + hd]);
-                                    sc.q_gate[dst..dst + hd]
+                                    qs[dst..dst + hd].copy_from_slice(&q_raw[src..src + hd]);
+                                    qg[dst..dst + hd]
                                         .copy_from_slice(&q_raw[src + hd..src + 2 * hd]);
                                 }
-                                &mut sc.q_split[..q_dim]
+                                qs
                             } else {
                                 &mut q_raw[..q_dim]
                             };
@@ -2045,19 +2037,47 @@ impl QwenLlamaPackRunner {
                             self.rope.apply_inplace(q_slice, pos);
                             self.rope.apply_inplace(k_part, pos);
                             attn.kv_cache.write_pos(pos, k_part, v_part);
-                            let attn_r = &mut attn_rows[r * q_dim..(r + 1) * q_dim];
-                            attn.kv_cache.attend_into(
-                                q_slice,
-                                pos + 1,
+                        }
+                        if attn_output_gate {
+                            attn.kv_cache.attend_batch_into(
+                                chunk_start,
+                                c,
+                                &q_split_rows,
+                                q_dim,
                                 n_heads,
                                 attn_scale,
                                 None,
-                                &mut sc.scores_buf,
-                                attn_r,
+                                &mut attn_rows,
                             );
+                        } else if is_fused {
+                            attn.kv_cache.attend_batch_into(
+                                chunk_start,
+                                c,
+                                &qkv_rows_fused,
+                                qkv_stride,
+                                n_heads,
+                                attn_scale,
+                                None,
+                                &mut attn_rows,
+                            );
+                        } else {
+                            attn.kv_cache.attend_batch_into(
+                                chunk_start,
+                                c,
+                                &q_rows_sep,
+                                q_proj_dim,
+                                n_heads,
+                                attn_scale,
+                                None,
+                                &mut attn_rows,
+                            );
+                        }
+                        for r in 0..c {
+                            let attn_r = &mut attn_rows[r * q_dim..(r + 1) * q_dim];
                             if attn_output_gate {
+                                let qg = &q_gate_rows[r * q_dim..(r + 1) * q_dim];
                                 for i in 0..q_dim {
-                                    attn_r[i] *= sigmoid_f32(sc.q_gate[i]);
+                                    attn_r[i] *= sigmoid_f32(qg[i]);
                                 }
                             }
                             apply_prep_inplace(attn_r, hblk, attn.o_smooth_inv.as_deref());
@@ -2076,12 +2096,9 @@ impl QwenLlamaPackRunner {
                     }
                 }
 
+                crate::host_simd::add_inplace(&mut h_rows, &o_rows);
                 for r in 0..c {
-                    let h_r = &mut h_rows[r * h..(r + 1) * h];
-                    let o_r = &o_rows[r * h..(r + 1) * h];
-                    for i in 0..h {
-                        h_r[i] += o_r[i];
-                    }
+                    let h_r = &h_rows[r * h..(r + 1) * h];
                     let rot_r = &mut xn_rot_rows[r * h..(r + 1) * h];
                     rms_norm_into(h_r, &layer.post_ln, eps, rot_r);
                     if hblk > 1 {
@@ -2103,11 +2120,47 @@ impl QwenLlamaPackRunner {
                             &mut gu_rows,
                             npu_ns,
                         )?;
-                        for r in 0..c {
-                            let gu_r = &gu_rows[r * 2 * inter..(r + 1) * 2 * inter];
-                            let act_r = &mut act_rows[r * inter..(r + 1) * inter];
-                            for i in 0..inter {
-                                act_r[i] = silu_f32(gu_r[i]) * gu_r[inter + i];
+                        let n_threads = crate::host_simd::host_thread_cap().min(c);
+                        if c >= 16 && c.saturating_mul(inter) >= 65_536 && n_threads > 1 {
+                            let rows_per = c.div_ceil(n_threads);
+                            let mut chunk_lens = Vec::with_capacity(n_threads);
+                            let mut r_starts = Vec::with_capacity(n_threads);
+                            let mut r = 0usize;
+                            while r < c {
+                                let take = rows_per.min(c - r);
+                                r_starts.push(r);
+                                chunk_lens.push(take * inter);
+                                r += take;
+                            }
+                            crate::host_simd::parallel_for_chunks_mut(
+                                &mut act_rows,
+                                &chunk_lens,
+                                n_threads,
+                                |ci, act_c| {
+                                    let r0 = r_starts[ci];
+                                    let count = act_c.len() / inter;
+                                    let gu_c = &gu_rows[r0 * 2 * inter..(r0 + count) * 2 * inter];
+                                    for (gu_r, act_r) in gu_c
+                                        .chunks_exact(2 * inter)
+                                        .zip(act_c.chunks_exact_mut(inter))
+                                    {
+                                        crate::host_simd::silu_mul_into(
+                                            &gu_r[..inter],
+                                            &gu_r[inter..2 * inter],
+                                            act_r,
+                                        );
+                                    }
+                                },
+                            );
+                        } else {
+                            for r in 0..c {
+                                let gu_r = &gu_rows[r * 2 * inter..(r + 1) * 2 * inter];
+                                let act_r = &mut act_rows[r * inter..(r + 1) * inter];
+                                crate::host_simd::silu_mul_into(
+                                    &gu_r[..inter],
+                                    &gu_r[inter..2 * inter],
+                                    act_r,
+                                );
                             }
                         }
                     }
@@ -2136,13 +2189,34 @@ impl QwenLlamaPackRunner {
                             &mut u_rows,
                             npu_ns,
                         )?;
-                        for r in 0..c {
-                            let g_r = &g_rows[r * inter..(r + 1) * inter];
-                            let u_r = &u_rows[r * inter..(r + 1) * inter];
-                            let act_r = &mut act_rows[r * inter..(r + 1) * inter];
-                            for i in 0..inter {
-                                act_r[i] = silu_f32(g_r[i]) * u_r[i];
+                        let n_threads = crate::host_simd::host_thread_cap().min(c);
+                        if c >= 16 && c.saturating_mul(inter) >= 65_536 && n_threads > 1 {
+                            let rows_per = c.div_ceil(n_threads);
+                            let mut chunk_lens = Vec::with_capacity(n_threads);
+                            let mut r_starts = Vec::with_capacity(n_threads);
+                            let mut r = 0usize;
+                            while r < c {
+                                let take = rows_per.min(c - r);
+                                r_starts.push(r);
+                                chunk_lens.push(take * inter);
+                                r += take;
                             }
+                            crate::host_simd::parallel_for_chunks_mut(
+                                &mut act_rows,
+                                &chunk_lens,
+                                n_threads,
+                                |ci, act_c| {
+                                    let off = r_starts[ci] * inter;
+                                    let len = act_c.len();
+                                    crate::host_simd::silu_mul_into(
+                                        &g_rows[off..off + len],
+                                        &u_rows[off..off + len],
+                                        act_c,
+                                    );
+                                },
+                            );
+                        } else {
+                            crate::host_simd::silu_mul_into(&g_rows, &u_rows, &mut act_rows);
                         }
                     }
                 }
@@ -2165,13 +2239,7 @@ impl QwenLlamaPackRunner {
                     &mut down_rows,
                     npu_ns,
                 )?;
-                for r in 0..c {
-                    let h_r = &mut h_rows[r * h..(r + 1) * h];
-                    let d_r = &down_rows[r * h..(r + 1) * h];
-                    for i in 0..h {
-                        h_r[i] += d_r[i];
-                    }
-                }
+                crate::host_simd::add_inplace(&mut h_rows, &down_rows);
             }
 
             if collect_all_xn {
@@ -4113,10 +4181,10 @@ pub(crate) mod tests {
         for &v in &logits {
             fnv = (fnv ^ u64::from(v.to_bits())).wrapping_mul(0x0000_0100_0000_01b3);
         }
-        // Pinned cross-host FNV-1a (macOS arm64 == Linux x86-64) under the silicon O8
-        // round-half-up post-MAC rule.
+        // Pinned cross-host FNV-1a (macOS arm64 NEON == Linux x86-64 AVX2/AVX-512 == scalar)
+        // under deterministic 16-lane host SIMD reduction and the silicon O8 round-half-up rule.
         assert_eq!(
-            fnv, 0xa9ce_9bd8_8f68_be07,
+            fnv, 0xbdec_7b2f_d96e_fd06,
             "1024-token Qwen3.5 GDN logits drifted (nonzero={nonzero}, range=[{min_v:.3}, {max_v:.3}], fnv={fnv:#018x})"
         );
     }
