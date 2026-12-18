@@ -198,10 +198,20 @@ pub struct DispatchPhaseReport {
     pub dispatches: u64,
     /// Input quantization and device-layout packing.
     pub quant_ms: f64,
-    /// Input/output DMA transfers and IMEM bootstrap uploads.
+    /// Input/output DMA transfers and IMEM bootstrap uploads (`dma_in_ms + imem_ms + dma_out_ms`).
     pub io_ms: f64,
     /// Output dequantization (and on-host argmax over raw outputs).
     pub dequant_ms: f64,
+    /// Part of `io_ms`: input DMA writes (including the copy of staged rows into the pinned
+    /// buffer).
+    #[serde(default)]
+    pub dma_in_ms: f64,
+    /// Part of `io_ms`: IMEM bootstrap uploads.
+    #[serde(default)]
+    pub imem_ms: f64,
+    /// Part of `io_ms`: output DMA reads (including the copy of staged outputs out of the arena).
+    #[serde(default)]
+    pub dma_out_ms: f64,
 }
 
 /// Per-phase dispatch host-time breakdown of a generation.
@@ -216,7 +226,9 @@ pub struct DispatchReport {
 pub(crate) struct DispatchCounters {
     dispatches: std::sync::atomic::AtomicU64,
     quant_ns: std::sync::atomic::AtomicU64,
-    io_ns: std::sync::atomic::AtomicU64,
+    dma_in_ns: std::sync::atomic::AtomicU64,
+    imem_ns: std::sync::atomic::AtomicU64,
+    dma_out_ns: std::sync::atomic::AtomicU64,
     dequant_ns: std::sync::atomic::AtomicU64,
 }
 
@@ -225,7 +237,9 @@ pub(crate) struct DispatchCounters {
 pub(crate) struct DispatchTotals {
     dispatches: u64,
     quant_ns: u64,
-    io_ns: u64,
+    dma_in_ns: u64,
+    imem_ns: u64,
+    dma_out_ns: u64,
     dequant_ns: u64,
 }
 
@@ -246,8 +260,16 @@ impl DispatchCounters {
         Self::add(&self.quant_ns, ns);
     }
 
-    pub(crate) fn io_since(&self, t0: Instant) {
-        Self::add(&self.io_ns, Self::since(t0));
+    pub(crate) fn dma_in_since(&self, t0: Instant) {
+        Self::add(&self.dma_in_ns, Self::since(t0));
+    }
+
+    pub(crate) fn imem_since(&self, t0: Instant) {
+        Self::add(&self.imem_ns, Self::since(t0));
+    }
+
+    pub(crate) fn dma_out_since(&self, t0: Instant) {
+        Self::add(&self.dma_out_ns, Self::since(t0));
     }
 
     pub(crate) fn quant_since(&self, t0: Instant) {
@@ -263,7 +285,9 @@ impl DispatchCounters {
         DispatchTotals {
             dispatches: get(&self.dispatches),
             quant_ns: get(&self.quant_ns),
-            io_ns: get(&self.io_ns),
+            dma_in_ns: get(&self.dma_in_ns),
+            imem_ns: get(&self.imem_ns),
+            dma_out_ns: get(&self.dma_out_ns),
             dequant_ns: get(&self.dequant_ns),
         }
     }
@@ -273,11 +297,17 @@ impl DispatchTotals {
     /// Phase report for the interval from `earlier` to `self`.
     pub(crate) fn since(self, earlier: Self) -> DispatchPhaseReport {
         let ms = |a: u64, b: u64| a.saturating_sub(b) as f64 / 1e6;
+        let dma_in_ms = ms(self.dma_in_ns, earlier.dma_in_ns);
+        let imem_ms = ms(self.imem_ns, earlier.imem_ns);
+        let dma_out_ms = ms(self.dma_out_ns, earlier.dma_out_ns);
         DispatchPhaseReport {
             dispatches: self.dispatches.saturating_sub(earlier.dispatches),
             quant_ms: ms(self.quant_ns, earlier.quant_ns),
-            io_ms: ms(self.io_ns, earlier.io_ns),
+            io_ms: dma_in_ms + imem_ms + dma_out_ms,
             dequant_ms: ms(self.dequant_ns, earlier.dequant_ns),
+            dma_in_ms,
+            imem_ms,
+            dma_out_ms,
         }
     }
 }
@@ -1583,7 +1613,7 @@ impl SharedIoArena {
                     counters.quant_since(t_quant);
                     let t_io = Instant::now();
                     let res = in_buf.write_to_npu(addr, shard.in_bytes);
-                    counters.io_since(t_io);
+                    counters.dma_in_since(t_io);
                     (inv_ratio, res)
                 };
                 if let Err(e) = dma_res {
@@ -1610,7 +1640,7 @@ impl SharedIoArena {
         }
         let t_io = Instant::now();
         self.upload_imem_batch(dev, &imem_writes)?;
-        counters.io_since(t_io);
+        counters.imem_since(t_io);
         Ok((core_mask, inv_ratios))
     }
 
@@ -1640,7 +1670,7 @@ impl SharedIoArena {
             let (buf, exact_len) = self.out_buf_for_len(len)?;
             buf.read_from_npu(start, len).map(|()| exact_len)
         };
-        self.counters.io_since(t_io);
+        self.counters.dma_out_since(t_io);
         match dma_res {
             Ok(exact_len) => Ok(Some(WaveRead { start, exact_len })),
             Err(e) => {
@@ -1679,7 +1709,7 @@ impl SharedIoArena {
                 buf.read_from_npu(shard.out_ddr_addr, shard.out_bytes)
                     .map(|()| exact_len)
             };
-            self.counters.io_since(t_io);
+            self.counters.dma_out_since(t_io);
             let exact_len = match dma_res {
                 Ok(el) => el,
                 Err(e) => {
@@ -1784,7 +1814,7 @@ impl SharedIoArena {
                     counters.quant_since(t_quant);
                     let t_io = Instant::now();
                     let res = in_buf.write_to_npu(addr, var.in_bytes);
-                    counters.io_since(t_io);
+                    counters.dma_in_since(t_io);
                     (ratios, res)
                 };
                 if let Err(e) = dma_res {
@@ -1802,7 +1832,7 @@ impl SharedIoArena {
         let core_mask = batched_wave_imem_writes(wave, m_rows, &mut imem_writes);
         let t_io = Instant::now();
         self.upload_imem_batch(dev, &imem_writes)?;
-        counters.io_since(t_io);
+        counters.imem_since(t_io);
         Ok((core_mask, inv_ratios))
     }
 
@@ -1839,7 +1869,7 @@ impl SharedIoArena {
             let (buf, exact_len) = self.out_buf_for_len(len)?;
             buf.read_from_npu(start, len).map(|()| exact_len)
         };
-        self.counters.io_since(t_io);
+        self.counters.dma_out_since(t_io);
         match dma_res {
             Ok(exact_len) => Ok(Some(WaveRead { start, exact_len })),
             Err(e) => {
@@ -1881,7 +1911,7 @@ impl SharedIoArena {
                 buf.read_from_npu(shard.out_ddr_addr, var.out_bytes)
                     .map(|()| exact_len)
             };
-            self.counters.io_since(t_io);
+            self.counters.dma_out_since(t_io);
             let exact_len = match dma_res {
                 Ok(el) => el,
                 Err(e) => {
@@ -4311,10 +4341,12 @@ impl PrefillNpu<'_> {
             io.mark_aborted(msg.clone());
             return Err(ExtRuntimeError::Validation(msg));
         }
+        counters.dma_in_since(t_io);
         let mut imem_writes = Vec::with_capacity(2);
         let core_mask = batched_wave_imem_writes(&proj.shards, m_rows, &mut imem_writes);
+        let t_imem = Instant::now();
         io.upload_imem_batch(dev.as_ref(), &imem_writes)?;
-        counters.io_since(t_io);
+        counters.imem_since(t_imem);
         let op = CqBatchOp {
             core_mask,
             cq_value: 0,
@@ -4376,7 +4408,7 @@ impl PrefillNpu<'_> {
         let bytes = io
             .read_shard_output_batched(shard, var, wave_start)?
             .to_vec();
-        io.counters().io_since(t_copy);
+        io.counters().dma_out_since(t_copy);
         Ok(RawRows {
             m_rows,
             rows: staged.rows,
@@ -13508,6 +13540,11 @@ mod tests {
                 assert_eq!(report.last_logits_top5, seq_report.last_logits_top5);
                 let dispatch = report.dispatch.unwrap();
                 assert_eq!(dispatch.prefill.dispatches, seq_dispatch.prefill.dispatches);
+                for phase in [&dispatch.prefill, &dispatch.decode] {
+                    assert!(phase.dma_in_ms > 0.0 && phase.imem_ms > 0.0 && phase.dma_out_ms > 0.0);
+                    let parts = phase.dma_in_ms + phase.imem_ms + phase.dma_out_ms;
+                    assert!((phase.io_ms - parts).abs() < 1e-9);
+                }
             }
         }
         // 21 tokens = 8 + 8 + 5 rows: 9 dispatches per chunk (layer 0's gate/up has two shards)
