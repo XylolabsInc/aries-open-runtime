@@ -510,6 +510,16 @@ pub(crate) mod scalar {
     use super::*;
 
     #[inline]
+    pub(crate) fn axpy_pv_accumulate(
+        weights: &[f32],
+        v_rows: &[f32],
+        head_dim: usize,
+        acc: &mut [f32],
+    ) {
+        pv_accumulate_body(weights, v_rows, head_dim, acc);
+    }
+
+    #[inline]
     pub(crate) fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
         let n = a.len().min(b.len());
         let mut acc = [0.0f32; 16];
@@ -808,6 +818,18 @@ pub(crate) mod scalar {
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod avx2 {
     use super::*;
+
+    /// # Safety
+    /// The CPU must support AVX2.
+    #[target_feature(enable = "avx2")]
+    pub(crate) unsafe fn axpy_pv_accumulate(
+        weights: &[f32],
+        v_rows: &[f32],
+        head_dim: usize,
+        acc: &mut [f32],
+    ) {
+        pv_accumulate_body(weights, v_rows, head_dim, acc);
+    }
     use std::arch::x86_64::*;
 
     #[target_feature(enable = "avx2")]
@@ -1752,6 +1774,106 @@ pub(crate) mod avx2 {
 pub(crate) mod avx512 {
     use super::*;
     use std::arch::x86_64::*;
+
+    /// # Safety
+    /// The CPU must support AVX2 and AVX-512F/DQ/BW/VL.
+    #[target_feature(
+        enable = "avx2",
+        enable = "avx512f",
+        enable = "avx512dq",
+        enable = "avx512bw",
+        enable = "avx512vl"
+    )]
+    pub(crate) unsafe fn axpy_pv_accumulate(
+        weights: &[f32],
+        v_rows: &[f32],
+        head_dim: usize,
+        acc: &mut [f32],
+    ) {
+        pv_accumulate_body(weights, v_rows, head_dim, acc);
+    }
+
+    /// See [`super::dot4x4_f32`]. Each of the 16 accumulators is built exactly like
+    /// [`dot4_f32`]'s (multiply, then add, per 16-lane chunk from zero), and the reduction adds the
+    /// same lane pairs in the same order as `reduce16_f32`: lane `i` + lane `i + 8`, then `j` +
+    /// `j + 4`, then `(t0 + t2) + (t1 + t3)`.
+    ///
+    /// # Safety
+    /// The CPU must support AVX2 and AVX-512F/DQ/BW/VL.
+    #[target_feature(
+        enable = "avx2",
+        enable = "avx512f",
+        enable = "avx512dq",
+        enable = "avx512bw",
+        enable = "avx512vl"
+    )]
+    pub(crate) unsafe fn dot4x4_f32(
+        qs: [&[f32]; 4],
+        k0: &[f32],
+        k1: &[f32],
+        k2: &[f32],
+        k3: &[f32],
+    ) -> [[f32; 4]; 4] {
+        let n = k0.len();
+        if !n.is_multiple_of(16)
+            || qs.iter().any(|q| q.len() != n)
+            || k1.len() != n
+            || k2.len() != n
+            || k3.len() != n
+        {
+            // SAFETY: caller already guarantees AVX2 + AVX-512F/DQ/BW/VL are enabled.
+            return qs.map(|q| unsafe { dot4_f32(q, k0, k1, k2, k3) });
+        }
+        let kp = [k0.as_ptr(), k1.as_ptr(), k2.as_ptr(), k3.as_ptr()];
+        let qp = qs.map(<[f32]>::as_ptr);
+        // acc[r * 4 + j] is the dot of query r with key j.
+        let mut acc = [_mm512_setzero_ps(); 16];
+        let mut i = 0usize;
+        while i < n {
+            // SAFETY: `i + 16 <= n` for all eight slices.
+            unsafe {
+                let vk = kp.map(|p| _mm512_loadu_ps(p.add(i)));
+                for r in 0..4 {
+                    let vq = _mm512_loadu_ps(qp[r].add(i));
+                    for j in 0..4 {
+                        acc[r * 4 + j] = _mm512_add_ps(acc[r * 4 + j], _mm512_mul_ps(vq, vk[j]));
+                    }
+                }
+            }
+            i += 16;
+        }
+        // s: lanes 0..8 of dot d hold a[i] + a[i + 8]; two dots per register.
+        let mut s = [_mm512_setzero_ps(); 8];
+        for (p, sp) in s.iter_mut().enumerate() {
+            let (a, b) = (acc[2 * p], acc[2 * p + 1]);
+            let lo = _mm512_shuffle_f32x4::<0b01_00_01_00>(a, b);
+            let hi = _mm512_shuffle_f32x4::<0b11_10_11_10>(a, b);
+            *sp = _mm512_add_ps(lo, hi);
+        }
+        // t: lanes 0..4 of each 128-bit block hold s[j] + s[j + 4]; four dots per register.
+        let mut t = [_mm512_setzero_ps(); 4];
+        for (p, tp) in t.iter_mut().enumerate() {
+            let (a, b) = (s[2 * p], s[2 * p + 1]);
+            let lo = _mm512_shuffle_f32x4::<0b10_00_10_00>(a, b);
+            let hi = _mm512_shuffle_f32x4::<0b11_01_11_01>(a, b);
+            *tp = _mm512_add_ps(lo, hi);
+        }
+        let mut out = [[0.0f32; 4]; 4];
+        for (p, &tp) in t.iter().enumerate() {
+            // Lane 0 of each block: (t0 + t2) + (t1 + t3).
+            let u = _mm512_add_ps(tp, _mm512_permute_ps::<0b01_00_11_10>(tp));
+            let v = _mm512_add_ps(u, _mm512_permute_ps::<0b10_11_00_01>(u));
+            let mut lanes = [0.0f32; 16];
+            // SAFETY: `lanes` holds 16 `f32` elements.
+            unsafe { _mm512_storeu_ps(lanes.as_mut_ptr(), v) };
+            // Register p holds dots 4p..4p + 4 in blocks 0..4.
+            for blk in 0..4 {
+                let d = 4 * p + blk;
+                out[d / 4][d % 4] = lanes[blk * 4];
+            }
+        }
+        out
+    }
 
     #[target_feature(
         enable = "avx2",
@@ -2849,6 +2971,15 @@ pub(crate) mod neon {
     use super::*;
     use std::arch::aarch64::*;
 
+    pub(crate) fn axpy_pv_accumulate(
+        weights: &[f32],
+        v_rows: &[f32],
+        head_dim: usize,
+        acc: &mut [f32],
+    ) {
+        pv_accumulate_body(weights, v_rows, head_dim, acc);
+    }
+
     pub(crate) fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
         let n = a.len().min(b.len());
         let ap = a.as_ptr();
@@ -3737,6 +3868,26 @@ pub(crate) fn dot4_f32(q: &[f32], k0: &[f32], k1: &[f32], k2: &[f32], k3: &[f32]
     dispatch!(dot4_f32(q, k0, k1, k2, k3))
 }
 
+/// [`dot4_f32`] for four query vectors against the same four keys: `out[r] ==
+/// dot4_f32(qs[r], k0, k1, k2, k3)` bit for bit. On AVX-512 with a length that is a multiple of
+/// 16, it loads each key chunk once for all four queries and runs the 16 final reductions
+/// side by side with the same pairings as the scalar reduction tree.
+#[inline]
+pub(crate) fn dot4x4_f32(
+    qs: [&[f32]; 4],
+    k0: &[f32],
+    k1: &[f32],
+    k2: &[f32],
+    k3: &[f32],
+) -> [[f32; 4]; 4] {
+    #[cfg(target_arch = "x86_64")]
+    if simd_level() == SimdLevel::Avx512 {
+        // SAFETY: `simd_level()` verified AVX2 + AVX-512F/DQ/BW/VL via `has_avx512_support()`.
+        return unsafe { avx512::dot4x4_f32(qs, k0, k1, k2, k3) };
+    }
+    qs.map(|q| dot4_f32(q, k0, k1, k2, k3))
+}
+
 #[inline]
 pub(crate) fn sum_sq_f32(x: &[f32]) -> f32 {
     dispatch!(sum_sq_f32(x))
@@ -3810,6 +3961,72 @@ pub(crate) fn softmax_exp_sum_inplace(scores: &mut [f32], max_s: f32) -> f64 {
 #[inline]
 pub(crate) fn axpy_pv_into(weights: &[f32], v_rows: &[f32], head_dim: usize, dst: &mut [f32]) {
     dispatch!(axpy_pv_into(weights, v_rows, head_dim, dst));
+}
+
+/// `acc[d] += w_t * v_t[d]` for every weight `w_t` in order, with `v_t` the `t`-th `head_dim`-wide
+/// row of `v_rows`. Every SIMD level of [`axpy_pv_into`] computes each output lane as the same
+/// sequence of a multiply and then an add per key, starting from zero. Starting from a zeroed
+/// `acc` and calling this on consecutive key ranges therefore gives bit-identical results, so
+/// callers can split the key loop into tiles.
+#[inline]
+pub(crate) fn axpy_pv_accumulate(
+    weights: &[f32],
+    v_rows: &[f32],
+    head_dim: usize,
+    acc: &mut [f32],
+) {
+    dispatch!(axpy_pv_accumulate(weights, v_rows, head_dim, acc));
+}
+
+/// `L` lanes of [`axpy_pv_accumulate`] starting at `d`, kept in registers across the key loop.
+#[inline(always)]
+fn pv_accumulate_lanes<const L: usize>(
+    weights: &[f32],
+    v_rows: &[f32],
+    head_dim: usize,
+    d: usize,
+    acc: &mut [f32],
+) {
+    let mut a: [f32; L] = acc[d..d + L].try_into().expect("L-wide slice");
+    for (t, &w) in weights.iter().enumerate() {
+        let v: &[f32; L] = v_rows[t * head_dim + d..t * head_dim + d + L]
+            .try_into()
+            .expect("L-wide slice");
+        for i in 0..L {
+            a[i] += w * v[i];
+        }
+    }
+    acc[d..d + L].copy_from_slice(&a);
+}
+
+/// Shared body of every SIMD level of [`axpy_pv_accumulate`]: plain multiply-then-add per lane
+/// (Rust never fuses these), compiled with each level's target features.
+#[inline(always)]
+fn pv_accumulate_body(weights: &[f32], v_rows: &[f32], head_dim: usize, acc: &mut [f32]) {
+    assert!(
+        weights
+            .len()
+            .checked_mul(head_dim)
+            .is_some_and(|need| v_rows.len() >= need)
+            && acc.len() >= head_dim
+    );
+    let mut d = 0usize;
+    while d + 128 <= head_dim {
+        pv_accumulate_lanes::<128>(weights, v_rows, head_dim, d, acc);
+        d += 128;
+    }
+    while d + 32 <= head_dim {
+        pv_accumulate_lanes::<32>(weights, v_rows, head_dim, d, acc);
+        d += 32;
+    }
+    while d < head_dim {
+        let mut a = acc[d];
+        for (t, &w) in weights.iter().enumerate() {
+            a += w * v_rows[t * head_dim + d];
+        }
+        acc[d] = a;
+        d += 1;
+    }
 }
 
 #[inline]
@@ -3886,6 +4103,106 @@ pub(crate) fn gdn_delta_read_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dot4x4_matches_dot4_for_each_query() {
+        let mut seed = 11u64;
+        let bits = |x: &[f32; 4]| x.map(f32::to_bits);
+        for n in [16usize, 64, 80, 100, 128, 256, 7] {
+            for _ in 0..20 {
+                let qs: Vec<Vec<f32>> = (0..4).map(|_| make_vec(&mut seed, n, 2.0)).collect();
+                let ks: Vec<Vec<f32>> = (0..4).map(|_| make_vec(&mut seed, n, 2.0)).collect();
+                let qr: [&[f32]; 4] = std::array::from_fn(|r| qs[r].as_slice());
+                let got = dot4x4_f32(qr, &ks[0], &ks[1], &ks[2], &ks[3]);
+                for r in 0..4 {
+                    let want = dot4_f32(&qs[r], &ks[0], &ks[1], &ks[2], &ks[3]);
+                    assert_eq!(bits(&got[r]), bits(&want), "n {n} query {r}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pv_accumulate_over_key_tiles_matches_axpy_pv_into() {
+        let mut seed = 7u64;
+        for head_dim in [8usize, 64, 80, 128, 160, 256] {
+            for win in [1usize, 3, 4, 63, 64, 65, 200] {
+                let w = make_vec(&mut seed, win, 1.0);
+                let v = make_vec(&mut seed, win * head_dim, 3.0);
+                let mut want = vec![0.0f32; head_dim];
+                axpy_pv_into(&w, &v, head_dim, &mut want);
+                // Every SIMD level gives the same bits as the dispatched kernel.
+                let bits = |x: &[f32]| x.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+                let mut level = vec![0.0f32; head_dim];
+                scalar::axpy_pv_into(&w, &v, head_dim, &mut level);
+                assert_eq!(bits(&level), bits(&want), "scalar hd {head_dim} win {win}");
+                #[cfg(target_arch = "x86_64")]
+                {
+                    if std::arch::is_x86_feature_detected!("avx2") {
+                        // SAFETY: AVX2 support was just checked.
+                        unsafe { avx2::axpy_pv_into(&w, &v, head_dim, &mut level) };
+                        assert_eq!(bits(&level), bits(&want), "avx2 hd {head_dim} win {win}");
+                    }
+                    if has_avx512_support() {
+                        // SAFETY: AVX-512 support was just checked.
+                        unsafe { avx512::axpy_pv_into(&w, &v, head_dim, &mut level) };
+                        assert_eq!(bits(&level), bits(&want), "avx512 hd {head_dim} win {win}");
+                    }
+                }
+                #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+                {
+                    neon::axpy_pv_into(&w, &v, head_dim, &mut level);
+                    assert_eq!(bits(&level), bits(&want), "neon hd {head_dim} win {win}");
+                }
+                // Every SIMD level of the accumulate kernel matches too.
+                let mut acc = vec![0.0f32; head_dim];
+                scalar::axpy_pv_accumulate(&w, &v, head_dim, &mut acc);
+                assert_eq!(
+                    bits(&acc),
+                    bits(&want),
+                    "scalar acc hd {head_dim} win {win}"
+                );
+                #[cfg(target_arch = "x86_64")]
+                {
+                    if std::arch::is_x86_feature_detected!("avx2") {
+                        acc.fill(0.0);
+                        // SAFETY: AVX2 support was just checked.
+                        unsafe { avx2::axpy_pv_accumulate(&w, &v, head_dim, &mut acc) };
+                        assert_eq!(bits(&acc), bits(&want), "avx2 acc hd {head_dim} win {win}");
+                    }
+                    if has_avx512_support() {
+                        acc.fill(0.0);
+                        // SAFETY: AVX-512 support was just checked.
+                        unsafe { avx512::axpy_pv_accumulate(&w, &v, head_dim, &mut acc) };
+                        assert_eq!(
+                            bits(&acc),
+                            bits(&want),
+                            "avx512 acc hd {head_dim} win {win}"
+                        );
+                    }
+                }
+                for tile in [1usize, 4, 7, 64, win] {
+                    let mut got = vec![0.0f32; head_dim];
+                    let mut t0 = 0;
+                    while t0 < win {
+                        let t1 = (t0 + tile).min(win);
+                        axpy_pv_accumulate(
+                            &w[t0..t1],
+                            &v[t0 * head_dim..t1 * head_dim],
+                            head_dim,
+                            &mut got,
+                        );
+                        t0 = t1;
+                    }
+                    assert_eq!(
+                        bits(&got),
+                        bits(&want),
+                        "hd {head_dim} win {win} tile {tile}"
+                    );
+                }
+            }
+        }
+    }
 
     fn lcg_f32(seed: &mut u64, scale: f32) -> f32 {
         *seed = seed
