@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: Apache-2.0
      Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc. -->
 
-# ARIES Open Profiler (`aries-prof`)
+# ARIES Open profiler (`aries-prof`)
 
 `crates/aries-prof` adds zero-overhead-when-disabled timeline tracing, background hardware telemetry polling, and roofline bottleneck analysis to `aries-rt`, `aries-ext`, `aries-cli`, and `aries-ffi`.
 
