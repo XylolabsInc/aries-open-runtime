@@ -64,8 +64,60 @@ fn has_avx512_support() -> bool {
         && std::arch::is_x86_feature_detected!("avx512vl")
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only override of [`simd_level`] on the current thread (see [`with_simd_level`]).
+    static FORCED_LEVEL: Cell<Option<SimdLevel>> = const { Cell::new(None) };
+}
+
+/// Every SIMD level this host can run, scalar first.
+#[cfg(test)]
+pub(crate) fn supported_simd_levels() -> Vec<SimdLevel> {
+    #[allow(unused_mut)]
+    let mut levels = vec![SimdLevel::Scalar];
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            levels.push(SimdLevel::Avx2);
+        }
+        if has_avx512_support() {
+            levels.push(SimdLevel::Avx512);
+        }
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    levels.push(SimdLevel::Neon);
+    levels
+}
+
+/// Runs `f` with every dispatched kernel on the current thread at `level`, which must be in
+/// [`supported_simd_levels`]. Host-pool work runs inline on this thread meanwhile, so it sees the
+/// same level. Test-only: lets one host check every dispatch path it can execute.
+#[cfg(test)]
+pub(crate) fn with_simd_level<R>(level: SimdLevel, f: impl FnOnce() -> R) -> R {
+    assert!(
+        supported_simd_levels().contains(&level),
+        "{level:?} is not supported on this host"
+    );
+    struct Restore(Option<SimdLevel>, bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FORCED_LEVEL.with(|c| c.set(self.0));
+            IN_HOST_POOL.with(|c| c.set(self.1));
+        }
+    }
+    let _restore = Restore(
+        FORCED_LEVEL.with(|c| c.replace(Some(level))),
+        IN_HOST_POOL.with(|c| c.replace(true)),
+    );
+    f()
+}
+
 #[inline]
 pub(crate) fn simd_level() -> SimdLevel {
+    #[cfg(test)]
+    if let Some(level) = FORCED_LEVEL.with(Cell::get) {
+        return level;
+    }
     static LEVEL: OnceLock<SimdLevel> = OnceLock::new();
     *LEVEL.get_or_init(|| {
         #[cfg(target_arch = "x86_64")]
@@ -3869,9 +3921,10 @@ pub(crate) fn dot4_f32(q: &[f32], k0: &[f32], k1: &[f32], k2: &[f32], k3: &[f32]
 }
 
 /// [`dot4_f32`] for four query vectors against the same four keys: `out[r] ==
-/// dot4_f32(qs[r], k0, k1, k2, k3)` bit for bit. On AVX-512 with a length that is a multiple of
-/// 16, it loads each key chunk once for all four queries and runs the 16 final reductions
-/// side by side with the same pairings as the scalar reduction tree.
+/// dot4_f32(qs[r], k0, k1, k2, k3)` bit for bit whenever the result is not NaN (a NaN result is
+/// a NaN on both paths, but its payload bits may differ). On AVX-512 with a length that is a
+/// multiple of 16, it loads each key chunk once for all four queries and runs the 16 final
+/// reductions side by side with the same pairings as the scalar reduction tree.
 #[inline]
 pub(crate) fn dot4x4_f32(
     qs: [&[f32]; 4],
@@ -3967,7 +4020,9 @@ pub(crate) fn axpy_pv_into(weights: &[f32], v_rows: &[f32], head_dim: usize, dst
 /// row of `v_rows`. Every SIMD level of [`axpy_pv_into`] computes each output lane as the same
 /// sequence of a multiply and then an add per key, starting from zero. Starting from a zeroed
 /// `acc` and calling this on consecutive key ranges therefore gives bit-identical results, so
-/// callers can split the key loop into tiles.
+/// callers can split the key loop into tiles. The one exception is a lane whose result is NaN:
+/// it is a quiet NaN on both paths, but when several NaN inputs meet, which payload survives may
+/// differ (Rust leaves NaN payload selection unspecified).
 #[inline]
 pub(crate) fn axpy_pv_accumulate(
     weights: &[f32],
@@ -4106,101 +4161,74 @@ mod tests {
 
     #[test]
     fn dot4x4_matches_dot4_for_each_query() {
-        let mut seed = 11u64;
         let bits = |x: &[f32; 4]| x.map(f32::to_bits);
-        for n in [16usize, 64, 80, 100, 128, 256, 7] {
-            for _ in 0..20 {
-                let qs: Vec<Vec<f32>> = (0..4).map(|_| make_vec(&mut seed, n, 2.0)).collect();
-                let ks: Vec<Vec<f32>> = (0..4).map(|_| make_vec(&mut seed, n, 2.0)).collect();
-                let qr: [&[f32]; 4] = std::array::from_fn(|r| qs[r].as_slice());
-                let got = dot4x4_f32(qr, &ks[0], &ks[1], &ks[2], &ks[3]);
-                for r in 0..4 {
-                    let want = dot4_f32(&qs[r], &ks[0], &ks[1], &ks[2], &ks[3]);
-                    assert_eq!(bits(&got[r]), bits(&want), "n {n} query {r}");
+        for level in supported_simd_levels() {
+            with_simd_level(level, || {
+                let mut seed = 11u64;
+                for n in [16usize, 64, 80, 100, 128, 256, 7, 81] {
+                    for _ in 0..20 {
+                        let qs: Vec<Vec<f32>> =
+                            (0..4).map(|_| make_vec(&mut seed, n, 2.0)).collect();
+                        let ks: Vec<Vec<f32>> =
+                            (0..4).map(|_| make_vec(&mut seed, n, 2.0)).collect();
+                        let qr: [&[f32]; 4] = std::array::from_fn(|r| qs[r].as_slice());
+                        let got = dot4x4_f32(qr, &ks[0], &ks[1], &ks[2], &ks[3]);
+                        for r in 0..4 {
+                            let want = dot4_f32(&qs[r], &ks[0], &ks[1], &ks[2], &ks[3]);
+                            assert_eq!(bits(&got[r]), bits(&want), "{level:?} n {n} query {r}");
+                        }
+                    }
                 }
-            }
+            });
         }
     }
 
+    /// At every SIMD level the host supports, the tiled accumulate gives the same bits as
+    /// `axpy_pv_into` at that level, for any split of the keys into tiles.
     #[test]
     fn pv_accumulate_over_key_tiles_matches_axpy_pv_into() {
-        let mut seed = 7u64;
-        for head_dim in [8usize, 64, 80, 128, 160, 256] {
-            for win in [1usize, 3, 4, 63, 64, 65, 200] {
-                let w = make_vec(&mut seed, win, 1.0);
-                let v = make_vec(&mut seed, win * head_dim, 3.0);
-                let mut want = vec![0.0f32; head_dim];
-                axpy_pv_into(&w, &v, head_dim, &mut want);
-                // Every SIMD level gives the same bits as the dispatched kernel.
-                let bits = |x: &[f32]| x.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
-                let mut level = vec![0.0f32; head_dim];
-                scalar::axpy_pv_into(&w, &v, head_dim, &mut level);
-                assert_eq!(bits(&level), bits(&want), "scalar hd {head_dim} win {win}");
-                #[cfg(target_arch = "x86_64")]
-                {
-                    if std::arch::is_x86_feature_detected!("avx2") {
-                        // SAFETY: AVX2 support was just checked.
-                        unsafe { avx2::axpy_pv_into(&w, &v, head_dim, &mut level) };
-                        assert_eq!(bits(&level), bits(&want), "avx2 hd {head_dim} win {win}");
-                    }
-                    if has_avx512_support() {
-                        // SAFETY: AVX-512 support was just checked.
-                        unsafe { avx512::axpy_pv_into(&w, &v, head_dim, &mut level) };
-                        assert_eq!(bits(&level), bits(&want), "avx512 hd {head_dim} win {win}");
-                    }
-                }
-                #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-                {
-                    neon::axpy_pv_into(&w, &v, head_dim, &mut level);
-                    assert_eq!(bits(&level), bits(&want), "neon hd {head_dim} win {win}");
-                }
-                // Every SIMD level of the accumulate kernel matches too.
-                let mut acc = vec![0.0f32; head_dim];
-                scalar::axpy_pv_accumulate(&w, &v, head_dim, &mut acc);
-                assert_eq!(
-                    bits(&acc),
-                    bits(&want),
-                    "scalar acc hd {head_dim} win {win}"
-                );
-                #[cfg(target_arch = "x86_64")]
-                {
-                    if std::arch::is_x86_feature_detected!("avx2") {
-                        acc.fill(0.0);
-                        // SAFETY: AVX2 support was just checked.
-                        unsafe { avx2::axpy_pv_accumulate(&w, &v, head_dim, &mut acc) };
-                        assert_eq!(bits(&acc), bits(&want), "avx2 acc hd {head_dim} win {win}");
-                    }
-                    if has_avx512_support() {
-                        acc.fill(0.0);
-                        // SAFETY: AVX-512 support was just checked.
-                        unsafe { avx512::axpy_pv_accumulate(&w, &v, head_dim, &mut acc) };
-                        assert_eq!(
-                            bits(&acc),
-                            bits(&want),
-                            "avx512 acc hd {head_dim} win {win}"
-                        );
+        let bits = |x: &[f32]| x.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+        for level in supported_simd_levels() {
+            with_simd_level(level, || {
+                let mut seed = 7u64;
+                for head_dim in [1usize, 8, 64, 80, 81, 128, 160, 256] {
+                    for win in [1usize, 3, 4, 63, 64, 65, 200] {
+                        let w = make_vec(&mut seed, win, 1.0);
+                        let v = make_vec(&mut seed, win * head_dim, 3.0);
+                        let mut want = vec![0.0f32; head_dim];
+                        axpy_pv_into(&w, &v, head_dim, &mut want);
+                        for tile in [1usize, 4, 7, 64, win] {
+                            let mut got = vec![0.0f32; head_dim];
+                            let mut t0 = 0;
+                            while t0 < win {
+                                let t1 = (t0 + tile).min(win);
+                                axpy_pv_accumulate(
+                                    &w[t0..t1],
+                                    &v[t0 * head_dim..t1 * head_dim],
+                                    head_dim,
+                                    &mut got,
+                                );
+                                t0 = t1;
+                            }
+                            assert_eq!(
+                                bits(&got),
+                                bits(&want),
+                                "{level:?} hd {head_dim} win {win} tile {tile}"
+                            );
+                        }
                     }
                 }
-                for tile in [1usize, 4, 7, 64, win] {
-                    let mut got = vec![0.0f32; head_dim];
-                    let mut t0 = 0;
-                    while t0 < win {
-                        let t1 = (t0 + tile).min(win);
-                        axpy_pv_accumulate(
-                            &w[t0..t1],
-                            &v[t0 * head_dim..t1 * head_dim],
-                            head_dim,
-                            &mut got,
-                        );
-                        t0 = t1;
-                    }
-                    assert_eq!(
-                        bits(&got),
-                        bits(&want),
-                        "hd {head_dim} win {win} tile {tile}"
-                    );
-                }
-            }
+            });
+        }
+    }
+
+    /// `with_simd_level` reaches the dispatcher and restores the detected level afterwards.
+    #[test]
+    fn with_simd_level_forces_and_restores_the_level() {
+        let native = simd_level();
+        for level in supported_simd_levels() {
+            with_simd_level(level, || assert_eq!(simd_level(), level));
+            assert_eq!(simd_level(), native);
         }
     }
 
