@@ -821,6 +821,29 @@ fn pack_llm_mmlu_continuation_scoring_and_pinned_manifest_provenance() {
         "frozen Gemma 4 row must also preserve tokenizer <bos> when runner bos_token_id is None"
     );
 
+    // Gemma 4 base checkpoints declare a top-level TemplateProcessing prepending <bos>=2.
+    let mut g_base_tok_json = g_tok_json.clone();
+    g_base_tok_json["post_processor"] = serde_json::json!({
+        "type": "TemplateProcessing",
+        "single": [
+            {"SpecialToken": {"id": "<bos>", "type_id": 0}},
+            {"Sequence": {"id": "A", "type_id": 0}}
+        ],
+        "special_tokens": {
+            "<bos>": {"id": "<bos>", "ids": [2], "tokens": ["<bos>"]}
+        }
+    });
+    let g_base_tok = aries_rt::SimpleTokenizer::from_hf_bytes(
+        serde_json::to_vec(&g_base_tok_json).unwrap().as_slice(),
+    )
+    .expect("build gemma4-base tokenizer");
+    assert_eq!(
+        resolve_mmlu_prompt_and_options(&q_gemma_frozen, Some(&g_base_tok), Some(2), &manifest)
+            .unwrap(),
+        (g_with_bos.clone(), [562, 603, 565, 622]),
+        "frozen Gemma 4 row must match Gemma 4 base TemplateProcessing <bos> prefix"
+    );
+
     // Reject bare-letter option_token_ids on a mixed row (Codex counterexample).
     let q_gemma_bare = MmluQuestion {
         id: "gemma_bare".into(),

@@ -5648,7 +5648,7 @@ impl Gemma4PackRunner {
             format!("{user_prompt}<turn|>\n<|turn>model\n")
         };
         let tail = tok
-            .encode(&suffix)
+            .encode_no_bos(&suffix)
             .map_err(|e| ExtRuntimeError::Validation(e.to_string()))?;
         ids.extend(tail);
         Ok(ids)
