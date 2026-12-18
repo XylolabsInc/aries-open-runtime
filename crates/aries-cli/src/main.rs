@@ -2884,20 +2884,21 @@ fn cmd_pack_llm(
     if let Some(items) = batch {
         let mut results = Vec::with_capacity(items.len());
         for (id, p_text) in &items {
-            let formatted = if chat {
-                runner.format_chat_prompt_with_date(
-                    p_text,
-                    thought_stub,
-                    resolved_chat_date.as_deref(),
-                )
+            let ids = if chat {
+                runner
+                    .encode_chat_prompt_with_date(
+                        p_text,
+                        thought_stub,
+                        resolved_chat_date.as_deref(),
+                    )
+                    .map_err(|e| e.to_string())?
             } else {
-                p_text.clone()
+                runner
+                    .tokenizer()
+                    .ok_or_else(|| "pack missing tokenizer.json".to_string())?
+                    .encode(p_text)
+                    .map_err(|e| e.to_string())?
             };
-            let ids = runner
-                .tokenizer()
-                .ok_or_else(|| "pack missing tokenizer.json".to_string())?
-                .encode(&formatted)
-                .map_err(|e| e.to_string())?;
             let rep = runner
                 .generate_ids(&ids, max_tokens, true)
                 .map_err(|e| e.to_string())?;
@@ -2968,16 +2969,15 @@ fn cmd_pack_llm(
             thought_stub,
         )
         .map_err(|e| e.to_string())?
+    } else if chat {
+        runner
+            .encode_chat_prompt_with_date(prompt, thought_stub, resolved_chat_date.as_deref())
+            .map_err(|e| e.to_string())?
     } else {
         let tok = runner
             .tokenizer()
             .ok_or_else(|| "pack missing tokenizer.json; pass --prompt-ids".to_string())?;
-        let text = if chat {
-            runner.format_chat_prompt_with_date(prompt, thought_stub, resolved_chat_date.as_deref())
-        } else {
-            prompt.to_string()
-        };
-        tok.encode(&text).map_err(|e| e.to_string())?
+        tok.encode(prompt).map_err(|e| e.to_string())?
     };
 
     if let Some(path) = eval_logits_out {
