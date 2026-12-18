@@ -18,11 +18,11 @@ use serde_json::Value;
 use crate::archive::{FEATURE_A16_S8S8_V1, MxqPackArchive};
 use crate::error::{ExtRuntimeError, Result};
 use crate::pack_llm::{
-    BankAllocator, DispatchCounters, DispatchReport, FlatKvCache, HostTable, MlpGateUp, OverlapFn,
-    PackBackend, PackGenReport, PackLlmOptions, PrefillChunk, PrefillJob, PrefillNpu, RawRows,
-    ShardedProj, SharedIoArena, SlotDma, StagedRows, apply_prep_inplace, checked_arena_bytes,
-    checked_dimension, extract_pack_compiler_info, fwht_blocks_inplace, has_proj_entry,
-    load_sharded_proj, pack_batched_arena_requirements, parse_hadamard_max_block,
+    BankAllocator, DispatchCounters, DispatchPhase, DispatchReport, FlatKvCache, HostTable,
+    MlpGateUp, OverlapFn, PackBackend, PackGenReport, PackLlmOptions, PrefillChunk, PrefillJob,
+    PrefillNpu, RawRows, ShardedProj, SharedIoArena, SlotDma, StagedRows, apply_prep_inplace,
+    checked_arena_bytes, checked_dimension, extract_pack_compiler_info, fwht_blocks_inplace,
+    has_proj_entry, load_sharded_proj, pack_batched_arena_requirements, parse_hadamard_max_block,
     prefill_chunk_bounds, prefill_dispatch, prefill_finish, prefill_flush, prefill_stage_slots,
     prefill_upload, prompt_logits_buffer, read_host_f32, read_host_table, rms_norm_heads_inplace,
     rms_norm_into, run_prefill_pair, run_sharded_argmax, run_sharded_proj,
@@ -1246,14 +1246,17 @@ impl QwenLlamaPackRunner {
 
         let mut alloc = BankAllocator::new(opts.num_banks);
         let io = if let Some(ref d) = dev {
-            Some(SharedIoArena::new(
-                d,
-                &mut alloc,
-                max_in,
-                max_out,
-                opts.use_mmap_imem,
-                opts.shared_io,
-            )?)
+            Some(
+                SharedIoArena::new(
+                    d,
+                    &mut alloc,
+                    max_in,
+                    max_out,
+                    opts.use_mmap_imem,
+                    opts.shared_io,
+                )?
+                .with_dispatch_trace(opts.dispatch_trace.as_deref(), t_load),
+            )
         } else {
             None
         };
@@ -1452,6 +1455,9 @@ impl QwenLlamaPackRunner {
 
         let pack_compiler = extract_pack_compiler_info(&reader, lm_head.first_header());
         let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+        if let Some(io) = &io {
+            io.open_dispatch_trace(pack_path);
+        }
         if opts.verbose {
             let (rt_ver, rt_sha) = runtime_build_info();
             eprintln!(
@@ -1927,6 +1933,9 @@ impl QwenLlamaPackRunner {
         compute_logits: bool,
         npu_ns: &mut u64,
     ) -> Result<Option<Vec<f32>>> {
+        if let Some(io) = &mut self.io {
+            io.set_dispatch_context(DispatchPhase::Prefill, pos);
+        }
         self.forward_to_final_xn(token_id, pos, npu_ns, false)?;
         if !compute_logits {
             return Ok(None);
@@ -2055,6 +2064,9 @@ impl QwenLlamaPackRunner {
 
         let mut chunk_start = 0usize;
         while chunk_start < prompt_ids.len() {
+            if let Some(io) = &mut self.io {
+                io.set_dispatch_token(chunk_start);
+            }
             let chunk_end = (chunk_start + chunk_cap).min(prompt_ids.len());
             let chunk_ids = &prompt_ids[chunk_start..chunk_end];
             let c = chunk_ids.len();
@@ -2704,6 +2716,9 @@ impl QwenLlamaPackRunner {
         };
         let mut npu_phase =
             |st: &mut QwenPrefillChunk, k: usize, overlap: Option<OverlapFn<'_>>| {
+                if let Some(io) = npu.io.as_deref_mut() {
+                    io.set_dispatch_token(st.start);
+                }
                 prefill_dispatch(&mut npu, &qwen_prefill_jobs(layers, k), st, overlap)
             };
         let mut res = Ok(());
@@ -2746,6 +2761,9 @@ impl QwenLlamaPackRunner {
         let mut logits =
             prompt_logits_buffer(prompt_ids.len(), self.cfg.vocab_size, self.opts.max_seq_len)?;
         self.reset_state();
+        if let Some(io) = &mut self.io {
+            io.set_dispatch_context(DispatchPhase::Eval, 0);
+        }
         let mut npu_ns = 0;
         // Like main, a one-token prompt never asks for the batched chunk size.
         let chunk_cap = if prompt_ids.len() > 1 {
@@ -2756,17 +2774,26 @@ impl QwenLlamaPackRunner {
         self.note_unbatched(prompt_ids.len(), chunk_cap);
         if prompt_ids.len() > 1 && chunk_cap > 1 {
             let xns = self.forward_prompt_batched(prompt_ids, true, &mut npu_ns)?;
-            for xn in xns {
+            for (pos, xn) in xns.into_iter().enumerate() {
+                if let Some(io) = &mut self.io {
+                    io.set_dispatch_token(pos);
+                }
                 self.scratch.xn_rot.copy_from_slice(&xn);
                 self.compute_logits(&mut npu_ns)?;
                 logits.extend_from_slice(&self.scratch.logits);
             }
-            return Ok(logits);
+        } else {
+            for (pos, &id) in prompt_ids.iter().enumerate() {
+                if let Some(io) = &mut self.io {
+                    io.set_dispatch_token(pos);
+                }
+                self.forward_to_final_xn(id as usize, pos, &mut npu_ns, false)?;
+                self.compute_logits(&mut npu_ns)?;
+                logits.extend_from_slice(&self.scratch.logits);
+            }
         }
-        for (pos, &id) in prompt_ids.iter().enumerate() {
-            self.forward_to_final_xn(id as usize, pos, &mut npu_ns, false)?;
-            self.compute_logits(&mut npu_ns)?;
-            logits.extend_from_slice(&self.scratch.logits);
+        if let Some(io) = &self.io {
+            io.flush_dispatch_trace();
         }
         Ok(logits)
     }
@@ -2785,6 +2812,9 @@ impl QwenLlamaPackRunner {
             )));
         }
         self.reset_state();
+        if let Some(io) = &mut self.io {
+            io.set_dispatch_context(DispatchPhase::Eval, 0);
+        }
         let mut npu_ns = 0u64;
         let t0 = Instant::now();
         // Like main, a one-token prompt never asks for the batched chunk size.
@@ -2798,12 +2828,21 @@ impl QwenLlamaPackRunner {
             self.forward_prompt_batched(prompt_ids, false, &mut npu_ns)?;
         } else {
             for (pos, &id) in prompt_ids.iter().enumerate() {
+                if let Some(io) = &mut self.io {
+                    io.set_dispatch_token(pos);
+                }
                 self.forward_to_final_xn(id as usize, pos, &mut npu_ns, false)?;
             }
+        }
+        if let Some(io) = &mut self.io {
+            io.set_dispatch_token(prompt_ids.len() - 1);
         }
         self.compute_logits(&mut npu_ns)?;
         let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let prefill_npu_ms = npu_ns as f64 / 1e6;
+        if let Some(io) = &self.io {
+            io.flush_dispatch_trace();
+        }
         Ok((self.scratch.logits.clone(), prefill_ms, prefill_npu_ms))
     }
 
@@ -2814,6 +2853,9 @@ impl QwenLlamaPackRunner {
         pos: usize,
         npu_ns: &mut u64,
     ) -> Result<u32> {
+        if let Some(io) = &mut self.io {
+            io.set_dispatch_context(DispatchPhase::Decode, pos);
+        }
         self.forward_to_final_xn(token_id, pos, npu_ns, true)?;
         run_sharded_argmax(
             &self.lm_head,
@@ -2838,6 +2880,9 @@ impl QwenLlamaPackRunner {
             return Err(ExtRuntimeError::Validation("empty prompt_ids".into()));
         }
         self.reset_state();
+        if let Some(io) = &mut self.io {
+            io.set_dispatch_context(DispatchPhase::Prefill, 0);
+        }
 
         let stats = self.opts.dispatch_stats;
         let dispatch_start = if stats {
@@ -2857,6 +2902,9 @@ impl QwenLlamaPackRunner {
         self.note_unbatched(prompt_ids.len(), chunk_cap);
         if prompt_ids.len() > 1 && chunk_cap > 1 {
             self.forward_prompt_batched(prompt_ids, false, &mut prefill_npu_ns)?;
+            if let Some(io) = &mut self.io {
+                io.set_dispatch_token(prompt_ids.len() - 1);
+            }
             self.compute_logits(&mut prefill_npu_ns)?;
             last_logits = self.scratch.logits.clone();
         } else {
@@ -2928,6 +2976,9 @@ impl QwenLlamaPackRunner {
         };
 
         let (runtime_version, runtime_commit) = runtime_build_info();
+        if let Some(io) = &self.io {
+            io.flush_dispatch_trace();
+        }
         Ok(PackGenReport {
             model_name: self.cfg.model_name.clone(),
             arch_family: format!("{:?}", self.cfg.arch_family),

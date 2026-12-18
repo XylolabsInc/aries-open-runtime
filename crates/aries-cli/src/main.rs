@@ -329,6 +329,9 @@ enum Command {
         /// Add a per-phase breakdown of host time around NPU dispatches (dispatch count, quantization, DMA and IMEM uploads, dequantization) to the report; with --prompts-file --json, also the prefill overlap settings
         #[arg(long)]
         dispatch_stats: bool,
+        /// Write one JSONL timing record per NPU dispatch. With --cpu-sim, no trace file is written.
+        #[arg(long, value_name = "FILE.jsonl")]
+        dispatch_trace: Option<PathBuf>,
         /// NPU phases the earlier prompt chunk runs ahead of the later one with the overlap on (selects which host work overlaps which projection; default 1 for Qwen/Llama packs, 0 for Gemma 4)
         #[arg(long, value_name = "PHASES", conflicts_with = "no_prefill_overlap")]
         prefill_overlap_lag: Option<usize>,
@@ -1644,6 +1647,7 @@ fn main() -> ExitCode {
             prefill_slots,
             dispatch_stats,
             kv_compact,
+            dispatch_trace,
             banks,
             max_seq_len,
             json,
@@ -1675,6 +1679,7 @@ fn main() -> ExitCode {
             usize::from(prefill_slots),
             dispatch_stats,
             kv_compact,
+            dispatch_trace,
             banks,
             max_seq_len,
             json,
@@ -2691,6 +2696,7 @@ fn cmd_pack_llm(
     prefill_slots: usize,
     dispatch_stats: bool,
     kv_compact: bool,
+    dispatch_trace: Option<PathBuf>,
     banks: usize,
     max_seq_len: usize,
     json: bool,
@@ -2715,6 +2721,7 @@ fn cmd_pack_llm(
         // chunk's dispatch; by default every output is read right after its own dispatch.
         prefill_slot_defer: std::env::var("ARIES_PREFILL_SLOT_DEFER").is_ok_and(|v| v == "1"),
         dispatch_stats,
+        dispatch_trace,
         mock_exec_us: mock_npu_us,
         kv_compact,
         ..PackLlmOptions::default()
