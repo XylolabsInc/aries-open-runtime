@@ -136,11 +136,13 @@ pub struct PackLlmOptions {
     pub max_seq_len: usize,
     pub verbose: bool,
     /// Batched prefill: run one prompt chunk's host work while the NPU executes the next chunk's
-    /// projection (two chunks in flight). Logits are bit-identical to the sequential path.
+    /// projection (two chunks in flight). On by default; logits are bit-identical to the
+    /// sequential path either way.
     pub prefill_overlap: bool,
     /// With `prefill_overlap`: how many NPU phases the earlier chunk runs ahead of the later one,
-    /// which selects which host phase overlaps which projection (results are identical).
-    pub prefill_overlap_lag: usize,
+    /// which selects which host phase overlaps which projection (results are identical). `None`
+    /// uses the model default: 1 for Qwen/Llama packs, 0 for Gemma 4.
+    pub prefill_overlap_lag: Option<usize>,
     /// Add the per-phase dispatch host-time breakdown to generation reports.
     pub dispatch_stats: bool,
     /// `Mock` backend only: simulated execution time of every NPU dispatch in microseconds
@@ -158,8 +160,8 @@ impl Default for PackLlmOptions {
             shared_io: true,
             max_seq_len: 2048,
             verbose: false,
-            prefill_overlap: false,
-            prefill_overlap_lag: 0,
+            prefill_overlap: true,
+            prefill_overlap_lag: None,
             dispatch_stats: false,
             mock_exec_us: 0,
         }
@@ -6483,6 +6485,15 @@ impl Gemma4PackRunner {
         self.load_ms
     }
 
+    /// Phase lag of the batched prefill overlap, or `None` when the overlap is off.
+    pub fn prefill_overlap_lag(&self) -> Option<usize> {
+        self.opts.prefill_overlap.then(|| {
+            self.opts
+                .prefill_overlap_lag
+                .unwrap_or(GEMMA4_DEFAULT_PREFILL_OVERLAP_LAG)
+        })
+    }
+
     fn dispatch_totals(&self) -> DispatchTotals {
         self.io
             .as_ref()
@@ -7781,7 +7792,9 @@ impl Gemma4PackRunner {
             per_layer,
         };
         let has_device = npu.has_device();
-        let lag = opts.prefill_overlap_lag;
+        let lag = opts
+            .prefill_overlap_lag
+            .unwrap_or(GEMMA4_DEFAULT_PREFILL_OVERLAP_LAG);
         let mut host = |st: &mut Gemma4PrefillChunk, k: usize| {
             host_ctx.phase(
                 st,
@@ -8369,6 +8382,10 @@ impl Gemma4PackRunner {
 /// NPU phases per Gemma 4 layer without PLE: attention input, `o_proj`, gate/up, down. PLE
 /// layers add `ple_gate` and `ple_proj`; PLE models also run `ple_model_proj` once per chunk.
 const GEMMA4_PREFILL_NPU_PHASES: usize = 4;
+
+/// Default prefill overlap lag for Gemma 4 packs: on Gemma-4-E2B-it Global8 M=64 silicon, lag 0
+/// hid more NPU time than lag 1.
+const GEMMA4_DEFAULT_PREFILL_OVERLAP_LAG: usize = 0;
 
 /// Activations of one prompt chunk between overlapped Gemma 4 prefill phases.
 struct Gemma4PrefillChunk {
@@ -9061,6 +9078,14 @@ impl PackLlmRunner {
         }
     }
 
+    /// Phase lag of the batched prefill overlap, or `None` when the overlap is off.
+    pub fn prefill_overlap_lag(&self) -> Option<usize> {
+        match self {
+            Self::Gemma4(r) => r.prefill_overlap_lag(),
+            Self::QwenLlama(r) => r.prefill_overlap_lag(),
+        }
+    }
+
     pub fn ddr_allocated_bytes(&self) -> u64 {
         match self {
             Self::Gemma4(r) => r.ddr_allocated_bytes(),
@@ -9525,7 +9550,7 @@ mod tests {
                             backend: backend.clone(),
                             max_seq_len: 16,
                             mock_exec_us,
-                            prefill_overlap_lag: lag,
+                            prefill_overlap_lag: Some(lag),
                             ..PackLlmOptions::default()
                         },
                     )
@@ -13438,7 +13463,7 @@ mod tests {
                 backend: PackBackend::Mock,
                 max_seq_len: 32,
                 prefill_overlap: overlap,
-                prefill_overlap_lag: lag,
+                prefill_overlap_lag: Some(lag),
                 dispatch_stats: true,
                 timeout_ms: 1000,
                 ..PackLlmOptions::default()
@@ -13526,6 +13551,65 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// The overlap is on by default with the per-model lag (1 for Qwen/Llama, 0 for Gemma 4),
+    /// and the default path gives the same full-vocabulary logits and tokens as the opt-out.
+    #[test]
+    fn overlap_is_on_by_default_with_per_model_lag_and_matches_opt_out() {
+        let defaults = PackLlmOptions::default();
+        assert!(defaults.prefill_overlap);
+        assert_eq!(defaults.prefill_overlap_lag, None);
+
+        let pack = synthetic_mxqv8_qwen3_pack(&[4, 8]);
+        let prompt: Vec<u32> = (0..21).map(|i| ((i * 37 + 11) % 509) as u32).collect();
+        let run = |overlap: bool| {
+            let mock = Arc::new(MockDevice::new());
+            TEST_MOCK_DEVICE.with(|d| *d.borrow_mut() = Some(mock.clone()));
+            let runner = PackLlmRunner::load(
+                &pack.0,
+                PackLlmOptions {
+                    backend: PackBackend::Mock,
+                    max_seq_len: 32,
+                    prefill_overlap: overlap,
+                    ..PackLlmOptions::default()
+                },
+            );
+            TEST_MOCK_DEVICE.with(|d| *d.borrow_mut() = None);
+            let mut runner = runner.unwrap();
+            mock.set_compute_hook(synthetic_gemm_hook(runner.io_phys().unwrap()));
+            let lag = runner.prefill_overlap_lag();
+            let logits = runner.eval_prompt_logits(&prompt).unwrap();
+            let ids = runner
+                .generate_ids(&prompt, 3, false)
+                .unwrap()
+                .generated_ids;
+            (
+                lag,
+                logits.iter().map(|v| v.to_bits()).collect::<Vec<u32>>(),
+                ids,
+            )
+        };
+        let (on_lag, on_logits, on_ids) = run(true);
+        let (off_lag, off_logits, off_ids) = run(false);
+        assert_eq!((on_lag, off_lag), (Some(1), None));
+        assert_eq!(on_logits, off_logits);
+        assert_eq!(on_ids, off_ids);
+
+        let (gemma, ..) = gemma4_ple_test_pack();
+        for (overlap, lag) in [(true, Some(0)), (false, None)] {
+            let runner = PackLlmRunner::load(
+                &gemma.0,
+                PackLlmOptions {
+                    backend: PackBackend::Mock,
+                    max_seq_len: 16,
+                    prefill_overlap: overlap,
+                    ..PackLlmOptions::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(runner.prefill_overlap_lag(), lag);
         }
     }
 
