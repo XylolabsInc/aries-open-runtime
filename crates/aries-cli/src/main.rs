@@ -265,6 +265,14 @@ enum Command {
         /// Batched prefill: overlap one prompt chunk's host work with the next chunk's NPU dispatch (bit-identical logits)
         #[arg(long)]
         prefill_overlap: bool,
+        /// With --prefill-overlap: NPU phases the earlier chunk runs ahead of the later one (selects which host work overlaps which projection)
+        #[arg(
+            long,
+            value_name = "PHASES",
+            requires = "prefill_overlap",
+            default_value_t = 0
+        )]
+        prefill_overlap_lag: usize,
         /// Number of 4 GiB LPDDR4X banks to stripe across
         #[arg(long, default_value_t = 4)]
         banks: usize,
@@ -1513,6 +1521,7 @@ fn main() -> ExitCode {
             mock_npu_us,
             cpu_sim,
             prefill_overlap,
+            prefill_overlap_lag,
             banks,
             max_seq_len,
             json,
@@ -1540,6 +1549,7 @@ fn main() -> ExitCode {
             mock_npu_us,
             cpu_sim,
             prefill_overlap,
+            prefill_overlap_lag,
             banks,
             max_seq_len,
             json,
@@ -2552,6 +2562,7 @@ fn cmd_pack_llm(
     mock_npu_us: u32,
     cpu_sim: bool,
     prefill_overlap: bool,
+    prefill_overlap_lag: usize,
     banks: usize,
     max_seq_len: usize,
     json: bool,
@@ -2570,6 +2581,7 @@ fn cmd_pack_llm(
         max_seq_len,
         verbose,
         prefill_overlap,
+        prefill_overlap_lag,
         mock_exec_us: mock_npu_us,
         ..PackLlmOptions::default()
     };
