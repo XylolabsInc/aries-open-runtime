@@ -1,8 +1,8 @@
-# Container Loading, Relocations, Tensor I/O, and C ABI
+# Container loading, relocations, tensor I/O, and C ABI
 
 `.mxq` v7/v8 parsing, multi-bank DDR relocations, `0x0007` INT8 and `0x8003` IEEE-754 FP16 tensor I/O, `@MMA xylo_ext`/`.mxqpack`, and `libaries_open_rt` (`crates/aries-mxq/`, `crates/aries-rt/src/{memory,quant,engine}.rs`, `crates/aries-ext/`, `crates/aries-ffi/`).
 
-## `.mxq` v7 and v8 Parsing (`aries-mxq`)
+## `.mxq` v7 and v8 parsing (`aries-mxq`)
 
 `aries-mxq` parses `.mxq` files from mapped or buffered bytes without copying weight blobs:
 
@@ -10,11 +10,11 @@
 - Section order: component git revision table -> `@MMA` (pure-Rust MsgPack) -> `@GCX` (MXQv8 20-byte header) -> `@BDY` bundles (`@MTA`, `@CRE`, `@IPT`, `@OPT`, `@SQL`, `@BIN`, `@RMI`, `@CAD`, and `@RLC` in v7 or `@INB` + `@IVG` in v8). Sentinel `0x7856_3412` closes every record and section.
 - Hugging Face bundle loader (`MxqPackage`): resolves `HF_RUNTIME_MANIFEST.json`, `config.json`, `generation_config.json`, `tokenizer.json`, `model.safetensors`, and component `.mxq` files locally with SHA-256 checks and zero remote code execution.
 
-## Relocation and Multi-Bank Address Mapping
+## Relocation and multi-bank address mapping
 
 Compiled `.mxq` blobs embed NPU physical addresses from `0x8_0000_0000` (all observed ranges fit in 36 bits, `<= 0xF_FFFF_FFFF`; DMA bank fields carry bits `35:32`). Because the driver allocates contiguous spans dynamically inside `4 GiB` banks, `aries-rt` patches instruction words before DDR upload.
 
-### `AddressMap` Modes
+### `AddressMap` modes
 
 | Variant | When used | Translation rule |
 | --- | --- | --- |
@@ -22,7 +22,7 @@ Compiled `.mxq` blobs embed NPU physical addresses from `0x8_0000_0000` (all obs
 | `AddressMap::PerBank { bank_deltas: [Option<i64>; 4] }` | Multi-bank models (`> 4 GiB`, e.g., `Llama-3.1-8B-Instruct` Banks 0 and 1; runtime caps at `ARIES_MAX_DDR_BANKS = 4` / `16 GiB`) | Selects bank `(compiled_addr - 0x8_0000_0000) >> 32` and applies that bank's delta. |
 | `AddressMap::Regions { entries, fallback_delta }` | Independent per-region placement | Binary-searches sorted `(orig_start, orig_end, new_start)` ranges for `(delta_lo, bank_delta)`. |
 
-### Patch Site Mechanics (`L0`, `L1`, `L2`)
+### Patch site mechanics (`L0`, `L1`, `L2`)
 
 MXQv7 `@RLC` groups and MXQv8 `@INB` inline relocation tables store three lists of 64-bit word indices (`byte_offset = word_idx * 8`) per `base_addr`:
 
@@ -30,17 +30,17 @@ MXQv7 `@RLC` groups and MXQv8 `@INB` inline relocation tables store three lists 
 - `L1` (`dma_load_sites`): updates the 4-bit source bank nibble (`bank_src`) in `0x0C` `DMA_LOAD` when moving across 4 GiB banks.
 - `L2` (`dma_store_sites`): updates the 4-bit destination bank nibble (`bank_dst`) in `0x0C` `DMA_STORE` when moving across 4 GiB banks.
 
-## Tensor Boundary Formats (`0x0007` INT8 and `0x8003` FP16)
+## Tensor boundary formats (`0x0007` INT8 and `0x8003` FP16)
 
 `@IPT` and `@OPT` descriptors select host/NPU conversion via `dtype_code`, `tensor_flags`, `dynamic_axes`, `scales`, `zero_points`, and optional scatter-gather maps.
 
-### `0x0007` Signed INT8
+### `0x0007` signed INT8
 
 - Scalar and per-channel quantization: `q = clamp(round_ties_even(x / scale) + zp, -128, 127)` for inputs and `x = (q - zp) * scale` for outputs. `scales` has `orig_shape[2]` floats when `(tensor_flags & 0x0001) != 0`, else `1`. `zero_points` holds 1 `i8` byte when `(tensor_flags & 0x2000) != 0`, else `0`.
 - Scatter-gather host copy map (`(tensor_flags & 0x0002) != 0`): vision models pack logical HWC tensors into padded DMA buffers (e.g., scattering `224 x 224 x 3` RGB to width `256`, or gathering `1,000` classifier logits from `1,024` B and `80` YOLO classes from `128` B). `crates/aries-rt/src/quant.rs` fuses quantize+scatter and gather+dequantize with runtime AVX2 SIMD dispatch on x86-64.
 - Dynamic `tiled64` INT8 layout: multi-token LLM prefill inputs (`seq_len > 1`, dynamic axis) pack as `[C / 64, seq_len, 64]` (`byte_offset = (c / 64) * (seq_len * 64) + t * 64 + (c % 64)`). For dynamic outputs with `seq_len > 1`, `dequantize_i8_to_f32_last_token_into()` extracts the last token directly unless `ARIES_OUT_LINEAR` is set.
 
-### `0x8003` IEEE-754 Binary16 (FP16): Flat vs `tiled64`
+### `0x8003` IEEE-754 Binary16 (FP16): flat vs `tiled64`
 
 Multimodal vision/audio encoders and text decoder `inputs_embeds` in `mobilint/*` VLM and ASR bundles use `dtype_code = 0x8003`, which hardware encodes as little-endian IEEE-754 binary16 (`f16`, 2 bytes/element, round-to-nearest-even) rather than scaled INT16.
 

@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: Apache-2.0
      Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc. -->
 
-# Host SIMD Kernels, Pipelined Execution, and Multimodal Sidecars
+# Host SIMD kernels, pipelined execution, and multimodal sidecars
 
 This page describes the host SIMD kernel library, double-buffered execution pipeline, BAR4 write-combining burst helper, and generalized multimodal sidecar packs in `aries-open-runtime`.
 

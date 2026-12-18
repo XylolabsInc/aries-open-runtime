@@ -1,4 +1,4 @@
-# aries-open-runtime Engineering Documentation
+# aries-open-runtime documentation
 
 Engineering reference for `aries-open-runtime`, the pure-Rust (`Apache-2.0`) user-space runtime, `.mxq` v7/v8 parser, `.mxqpack` extension engine, and C ABI for Mobilint ARIES (MLA100) NPUs.
 
@@ -12,9 +12,9 @@ Engineering reference for `aries-open-runtime`, the pure-Rust (`Apache-2.0`) use
 | [fast-runtime-and-multimodal.md](fast-runtime-and-multimodal.md) | Host SIMD kernels (`avx512f`/`avx2`/`neon`), BAR4 WC batching, `DoubleBufferedPipeline`, and generalized multimodal sidecars (`--vision-pack`, `--audio-pack`) |
 | [profiler.md](profiler.md) | Zero-overhead Perfetto / Chrome Trace timeline profiler (`aries-prof`), background telemetry poller, and roofline bottleneck analyzer (`profile-report`) |
 
-## Stack Cross-Links
+## Related repositories
 
-| Repository | Role | Engineering Docs |
+| Repository | Role | Docs |
 | --- | --- | --- |
 | [aries-open-suite](https://github.com/XylolabsInc/aries-open-suite) | Umbrella workspace, hardware architecture, validation protocols, and results | [Suite docs index](https://github.com/XylolabsInc/aries-open-suite/blob/main/docs/README.md) |
 | [aries-open-driver](https://github.com/XylolabsInc/aries-open-driver) | Linux PCIe kernel module (`aries_open.ko`), BAR/DDR/DMA safety, ioctl ABI (`GPL-2.0-only`) | [Driver docs index](https://github.com/XylolabsInc/aries-open-driver/blob/main/docs/README.md) |
