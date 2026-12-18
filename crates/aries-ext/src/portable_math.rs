@@ -212,6 +212,23 @@ fn lookup_scale_f32_scalar(kf: f64) -> (f64, f64) {
     (f64::from_bits(EXP2_TAB[idx]), exp2_scale_from_k(k))
 }
 
+#[inline(always)]
+fn lookup_k_f64_scalar(kf: f64) -> (f64, f64, i32) {
+    let k = kf as i32;
+    let idx = (k & 63) as usize;
+    (
+        f64::from_bits(EXP2_TAB[idx]),
+        f64::from_bits(EXP2_TAB_LO[idx]),
+        k,
+    )
+}
+
+#[inline(always)]
+fn lookup_scale_f64_scalar(kf: f64) -> (f64, f64, f64) {
+    let (th, tl, k) = lookup_k_f64_scalar(kf);
+    (th, tl, exp2_scale_from_k(k))
+}
+
 /// Single canonical `exp(x)` binary64 core for `portable_exp_f32` (`EXP_F32_LO < x < EXP_F32_HI`),
 /// shared verbatim between scalar `portable_exp_f32` and all vector backends (`AVX-512`, `AVX2`,
 /// `NEON`) so reduction, polynomial, table lookup, and scaling stay 0-ULP identical.
@@ -240,13 +257,21 @@ macro_rules! exp_f32_core_eval {
 }
 pub(crate) use exp_f32_core_eval;
 
-/// Single canonical `exp(x)` binary64 Horner polynomial `p(r) = exp(r) - 1`, shared verbatim
-/// between scalar `portable_exp_f64` and `exp_f64_normal_eval!`.
-macro_rules! exp_f64_poly_eval {
-    ($x:expr, $kf:expr, $splat:ident, $add:ident, $sub:ident, $mul:ident) => {{
+/// Single canonical `exp(x)` binary64 range-reduction, degree-7 Horner polynomial, and
+/// `th + (tl + th * p(r))` base reconstruction, shared verbatim across scalar `portable_exp_f64`
+/// and all vector backends (`AVX-512`, `AVX2`, `NEON`) with backend-specific table lookups.
+macro_rules! exp_f64_base_eval {
+    ($x:expr, $splat:ident, $add:ident, $sub:ident, $mul:ident, $lookup:ident) => {{
+        let __x = $x;
+        let __bias = $splat($crate::portable_math::ROUND_TIES_EVEN_BIAS_F64);
+        let __kf = $sub(
+            $add($mul(__x, $splat($crate::portable_math::INV_LN2_64)), __bias),
+            __bias,
+        );
+        let (__th, __tl, __aux) = $lookup(__kf);
         let __r = $sub(
-            $sub($x, $mul($kf, $splat($crate::portable_math::LN2_64_HI))),
-            $mul($kf, $splat($crate::portable_math::LN2_64_LO)),
+            $sub(__x, $mul(__kf, $splat($crate::portable_math::LN2_64_HI))),
+            $mul(__kf, $splat($crate::portable_math::LN2_64_LO)),
         );
         let mut __p = $add($splat(1.0 / 720.0), $mul(__r, $splat(1.0 / 5040.0)));
         __p = $add($splat(1.0 / 120.0), $mul(__r, __p));
@@ -254,30 +279,26 @@ macro_rules! exp_f64_poly_eval {
         __p = $add($splat(1.0 / 6.0), $mul(__r, __p));
         __p = $add($splat(0.5), $mul(__r, __p));
         __p = $add($splat(1.0), $mul(__r, __p));
-        $mul(__r, __p)
+        let __p = $mul(__r, __p);
+        let __base = $add(__th, $add(__tl, $mul(__th, __p)));
+        (__base, __aux)
     }};
 }
-pub(crate) use exp_f64_poly_eval;
+pub(crate) use exp_f64_base_eval;
 
 /// Single canonical normal-range `exp(x)` binary64 evaluation (`EXP_F64_NORMAL_LO <= x <=
-/// EXP_F64_NORMAL_HI`), shared verbatim between scalar `portable_exp_f64` and all vector backends
+/// EXP_F64_NORMAL_HI`), shared verbatim across scalar `portable_exp_f64` and all vector backends
 /// (`AVX-512`, `AVX2`, `NEON`). Exceptional or out-of-range lanes fall back to `portable_exp_f64`.
 macro_rules! exp_f64_normal_eval {
     ($x:expr, $splat:ident, $add:ident, $sub:ident, $mul:ident, $lookup_scale:ident) => {{
-        let __x = $x;
-        let __bias = $splat($crate::portable_math::ROUND_TIES_EVEN_BIAS_F64);
-        let __kf = $sub(
-            $add($mul(__x, $splat($crate::portable_math::INV_LN2_64)), __bias),
-            __bias,
-        );
-        let (__th, __tl, __sc) = $lookup_scale(__kf);
-        let __p = $crate::portable_math::exp_f64_poly_eval!(__x, __kf, $splat, $add, $sub, $mul);
-        let __base = $add(__th, $add(__tl, $mul(__th, __p)));
+        let (__base, __sc) =
+            $crate::portable_math::exp_f64_base_eval!($x, $splat, $add, $sub, $mul, $lookup_scale);
         $mul(__base, __sc)
     }};
 }
 pub(crate) use exp_f64_normal_eval;
 
+#[cfg(test)]
 #[inline]
 fn round_ties_even_bounded_f64(z: f64) -> f64 {
     (z + ROUND_TIES_EVEN_BIAS_F64) - ROUND_TIES_EVEN_BIAS_F64
@@ -330,14 +351,19 @@ pub(crate) fn portable_exp_f64(x: f64) -> f64 {
     if x <= -745.133_219_101_941_2_f64 {
         return 0.0;
     }
-    let kf = round_ties_even_bounded_f64(x * INV_LN2_64);
-    let k = kf as i32;
-    let p = exp_f64_poly_eval!(x, kf, splat_f64, add_f64, sub_f64, mul_f64);
+    if (EXP_F64_NORMAL_LO..=EXP_F64_NORMAL_HI).contains(&x) {
+        return exp_f64_normal_eval!(
+            x,
+            splat_f64,
+            add_f64,
+            sub_f64,
+            mul_f64,
+            lookup_scale_f64_scalar
+        );
+    }
+    let (base, k) =
+        exp_f64_base_eval!(x, splat_f64, add_f64, sub_f64, mul_f64, lookup_k_f64_scalar);
     let exp2 = k >> 6;
-    let idx = (k & 63) as usize;
-    let th = f64::from_bits(EXP2_TAB[idx]);
-    let tl = f64::from_bits(EXP2_TAB_LO[idx]);
-    let base = th + (tl + th * p);
     if exp2 < -1022 {
         // Subnormal output: split power-of-two scale so `base * s2` stays normal (0 rounding)
         // and `* s1` performs a single subnormal rounding.
@@ -760,12 +786,39 @@ mod tests {
             (0x0000_0000, 0x3ff0_0000_0000_0000),
         ];
         for &(in_f32_bits, expected_f64_bits) in witness {
-            let got = portable_exp_f64(f64::from(f32::from_bits(in_f32_bits)));
+            let x = f64::from(f32::from_bits(in_f32_bits));
+            let got = portable_exp_f64(x);
+            let macro_got = exp_f64_normal_eval!(
+                x,
+                splat_f64,
+                add_f64,
+                sub_f64,
+                mul_f64,
+                lookup_scale_f64_scalar
+            );
+            assert_eq!(got.to_bits(), macro_got.to_bits());
             assert_eq!(
                 got.to_bits(),
                 expected_f64_bits,
                 "portable_exp_f64(f32 0x{in_f32_bits:08x}) got {:#018x}, expected {expected_f64_bits:#018x}",
                 got.to_bits()
+            );
+        }
+        // Boundary points of the normal softmax range must stay 0-ULP identical to the shared macro.
+        for x in [EXP_F64_NORMAL_LO, -512.0, -100.0, -1.0, -1e-12, -0.0, 0.0] {
+            let via_fn = portable_exp_f64(x);
+            let via_macro = exp_f64_normal_eval!(
+                x,
+                splat_f64,
+                add_f64,
+                sub_f64,
+                mul_f64,
+                lookup_scale_f64_scalar
+            );
+            assert_eq!(
+                via_fn.to_bits(),
+                via_macro.to_bits(),
+                "scalar portable_exp_f64({x}) diverged from exp_f64_normal_eval!"
             );
         }
 
