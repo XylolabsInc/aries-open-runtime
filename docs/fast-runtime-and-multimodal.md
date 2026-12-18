@@ -37,7 +37,7 @@ cargo run --release -p aries-rt --example simd_bench
 
 `--mock-npu-us N` gives every `MockDevice` dispatch a simulated execution time of `N` µs and rejects DMA or a resubmit while a dispatch is in flight, which measures the overlap off-device.
 
-JSON reports include `dispatch.prefill` and `dispatch.decode`: the dispatch count and the host time spent on input quantization (`quant_ms`), DMA and IMEM uploads (`io_ms`), and output dequantization (`dequant_ms`).
+`--dispatch-stats` adds `dispatch.prefill` and `dispatch.decode` to JSON reports: the dispatch count and the host time spent on input quantization (`quant_ms`), DMA and IMEM uploads (`io_ms`), and output dequantization (`dequant_ms`). Without the flag, the report has the same fields as before.
 
 ## Generalized multimodal sidecars (`--vision-pack`, `--audio-pack`)
 
