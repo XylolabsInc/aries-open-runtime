@@ -138,6 +138,9 @@ pub struct PackLlmOptions {
     /// Batched prefill: run one prompt chunk's host work while the NPU executes the next chunk's
     /// projection (two chunks in flight). Logits are bit-identical to the sequential path.
     pub prefill_overlap: bool,
+    /// With `prefill_overlap`: how many NPU phases the earlier chunk runs ahead of the later one,
+    /// which selects which host phase overlaps which projection (results are identical).
+    pub prefill_overlap_lag: usize,
     /// `Mock` backend only: simulated execution time of every NPU dispatch in microseconds
     /// (`0` = dispatches complete instantly). Used to measure host/NPU overlap off-device.
     pub mock_exec_us: u32,
@@ -154,6 +157,7 @@ impl Default for PackLlmOptions {
             max_seq_len: 2048,
             verbose: false,
             prefill_overlap: false,
+            prefill_overlap_lag: 0,
             mock_exec_us: 0,
         }
     }
@@ -4436,17 +4440,23 @@ pub(crate) fn prefill_chunk_bounds(len: usize, cap: usize) -> Vec<(usize, usize)
 /// `k - 1`, starting with that phase's deferred dequantization); `stage(chunk, k)` quantizes the
 /// inputs of NPU phase `k`; `npu(chunk, k, overlap)` dispatches NPU phase `k` and, when `overlap`
 /// is set, runs it on the host while the first dispatch executes. With two chunks `a` (earlier
-/// tokens) and `b`, each NPU phase of one chunk overlaps the next host phase of the other:
+/// tokens) and `b`, the NPU phases of the two chunks alternate and each overlaps a host phase of
+/// the other chunk. `lag` shifts `b` behind `a` by that many phases, which changes which host
+/// phase runs under which projection: in steady state NPU phase `k` of `a` overlaps host phase
+/// `k - lag` of `b`, and NPU phase `k - lag` of `b` overlaps host phase `k + 1` of `a`. With
+/// `lag = 0`:
 ///
 /// `host(a,0) | npu(a,0)+host(b,0) | npu(b,0)+host(a,1) | npu(a,1)+host(b,1) | ... | host(b,n)`.
 ///
-/// `b`'s host phase `k` always starts after `a`'s host phase `k` has finished, so every per-layer
-/// cache or recurrent-state update of the earlier chunk lands before the later chunk reads it, and
-/// each chunk sees exactly the values the sequential path produces.
+/// `a` runs its first `lag` phases alone. `b`'s host phase `k` always starts after `a`'s host
+/// phase `k` has finished, so every per-layer cache or recurrent-state update of the earlier chunk
+/// lands before the later chunk reads it, and each chunk sees exactly the values the sequential
+/// path produces.
 pub(crate) fn run_prefill_pair<S>(
     a: &mut S,
     b: Option<&mut S>,
     n_npu: usize,
+    lag: usize,
     host: &mut dyn FnMut(&mut S, usize) -> Result<()>,
     stage: &mut dyn FnMut(&mut S, usize),
     npu: PrefillNpuFn<'_, S>,
@@ -4455,43 +4465,57 @@ pub(crate) fn run_prefill_pair<S>(
     if n_npu > 0 {
         stage(a, 0);
     }
-    match b {
-        None => {
-            for k in 0..n_npu {
-                npu(a, k, None)?;
-                host(a, k + 1)?;
-                if k + 1 < n_npu {
-                    stage(a, k + 1);
-                }
+    let Some(b) = b else {
+        for k in 0..n_npu {
+            npu(a, k, None)?;
+            host(a, k + 1)?;
+            if k + 1 < n_npu {
+                stage(a, k + 1);
             }
         }
-        Some(b) => {
-            for k in 0..n_npu {
-                npu(
-                    a,
-                    k,
-                    Some(&mut || {
-                        host(b, k)?;
-                        stage(b, k);
-                        Ok(())
-                    }),
-                )?;
-                npu(
-                    b,
-                    k,
-                    Some(&mut || {
-                        host(a, k + 1)?;
-                        if k + 1 < n_npu {
-                            stage(a, k + 1);
-                        }
-                        Ok(())
-                    }),
-                )?;
-            }
-            host(b, n_npu)?;
+        return Ok(());
+    };
+    let lead = lag.min(n_npu);
+    for k in 0..lead {
+        npu(a, k, None)?;
+        host(a, k + 1)?;
+        if k + 1 < n_npu {
+            stage(a, k + 1);
         }
     }
-    Ok(())
+    for k in lead..n_npu + lead {
+        let kb = k - lead;
+        if k < n_npu {
+            npu(
+                a,
+                k,
+                Some(&mut || {
+                    host(b, kb)?;
+                    stage(b, kb);
+                    Ok(())
+                }),
+            )?;
+        } else {
+            host(b, kb)?;
+            stage(b, kb);
+        }
+        if k < n_npu {
+            npu(
+                b,
+                kb,
+                Some(&mut || {
+                    host(a, k + 1)?;
+                    if k + 1 < n_npu {
+                        stage(a, k + 1);
+                    }
+                    Ok(())
+                }),
+            )?;
+        } else {
+            npu(b, kb, None)?;
+        }
+    }
+    host(b, n_npu)
 }
 
 /// Host work run while one NPU dispatch executes (see [`run_sharded_proj_batched_overlap`]).
@@ -7609,6 +7633,7 @@ impl Gemma4PackRunner {
             per_layer,
         };
         let has_device = npu.has_device();
+        let lag = opts.prefill_overlap_lag;
         let mut host = |st: &mut Gemma4PrefillChunk, k: usize| {
             host_ctx.phase(
                 st,
@@ -7634,6 +7659,7 @@ impl Gemma4PackRunner {
                 &mut a,
                 b.as_mut(),
                 n_npu,
+                lag,
                 &mut host,
                 &mut stage,
                 &mut npu_phase,
@@ -9333,35 +9359,38 @@ mod tests {
             (PackBackend::Mock, 0),
             (PackBackend::Mock, 300),
         ] {
-            let opts = PackLlmOptions {
-                backend,
-                max_seq_len: 16,
-                mock_exec_us,
-                ..PackLlmOptions::default()
-            };
-            let mut runner = Gemma4PackRunner::load(&pack.0, opts).unwrap();
-            for cap in 1..=prompt.len() {
-                let mut ns = 0u64;
-                let seq_all = runner
-                    .forward_prompt_batched_chunked(&prompt, true, &mut ns, cap)
-                    .unwrap();
-                let ovl_all = runner
-                    .forward_prompt_batched_overlap(&prompt, true, &mut ns, cap)
-                    .unwrap();
-                assert_eq!(seq_all.len(), prompt.len());
-                assert_eq!(ovl_all.len(), prompt.len());
-                for (pos, (a, b)) in seq_all.iter().zip(&ovl_all).enumerate() {
-                    assert_eq!(bits(a), bits(b), "cap {cap} position {pos}");
+            for lag in [0usize, 1, 3] {
+                let opts = PackLlmOptions {
+                    backend: backend.clone(),
+                    max_seq_len: 16,
+                    mock_exec_us,
+                    prefill_overlap_lag: lag,
+                    ..PackLlmOptions::default()
+                };
+                let mut runner = Gemma4PackRunner::load(&pack.0, opts).unwrap();
+                for cap in 1..=prompt.len() {
+                    let mut ns = 0u64;
+                    let seq_all = runner
+                        .forward_prompt_batched_chunked(&prompt, true, &mut ns, cap)
+                        .unwrap();
+                    let ovl_all = runner
+                        .forward_prompt_batched_overlap(&prompt, true, &mut ns, cap)
+                        .unwrap();
+                    assert_eq!(seq_all.len(), prompt.len());
+                    assert_eq!(ovl_all.len(), prompt.len());
+                    for (pos, (a, b)) in seq_all.iter().zip(&ovl_all).enumerate() {
+                        assert_eq!(bits(a), bits(b), "cap {cap} position {pos}");
+                    }
+                    runner
+                        .forward_prompt_batched_chunked(&prompt, false, &mut ns, cap)
+                        .unwrap();
+                    let seq_last = runner.scratch.xn.clone();
+                    runner
+                        .forward_prompt_batched_overlap(&prompt, false, &mut ns, cap)
+                        .unwrap();
+                    assert_eq!(bits(&runner.scratch.xn), bits(&seq_last), "cap {cap} final");
+                    assert_eq!(bits(&seq_last), bits(&ovl_all[prompt.len() - 1]));
                 }
-                runner
-                    .forward_prompt_batched_chunked(&prompt, false, &mut ns, cap)
-                    .unwrap();
-                let seq_last = runner.scratch.xn.clone();
-                runner
-                    .forward_prompt_batched_overlap(&prompt, false, &mut ns, cap)
-                    .unwrap();
-                assert_eq!(bits(&runner.scratch.xn), bits(&seq_last), "cap {cap} final");
-                assert_eq!(bits(&seq_last), bits(&ovl_all[prompt.len() - 1]));
             }
         }
     }
@@ -9385,7 +9414,7 @@ mod tests {
             Ok(())
         };
         let (mut a, mut b) = (0u8, 1u8);
-        run_prefill_pair(&mut a, Some(&mut b), 2, &mut host, &mut stage, &mut npu).unwrap();
+        run_prefill_pair(&mut a, Some(&mut b), 2, 0, &mut host, &mut stage, &mut npu).unwrap();
         let expected = [
             ('h', 0, 0),
             ('s', 0, 0),
@@ -9409,7 +9438,7 @@ mod tests {
         assert_eq!(log.borrow().as_slice(), &expected);
 
         log.borrow_mut().clear();
-        run_prefill_pair(&mut a, None, 2, &mut host, &mut stage, &mut npu).unwrap();
+        run_prefill_pair(&mut a, None, 2, 0, &mut host, &mut stage, &mut npu).unwrap();
         let single = [
             ('h', 0, 0),
             ('s', 0, 0),
@@ -9437,6 +9466,7 @@ mod tests {
             &mut a,
             Some(&mut b),
             3,
+            0,
             &mut failing_host,
             &mut stage,
             &mut npu,
@@ -9445,6 +9475,71 @@ mod tests {
         .to_string();
         assert!(err.contains("host phase"), "{err}");
         assert_eq!(log.borrow().last(), Some(&('h', 1, 1)));
+
+        // With lag 1 the earlier chunk runs one phase ahead: its NPU phase k overlaps host phase
+        // k - 1 of the later chunk.
+        log.borrow_mut().clear();
+        run_prefill_pair(&mut a, Some(&mut b), 2, 1, &mut host, &mut stage, &mut npu).unwrap();
+        let lag1 = [
+            ('h', 0, 0),
+            ('s', 0, 0),
+            ('n', 0, 0),
+            ('w', 0, 0),
+            ('h', 0, 1),
+            ('s', 0, 1),
+            ('n', 0, 1),
+            ('h', 1, 0),
+            ('s', 1, 0),
+            ('w', 0, 1),
+            ('n', 1, 0),
+            ('h', 0, 2),
+            ('w', 1, 0),
+            ('h', 1, 1),
+            ('s', 1, 1),
+            ('n', 1, 1),
+            ('w', 1, 1),
+            ('h', 1, 2),
+        ];
+        assert_eq!(log.borrow().as_slice(), &lag1);
+
+        // For every lag and phase count, each chunk runs every phase once and in order, and the
+        // later chunk's host phase k runs after the earlier chunk's host phase k.
+        for n in 0..5usize {
+            for lag in 0..7usize {
+                log.borrow_mut().clear();
+                run_prefill_pair(
+                    &mut a,
+                    Some(&mut b),
+                    n,
+                    lag,
+                    &mut host,
+                    &mut stage,
+                    &mut npu,
+                )
+                .unwrap();
+                let log = log.borrow();
+                let pos = |e: (char, u8, usize)| log.iter().position(|&x| x == e);
+                for id in [0u8, 1] {
+                    let hosts: Vec<usize> = log
+                        .iter()
+                        .filter(|e| e.0 == 'h' && e.1 == id)
+                        .map(|e| e.2)
+                        .collect();
+                    assert_eq!(hosts, (0..=n).collect::<Vec<_>>(), "n={n} lag={lag}");
+                    for k in 0..n {
+                        let staged = pos(('s', id, k)).expect("stage");
+                        let launched = pos(('n', id, k)).expect("npu");
+                        let waited = pos(('w', id, k)).expect("wait");
+                        let next_host = pos(('h', id, k + 1)).expect("host");
+                        assert!(pos(('h', id, k)).unwrap() < staged && staged < launched);
+                        assert!(launched < waited && waited < next_host, "n={n} lag={lag}");
+                    }
+                }
+                for k in 0..=n {
+                    assert!(pos(('h', 0, k)).unwrap() < pos(('h', 1, k)).unwrap());
+                }
+            }
+        }
     }
 
     #[test]

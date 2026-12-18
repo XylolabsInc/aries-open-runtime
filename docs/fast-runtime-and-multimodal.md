@@ -33,6 +33,8 @@ cargo run --release -p aries-rt --example simd_bench
 
 `aries-rt pack-llm --prefill-overlap` keeps two prompt chunks in flight during batched prefill. While the NPU runs a projection for one chunk, the host runs the other chunk's attention, norms and activations, quantizes its next projection input, and dequantizes its previous output. Each chunk runs the same operations in the same order as the sequential path, and the earlier chunk always updates a layer's KV cache or recurrent state before the later chunk reads it, so logits are bit-identical. Decode is unchanged.
 
+`--prefill-overlap-lag K` starts the earlier chunk `K` projections ahead of the later one, which changes which host phases run while each projection is on the NPU. The default is 0. Logits are the same for every value.
+
 `--mock-npu-us N` gives every `MockDevice` dispatch a simulated execution time of `N` µs and rejects DMA or a resubmit while a dispatch is in flight, which measures the overlap off-device.
 
 JSON reports include `dispatch.prefill` and `dispatch.decode`: the dispatch count and the host time spent on input quantization (`quant_ms`), DMA and IMEM uploads (`io_ms`), and output dequantization (`dequant_ms`).

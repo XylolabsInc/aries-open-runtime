@@ -2368,6 +2368,7 @@ impl QwenLlamaPackRunner {
             npu_ns,
         };
         let has_device = npu.has_device();
+        let lag = opts.prefill_overlap_lag;
         let mut host = |st: &mut QwenPrefillChunk, k: usize| {
             host_ctx.phase(st, k, prompt_ids, scratch, &mut all_xns)
         };
@@ -2385,6 +2386,7 @@ impl QwenLlamaPackRunner {
                 &mut a,
                 b.as_mut(),
                 n_npu,
+                lag,
                 &mut host,
                 &mut stage,
                 &mut npu_phase,
@@ -4611,48 +4613,51 @@ pub(crate) mod tests {
                 (PackBackend::Mock, 0),
                 (PackBackend::Mock, 300),
             ] {
-                let mut runner = QwenLlamaPackRunner::load(
-                    &pack.0,
-                    PackLlmOptions {
-                        backend,
-                        max_seq_len: 16,
-                        mock_exec_us,
-                        ..PackLlmOptions::default()
-                    },
-                )
-                .expect("load pack");
-                for cap in 1..=prompt.len() {
-                    let mut ns = 0u64;
-                    runner.reset_state();
-                    let seq_all = runner
-                        .forward_prompt_batched_chunked(&prompt, true, &mut ns, cap)
-                        .unwrap();
-                    runner.reset_state();
-                    let ovl_all = runner
-                        .forward_prompt_batched_overlap(&prompt, true, &mut ns, cap)
-                        .unwrap();
-                    assert_eq!(seq_all.len(), prompt.len());
-                    assert_eq!(ovl_all.len(), prompt.len());
-                    for (pos, (a, b)) in seq_all.iter().zip(&ovl_all).enumerate() {
-                        let a_bits: Vec<u32> = a.iter().map(|v| v.to_bits()).collect();
-                        let b_bits: Vec<u32> = b.iter().map(|v| v.to_bits()).collect();
-                        assert_eq!(a_bits, b_bits, "cap {cap} position {pos}");
-                    }
+                for lag in [0usize, 1, 3] {
+                    let mut runner = QwenLlamaPackRunner::load(
+                        &pack.0,
+                        PackLlmOptions {
+                            backend: backend.clone(),
+                            max_seq_len: 16,
+                            mock_exec_us,
+                            prefill_overlap_lag: lag,
+                            ..PackLlmOptions::default()
+                        },
+                    )
+                    .expect("load pack");
+                    for cap in 1..=prompt.len() {
+                        let mut ns = 0u64;
+                        runner.reset_state();
+                        let seq_all = runner
+                            .forward_prompt_batched_chunked(&prompt, true, &mut ns, cap)
+                            .unwrap();
+                        runner.reset_state();
+                        let ovl_all = runner
+                            .forward_prompt_batched_overlap(&prompt, true, &mut ns, cap)
+                            .unwrap();
+                        assert_eq!(seq_all.len(), prompt.len());
+                        assert_eq!(ovl_all.len(), prompt.len());
+                        for (pos, (a, b)) in seq_all.iter().zip(&ovl_all).enumerate() {
+                            let a_bits: Vec<u32> = a.iter().map(|v| v.to_bits()).collect();
+                            let b_bits: Vec<u32> = b.iter().map(|v| v.to_bits()).collect();
+                            assert_eq!(a_bits, b_bits, "cap {cap} position {pos}");
+                        }
 
-                    runner.reset_state();
-                    runner
-                        .forward_prompt_batched_chunked(&prompt, false, &mut ns, cap)
-                        .unwrap();
-                    let seq_last = runner.scratch.xn_rot.clone();
-                    runner.reset_state();
-                    runner
-                        .forward_prompt_batched_overlap(&prompt, false, &mut ns, cap)
-                        .unwrap();
-                    let last_bits: Vec<u32> =
-                        runner.scratch.xn_rot.iter().map(|v| v.to_bits()).collect();
-                    let seq_bits: Vec<u32> = seq_last.iter().map(|v| v.to_bits()).collect();
-                    assert_eq!(last_bits, seq_bits, "cap {cap} final row");
-                    assert_eq!(seq_last, ovl_all[prompt.len() - 1]);
+                        runner.reset_state();
+                        runner
+                            .forward_prompt_batched_chunked(&prompt, false, &mut ns, cap)
+                            .unwrap();
+                        let seq_last = runner.scratch.xn_rot.clone();
+                        runner.reset_state();
+                        runner
+                            .forward_prompt_batched_overlap(&prompt, false, &mut ns, cap)
+                            .unwrap();
+                        let last_bits: Vec<u32> =
+                            runner.scratch.xn_rot.iter().map(|v| v.to_bits()).collect();
+                        let seq_bits: Vec<u32> = seq_last.iter().map(|v| v.to_bits()).collect();
+                        assert_eq!(last_bits, seq_bits, "cap {cap} final row");
+                        assert_eq!(seq_last, ovl_all[prompt.len() - 1]);
+                    }
                 }
             }
         }
