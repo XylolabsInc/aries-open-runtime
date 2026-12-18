@@ -1047,9 +1047,24 @@ pub struct QwenLlamaPackRunner {
 
 impl Drop for QwenLlamaPackRunner {
     fn drop(&mut self) {
-        if let Some(ref d) = self.dev {
-            let _ = d.unlock_cores(CoreSelection::all());
+        let Some(dev) = self.dev.clone() else {
+            return;
+        };
+        let timeout_ms = self.opts.timeout_ms;
+        if self
+            .io
+            .as_mut()
+            .is_none_or(|io| io.confirm_idle(dev.as_ref(), timeout_ms))
+        {
+            let _ = dev.unlock_cores(CoreSelection::all());
+            return;
         }
+        // A dispatch may still be running: keep the cores locked and leak every DDR allocation it
+        // may reference instead of freeing them. They are released when the process closes the
+        // device or the device is reset.
+        std::mem::forget(std::mem::take(&mut self.layers));
+        std::mem::forget(std::mem::replace(&mut self.lm_head, ShardedProj::empty()));
+        std::mem::forget(self.io.take());
     }
 }
 
@@ -4387,14 +4402,14 @@ pub(crate) mod tests {
         // Incremental GdnBlock::step_into (dummy out_proj not touched in unit test)
         let block = GdnBlock {
             cfg: GdnConfig::new(h, hk, hv, dk, dv, conv_k).unwrap(),
-            in_proj: GdnInProj::Fused(ShardedProj::empty_for_test()),
+            in_proj: GdnInProj::Fused(ShardedProj::empty()),
             in_proj_a,
             in_proj_b,
             conv1d_w,
             a_log,
             dt_bias,
             gdn_norm,
-            out_proj: ShardedProj::empty_for_test(),
+            out_proj: ShardedProj::empty(),
             o_smooth_inv: None,
         };
         let mut rec = GdnRecurrent {

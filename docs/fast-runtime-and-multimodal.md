@@ -35,6 +35,8 @@ cargo run --release -p aries-rt --example simd_bench
 
 `--prefill-overlap-lag K` starts the earlier chunk `K` projections ahead of the later one, which changes which host phases run while each projection is on the NPU. The default is 0. Logits are the same for every value.
 
+If a dispatch fails, times out, or host work panics while it runs, the runner stops using the device. If a dispatch is still unconfirmed when the runner is dropped, the runner waits for it once more and releases the cores and DDR only if that wait succeeds; otherwise it keeps them locked and allocated until the device is closed or reset.
+
 `--mock-npu-us N` gives every `MockDevice` dispatch a simulated execution time of `N` µs and rejects DMA or a resubmit while a dispatch is in flight, which measures the overlap off-device.
 
 `--dispatch-stats` adds `dispatch.prefill` and `dispatch.decode` to JSON reports: the dispatch count and the host time spent on input quantization (`quant_ms`), DMA and IMEM uploads (`io_ms`), and output dequantization (`dequant_ms`). Without the flag, the report has the same fields as before.
