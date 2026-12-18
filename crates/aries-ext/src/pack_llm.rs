@@ -166,8 +166,19 @@ impl Default for PackLlmOptions {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Device that `open_mock_device` returns instead of a new `MockDevice` (tests only).
+    pub(crate) static TEST_MOCK_DEVICE: std::cell::RefCell<Option<Arc<dyn AriesDevice>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Create the `Mock` backend device, applying the optional simulated dispatch time.
 pub(crate) fn open_mock_device(opts: &PackLlmOptions) -> Arc<dyn AriesDevice> {
+    #[cfg(test)]
+    if let Some(dev) = TEST_MOCK_DEVICE.with(|d| d.borrow().clone()) {
+        return dev;
+    }
     let mock = MockDevice::new();
     if opts.mock_exec_us > 0 {
         mock.set_exec_model(
@@ -1158,6 +1169,12 @@ pub(crate) struct SharedIoArena {
 }
 
 impl SharedIoArena {
+    /// Physical `(input, output)` DDR bases of the arena.
+    #[cfg(test)]
+    pub(crate) fn phys(&self) -> (u64, u64) {
+        (self.in_phy, self.out_phy)
+    }
+
     pub(crate) fn new(
         dev: &Arc<dyn AriesDevice>,
         alloc: &mut BankAllocator,
@@ -8844,6 +8861,15 @@ pub enum PackLlmRunner {
 }
 
 impl PackLlmRunner {
+    /// Physical `(input, output)` DDR bases of the runner's shared I/O arena.
+    #[cfg(test)]
+    pub(crate) fn io_phys(&self) -> Option<(u64, u64)> {
+        match self {
+            Self::Gemma4(r) => r.io.as_ref().map(SharedIoArena::phys),
+            Self::QwenLlama(r) => r.io_phys(),
+        }
+    }
+
     /// Inspect `xylo_arch.family` in `pack_path` and load the matching architecture runner.
     pub fn load(pack_path: &Path, opts: PackLlmOptions) -> Result<Self> {
         let family = {
@@ -9364,20 +9390,26 @@ mod tests {
             (PackBackend::Mock, 300),
         ] {
             for lag in [0usize, 1, 3] {
-                let opts = PackLlmOptions {
-                    backend: backend.clone(),
-                    max_seq_len: 16,
-                    mock_exec_us,
-                    prefill_overlap_lag: lag,
-                    ..PackLlmOptions::default()
+                // Every pass gets a fresh runner, so no pass can read KV written by another.
+                let fresh = || {
+                    Gemma4PackRunner::load(
+                        &pack.0,
+                        PackLlmOptions {
+                            backend: backend.clone(),
+                            max_seq_len: 16,
+                            mock_exec_us,
+                            prefill_overlap_lag: lag,
+                            ..PackLlmOptions::default()
+                        },
+                    )
+                    .unwrap()
                 };
-                let mut runner = Gemma4PackRunner::load(&pack.0, opts).unwrap();
                 for cap in 1..=prompt.len() {
                     let mut ns = 0u64;
-                    let seq_all = runner
+                    let seq_all = fresh()
                         .forward_prompt_batched_chunked(&prompt, true, &mut ns, cap)
                         .unwrap();
-                    let ovl_all = runner
+                    let ovl_all = fresh()
                         .forward_prompt_batched_overlap(&prompt, true, &mut ns, cap)
                         .unwrap();
                     assert_eq!(seq_all.len(), prompt.len());
@@ -9385,15 +9417,18 @@ mod tests {
                     for (pos, (a, b)) in seq_all.iter().zip(&ovl_all).enumerate() {
                         assert_eq!(bits(a), bits(b), "cap {cap} position {pos}");
                     }
-                    runner
-                        .forward_prompt_batched_chunked(&prompt, false, &mut ns, cap)
+                    let mut seq = fresh();
+                    seq.forward_prompt_batched_chunked(&prompt, false, &mut ns, cap)
                         .unwrap();
-                    let seq_last = runner.scratch.xn.clone();
-                    runner
-                        .forward_prompt_batched_overlap(&prompt, false, &mut ns, cap)
+                    let mut ovl = fresh();
+                    ovl.forward_prompt_batched_overlap(&prompt, false, &mut ns, cap)
                         .unwrap();
-                    assert_eq!(bits(&runner.scratch.xn), bits(&seq_last), "cap {cap} final");
-                    assert_eq!(bits(&seq_last), bits(&ovl_all[prompt.len() - 1]));
+                    assert_eq!(
+                        bits(&ovl.scratch.xn),
+                        bits(&seq.scratch.xn),
+                        "cap {cap} final"
+                    );
+                    assert_eq!(bits(&seq.scratch.xn), bits(&ovl_all[prompt.len() - 1]));
                 }
             }
         }
@@ -12610,13 +12645,42 @@ mod tests {
         io_hole_bytes: u64,
         a16: bool,
     ) -> Vec<u8> {
+        build_synthetic_gemm_variants_global8_mxq(
+            64,
+            512,
+            weights,
+            params,
+            out_scales,
+            &[m_prefill],
+            layout_tag,
+            io_hole_bytes,
+            a16,
+        )
+    }
+
+    /// Synthetic 4-bank Global8 MXQv8 GEMM (`K x N`, `N` a multiple of 512) with a `decode_m1`
+    /// variant plus one `prefill_m{M}` variant per entry of `prefill_rows` (ascending).
+    #[allow(clippy::too_many_arguments)]
+    fn build_synthetic_gemm_variants_global8_mxq(
+        k: u32,
+        n: u32,
+        weights: &[u8],
+        params: &[u8],
+        out_scales: &[f32],
+        prefill_rows: &[usize],
+        layout_tag: &str,
+        io_hole_bytes: u64,
+        a16: bool,
+    ) -> Vec<u8> {
         use aries_mxq::{MXQ_MAGIC, MXQ_SENTINEL, mxq_byte_sum};
-        let k = 64u32;
-        let n = 512u32;
-        assert_eq!(weights.len(), 8 * 4096);
-        assert_eq!(params.len(), 8 * 512);
+        assert!(k.is_multiple_of(64) && n.is_multiple_of(512));
+        let oc_tiles = (n / 64) as usize;
+        let tiles_per_core = n / 512;
+        assert_eq!(weights.len(), oc_tiles * (k as usize / 64) * 4096);
+        assert_eq!(params.len(), oc_tiles * 512);
         assert_eq!(out_scales.len(), n as usize);
         assert!(io_hole_bytes >= 0x2000 && io_hole_bytes.is_multiple_of(4096));
+        let max_rows = prefill_rows.iter().copied().max().unwrap_or(1);
 
         fn mp_str(out: &mut Vec<u8>, s: &str) {
             assert!(s.len() < 32);
@@ -12655,11 +12719,11 @@ mod tests {
         mp_str(&mut mp, "gemm_variants_v1");
         mp.push(0x83);
         mp_str(&mut mp, "max_rows");
-        mp.push(m_prefill as u8);
+        mp.push(max_rows as u8);
         mp_str(&mut mp, "k_super_lim");
         mp.push(32);
         mp_str(&mut mp, "variants");
-        mp.push(0x92);
+        mp.push(0x90 | (1 + prefill_rows.len() as u8));
         // variant 0: decode_m1
         mp.push(0x85);
         mp_str(&mut mp, "id");
@@ -12672,18 +12736,20 @@ mod tests {
         mp_str(&mut mp, "row_major");
         mp_str(&mut mp, "k_super_lim");
         mp.push(32);
-        // variant 1: prefill_m{M}
-        mp.push(0x85);
-        mp_str(&mut mp, "id");
-        mp.push(1);
-        mp_str(&mut mp, "rows");
-        mp.push(m_prefill as u8);
-        mp_str(&mut mp, "input_layout");
-        mp_str(&mut mp, layout_tag);
-        mp_str(&mut mp, "output_layout");
-        mp_str(&mut mp, "planar_per_oc_tile");
-        mp_str(&mut mp, "k_super_lim");
-        mp.push(16);
+        // variants 1..: prefill_m{M}
+        for (vid, &rows) in prefill_rows.iter().enumerate() {
+            mp.push(0x85);
+            mp_str(&mut mp, "id");
+            mp.push(vid as u8 + 1);
+            mp_str(&mut mp, "rows");
+            mp.push(rows as u8);
+            mp_str(&mut mp, "input_layout");
+            mp_str(&mut mp, layout_tag);
+            mp_str(&mut mp, "output_layout");
+            mp_str(&mut mp, "planar_per_oc_tile");
+            mp_str(&mut mp, "k_super_lim");
+            mp.push(16);
+        }
 
         out.extend_from_slice(b"@MMA");
         out.extend_from_slice(&1u32.to_le_bytes());
@@ -12734,8 +12800,10 @@ mod tests {
             ARIES_DRAM_BASE + 2 * BANK_STRIDE,
             ARIES_DRAM_BASE + 3 * BANK_STRIDE,
         ];
-        let p_addr = ARIES_DRAM_BASE + io_hole_bytes + 0x4000;
-        let isa_base_addr = ARIES_DRAM_BASE + io_hole_bytes + 0x6000;
+        let bank_w_pages = (weights.len() as u64 / 4).div_ceil(4096) * 4096;
+        let params_pages = (params.len() as u64).div_ceil(4096) * 4096;
+        let p_addr = ARIES_DRAM_BASE + io_hole_bytes + bank_w_pages.max(0x4000);
+        let isa_base_addr = p_addr + params_pages.max(0x2000);
 
         let write_loc = |buf: &mut Vec<u8>, addr: u64| {
             buf.extend_from_slice(&1u32.to_le_bytes());
@@ -12843,13 +12911,21 @@ mod tests {
             ((word >> 32) as u32, word as u32)
         };
 
-        // @INB: 12 blobs per variant (8 local + 2 cluster controllers + 2 bootstraps) * 2 variants = 24
+        // @INB: 12 blobs per variant (8 local + 2 cluster controllers + 2 bootstraps)
+        let variants: Vec<(u32, u32)> = std::iter::once((0u32, 1u32))
+            .chain(
+                prefill_rows
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &rows)| (i as u32 + 1, rows as u32)),
+            )
+            .collect();
         out.extend_from_slice(b"@INB");
-        out.extend_from_slice(&24u32.to_le_bytes());
+        out.extend_from_slice(&(12 * variants.len() as u32).to_le_bytes());
         let in_row_bytes = k * elem_mul;
         let out_tile_bytes = 64 * elem_mul;
         let mut cursor = isa_base_addr;
-        for (vid, rows) in [(0u32, 1u32), (1u32, m_prefill as u32)] {
+        for &(vid, rows) in &variants {
             let mut local_addrs = [0u64; 8];
             let mut ctrl_addrs = [0u64; 2];
             for (cl, ctrl_slot) in ctrl_addrs.iter_mut().enumerate() {
@@ -12883,12 +12959,12 @@ mod tests {
                     let (hi, lo) = enc_mac_rows();
                     push_inst(&mut lbytes, hi, lo);
                     let out_off = (out_addr - ARIES_DRAM_BASE) as u32
-                        + (gcore as u32) * rows * out_tile_bytes;
+                        + (gcore as u32) * tiles_per_core * rows * out_tile_bytes;
                     let (hi, lo) = enc_movi(41, out_off);
                     push_inst(&mut lbytes, hi, lo);
                     let (hi, lo) = enc_movi(42, out_tile_bytes);
                     push_inst(&mut lbytes, hi, lo);
-                    let (hi, lo) = enc_movi(43, rows);
+                    let (hi, lo) = enc_movi(43, rows * tiles_per_core);
                     push_inst(&mut lbytes, hi, lo);
                     let (hi, lo) = enc_dma2d(5, 40, 42, 42, 43, 41, 42, 0, 8);
                     push_inst(&mut lbytes, hi, lo);
@@ -12913,7 +12989,7 @@ mod tests {
                         out.extend_from_slice(&5u32.to_le_bytes());
                         out.extend_from_slice(&MXQ_SENTINEL);
                     }
-                    for (addr, sz, kind) in [(p_addr, 4096u64, 6u32), (laddr, 4096, 3)] {
+                    for (addr, sz, kind) in [(p_addr, params_pages, 6u32), (laddr, 4096, 3)] {
                         out.extend_from_slice(&addr.to_le_bytes());
                         out.extend_from_slice(&sz.to_le_bytes());
                         out.extend_from_slice(&kind.to_le_bytes());
@@ -12963,7 +13039,7 @@ mod tests {
                     out.extend_from_slice(&5u32.to_le_bytes());
                     out.extend_from_slice(&MXQ_SENTINEL);
                 }
-                for (addr, sz, kind) in [(p_addr, 4096u64, 6u32), (gaddr, 4096, 3)] {
+                for (addr, sz, kind) in [(p_addr, params_pages, 6u32), (gaddr, 4096, 3)] {
                     out.extend_from_slice(&addr.to_le_bytes());
                     out.extend_from_slice(&sz.to_le_bytes());
                     out.extend_from_slice(&kind.to_le_bytes());
@@ -12996,15 +13072,19 @@ mod tests {
         }
         out.extend_from_slice(&MXQ_SENTINEL);
 
-        // @IVG: 1 mode (Global8 = 0x84), 2 variants (decode_m1 = 0, prefill_m{M} = 1)
+        // @IVG: 1 mode (Global8 = 0x84): decode_m1 (id 0), then prefill_m{M} variants by rows
         out.extend_from_slice(b"@IVG");
         out.extend_from_slice(&1u32.to_le_bytes());
         out.extend_from_slice(&0x84u32.to_le_bytes());
-        out.extend_from_slice(&2u32.to_le_bytes());
-        for (vname, vid, rows) in [
-            ("decode_m1".to_string(), 0u32, 1u64),
-            (format!("prefill_m{m_prefill}"), 1u32, m_prefill as u64),
-        ] {
+        out.extend_from_slice(&(variants.len() as u32).to_le_bytes());
+        for (vname, vid, rows) in variants.iter().map(|&(vid, rows)| {
+            let name = if vid == 0 {
+                "decode_m1".to_string()
+            } else {
+                format!("prefill_m{rows}")
+            };
+            (name, vid, u64::from(rows))
+        }) {
             out.extend_from_slice(&(vname.len() as u32).to_le_bytes());
             out.extend_from_slice(vname.as_bytes());
             out.extend_from_slice(&vid.to_le_bytes());
@@ -13032,6 +13112,271 @@ mod tests {
         assert_send_sync::<PackLlmRunner>();
         assert_send_sync::<Gemma4PackRunner>();
         assert_send_sync::<crate::pack_qwen::QwenLlamaPackRunner>();
+    }
+
+    /// Compiled output offset of `synthetic_mxqv8_qwen3_pack` projections (half the I/O hole).
+    const SYNTH_OUT_OFF: u64 = 0x8_0000;
+
+    /// Global8 stand-in for the compute of `build_synthetic_gemm_variants_global8_mxq`
+    /// projections: decodes each dispatched cluster's bootstrap, controller, and local streams from
+    /// simulated memory and fills every local core's output range with bytes derived from the exact
+    /// input bytes that stream loads.
+    fn synthetic_gemm_hook((in_base, out_base): (u64, u64)) -> aries_ioctl::MockComputeHook {
+        fn lo_word(mem: &aries_ioctl::MockMemorySpace, addr: u64, word: u64) -> u32 {
+            let mut b = [0u8; 4];
+            mem.read(addr + word * 8, &mut b);
+            u32::from_le_bytes(b)
+        }
+        Arc::new(move |sel, _cq, mem| {
+            for seq in [0usize, 5] {
+                if !sel.cores[seq] {
+                    continue;
+                }
+                let boot = core_seq_to_imem_addr(seq).unwrap();
+                let ctrl = ARIES_DRAM_BASE + u64::from(lo_word(mem, boot, 1));
+                for c in 0..4u64 {
+                    // The builder lays out each cluster's four local streams in the pages
+                    // just below its controller; relocation keeps that layout.
+                    let local = ctrl - (4 - c) * 0x1000;
+                    let rows = lo_word(mem, local, 8);
+                    let in_off = lo_word(mem, local, 9);
+                    let in_row = lo_word(mem, local, 10);
+                    let out_off = lo_word(mem, local, 15);
+                    let out_tile = lo_word(mem, local, 16);
+                    let lines = lo_word(mem, local, 17);
+                    // The streams carry compiled offsets (input at 0, output at half the
+                    // I/O hole); the runtime places the I/O buffers in the shared arena.
+                    let mut input = vec![0u8; (in_row * rows) as usize];
+                    mem.read(in_base + u64::from(in_off), &mut input);
+                    let mut h = 0xcbf2_9ce4_8422_2325u64;
+                    for &b in &input {
+                        h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+                    }
+                    let salt = (seq as u64 * 4 + c) << 56;
+                    let out: Vec<u8> = (0..(out_tile * lines) as u64)
+                        .map(|j| {
+                            let v = h.rotate_left((j % 61) as u32)
+                                ^ j.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                                ^ salt;
+                            (v >> 29) as u8
+                        })
+                        .collect();
+                    mem.write(out_base + u64::from(out_off) - SYNTH_OUT_OFF, &out);
+                }
+            }
+        })
+    }
+
+    /// Two-layer Qwen3 pack whose projections are MXQv8 Global8 GEMMs with a `decode_m1`
+    /// variant and one `prefill_m{M}` variant per entry of `prefill_rows`. Layer 0's gate/up
+    /// projection has two shards, so it takes the regular (unstaged) batched path; every other
+    /// projection is a single shard.
+    fn synthetic_mxqv8_qwen3_pack(prefill_rows: &[usize]) -> TempPack {
+        use crate::archive::{FLAG_HAS_A16_ACTIVATIONS, FLAG_HAS_BATCHED_PREFILL};
+        use crate::pack_qwen::tests::write_synthetic_pack_full;
+        let (h, inter, vocab, heads, kv_heads, hd) = (512usize, 512usize, 512usize, 4, 2, 128);
+        let cfg = json!({
+            "model_type": "qwen3",
+            "hidden_size": h,
+            "intermediate_size": inter,
+            "num_hidden_layers": 2,
+            "num_attention_heads": heads,
+            "num_key_value_heads": kv_heads,
+            "head_dim": hd,
+            "vocab_size": vocab,
+            "rope_theta": 1000000.0,
+            "rms_norm_eps": 1e-6,
+            "eos_token_id": [vocab - 1]
+        });
+        let gemm = |name: String, k: usize, n: usize| {
+            let weights: Vec<u8> = (0..(n / 64) * (k / 64) * 4096)
+                .map(|i| ((i * 7 + n) % 251) as u8)
+                .collect();
+            let mut params = vec![0u8; (n / 64) * 512];
+            for tile in params.as_chunks_mut::<512>().0 {
+                tile[192..256].fill(1);
+                tile[320..384].fill(1);
+                tile[496] = 15;
+            }
+            let mxq = build_synthetic_gemm_variants_global8_mxq(
+                k as u32,
+                n as u32,
+                &weights,
+                &params,
+                &vec![0.002f32; n],
+                prefill_rows,
+                "planar_tile_major",
+                0x10_0000,
+                true,
+            );
+            SynthEntry::mxq(name, mxq)
+        };
+        let embed: Vec<f32> = (0..vocab * h)
+            .map(|i| ((i as f32) * 0.013).sin() * 0.5)
+            .collect();
+        let ones = |n: usize| vec![1.0f32; n];
+        let mut entries = vec![
+            SynthEntry::tensor("embed_tokens", vec![vocab as u64, h as u64], &embed),
+            SynthEntry::tensor("final_norm", vec![h as u64], &ones(h)),
+            gemm("lm_head.mxq".into(), h, vocab),
+        ];
+        for l in 0..2 {
+            let name = |suffix: &str| format!("layer_{l:02}_{suffix}");
+            entries.extend([
+                SynthEntry::tensor(name("input_layernorm"), vec![h as u64], &ones(h)),
+                SynthEntry::tensor(name("post_attention_layernorm"), vec![h as u64], &ones(h)),
+                SynthEntry::tensor(name("q_norm"), vec![hd as u64], &ones(hd)),
+                SynthEntry::tensor(name("k_norm"), vec![hd as u64], &ones(hd)),
+                gemm(name("qkv_proj.mxq"), h, heads * hd + 2 * kv_heads * hd),
+                gemm(name("o_proj.mxq"), heads * hd, h),
+                gemm(name("down_proj.mxq"), inter, h),
+            ]);
+            if l == 0 {
+                entries.push(gemm(name("gate_up_proj_s0.mxq"), h, inter));
+                entries.push(gemm(name("gate_up_proj_s1.mxq"), h, inter));
+            } else {
+                entries.push(gemm(name("gate_up_proj.mxq"), h, 2 * inter));
+            }
+        }
+        write_synthetic_pack_full(
+            ArchFamily::Qwen3,
+            cfg,
+            false,
+            None,
+            &entries,
+            &[FEATURE_A16_S8S8_V1, FEATURE_BATCHED_GEMM_V1],
+            FLAG_HAS_A16_ACTIVATIONS | FLAG_HAS_BATCHED_PREFILL,
+        )
+    }
+
+    /// Load `pack` on `dev` (installed as the `Mock` backend device for this thread) and install
+    /// the synthetic GEMM compute on `mock`, the memory behind `dev`.
+    fn load_on_device(
+        pack: &TempPack,
+        mock: &MockDevice,
+        dev: Arc<dyn AriesDevice>,
+        overlap: bool,
+        lag: usize,
+    ) -> PackLlmRunner {
+        TEST_MOCK_DEVICE.with(|d| *d.borrow_mut() = Some(dev));
+        let runner = PackLlmRunner::load(
+            &pack.0,
+            PackLlmOptions {
+                backend: PackBackend::Mock,
+                max_seq_len: 32,
+                prefill_overlap: overlap,
+                prefill_overlap_lag: lag,
+                dispatch_stats: true,
+                timeout_ms: 1000,
+                ..PackLlmOptions::default()
+            },
+        );
+        TEST_MOCK_DEVICE.with(|d| *d.borrow_mut() = None);
+        let runner = runner.unwrap();
+        mock.set_compute_hook(synthetic_gemm_hook(runner.io_phys().unwrap()));
+        runner
+    }
+
+    /// Full-vocabulary logits for every prompt position and greedy tokens from fresh runners agree
+    /// bit for bit with and without overlap through the public MXQv8 path: staged and unstaged
+    /// batched projections, pairs of full chunks, an odd final chunk padded from 5 to the M=8
+    /// variant, an exact M=4 chunk, a one-row tail, and timed dispatches that reject DMA or
+    /// resubmits while a wave is in flight.
+    #[test]
+    fn mxqv8_overlapped_prefill_full_logits_match_sequential() {
+        let pack = synthetic_mxqv8_qwen3_pack(&[4, 8]);
+        let run = |prompt: &[u32], overlap: bool, lag: usize, exec_us: u64| {
+            let mock = Arc::new(MockDevice::new());
+            if exec_us > 0 {
+                mock.set_exec_model(std::time::Duration::from_micros(exec_us), true);
+            }
+            let mut runner = load_on_device(&pack, &mock, mock.clone(), overlap, lag);
+            let logits = runner.eval_prompt_logits(prompt).unwrap();
+            let report = runner.generate_ids(prompt, 3, false).unwrap();
+            (logits, report)
+        };
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+        for len in [21usize, 17, 12, 9] {
+            let prompt: Vec<u32> = (0..len).map(|i| ((i * 37 + 11) % 509) as u32).collect();
+            let (seq_logits, seq_report) = run(&prompt, false, 0, 0);
+            assert_eq!(seq_logits.len(), len * 512);
+            assert!(seq_logits.iter().all(|v| v.is_finite()));
+            assert!(seq_logits.windows(2).any(|w| w[0] != w[1]));
+            let seq_dispatch = seq_report.dispatch.clone().unwrap();
+            for (lag, exec_us) in [(0, 0), (1, 0), (0, 200), (1, 200), (3, 0)] {
+                let (logits, report) = run(&prompt, true, lag, exec_us);
+                assert_eq!(bits(&logits), bits(&seq_logits), "len {len} lag {lag}");
+                assert_eq!(report.generated_ids, seq_report.generated_ids);
+                assert_eq!(report.last_logits_top5, seq_report.last_logits_top5);
+                let dispatch = report.dispatch.unwrap();
+                assert_eq!(dispatch.prefill.dispatches, seq_dispatch.prefill.dispatches);
+            }
+        }
+        // 21 tokens = 8 + 8 + 5 rows: 9 dispatches per chunk (layer 0's gate/up has two shards)
+        // plus the final lm_head, so every chunk used a batched variant.
+        let prompt: Vec<u32> = (0..21).map(|i| ((i * 37 + 11) % 509) as u32).collect();
+        let (_, report) = run(&prompt, true, 0, 0);
+        assert_eq!(report.dispatch.unwrap().prefill.dispatches, 28);
+    }
+
+    /// Full-logit parity through the public path for every chunk cap from 1 to 7 (the largest
+    /// prefill variant), with tails of one row, an exact smaller variant, and padding to the cap.
+    /// A cap of 1 is a pack with only `decode_m1` variants, which prefills one token at a time
+    /// with or without the flag.
+    #[test]
+    fn mxqv8_overlapped_prefill_full_logits_match_for_chunk_caps_1_to_7() {
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+        for cap in 1usize..=7 {
+            let pack = match cap {
+                1 => synthetic_mxqv8_qwen3_pack(&[]),
+                2 => synthetic_mxqv8_qwen3_pack(&[2]),
+                _ => synthetic_mxqv8_qwen3_pack(&[2, cap]),
+            };
+            let mut lens = vec![2 * cap + 1, 3 * cap];
+            if cap > 2 {
+                lens.extend([2 * cap + 2, 2 * cap + cap - 1]);
+            }
+            for len in lens {
+                let prompt: Vec<u32> = (0..len).map(|i| ((i * 53 + cap) % 509) as u32).collect();
+                let run = |overlap: bool, lag: usize| {
+                    let mock = Arc::new(MockDevice::new());
+                    let mut runner = load_on_device(&pack, &mock, mock.clone(), overlap, lag);
+                    runner.eval_prompt_logits(&prompt).unwrap()
+                };
+                let seq = run(false, 0);
+                assert!(seq.windows(2).any(|w| w[0] != w[1]));
+                for lag in [0, 1] {
+                    assert_eq!(
+                        bits(&run(true, lag)),
+                        bits(&seq),
+                        "cap {cap} len {len} lag {lag}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Without `dispatch_stats`, the report JSON keeps its previous fields.
+    #[test]
+    fn default_report_omits_dispatch_stats() {
+        let pack = synthetic_mxqv8_qwen3_pack(&[4, 8]);
+        let mock = Arc::new(MockDevice::new());
+        TEST_MOCK_DEVICE.with(|d| *d.borrow_mut() = Some(mock.clone()));
+        let mut runner = PackLlmRunner::load(
+            &pack.0,
+            PackLlmOptions {
+                backend: PackBackend::Mock,
+                max_seq_len: 32,
+                ..PackLlmOptions::default()
+            },
+        )
+        .unwrap();
+        TEST_MOCK_DEVICE.with(|d| *d.borrow_mut() = None);
+        mock.set_compute_hook(synthetic_gemm_hook(runner.io_phys().unwrap()));
+        let report = runner.generate_ids(&[1, 2, 3, 4, 5], 2, false).unwrap();
+        assert!(report.dispatch.is_none());
+        let json = serde_json::to_value(&report).unwrap();
+        assert!(json.get("dispatch").is_none());
     }
 
     #[test]
