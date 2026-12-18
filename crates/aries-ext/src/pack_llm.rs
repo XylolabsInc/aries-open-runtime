@@ -5709,11 +5709,12 @@ impl FlatKvCache {
     /// V tile of [`ATTN_KEY_TILE`] keys (PV) serves all of those rows and heads before moving on,
     /// and four queries at a time share each key load in `dot4x4_f32`. Each (row, head, key) dot
     /// product uses the same 4-key grouping and the same arithmetic as
-    /// [`Self::attend_head_into`] (`dot4x4_f32` matches `dot4_f32` bit for bit). The running
-    /// maximum, softmax and normalisation are per row in key order, and the PV sum runs in key
-    /// order through [`axpy_pv_accumulate`], so the output is bit-identical to the per-row path
-    /// for every non-NaN output. A NaN output is NaN on both paths, but its payload bits may
-    /// differ when several NaN inputs meet (Rust leaves NaN payload selection unspecified).
+    /// [`Self::attend_head_into`] (`dot4x4_f32` matches `dot4_f32` for every non-NaN result). The
+    /// running maximum, softmax and normalisation are per row in key order, and the PV sum runs
+    /// in key order through [`axpy_pv_accumulate`], so every non-NaN output has the same bits as
+    /// on the per-row path, and an output that is NaN on one path is NaN on the other. NaN bit
+    /// patterns (payload, sign, quiet or signaling) are not guaranteed to match: Rust leaves them
+    /// unspecified.
     #[allow(clippy::too_many_arguments)]
     fn attend_rows_blocked(
         &self,
@@ -5936,8 +5937,8 @@ impl FlatKvCache {
     /// Expects `K`/`V` for `chunk_start..chunk_start + rows` to already be written into the cache.
     /// Partitions work across local CPU cores via the persistent host pool by cumulative causal
     /// window length so triangular prefill chunks balance cleanly while remaining 0-ULP bit-exact
-    /// to sequential `attend_into` (NaN outputs excepted, whose payload bits may differ; see
-    /// [`Self::attend_rows_blocked`]).
+    /// to sequential `attend_into` for every non-NaN output; NaN outputs stay NaN, but their bit
+    /// patterns may differ (see [`Self::attend_rows_blocked`]).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn attend_batch_into(
         &self,
