@@ -268,7 +268,7 @@ enum Command {
         /// Turn off the batched prefill overlap and prefill the chunks one after another
         #[arg(long)]
         no_prefill_overlap: bool,
-        /// Add a per-phase breakdown of host time around NPU dispatches (dispatch count, quantization, DMA and IMEM uploads, dequantization) and the prefill overlap settings to the report
+        /// Add a per-phase breakdown of host time around NPU dispatches (dispatch count, quantization, DMA and IMEM uploads, dequantization) to the report; with --prompts-file --json, also the prefill overlap settings
         #[arg(long)]
         dispatch_stats: bool,
         /// NPU phases the earlier prompt chunk runs ahead of the later one with the overlap on (selects which host work overlaps which projection; default 1 for Qwen/Llama packs, 0 for Gemma 4)
