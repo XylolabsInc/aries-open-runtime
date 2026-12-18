@@ -151,28 +151,38 @@ fn split_profile(pre: &Value) -> Result<SplitMode> {
     Ok(mode)
 }
 
-fn bos_prefix(post: &Value, vocab: &HashMap<String, u32>) -> Result<Option<u32>> {
-    if post.is_null() || post["type"] == "ByteLevel" {
-        return Ok(None);
-    }
-    if post["type"] == "TemplateProcessing"
-        && let Some([only]) = post["single"].as_array().map(Vec::as_slice)
+fn template_bos_prefix(post: &Value, vocab: &HashMap<String, u32>) -> Result<Option<u32>> {
+    if let Some([only]) = post["single"].as_array().map(Vec::as_slice)
         && only["Sequence"]["id"] == "A"
     {
         return Ok(None);
     }
-    // Llama's single-input template prepends the begin-of-sequence token before sequence A.
+    if let Some([prefix, body]) = post["single"].as_array().map(Vec::as_slice)
+        && body["Sequence"]["id"] == "A"
+        && let Some(name) = prefix["SpecialToken"]["id"].as_str()
+        && let Some(&id) = vocab.get(name)
+        && post["special_tokens"][name]["ids"] == serde_json::json!([id])
+    {
+        return Ok(Some(id));
+    }
+    Err(unsupported("unsupported post-processor"))
+}
+
+fn bos_prefix(post: &Value, vocab: &HashMap<String, u32>) -> Result<Option<u32>> {
+    if post.is_null() || post["type"] == "ByteLevel" {
+        return Ok(None);
+    }
+    // Gemma 4 checkpoints emit a top-level TemplateProcessing (`[A]` on -it, `[<bos>, A]` on base).
+    if post["type"] == "TemplateProcessing" {
+        return template_bos_prefix(post, vocab);
+    }
+    // Llama's single-input template wraps ByteLevel + TemplateProcessing.
     if post["type"] == "Sequence"
         && let Some([bytes, template]) = post["processors"].as_array().map(Vec::as_slice)
         && bytes["type"] == "ByteLevel"
         && template["type"] == "TemplateProcessing"
-        && let Some([prefix, body]) = template["single"].as_array().map(Vec::as_slice)
-        && body["Sequence"]["id"] == "A"
-        && let Some(name) = prefix["SpecialToken"]["id"].as_str()
-        && let Some(&id) = vocab.get(name)
-        && template["special_tokens"][name]["ids"] == serde_json::json!([id])
     {
-        return Ok(Some(id));
+        return template_bos_prefix(template, vocab);
     }
     Err(unsupported("unsupported post-processor"))
 }
@@ -430,9 +440,18 @@ impl SimpleTokenizer {
     }
 
     /// Encode text. Tokenizers with an NFC normalizer require NFC input.
-    pub fn encode(&self, mut text: &str) -> Result<Vec<u32>> {
+    pub fn encode(&self, text: &str) -> Result<Vec<u32>> {
+        self.encode_with_bos(text, self.bos)
+    }
+
+    /// Encode text without prepending the post-processor's automatic begin-of-sequence token
+    /// (for continuation fragments concatenated onto an already-started prompt).
+    pub fn encode_no_bos(&self, text: &str) -> Result<Vec<u32>> {
+        self.encode_with_bos(text, None)
+    }
+
+    fn encode_with_bos(&self, mut text: &str, mut bos_prefix: Option<u32>) -> Result<Vec<u32>> {
         let mut tokens = Vec::new();
-        let mut bos_prefix = self.bos;
         while !text.is_empty() {
             // Extract unnormalized added tokens before normalization and pre-tokenization.
             let next = self
@@ -1358,5 +1377,69 @@ mod tests {
         let ids = tok.encode("<bos>hi hi!<turn|>").unwrap();
         assert_eq!(ids, vec![256, 261, 262, 0x21, 257]);
         assert_eq!(tok.decode(&ids).unwrap(), "<bos>hi hi!<turn|>");
+    }
+
+    #[test]
+    fn sentencepiece_bpe_gemma4_base_template_bos_prefix() {
+        let mut vocab = serde_json::Map::new();
+        for b in 0..=255u16 {
+            vocab.insert(format!("<0x{b:02X}>"), json!(b));
+        }
+        vocab.insert("<bos>".into(), json!(256));
+        vocab.insert("<turn|>".into(), json!(257));
+        vocab.insert("\u{2581}".into(), json!(258));
+        vocab.insert("h".into(), json!(259));
+        vocab.insert("i".into(), json!(260));
+        vocab.insert("hi".into(), json!(261));
+        vocab.insert("\u{2581}hi".into(), json!(262));
+        let mut file = json!({
+            "model": {
+                "type": "BPE",
+                "byte_fallback": true,
+                "vocab": vocab,
+                "merges": [["h", "i"], ["\u{2581}", "hi"]]
+            },
+            "added_tokens": [
+                {"id": 256, "content": "<bos>", "normalized": false, "special": true},
+                {"id": 257, "content": "<turn|>", "normalized": false, "special": true}
+            ],
+            "normalizer": {"type": "Replace", "pattern": {"String": " "}, "content": "\u{2581}"},
+            "pre_tokenizer": {"type": "Split", "pattern": {"String": " "}, "behavior": "MergedWithPrevious", "invert": false},
+            "post_processor": {
+                "type": "TemplateProcessing",
+                "single": [
+                    {"SpecialToken": {"id": "<bos>", "type_id": 0}},
+                    {"Sequence": {"id": "A", "type_id": 0}}
+                ],
+                "special_tokens": {
+                    "<bos>": {"id": "<bos>", "ids": [256], "tokens": ["<bos>"]}
+                }
+            },
+            "decoder": {"type": "Sequence", "decoders": [
+                {"type": "Replace", "pattern": {"String": "\u{2581}"}, "content": " "},
+                {"type": "ByteFallback"},
+                {"type": "Fuse"}
+            ]}
+        });
+        let tok = tokenizer(file.clone());
+        assert_eq!(tok.declared_bos_token_id(), Some(256));
+        assert_eq!(tok.encode("").unwrap(), vec![256]);
+        assert_eq!(tok.encode("hi hi!").unwrap(), vec![256, 261, 262, 0x21]);
+        assert_eq!(
+            tok.encode("<bos>hi hi!<turn|>").unwrap(),
+            vec![256, 261, 262, 0x21, 257]
+        );
+        assert_eq!(tok.encode_no_bos("hi hi!").unwrap(), vec![261, 262, 0x21]);
+
+        // Mismatched special_tokens ID or trailing special token must still fail closed.
+        let mut bad_id = file.clone();
+        bad_id["post_processor"]["special_tokens"]["<bos>"]["ids"] = json!([999]);
+        assert!(SimpleTokenizer::parse(&serde_json::to_vec(&bad_id).unwrap()).is_err());
+
+        file["post_processor"]["single"] = json!([
+            {"Sequence": {"id": "A", "type_id": 0}},
+            {"SpecialToken": {"id": "<bos>", "type_id": 0}}
+        ]);
+        assert!(SimpleTokenizer::parse(&serde_json::to_vec(&file).unwrap()).is_err());
     }
 }
