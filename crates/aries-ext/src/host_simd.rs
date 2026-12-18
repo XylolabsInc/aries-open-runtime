@@ -3,10 +3,18 @@
 
 //! Deterministic runtime-dispatched host SIMD kernels for MLA100 hybrid LLM execution.
 //!
-//! All backends (`Scalar`, `aarch64` NEON, `x86_64` AVX2, `x86_64` AVX-512F/DQ/BW/VL) avoid FMA
-//! contraction and use identical fixed-width reduction trees (16-lane `f32`, 8-lane `f64`), so
-//! every kernel produces 0-ULP bit-identical IEEE-754 output across macOS arm64, Linux x86-64
-//! (SSE2 / AVX2 / AVX-512), `CpuSim`, and live MLA100 silicon without calling platform `libm`.
+//! All backends (`Scalar`, `aarch64` NEON when compiled with `target_feature = "neon"`, `x86_64`
+//! AVX2, and `x86_64` AVX2 + AVX-512F/DQ/BW/VL) avoid FMA contraction and assume default IEEE-754
+//! round-to-nearest-even and gradual-underflow settings.
+//!
+//! Reduction contract: `dot_f32`, `dot4_f32`, and `sum_sq_f32` accumulate in 16 fixed `f32` lanes
+//! and reduce via [`reduce16_f32`]; `amax_and_sum_sq_f64` accumulates squares in 8 fixed `f64`
+//! lanes and reduces via [`reduce8_f64`]. Every backend shares this exact tree, yielding 0-ULP
+//! bit-identical output across macOS arm64, Linux x86-64 (SSE2 / AVX2 / AVX-512), `CpuSim`, and
+//! live MLA100 silicon without adding platform `libm` calls. Relative to legacy 1-lane left-fold
+//! summation on normal inputs of length `n`, each individual reduction stays within the Higham
+//! rounding bound `(gamma_n + gamma_(ceil(n/16)+4)) * sum(|a_i * b_i|)` (`f32`) and
+//! `(gamma_n + gamma_(ceil(n/8)+3)) * sum(x_i^2)` (`f64`).
 
 #![allow(unsafe_code)]
 
@@ -15,28 +23,45 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+use crate::portable_math::exp2_scale_from_k;
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_feature = "neon")
+))]
 use crate::portable_math::{
-    EXP2_TAB, EXP2_TAB_LO, INV_LN2_64, LN2_64_HI, LN2_64_LO, ROUND_TIES_EVEN_BIAS_F64,
-    portable_exp_f32, portable_exp_f64,
+    EXP_F32_HI_F64, EXP_F32_LO_F64, EXP_F64_NORMAL_HI, EXP_F64_NORMAL_LO, EXP2_TAB, EXP2_TAB_LO,
+    exp_f32_core_eval, exp_f64_normal_eval,
 };
+use crate::portable_math::{portable_exp_f32, portable_exp_f64};
 
 const A16_MIN_F32: f32 = -32_768.0;
 const A16_MAX_F32: f32 = 32_639.0;
 const SQRT_2_OVER_PI: f32 = 0.797_884_6;
-// Exact f32->f64 promoted thresholds matching `portable_math::portable_exp_f32` branches.
-const EXP_F32_LO_F64: f64 = -103.972_084_f32 as f64;
-const EXP_F32_HI_F64: f64 = 88.722_84_f32 as f64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SimdLevel {
-    #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+    #[cfg_attr(
+        all(target_arch = "aarch64", target_feature = "neon"),
+        allow(dead_code)
+    )]
     Scalar,
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     Neon,
     #[cfg(target_arch = "x86_64")]
     Avx2,
     #[cfg(target_arch = "x86_64")]
     Avx512,
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn has_avx512_support() -> bool {
+    std::arch::is_x86_feature_detected!("avx2")
+        && std::arch::is_x86_feature_detected!("avx512f")
+        && std::arch::is_x86_feature_detected!("avx512dq")
+        && std::arch::is_x86_feature_detected!("avx512bw")
+        && std::arch::is_x86_feature_detected!("avx512vl")
 }
 
 #[inline]
@@ -45,11 +70,7 @@ pub(crate) fn simd_level() -> SimdLevel {
     *LEVEL.get_or_init(|| {
         #[cfg(target_arch = "x86_64")]
         {
-            if std::arch::is_x86_feature_detected!("avx512f")
-                && std::arch::is_x86_feature_detected!("avx512dq")
-                && std::arch::is_x86_feature_detected!("avx512bw")
-                && std::arch::is_x86_feature_detected!("avx512vl")
-            {
+            if has_avx512_support() {
                 return SimdLevel::Avx512;
             }
             if std::arch::is_x86_feature_detected!("avx2") {
@@ -57,11 +78,14 @@ pub(crate) fn simd_level() -> SimdLevel {
             }
             SimdLevel::Scalar
         }
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
         {
             SimdLevel::Neon
         }
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        #[cfg(not(any(
+            target_arch = "x86_64",
+            all(target_arch = "aarch64", target_feature = "neon")
+        )))]
         {
             SimdLevel::Scalar
         }
@@ -226,13 +250,6 @@ pub(crate) fn parallel_for<F: Fn(usize) + Sync>(n_tasks: usize, max_threads: usi
         }
         return;
     }
-    let Ok(_guard) = pool.dispatch_lock.try_lock() else {
-        for i in 0..n_tasks {
-            f(i);
-        }
-        return;
-    };
-
     let active_workers = (max_threads.min(n_tasks) - 1).min(avail_workers);
     if active_workers == 0 {
         for i in 0..n_tasks {
@@ -240,6 +257,12 @@ pub(crate) fn parallel_for<F: Fn(usize) + Sync>(n_tasks: usize, max_threads: usi
         }
         return;
     }
+    let Ok(dispatch_guard) = pool.dispatch_lock.try_lock() else {
+        for i in 0..n_tasks {
+            f(i);
+        }
+        return;
+    };
 
     let fn_ctx = (&raw const f) as usize;
     let fn_call: fn(*const (), usize) = invoke_job::<F>;
@@ -286,6 +309,9 @@ pub(crate) fn parallel_for<F: Fn(usize) + Sync>(n_tasks: usize, max_threads: usi
         st.fn_call = noop_job;
         st.panic.take()
     };
+
+    // Release dispatch mutex BEFORE resuming any unwind so caught panics never poison the pool.
+    drop(dispatch_guard);
 
     if let Err(payload) = caller_res {
         resume_unwind(payload);
@@ -824,12 +850,18 @@ pub(crate) mod avx2 {
         k2: &[f32],
         k3: &[f32],
     ) -> [f32; 4] {
-        let n = q
-            .len()
-            .min(k0.len())
-            .min(k1.len())
-            .min(k2.len())
-            .min(k3.len());
+        let n = q.len();
+        if k0.len() != n || k1.len() != n || k2.len() != n || k3.len() != n {
+            // SAFETY: caller already guarantees AVX2 is enabled.
+            return unsafe {
+                [
+                    dot_f32(q, k0),
+                    dot_f32(q, k1),
+                    dot_f32(q, k2),
+                    dot_f32(q, k3),
+                ]
+            };
+        }
         let qp = q.as_ptr();
         let p0 = k0.as_ptr();
         let p1 = k1.as_ptr();
@@ -1053,25 +1085,58 @@ pub(crate) mod avx2 {
         }
     }
 
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn lookup_scale_f64(kf: __m256d) -> (__m256d, __m256d, __m256d) {
+        let vmask63 = _mm_set1_epi32(63);
+        let v1023 = _mm256_set1_epi64x(1023);
+        let k_i32 = _mm256_cvttpd_epi32(kf);
+        let idx_i32 = _mm_and_si128(k_i32, vmask63);
+        let exp2_i32 = _mm_srai_epi32::<6>(k_i32);
+        let exp2_i64 = _mm256_cvtepi32_epi64(exp2_i32);
+        let sc = _mm256_castsi256_pd(_mm256_slli_epi64::<52>(_mm256_add_epi64(exp2_i64, v1023)));
+        // SAFETY: `idx_i32` is masked to `0..64`, matching `EXP2_TAB`/`EXP2_TAB_LO` length 64.
+        let (th, tl) = unsafe {
+            (
+                _mm256_castsi256_pd(_mm256_i32gather_epi64::<8>(
+                    EXP2_TAB.as_ptr().cast::<i64>(),
+                    idx_i32,
+                )),
+                _mm256_castsi256_pd(_mm256_i32gather_epi64::<8>(
+                    EXP2_TAB_LO.as_ptr().cast::<i64>(),
+                    idx_i32,
+                )),
+            )
+        };
+        (th, tl, sc)
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn lookup_scale_f32(kf: __m256d) -> (__m256d, __m256d) {
+        let vmask63 = _mm_set1_epi32(63);
+        let v1023 = _mm256_set1_epi64x(1023);
+        let k_i32 = _mm256_cvttpd_epi32(kf);
+        let idx_i32 = _mm_and_si128(k_i32, vmask63);
+        let exp2_i32 = _mm_srai_epi32::<6>(k_i32);
+        let exp2_i64 = _mm256_cvtepi32_epi64(exp2_i32);
+        let sc = _mm256_castsi256_pd(_mm256_slli_epi64::<52>(_mm256_add_epi64(exp2_i64, v1023)));
+        // SAFETY: `idx_i32` is masked to `0..64`, matching `EXP2_TAB` length 64.
+        let th = unsafe {
+            _mm256_castsi256_pd(_mm256_i32gather_epi64::<8>(
+                EXP2_TAB.as_ptr().cast::<i64>(),
+                idx_i32,
+            ))
+        };
+        (th, sc)
+    }
+
     #[target_feature(enable = "avx2")]
     pub(crate) unsafe fn softmax_exp_sum_inplace(scores: &mut [f32], max_s: f32) -> f64 {
         let n = scores.len();
         let vmax = _mm_set1_ps(max_s);
-        let vlo = _mm256_set1_pd(-708.0);
-        let vzero = _mm256_setzero_pd();
-        let vinv = _mm256_set1_pd(INV_LN2_64);
-        let vbias = _mm256_set1_pd(ROUND_TIES_EVEN_BIAS_F64);
-        let vln_hi = _mm256_set1_pd(LN2_64_HI);
-        let vln_lo = _mm256_set1_pd(LN2_64_LO);
-        let vc1 = _mm256_set1_pd(1.0);
-        let vc2 = _mm256_set1_pd(0.5);
-        let vc3 = _mm256_set1_pd(1.0 / 6.0);
-        let vc4 = _mm256_set1_pd(1.0 / 24.0);
-        let vc5 = _mm256_set1_pd(1.0 / 120.0);
-        let vc6 = _mm256_set1_pd(1.0 / 720.0);
-        let vc7 = _mm256_set1_pd(1.0 / 5040.0);
-        let vmask63 = _mm_set1_epi32(63);
-        let v1023 = _mm256_set1_epi64x(1023);
+        let vlo = _mm256_set1_pd(EXP_F64_NORMAL_LO);
+        let vhi = _mm256_set1_pd(EXP_F64_NORMAL_HI);
 
         let mut sum = 0.0f64;
         let mut i = 0usize;
@@ -1082,40 +1147,17 @@ pub(crate) mod avx2 {
                 let diff = _mm_sub_ps(s4, vmax);
                 let x = _mm256_cvtps_pd(diff);
                 let ge_lo = _mm256_cmp_pd::<_CMP_GE_OQ>(x, vlo);
-                let le_zero = _mm256_cmp_pd::<_CMP_LE_OQ>(x, vzero);
-                let ok = _mm256_movemask_pd(_mm256_and_pd(ge_lo, le_zero));
+                let le_hi = _mm256_cmp_pd::<_CMP_LE_OQ>(x, vhi);
+                let ok = _mm256_movemask_pd(_mm256_and_pd(ge_lo, le_hi));
                 if ok == 0b1111 {
-                    let kf = _mm256_sub_pd(_mm256_add_pd(_mm256_mul_pd(x, vinv), vbias), vbias);
-                    let k_i32 = _mm256_cvttpd_epi32(kf);
-                    let idx_i32 = _mm_and_si128(k_i32, vmask63);
-                    let exp2_i32 = _mm_srai_epi32::<6>(k_i32);
-                    let exp2_i64 = _mm256_cvtepi32_epi64(exp2_i32);
-                    let sc = _mm256_castsi256_pd(_mm256_slli_epi64::<52>(_mm256_add_epi64(
-                        exp2_i64, v1023,
-                    )));
-
-                    let r = _mm256_sub_pd(
-                        _mm256_sub_pd(x, _mm256_mul_pd(kf, vln_hi)),
-                        _mm256_mul_pd(kf, vln_lo),
+                    let e = exp_f64_normal_eval!(
+                        x,
+                        _mm256_set1_pd,
+                        _mm256_add_pd,
+                        _mm256_sub_pd,
+                        _mm256_mul_pd,
+                        lookup_scale_f64
                     );
-                    let mut p = _mm256_add_pd(vc6, _mm256_mul_pd(r, vc7));
-                    p = _mm256_add_pd(vc5, _mm256_mul_pd(r, p));
-                    p = _mm256_add_pd(vc4, _mm256_mul_pd(r, p));
-                    p = _mm256_add_pd(vc3, _mm256_mul_pd(r, p));
-                    p = _mm256_add_pd(vc2, _mm256_mul_pd(r, p));
-                    p = _mm256_add_pd(vc1, _mm256_mul_pd(r, p));
-                    p = _mm256_mul_pd(r, p);
-
-                    let th = _mm256_castsi256_pd(_mm256_i32gather_epi64::<8>(
-                        EXP2_TAB.as_ptr().cast::<i64>(),
-                        idx_i32,
-                    ));
-                    let tl = _mm256_castsi256_pd(_mm256_i32gather_epi64::<8>(
-                        EXP2_TAB_LO.as_ptr().cast::<i64>(),
-                        idx_i32,
-                    ));
-                    let base = _mm256_add_pd(th, _mm256_add_pd(tl, _mm256_mul_pd(th, p)));
-                    let e = _mm256_mul_pd(base, sc);
                     let mut earr = [0.0f64; 4];
                     _mm256_storeu_pd(earr.as_mut_ptr(), e);
                     _mm_storeu_ps(scores.as_mut_ptr().add(i), _mm256_cvtpd_ps(e));
@@ -1229,20 +1271,8 @@ pub(crate) mod avx2 {
         let n = gate.len().min(up.len()).min(dst.len());
         let vlo = _mm256_set1_pd(EXP_F32_LO_F64);
         let vhi = _mm256_set1_pd(EXP_F32_HI_F64);
-        let vinv = _mm256_set1_pd(INV_LN2_64);
-        let vbias = _mm256_set1_pd(ROUND_TIES_EVEN_BIAS_F64);
-        let vln_hi = _mm256_set1_pd(LN2_64_HI);
-        let vln_lo = _mm256_set1_pd(LN2_64_LO);
-        let vc1 = _mm256_set1_pd(1.0);
-        let vc2 = _mm256_set1_pd(0.5);
-        let vc3 = _mm256_set1_pd(1.0 / 6.0);
-        let vc4 = _mm256_set1_pd(1.0 / 24.0);
-        let vc5 = _mm256_set1_pd(1.0 / 120.0);
-        let vc6 = _mm256_set1_pd(1.0 / 720.0);
         let vneg0 = _mm_set1_ps(-0.0);
         let vone_f32 = _mm_set1_ps(1.0);
-        let vmask63 = _mm_set1_epi32(63);
-        let v1023 = _mm256_set1_epi64x(1023);
 
         let mut i = 0usize;
         while i + 4 <= n {
@@ -1255,31 +1285,14 @@ pub(crate) mod avx2 {
                 let lt_hi = _mm256_cmp_pd::<_CMP_LT_OQ>(x, vhi);
                 let ok = _mm256_movemask_pd(_mm256_and_pd(gt_lo, lt_hi));
                 if ok == 0b1111 {
-                    let kf = _mm256_sub_pd(_mm256_add_pd(_mm256_mul_pd(x, vinv), vbias), vbias);
-                    let k_i32 = _mm256_cvttpd_epi32(kf);
-                    let idx_i32 = _mm_and_si128(k_i32, vmask63);
-                    let exp2_i32 = _mm_srai_epi32::<6>(k_i32);
-                    let exp2_i64 = _mm256_cvtepi32_epi64(exp2_i32);
-                    let sc = _mm256_castsi256_pd(_mm256_slli_epi64::<52>(_mm256_add_epi64(
-                        exp2_i64, v1023,
-                    )));
-
-                    let r = _mm256_sub_pd(
-                        _mm256_sub_pd(x, _mm256_mul_pd(kf, vln_hi)),
-                        _mm256_mul_pd(kf, vln_lo),
-                    );
-                    let mut poly = _mm256_add_pd(vc5, _mm256_mul_pd(r, vc6));
-                    poly = _mm256_add_pd(vc4, _mm256_mul_pd(r, poly));
-                    poly = _mm256_add_pd(vc3, _mm256_mul_pd(r, poly));
-                    poly = _mm256_add_pd(vc2, _mm256_mul_pd(r, poly));
-                    poly = _mm256_add_pd(vc1, _mm256_mul_pd(r, poly));
-                    poly = _mm256_add_pd(vc1, _mm256_mul_pd(r, poly));
-
-                    let th = _mm256_castsi256_pd(_mm256_i32gather_epi64::<8>(
-                        EXP2_TAB.as_ptr().cast::<i64>(),
-                        idx_i32,
+                    let e = _mm256_cvtpd_ps(exp_f32_core_eval!(
+                        x,
+                        _mm256_set1_pd,
+                        _mm256_add_pd,
+                        _mm256_sub_pd,
+                        _mm256_mul_pd,
+                        lookup_scale_f32
                     ));
-                    let e = _mm256_cvtpd_ps(_mm256_mul_pd(_mm256_mul_pd(th, poly), sc));
                     let u4 = _mm_loadu_ps(up.as_ptr().add(i));
                     let silu = _mm_div_ps(g4, _mm_add_ps(vone_f32, e));
                     _mm_storeu_ps(dst.as_mut_ptr().add(i), _mm_mul_ps(silu, u4));
@@ -1741,6 +1754,7 @@ pub(crate) mod avx512 {
     use std::arch::x86_64::*;
 
     #[target_feature(
+        enable = "avx2",
         enable = "avx512f",
         enable = "avx512dq",
         enable = "avx512bw",
@@ -1773,6 +1787,7 @@ pub(crate) mod avx512 {
     }
 
     #[target_feature(
+        enable = "avx2",
         enable = "avx512f",
         enable = "avx512dq",
         enable = "avx512bw",
@@ -1785,12 +1800,18 @@ pub(crate) mod avx512 {
         k2: &[f32],
         k3: &[f32],
     ) -> [f32; 4] {
-        let n = q
-            .len()
-            .min(k0.len())
-            .min(k1.len())
-            .min(k2.len())
-            .min(k3.len());
+        let n = q.len();
+        if k0.len() != n || k1.len() != n || k2.len() != n || k3.len() != n {
+            // SAFETY: caller already guarantees AVX2 + AVX-512F/DQ/BW/VL are enabled.
+            return unsafe {
+                [
+                    dot_f32(q, k0),
+                    dot_f32(q, k1),
+                    dot_f32(q, k2),
+                    dot_f32(q, k3),
+                ]
+            };
+        }
         let qp = q.as_ptr();
         let p0 = k0.as_ptr();
         let p1 = k1.as_ptr();
@@ -1839,6 +1860,7 @@ pub(crate) mod avx512 {
     }
 
     #[target_feature(
+        enable = "avx2",
         enable = "avx512f",
         enable = "avx512dq",
         enable = "avx512bw",
@@ -1870,6 +1892,7 @@ pub(crate) mod avx512 {
     }
 
     #[target_feature(
+        enable = "avx2",
         enable = "avx512f",
         enable = "avx512dq",
         enable = "avx512bw",
@@ -1895,6 +1918,7 @@ pub(crate) mod avx512 {
     }
 
     #[target_feature(
+        enable = "avx2",
         enable = "avx512f",
         enable = "avx512dq",
         enable = "avx512bw",
@@ -1921,6 +1945,7 @@ pub(crate) mod avx512 {
     }
 
     #[target_feature(
+        enable = "avx2",
         enable = "avx512f",
         enable = "avx512dq",
         enable = "avx512bw",
@@ -1946,6 +1971,7 @@ pub(crate) mod avx512 {
     }
 
     #[target_feature(
+        enable = "avx2",
         enable = "avx512f",
         enable = "avx512dq",
         enable = "avx512bw",
@@ -1969,6 +1995,7 @@ pub(crate) mod avx512 {
     }
 
     #[target_feature(
+        enable = "avx2",
         enable = "avx512f",
         enable = "avx512dq",
         enable = "avx512bw",
@@ -1992,6 +2019,7 @@ pub(crate) mod avx512 {
     }
 
     #[target_feature(
+        enable = "avx2",
         enable = "avx512f",
         enable = "avx512dq",
         enable = "avx512bw",
@@ -2032,7 +2060,66 @@ pub(crate) mod avx512 {
         }
     }
 
+    #[inline]
     #[target_feature(
+        enable = "avx2",
+        enable = "avx512f",
+        enable = "avx512dq",
+        enable = "avx512bw",
+        enable = "avx512vl"
+    )]
+    unsafe fn lookup_scale_f64(kf: __m512d) -> (__m512d, __m512d, __m512d) {
+        let vmask63 = _mm256_set1_epi32(63);
+        let v1023 = _mm512_set1_epi64(1023);
+        let k_i32 = _mm512_cvttpd_epi32(kf);
+        let idx_i32 = _mm256_and_si256(k_i32, vmask63);
+        let exp2_i32 = _mm256_srai_epi32::<6>(k_i32);
+        let exp2_i64 = _mm512_cvtepi32_epi64(exp2_i32);
+        let sc = _mm512_castsi512_pd(_mm512_slli_epi64::<52>(_mm512_add_epi64(exp2_i64, v1023)));
+        // SAFETY: `idx_i32` is masked to `0..64`, matching `EXP2_TAB`/`EXP2_TAB_LO` length 64.
+        let (th, tl) = unsafe {
+            (
+                _mm512_castsi512_pd(_mm512_i32gather_epi64::<8>(
+                    idx_i32,
+                    EXP2_TAB.as_ptr().cast::<i64>(),
+                )),
+                _mm512_castsi512_pd(_mm512_i32gather_epi64::<8>(
+                    idx_i32,
+                    EXP2_TAB_LO.as_ptr().cast::<i64>(),
+                )),
+            )
+        };
+        (th, tl, sc)
+    }
+
+    #[inline]
+    #[target_feature(
+        enable = "avx2",
+        enable = "avx512f",
+        enable = "avx512dq",
+        enable = "avx512bw",
+        enable = "avx512vl"
+    )]
+    unsafe fn lookup_scale_f32(kf: __m512d) -> (__m512d, __m512d) {
+        let vmask63 = _mm256_set1_epi32(63);
+        let v1023 = _mm512_set1_epi64(1023);
+        let k_i32 = _mm512_cvttpd_epi32(kf);
+        let idx_i32 = _mm256_and_si256(k_i32, vmask63);
+        let exp2_i32 = _mm256_srai_epi32::<6>(k_i32);
+        let exp2_i64 = _mm512_cvtepi32_epi64(exp2_i32);
+        let sc = _mm512_castsi512_pd(_mm512_slli_epi64::<52>(_mm512_add_epi64(exp2_i64, v1023)));
+        // SAFETY: `idx_i32` is masked to `0..64`, matching `EXP2_TAB` length 64.
+        let th = unsafe {
+            _mm512_castsi512_pd(_mm512_i32gather_epi64::<8>(
+                idx_i32,
+                EXP2_TAB.as_ptr().cast::<i64>(),
+            ))
+        };
+        (th, sc)
+    }
+
+    #[target_feature(
+        enable = "avx2",
         enable = "avx512f",
         enable = "avx512dq",
         enable = "avx512bw",
@@ -2041,21 +2128,8 @@ pub(crate) mod avx512 {
     pub(crate) unsafe fn softmax_exp_sum_inplace(scores: &mut [f32], max_s: f32) -> f64 {
         let n = scores.len();
         let vmax = _mm256_set1_ps(max_s);
-        let vlo = _mm512_set1_pd(-708.0);
-        let vzero = _mm512_setzero_pd();
-        let vinv = _mm512_set1_pd(INV_LN2_64);
-        let vbias = _mm512_set1_pd(ROUND_TIES_EVEN_BIAS_F64);
-        let vln_hi = _mm512_set1_pd(LN2_64_HI);
-        let vln_lo = _mm512_set1_pd(LN2_64_LO);
-        let vc1 = _mm512_set1_pd(1.0);
-        let vc2 = _mm512_set1_pd(0.5);
-        let vc3 = _mm512_set1_pd(1.0 / 6.0);
-        let vc4 = _mm512_set1_pd(1.0 / 24.0);
-        let vc5 = _mm512_set1_pd(1.0 / 120.0);
-        let vc6 = _mm512_set1_pd(1.0 / 720.0);
-        let vc7 = _mm512_set1_pd(1.0 / 5040.0);
-        let vmask63 = _mm256_set1_epi32(63);
-        let v1023 = _mm512_set1_epi64(1023);
+        let vlo = _mm512_set1_pd(EXP_F64_NORMAL_LO);
+        let vhi = _mm512_set1_pd(EXP_F64_NORMAL_HI);
 
         let mut sum = 0.0f64;
         let mut i = 0usize;
@@ -2066,39 +2140,16 @@ pub(crate) mod avx512 {
                 let diff = _mm256_sub_ps(s8, vmax);
                 let x = _mm512_cvtps_pd(diff);
                 let ge_lo = _mm512_cmp_pd_mask::<_CMP_GE_OQ>(x, vlo);
-                let le_zero = _mm512_cmp_pd_mask::<_CMP_LE_OQ>(x, vzero);
-                if (ge_lo & le_zero) == 0xff {
-                    let kf = _mm512_sub_pd(_mm512_add_pd(_mm512_mul_pd(x, vinv), vbias), vbias);
-                    let k_i32 = _mm512_cvttpd_epi32(kf);
-                    let idx_i32 = _mm256_and_si256(k_i32, vmask63);
-                    let exp2_i32 = _mm256_srai_epi32::<6>(k_i32);
-                    let exp2_i64 = _mm512_cvtepi32_epi64(exp2_i32);
-                    let sc = _mm512_castsi512_pd(_mm512_slli_epi64::<52>(_mm512_add_epi64(
-                        exp2_i64, v1023,
-                    )));
-
-                    let r = _mm512_sub_pd(
-                        _mm512_sub_pd(x, _mm512_mul_pd(kf, vln_hi)),
-                        _mm512_mul_pd(kf, vln_lo),
+                let le_hi = _mm512_cmp_pd_mask::<_CMP_LE_OQ>(x, vhi);
+                if (ge_lo & le_hi) == 0xff {
+                    let e = exp_f64_normal_eval!(
+                        x,
+                        _mm512_set1_pd,
+                        _mm512_add_pd,
+                        _mm512_sub_pd,
+                        _mm512_mul_pd,
+                        lookup_scale_f64
                     );
-                    let mut p = _mm512_add_pd(vc6, _mm512_mul_pd(r, vc7));
-                    p = _mm512_add_pd(vc5, _mm512_mul_pd(r, p));
-                    p = _mm512_add_pd(vc4, _mm512_mul_pd(r, p));
-                    p = _mm512_add_pd(vc3, _mm512_mul_pd(r, p));
-                    p = _mm512_add_pd(vc2, _mm512_mul_pd(r, p));
-                    p = _mm512_add_pd(vc1, _mm512_mul_pd(r, p));
-                    p = _mm512_mul_pd(r, p);
-
-                    let th = _mm512_castsi512_pd(_mm512_i32gather_epi64::<8>(
-                        idx_i32,
-                        EXP2_TAB.as_ptr().cast::<i64>(),
-                    ));
-                    let tl = _mm512_castsi512_pd(_mm512_i32gather_epi64::<8>(
-                        idx_i32,
-                        EXP2_TAB_LO.as_ptr().cast::<i64>(),
-                    ));
-                    let base = _mm512_add_pd(th, _mm512_add_pd(tl, _mm512_mul_pd(th, p)));
-                    let e = _mm512_mul_pd(base, sc);
                     let mut earr = [0.0f64; 8];
                     _mm512_storeu_pd(earr.as_mut_ptr(), e);
                     _mm256_storeu_ps(scores.as_mut_ptr().add(i), _mm512_cvtpd_ps(e));
@@ -2124,6 +2175,7 @@ pub(crate) mod avx512 {
     }
 
     #[target_feature(
+        enable = "avx2",
         enable = "avx512f",
         enable = "avx512dq",
         enable = "avx512bw",
@@ -2275,6 +2327,7 @@ pub(crate) mod avx512 {
     }
 
     #[target_feature(
+        enable = "avx2",
         enable = "avx512f",
         enable = "avx512dq",
         enable = "avx512bw",
@@ -2284,20 +2337,8 @@ pub(crate) mod avx512 {
         let n = gate.len().min(up.len()).min(dst.len());
         let vlo = _mm512_set1_pd(EXP_F32_LO_F64);
         let vhi = _mm512_set1_pd(EXP_F32_HI_F64);
-        let vinv = _mm512_set1_pd(INV_LN2_64);
-        let vbias = _mm512_set1_pd(ROUND_TIES_EVEN_BIAS_F64);
-        let vln_hi = _mm512_set1_pd(LN2_64_HI);
-        let vln_lo = _mm512_set1_pd(LN2_64_LO);
-        let vc1 = _mm512_set1_pd(1.0);
-        let vc2 = _mm512_set1_pd(0.5);
-        let vc3 = _mm512_set1_pd(1.0 / 6.0);
-        let vc4 = _mm512_set1_pd(1.0 / 24.0);
-        let vc5 = _mm512_set1_pd(1.0 / 120.0);
-        let vc6 = _mm512_set1_pd(1.0 / 720.0);
         let vneg0 = _mm256_set1_ps(-0.0);
         let vone_f32 = _mm256_set1_ps(1.0);
-        let vmask63 = _mm256_set1_epi32(63);
-        let v1023 = _mm512_set1_epi64(1023);
 
         let mut i = 0usize;
         while i + 8 <= n {
@@ -2309,31 +2350,14 @@ pub(crate) mod avx512 {
                 let gt_lo = _mm512_cmp_pd_mask::<_CMP_GT_OQ>(x, vlo);
                 let lt_hi = _mm512_cmp_pd_mask::<_CMP_LT_OQ>(x, vhi);
                 if (gt_lo & lt_hi) == 0xff {
-                    let kf = _mm512_sub_pd(_mm512_add_pd(_mm512_mul_pd(x, vinv), vbias), vbias);
-                    let k_i32 = _mm512_cvttpd_epi32(kf);
-                    let idx_i32 = _mm256_and_si256(k_i32, vmask63);
-                    let exp2_i32 = _mm256_srai_epi32::<6>(k_i32);
-                    let exp2_i64 = _mm512_cvtepi32_epi64(exp2_i32);
-                    let sc = _mm512_castsi512_pd(_mm512_slli_epi64::<52>(_mm512_add_epi64(
-                        exp2_i64, v1023,
-                    )));
-
-                    let r = _mm512_sub_pd(
-                        _mm512_sub_pd(x, _mm512_mul_pd(kf, vln_hi)),
-                        _mm512_mul_pd(kf, vln_lo),
-                    );
-                    let mut poly = _mm512_add_pd(vc5, _mm512_mul_pd(r, vc6));
-                    poly = _mm512_add_pd(vc4, _mm512_mul_pd(r, poly));
-                    poly = _mm512_add_pd(vc3, _mm512_mul_pd(r, poly));
-                    poly = _mm512_add_pd(vc2, _mm512_mul_pd(r, poly));
-                    poly = _mm512_add_pd(vc1, _mm512_mul_pd(r, poly));
-                    poly = _mm512_add_pd(vc1, _mm512_mul_pd(r, poly));
-
-                    let th = _mm512_castsi512_pd(_mm512_i32gather_epi64::<8>(
-                        idx_i32,
-                        EXP2_TAB.as_ptr().cast::<i64>(),
+                    let e = _mm512_cvtpd_ps(exp_f32_core_eval!(
+                        x,
+                        _mm512_set1_pd,
+                        _mm512_add_pd,
+                        _mm512_sub_pd,
+                        _mm512_mul_pd,
+                        lookup_scale_f32
                     ));
-                    let e = _mm512_cvtpd_ps(_mm512_mul_pd(_mm512_mul_pd(th, poly), sc));
                     let u8 = _mm256_loadu_ps(up.as_ptr().add(i));
                     let silu = _mm256_div_ps(g8, _mm256_add_ps(vone_f32, e));
                     _mm256_storeu_ps(dst.as_mut_ptr().add(i), _mm256_mul_ps(silu, u8));
@@ -2351,6 +2375,7 @@ pub(crate) mod avx512 {
     }
 
     #[target_feature(
+        enable = "avx2",
         enable = "avx512f",
         enable = "avx512dq",
         enable = "avx512bw",
@@ -2413,6 +2438,7 @@ pub(crate) mod avx512 {
     }
 
     #[target_feature(
+        enable = "avx2",
         enable = "avx512f",
         enable = "avx512dq",
         enable = "avx512bw",
@@ -2475,6 +2501,7 @@ pub(crate) mod avx512 {
     }
 
     #[target_feature(
+        enable = "avx2",
         enable = "avx512f",
         enable = "avx512dq",
         enable = "avx512bw",
@@ -2519,6 +2546,7 @@ pub(crate) mod avx512 {
     }
 
     #[target_feature(
+        enable = "avx2",
         enable = "avx512f",
         enable = "avx512dq",
         enable = "avx512bw",
@@ -2583,6 +2611,7 @@ pub(crate) mod avx512 {
     }
 
     #[target_feature(
+        enable = "avx2",
         enable = "avx512f",
         enable = "avx512dq",
         enable = "avx512bw",
@@ -2632,6 +2661,7 @@ pub(crate) mod avx512 {
     }
 
     #[target_feature(
+        enable = "avx2",
         enable = "avx512f",
         enable = "avx512dq",
         enable = "avx512bw",
@@ -2707,6 +2737,7 @@ pub(crate) mod avx512 {
     }
 
     #[target_feature(
+        enable = "avx2",
         enable = "avx512f",
         enable = "avx512dq",
         enable = "avx512bw",
@@ -2731,6 +2762,7 @@ pub(crate) mod avx512 {
     }
 
     #[target_feature(
+        enable = "avx2",
         enable = "avx512f",
         enable = "avx512dq",
         enable = "avx512bw",
@@ -2768,6 +2800,7 @@ pub(crate) mod avx512 {
     }
 
     #[target_feature(
+        enable = "avx2",
         enable = "avx512f",
         enable = "avx512dq",
         enable = "avx512bw",
@@ -2811,7 +2844,7 @@ pub(crate) mod avx512 {
 // aarch64 NEON Backend (128-bit, non-FMA, 0-ULP bit-exact to scalar & x86_64)
 // ============================================================================
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 pub(crate) mod neon {
     use super::*;
     use std::arch::aarch64::*;
@@ -2856,12 +2889,15 @@ pub(crate) mod neon {
     }
 
     pub(crate) fn dot4_f32(q: &[f32], k0: &[f32], k1: &[f32], k2: &[f32], k3: &[f32]) -> [f32; 4] {
-        let n = q
-            .len()
-            .min(k0.len())
-            .min(k1.len())
-            .min(k2.len())
-            .min(k3.len());
+        let n = q.len();
+        if k0.len() != n || k1.len() != n || k2.len() != n || k3.len() != n {
+            return [
+                dot_f32(q, k0),
+                dot_f32(q, k1),
+                dot_f32(q, k2),
+                dot_f32(q, k3),
+            ];
+        }
         let qp = q.as_ptr();
         let p0 = k0.as_ptr();
         let p1 = k1.as_ptr();
@@ -3070,63 +3106,72 @@ pub(crate) mod neon {
         }
     }
 
+    #[inline]
+    unsafe fn lookup_scale_f64(kf: float64x2_t) -> (float64x2_t, float64x2_t, float64x2_t) {
+        // SAFETY: NEON is enabled by `#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]`,
+        // and `k & 63` indexes into 64-entry `EXP2_TAB`/`EXP2_TAB_LO`.
+        unsafe {
+            let k0 = vgetq_lane_f64::<0>(kf) as i32;
+            let k1 = vgetq_lane_f64::<1>(kf) as i32;
+            let th = vld1q_f64(
+                [
+                    f64::from_bits(EXP2_TAB[(k0 & 63) as usize]),
+                    f64::from_bits(EXP2_TAB[(k1 & 63) as usize]),
+                ]
+                .as_ptr(),
+            );
+            let tl = vld1q_f64(
+                [
+                    f64::from_bits(EXP2_TAB_LO[(k0 & 63) as usize]),
+                    f64::from_bits(EXP2_TAB_LO[(k1 & 63) as usize]),
+                ]
+                .as_ptr(),
+            );
+            let sc = vld1q_f64([exp2_scale_from_k(k0), exp2_scale_from_k(k1)].as_ptr());
+            (th, tl, sc)
+        }
+    }
+
+    #[inline]
+    unsafe fn lookup_scale_f32(kf: float64x2_t) -> (float64x2_t, float64x2_t) {
+        // SAFETY: NEON is enabled by `#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]`,
+        // and `k & 63` indexes into 64-entry `EXP2_TAB`.
+        unsafe {
+            let k0 = vgetq_lane_f64::<0>(kf) as i32;
+            let k1 = vgetq_lane_f64::<1>(kf) as i32;
+            let th = vld1q_f64(
+                [
+                    f64::from_bits(EXP2_TAB[(k0 & 63) as usize]),
+                    f64::from_bits(EXP2_TAB[(k1 & 63) as usize]),
+                ]
+                .as_ptr(),
+            );
+            let sc = vld1q_f64([exp2_scale_from_k(k0), exp2_scale_from_k(k1)].as_ptr());
+            (th, sc)
+        }
+    }
+
     pub(crate) fn softmax_exp_sum_inplace(scores: &mut [f32], max_s: f32) -> f64 {
         let n = scores.len();
-        // SAFETY: NEON is mandatory on aarch64; `i + 2 <= n`.
+        // SAFETY: NEON is enabled by cfg; `i + 2 <= n`.
         unsafe {
-            let vinv = vdupq_n_f64(INV_LN2_64);
-            let vbias = vdupq_n_f64(ROUND_TIES_EVEN_BIAS_F64);
-            let vln_hi = vdupq_n_f64(LN2_64_HI);
-            let vln_lo = vdupq_n_f64(LN2_64_LO);
-            let vc1 = vdupq_n_f64(1.0);
-            let vc2 = vdupq_n_f64(0.5);
-            let vc3 = vdupq_n_f64(1.0 / 6.0);
-            let vc4 = vdupq_n_f64(1.0 / 24.0);
-            let vc5 = vdupq_n_f64(1.0 / 120.0);
-            let vc6 = vdupq_n_f64(1.0 / 720.0);
-            let vc7 = vdupq_n_f64(1.0 / 5040.0);
-
             let mut sum = 0.0f64;
             let mut i = 0usize;
             while i + 2 <= n {
                 let x0 = f64::from(scores[i] - max_s);
                 let x1 = f64::from(scores[i + 1] - max_s);
-                if (-708.0..=0.0).contains(&x0) && (-708.0..=0.0).contains(&x1) {
+                if (EXP_F64_NORMAL_LO..=EXP_F64_NORMAL_HI).contains(&x0)
+                    && (EXP_F64_NORMAL_LO..=EXP_F64_NORMAL_HI).contains(&x1)
+                {
                     let x = vld1q_f64([x0, x1].as_ptr());
-                    let kf = vsubq_f64(vaddq_f64(vmulq_f64(x, vinv), vbias), vbias);
-                    let k0 = vgetq_lane_f64::<0>(kf) as i32;
-                    let k1 = vgetq_lane_f64::<1>(kf) as i32;
-                    let r = vsubq_f64(vsubq_f64(x, vmulq_f64(kf, vln_hi)), vmulq_f64(kf, vln_lo));
-                    let mut p = vaddq_f64(vc6, vmulq_f64(r, vc7));
-                    p = vaddq_f64(vc5, vmulq_f64(r, p));
-                    p = vaddq_f64(vc4, vmulq_f64(r, p));
-                    p = vaddq_f64(vc3, vmulq_f64(r, p));
-                    p = vaddq_f64(vc2, vmulq_f64(r, p));
-                    p = vaddq_f64(vc1, vmulq_f64(r, p));
-                    p = vmulq_f64(r, p);
-                    let th = vld1q_f64(
-                        [
-                            f64::from_bits(EXP2_TAB[(k0 & 63) as usize]),
-                            f64::from_bits(EXP2_TAB[(k1 & 63) as usize]),
-                        ]
-                        .as_ptr(),
+                    let e = exp_f64_normal_eval!(
+                        x,
+                        vdupq_n_f64,
+                        vaddq_f64,
+                        vsubq_f64,
+                        vmulq_f64,
+                        lookup_scale_f64
                     );
-                    let tl = vld1q_f64(
-                        [
-                            f64::from_bits(EXP2_TAB_LO[(k0 & 63) as usize]),
-                            f64::from_bits(EXP2_TAB_LO[(k1 & 63) as usize]),
-                        ]
-                        .as_ptr(),
-                    );
-                    let sc = vld1q_f64(
-                        [
-                            f64::from_bits((((k0 >> 6) + 1023) as u64) << 52),
-                            f64::from_bits((((k1 >> 6) + 1023) as u64) << 52),
-                        ]
-                        .as_ptr(),
-                    );
-                    let base = vaddq_f64(th, vaddq_f64(tl, vmulq_f64(th, p)));
-                    let e = vmulq_f64(base, sc);
                     let e0 = vgetq_lane_f64::<0>(e);
                     let e1 = vgetq_lane_f64::<1>(e);
                     scores[i] = e0 as f32;
@@ -3218,18 +3263,8 @@ pub(crate) mod neon {
 
     pub(crate) fn silu_mul_into(gate: &[f32], up: &[f32], dst: &mut [f32]) {
         let n = gate.len().min(up.len()).min(dst.len());
-        // SAFETY: NEON is mandatory on aarch64; `i + 2 <= n`.
+        // SAFETY: NEON is enabled by cfg; `i + 2 <= n`.
         unsafe {
-            let vinv = vdupq_n_f64(INV_LN2_64);
-            let vbias = vdupq_n_f64(ROUND_TIES_EVEN_BIAS_F64);
-            let vln_hi = vdupq_n_f64(LN2_64_HI);
-            let vln_lo = vdupq_n_f64(LN2_64_LO);
-            let vc1 = vdupq_n_f64(1.0);
-            let vc2 = vdupq_n_f64(0.5);
-            let vc3 = vdupq_n_f64(1.0 / 6.0);
-            let vc4 = vdupq_n_f64(1.0 / 24.0);
-            let vc5 = vdupq_n_f64(1.0 / 120.0);
-            let vc6 = vdupq_n_f64(1.0 / 720.0);
             let mut i = 0usize;
             while i + 2 <= n {
                 let x0 = f64::from(-gate[i]);
@@ -3240,31 +3275,14 @@ pub(crate) mod neon {
                     && x1 < EXP_F32_HI_F64
                 {
                     let x = vld1q_f64([x0, x1].as_ptr());
-                    let kf = vsubq_f64(vaddq_f64(vmulq_f64(x, vinv), vbias), vbias);
-                    let k0 = vgetq_lane_f64::<0>(kf) as i32;
-                    let k1 = vgetq_lane_f64::<1>(kf) as i32;
-                    let r = vsubq_f64(vsubq_f64(x, vmulq_f64(kf, vln_hi)), vmulq_f64(kf, vln_lo));
-                    let mut poly = vaddq_f64(vc5, vmulq_f64(r, vc6));
-                    poly = vaddq_f64(vc4, vmulq_f64(r, poly));
-                    poly = vaddq_f64(vc3, vmulq_f64(r, poly));
-                    poly = vaddq_f64(vc2, vmulq_f64(r, poly));
-                    poly = vaddq_f64(vc1, vmulq_f64(r, poly));
-                    poly = vaddq_f64(vc1, vmulq_f64(r, poly));
-                    let th = vld1q_f64(
-                        [
-                            f64::from_bits(EXP2_TAB[(k0 & 63) as usize]),
-                            f64::from_bits(EXP2_TAB[(k1 & 63) as usize]),
-                        ]
-                        .as_ptr(),
+                    let e = exp_f32_core_eval!(
+                        x,
+                        vdupq_n_f64,
+                        vaddq_f64,
+                        vsubq_f64,
+                        vmulq_f64,
+                        lookup_scale_f32
                     );
-                    let sc = vld1q_f64(
-                        [
-                            f64::from_bits((((k0 >> 6) + 1023) as u64) << 52),
-                            f64::from_bits((((k1 >> 6) + 1023) as u64) << 52),
-                        ]
-                        .as_ptr(),
-                    );
-                    let e = vmulq_f64(vmulq_f64(th, poly), sc);
                     let e0 = vgetq_lane_f64::<0>(e) as f32;
                     let e1 = vgetq_lane_f64::<1>(e) as f32;
                     dst[i] = (gate[i] / (1.0 + e0)) * up[i];
@@ -3394,8 +3412,12 @@ pub(crate) mod neon {
             while i + 8 <= n {
                 let v0 = vld1q_f32(xp.add(i));
                 let v1 = vld1q_f32(xp.add(i + 4));
-                vmax0 = vmaxnmq_f32(vmax0, vabsq_f32(v0));
-                vmax1 = vmaxnmq_f32(vmax1, vabsq_f32(v1));
+                let av0 = vabsq_f32(v0);
+                let av1 = vabsq_f32(v1);
+                // Ordered `>` is false on BOTH quiet and signaling NaNs, preserving running `amax`
+                // identically to `f32::max` and x86 `_mm256_max_ps(av, vmax)`.
+                vmax0 = vbslq_f32(vcgtq_f32(av0, vmax0), av0, vmax0);
+                vmax1 = vbslq_f32(vcgtq_f32(av1, vmax1), av1, vmax1);
                 let d0 = vcvt_f64_f32(vget_low_f32(v0));
                 let d1 = vcvt_high_f64_f32(v0);
                 let d2 = vcvt_f64_f32(vget_low_f32(v1));
@@ -3407,7 +3429,8 @@ pub(crate) mod neon {
                 i += 8;
             }
             let mut max_arr = [0.0f32; 4];
-            vst1q_f32(max_arr.as_mut_ptr(), vmaxnmq_f32(vmax0, vmax1));
+            let vmax = vbslq_f32(vcgtq_f32(vmax1, vmax0), vmax1, vmax0);
+            vst1q_f32(max_arr.as_mut_ptr(), vmax);
             let mut amax = 0.0f32;
             for &m in &max_arr {
                 amax = amax.max(m);
@@ -3689,7 +3712,7 @@ macro_rules! dispatch {
         match simd_level() {
             #[cfg(target_arch = "x86_64")]
             SimdLevel::Avx512 => {
-                // SAFETY: `simd_level()` verified AVX-512F/DQ/BW/VL via `is_x86_feature_detected!`.
+                // SAFETY: `simd_level()` verified AVX2 + AVX-512F/DQ/BW/VL via `has_avx512_support()`.
                 unsafe { avx512::$fn_name($($arg),*) }
             }
             #[cfg(target_arch = "x86_64")]
@@ -3697,7 +3720,7 @@ macro_rules! dispatch {
                 // SAFETY: `simd_level()` verified AVX2 via `is_x86_feature_detected!`.
                 unsafe { avx2::$fn_name($($arg),*) }
             }
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
             SimdLevel::Neon => neon::$fn_name($($arg),*),
             SimdLevel::Scalar => scalar::$fn_name($($arg),*),
         }
@@ -3868,7 +3891,8 @@ mod tests {
         *seed = seed
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
-        let bits = ((*seed >> 33) as i32) as f32 / (i32::MAX as f32);
+        // Shift by 32 (not 33) so bit 31 varies uniformly across negative and positive signs.
+        let bits = ((*seed >> 32) as i32) as f32 / (i32::MAX as f32);
         bits * scale
     }
 
@@ -4010,7 +4034,15 @@ mod tests {
 
             if n > 0 {
                 let mut a_q = a.clone();
-                if n >= 9 {
+                if n >= 16 {
+                    a_q[0] = 100.0;
+                    a_q[6] = f32::NAN;
+                    a_q[7] = f32::INFINITY;
+                    a_q[8] = f32::from_bits(0x7f80_0001); // signaling NaN
+                    a_q[9] = f32::NEG_INFINITY;
+                    a_q[10] = f32::from_bits(1); // smallest positive subnormal
+                    a_q[11] = f32::from_bits(0x8000_0001); // smallest negative subnormal
+                } else if n >= 9 {
                     a_q[6] = f32::NAN;
                     a_q[7] = f32::INFINITY;
                     a_q[8] = f32::NEG_INFINITY;
@@ -4236,6 +4268,31 @@ mod tests {
             unsafe {
                 assert_eq!(avx2::dot_f32(&a, &b).to_bits(), dot_ref.to_bits());
                 assert_bits_eq(&avx2::dot4_f32(&a, &b, &k1, &k2, &k3), &d4_ref, "avx2 dot4");
+                let uneq_q = [1.0f32, 1.0, 1.0];
+                let uneq_ref = scalar::dot4_f32(
+                    &uneq_q,
+                    &[2.0, 3.0, 4.0],
+                    &[5.0],
+                    &[6.0, 7.0],
+                    &[8.0, 9.0, 10.0],
+                );
+                assert_bits_eq(
+                    &avx2::dot4_f32(
+                        &uneq_q,
+                        &[2.0, 3.0, 4.0],
+                        &[5.0],
+                        &[6.0, 7.0],
+                        &[8.0, 9.0, 10.0],
+                    ),
+                    &uneq_ref,
+                    "avx2 dot4 unequal",
+                );
+                let mut snan_v = [0.0f32; 16];
+                snan_v[0] = 100.0;
+                snan_v[8] = f32::from_bits(0x7f80_0001);
+                let (sn_am, sn_ss) = avx2::amax_and_sum_sq_f64(&snan_v);
+                assert_eq!(sn_am.to_bits(), 100.0f32.to_bits());
+                assert!(sn_ss.is_nan());
                 assert_eq!(avx2::sum_sq_f32(&a).to_bits(), ss_ref.to_bits());
                 let mut v = vec![0.0f32; a.len()];
                 avx2::rms_scale_into(&a, &b, inv_ref, &mut v);
@@ -4306,11 +4363,7 @@ mod tests {
                 assert_bits_eq(&gy, &gdn_y_ref, "avx2 gdn_y");
             }
         }
-        if std::arch::is_x86_feature_detected!("avx512f")
-            && std::arch::is_x86_feature_detected!("avx512dq")
-            && std::arch::is_x86_feature_detected!("avx512bw")
-            && std::arch::is_x86_feature_detected!("avx512vl")
-        {
+        if has_avx512_support() {
             unsafe {
                 assert_eq!(avx512::dot_f32(&a, &b).to_bits(), dot_ref.to_bits());
                 assert_bits_eq(
@@ -4318,6 +4371,31 @@ mod tests {
                     &d4_ref,
                     "avx512 dot4",
                 );
+                let uneq_q = [1.0f32, 1.0, 1.0];
+                let uneq_ref = scalar::dot4_f32(
+                    &uneq_q,
+                    &[2.0, 3.0, 4.0],
+                    &[5.0],
+                    &[6.0, 7.0],
+                    &[8.0, 9.0, 10.0],
+                );
+                assert_bits_eq(
+                    &avx512::dot4_f32(
+                        &uneq_q,
+                        &[2.0, 3.0, 4.0],
+                        &[5.0],
+                        &[6.0, 7.0],
+                        &[8.0, 9.0, 10.0],
+                    ),
+                    &uneq_ref,
+                    "avx512 dot4 unequal",
+                );
+                let mut snan_v = [0.0f32; 16];
+                snan_v[0] = 100.0;
+                snan_v[8] = f32::from_bits(0x7f80_0001);
+                let (sn_am, sn_ss) = avx512::amax_and_sum_sq_f64(&snan_v);
+                assert_eq!(sn_am.to_bits(), 100.0f32.to_bits());
+                assert!(sn_ss.is_nan());
                 assert_eq!(avx512::sum_sq_f32(&a).to_bits(), ss_ref.to_bits());
                 let mut v = vec![0.0f32; a.len()];
                 avx512::rms_scale_into(&a, &b, inv_ref, &mut v);
@@ -4417,7 +4495,7 @@ mod tests {
             off += len;
         }
 
-        // 2. Worker panic must propagate cleanly without hanging or poisoning subsequent calls.
+        // 2. Worker panic must propagate cleanly without hanging or poisoning `dispatch_lock`.
         let res = std::panic::catch_unwind(|| {
             parallel_for(8, 8, |idx| {
                 if idx == 5 {
@@ -4426,13 +4504,136 @@ mod tests {
             });
         });
         assert!(res.is_err());
+        assert!(
+            !global_host_pool().dispatch_lock.is_poisoned(),
+            "caught panic must not poison HostPool dispatch_lock"
+        );
 
-        // 3. Pool remains usable immediately after a caught panic.
-        let mut after = vec![0usize; 16];
-        parallel_for_chunks_mut(&mut after, &[4, 4, 4, 4], 4, |ci, sub| {
-            sub.fill(ci + 7);
-        });
-        assert_eq!(&after[0..4], &[7, 7, 7, 7]);
-        assert_eq!(&after[12..16], &[10, 10, 10, 10]);
+        // 3. Pool remains usable immediately after a caught panic AND workers actually service work.
+        let caller_tid = std::thread::current().id();
+        let avail_workers = global_host_pool().num_workers.load(Ordering::Acquire);
+        let worker_hits = AtomicUsize::new(0);
+        let mut after = vec![0usize; 64];
+        let after_lens = [8usize; 8];
+        for _ in 0..32 {
+            parallel_for_chunks_mut(&mut after, &after_lens, 8, |ci, sub| {
+                if std::thread::current().id() == caller_tid {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                } else {
+                    worker_hits.fetch_add(1, Ordering::Relaxed);
+                }
+                sub.fill(ci + 7);
+            });
+            if avail_workers == 0 || worker_hits.load(Ordering::Relaxed) > 0 {
+                break;
+            }
+        }
+        assert_eq!(&after[0..8], &[7; 8]);
+        assert_eq!(&after[56..64], &[14; 8]);
+        if avail_workers > 0 {
+            assert!(
+                worker_hits.load(Ordering::Relaxed) > 0,
+                "post-panic pooled job fell back to inline execution instead of using workers"
+            );
+        }
+    }
+
+    #[test]
+    fn unequal_dot4_and_signaling_nan_amax_match_scalar_bit_exact() {
+        // Unequal slice lengths must preserve per-key prefix lengths identically across backends.
+        let q = [1.0f32, 1.0, 1.0];
+        let got = dot4_f32(&q, &[2.0, 3.0, 4.0], &[5.0], &[6.0, 7.0], &[8.0, 9.0, 10.0]);
+        let expected =
+            scalar::dot4_f32(&q, &[2.0, 3.0, 4.0], &[5.0], &[6.0, 7.0], &[8.0, 9.0, 10.0]);
+        assert_bits_eq(&got, &expected, "dot4 unequal lengths");
+        assert_bits_eq(&got, &[9.0, 5.0, 13.0, 27.0], "dot4 exact prefixes");
+
+        // Signaling NaN (0x7f80_0001) must never erase an earlier finite running max.
+        let mut x = [0.0f32; 16];
+        x[0] = 100.0;
+        x[8] = f32::from_bits(0x7f80_0001);
+        let (am_s, ss_s) = amax_and_sum_sq_f64(&x);
+        let (am_r, ss_r) = scalar::amax_and_sum_sq_f64(&x);
+        assert_eq!(am_s.to_bits(), am_r.to_bits());
+        assert_eq!(am_s.to_bits(), 100.0f32.to_bits());
+        assert!(ss_s.is_nan() && ss_r.is_nan());
+
+        // Offset (unaligned) slices with mixed signs and subnormals must match scalar 0 ULP.
+        let mut seed = 0x1122_3344_5566_7788u64;
+        let mut a = make_vec(&mut seed, 141, 8.0);
+        let mut b = make_vec(&mut seed, 141, 8.0);
+        a[1] = f32::from_bits(1);
+        a[2] = f32::from_bits(0x8000_0001);
+        b[1] = -3.5;
+        b[2] = 2.25;
+        assert_eq!(
+            dot_f32(&a[1..138], &b[3..140]).to_bits(),
+            scalar::dot_f32(&a[1..138], &b[3..140]).to_bits()
+        );
+        let (am_o, ss_o) = amax_and_sum_sq_f64(&a[1..138]);
+        let (am_or, ss_or) = scalar::amax_and_sum_sq_f64(&a[1..138]);
+        assert_eq!(am_o.to_bits(), am_or.to_bits());
+        assert_eq!(ss_o.to_bits(), ss_or.to_bits());
+    }
+
+    #[test]
+    fn tree_reduction_matches_legacy_left_fold_within_higham_bound() {
+        let mut seed = 0xabcd_ef01_2345_6789u64;
+        let gamma_f32 = |j: usize| -> f64 {
+            let ju = (j as f64) * 2.0f64.powi(-24);
+            ju / (1.0 - ju)
+        };
+        let gamma_f64 = |j: usize| -> f64 {
+            let ju = (j as f64) * 2.0f64.powi(-53);
+            ju / (1.0 - ju)
+        };
+
+        for &n in &[64usize, 128, 256, 512, 1536, 2048, 6144] {
+            let a = make_vec(&mut seed, n, 2.5);
+            let b = make_vec(&mut seed, n, 2.5);
+
+            // 1. QK dot: 16-lane tree vs legacy 1-lane left fold.
+            let mut old_dot = 0.0f32;
+            let mut abs_sum = 0.0f64;
+            for (&x, &y) in a.iter().zip(b.iter()) {
+                old_dot += x * y;
+                abs_sum += (f64::from(x) * f64::from(y)).abs();
+            }
+            let new_dot = dot_f32(&a, &b);
+            let bound_dot = (gamma_f32(n) + gamma_f32(n.div_ceil(16) + 4)) * abs_sum;
+            assert!(
+                (f64::from(new_dot) - f64::from(old_dot)).abs() <= bound_dot,
+                "dot n={n}: diff={} > bound={bound_dot}",
+                (f64::from(new_dot) - f64::from(old_dot)).abs()
+            );
+
+            // 2. RMS sum-of-squares: 16-lane tree vs legacy 1-lane left fold.
+            let mut old_sq = 0.0f32;
+            let mut exact_sq = 0.0f64;
+            for &x in &a {
+                old_sq += x * x;
+                exact_sq += f64::from(x) * f64::from(x);
+            }
+            let new_sq = sum_sq_f32(&a);
+            let bound_sq = (gamma_f32(n) + gamma_f32(n.div_ceil(16) + 4)) * exact_sq;
+            assert!(
+                (f64::from(new_sq) - f64::from(old_sq)).abs() <= bound_sq,
+                "sum_sq n={n}: diff={} > bound={bound_sq}",
+                (f64::from(new_sq) - f64::from(old_sq)).abs()
+            );
+
+            // 3. A16 L2 guard f64 sum-of-squares: 8-lane tree vs legacy 1-lane left fold.
+            let mut old_sq64 = 0.0f64;
+            for &x in &a {
+                old_sq64 += f64::from(x) * f64::from(x);
+            }
+            let (_, new_sq64) = amax_and_sum_sq_f64(&a);
+            let bound_sq64 = (gamma_f64(n) + gamma_f64(n.div_ceil(8) + 3)) * old_sq64;
+            assert!(
+                (new_sq64 - old_sq64).abs() <= bound_sq64,
+                "sum_sq_f64 n={n}: diff={} > bound={bound_sq64}",
+                (new_sq64 - old_sq64).abs()
+            );
+        }
     }
 }
