@@ -256,9 +256,15 @@ enum Command {
         /// Run against MockDevice (validates DDR relocations & DMA without hardware)
         #[arg(long)]
         mock: bool,
+        /// With --mock: simulated execution time of every NPU dispatch in microseconds
+        #[arg(long, value_name = "US", requires = "mock", default_value_t = 0)]
+        mock_npu_us: u32,
         /// Run standalone host CPU reference simulation of ARIES @WEG/@PRM (zero hardware)
         #[arg(long)]
         cpu_sim: bool,
+        /// Batched prefill: overlap one prompt chunk's host work with the next chunk's NPU dispatch (bit-identical logits)
+        #[arg(long)]
+        prefill_overlap: bool,
         /// Number of 4 GiB LPDDR4X banks to stripe across
         #[arg(long, default_value_t = 4)]
         banks: usize,
@@ -1504,7 +1510,9 @@ fn main() -> ExitCode {
             max_tokens,
             device,
             mock,
+            mock_npu_us,
             cpu_sim,
+            prefill_overlap,
             banks,
             max_seq_len,
             json,
@@ -1529,7 +1537,9 @@ fn main() -> ExitCode {
             max_tokens,
             &device,
             mock,
+            mock_npu_us,
             cpu_sim,
+            prefill_overlap,
             banks,
             max_seq_len,
             json,
@@ -2539,7 +2549,9 @@ fn cmd_pack_llm(
     max_tokens: usize,
     device: &Path,
     mock: bool,
+    mock_npu_us: u32,
     cpu_sim: bool,
+    prefill_overlap: bool,
     banks: usize,
     max_seq_len: usize,
     json: bool,
@@ -2557,6 +2569,8 @@ fn cmd_pack_llm(
         num_banks: banks,
         max_seq_len,
         verbose,
+        prefill_overlap,
+        mock_exec_us: mock_npu_us,
         ..PackLlmOptions::default()
     };
 
@@ -2926,6 +2940,7 @@ fn cmd_pack_llm(
                 "decode_tok_s": rep.decode_tok_s,
                 "npu_ms_per_tok": rep.npu_ms_per_tok,
                 "host_ms_per_tok": rep.host_ms_per_tok,
+                "dispatch": rep.dispatch,
             }));
         }
         if json {
@@ -2937,6 +2952,7 @@ fn cmd_pack_llm(
                 "pack_compiler": runner.pack_compiler(),
                 "load_ms": runner.load_ms(),
                 "ddr_mib": (runner.ddr_allocated_bytes() as f64) / (1024.0 * 1024.0),
+                "prefill_overlap": prefill_overlap,
                 "results": results,
             }))?;
         } else {

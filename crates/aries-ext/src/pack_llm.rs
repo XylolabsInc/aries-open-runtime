@@ -135,6 +135,12 @@ pub struct PackLlmOptions {
     pub shared_io: bool,
     pub max_seq_len: usize,
     pub verbose: bool,
+    /// Batched prefill: run one prompt chunk's host work while the NPU executes the next chunk's
+    /// projection (two chunks in flight). Logits are bit-identical to the sequential path.
+    pub prefill_overlap: bool,
+    /// `Mock` backend only: simulated execution time of every NPU dispatch in microseconds
+    /// (`0` = dispatches complete instantly). Used to measure host/NPU overlap off-device.
+    pub mock_exec_us: u32,
 }
 
 impl Default for PackLlmOptions {
@@ -147,6 +153,111 @@ impl Default for PackLlmOptions {
             shared_io: true,
             max_seq_len: 2048,
             verbose: false,
+            prefill_overlap: false,
+            mock_exec_us: 0,
+        }
+    }
+}
+
+/// Create the `Mock` backend device, applying the optional simulated dispatch time.
+pub(crate) fn open_mock_device(opts: &PackLlmOptions) -> Arc<dyn AriesDevice> {
+    let mock = MockDevice::new();
+    if opts.mock_exec_us > 0 {
+        mock.set_exec_model(
+            std::time::Duration::from_micros(u64::from(opts.mock_exec_us)),
+            true,
+        );
+    }
+    Arc::new(mock)
+}
+
+/// Host time spent around NPU dispatches in one phase of a generation.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DispatchPhaseReport {
+    /// NPU dispatches issued.
+    pub dispatches: u64,
+    /// Input quantization and device-layout packing.
+    pub quant_ms: f64,
+    /// Input/output DMA transfers and IMEM bootstrap uploads.
+    pub io_ms: f64,
+    /// Output dequantization (and on-host argmax over raw outputs).
+    pub dequant_ms: f64,
+}
+
+/// Per-phase dispatch host-time breakdown of a generation.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DispatchReport {
+    pub prefill: DispatchPhaseReport,
+    pub decode: DispatchPhaseReport,
+}
+
+/// Running totals of host time spent around NPU dispatches (see [`DispatchReport`]).
+#[derive(Default)]
+pub(crate) struct DispatchCounters {
+    dispatches: std::sync::atomic::AtomicU64,
+    quant_ns: std::sync::atomic::AtomicU64,
+    io_ns: std::sync::atomic::AtomicU64,
+    dequant_ns: std::sync::atomic::AtomicU64,
+}
+
+/// Snapshot of [`DispatchCounters`].
+#[derive(Clone, Copy, Default)]
+pub(crate) struct DispatchTotals {
+    dispatches: u64,
+    quant_ns: u64,
+    io_ns: u64,
+    dequant_ns: u64,
+}
+
+impl DispatchCounters {
+    fn add(counter: &std::sync::atomic::AtomicU64, ns: u64) {
+        counter.fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn since(t0: Instant) -> u64 {
+        u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX)
+    }
+
+    pub(crate) fn dispatch(&self) {
+        Self::add(&self.dispatches, 1);
+    }
+
+    pub(crate) fn quant(&self, ns: u64) {
+        Self::add(&self.quant_ns, ns);
+    }
+
+    pub(crate) fn io_since(&self, t0: Instant) {
+        Self::add(&self.io_ns, Self::since(t0));
+    }
+
+    pub(crate) fn quant_since(&self, t0: Instant) {
+        Self::add(&self.quant_ns, Self::since(t0));
+    }
+
+    pub(crate) fn dequant_since(&self, t0: Instant) {
+        Self::add(&self.dequant_ns, Self::since(t0));
+    }
+
+    pub(crate) fn totals(&self) -> DispatchTotals {
+        let get = |c: &std::sync::atomic::AtomicU64| c.load(std::sync::atomic::Ordering::Relaxed);
+        DispatchTotals {
+            dispatches: get(&self.dispatches),
+            quant_ns: get(&self.quant_ns),
+            io_ns: get(&self.io_ns),
+            dequant_ns: get(&self.dequant_ns),
+        }
+    }
+}
+
+impl DispatchTotals {
+    /// Phase report for the interval from `earlier` to `self`.
+    pub(crate) fn since(self, earlier: Self) -> DispatchPhaseReport {
+        let ms = |a: u64, b: u64| a.saturating_sub(b) as f64 / 1e6;
+        DispatchPhaseReport {
+            dispatches: self.dispatches.saturating_sub(earlier.dispatches),
+            quant_ms: ms(self.quant_ns, earlier.quant_ns),
+            io_ms: ms(self.io_ns, earlier.io_ns),
+            dequant_ms: ms(self.dequant_ns, earlier.dequant_ns),
         }
     }
 }
@@ -175,6 +286,9 @@ pub struct PackGenReport {
     pub npu_ms_per_tok: f64,
     pub ddr_allocated_mib: f64,
     pub last_logits_top5: Vec<(usize, f32)>,
+    /// Host time around NPU dispatches during prefill and decode (zero on `CpuSim`).
+    #[serde(default)]
+    pub dispatch: DispatchReport,
 }
 
 // ============================================================================
@@ -1032,6 +1146,7 @@ pub(crate) struct SharedIoArena {
     use_mmap_imem: bool,
     shared_io_enabled: bool,
     aborted_reason: Option<String>,
+    counters: Arc<DispatchCounters>,
 }
 
 impl SharedIoArena {
@@ -1084,7 +1199,12 @@ impl SharedIoArena {
             use_mmap_imem,
             shared_io_enabled,
             aborted_reason: None,
+            counters: Arc::default(),
         })
+    }
+
+    pub(crate) fn counters(&self) -> Arc<DispatchCounters> {
+        self.counters.clone()
     }
 
     fn in_buf_for_len(&mut self, len: usize) -> Result<&mut PinnedHostBuffer> {
@@ -1350,6 +1470,7 @@ impl SharedIoArena {
         wave: &[ResidentSubgraph],
         input: &[f32],
     ) -> Result<(u32, [f32; LOCAL_CORES.len()])> {
+        let counters = self.counters.clone();
         let mut core_mask = 0;
         let mut inv_ratios = [1.0; LOCAL_CORES.len()];
         let mut imem_writes: Vec<(u64, &[u8])> = Vec::with_capacity(wave.len().max(2));
@@ -1371,13 +1492,17 @@ impl SharedIoArena {
                 let (inv_ratio, dma_res) = {
                     let in_buf = self.in_buf_for_len(shard.in_bytes)?;
                     let dst = &mut in_buf.as_mut_slice()[..shard.in_bytes];
+                    let t_quant = Instant::now();
                     let inv_ratio = if shard.in_is_16 {
                         // Use one input and one accumulator guard for every shard reading this address.
                         quantize_input_dynamic_a16(&input[..shard.k], shard.in_scale, max_w_l2, dst)
                     } else {
                         quantize_input_dynamic(input, shard.in_scale, dst)
                     };
+                    counters.quant_since(t_quant);
+                    let t_io = Instant::now();
                     let res = in_buf.write_to_npu(addr, shard.in_bytes);
+                    counters.io_since(t_io);
                     (inv_ratio, res)
                 };
                 if let Err(e) = dma_res {
@@ -1402,7 +1527,9 @@ impl SharedIoArena {
                 core_mask |= 1u32 << seq;
             }
         }
+        let t_io = Instant::now();
         self.upload_imem_batch(dev, &imem_writes)?;
+        counters.io_since(t_io);
         Ok((core_mask, inv_ratios))
     }
 
@@ -1427,10 +1554,12 @@ impl SharedIoArena {
         if len > self.out_pin.len() {
             return Ok(None);
         }
+        let t_io = Instant::now();
         let dma_res = {
             let (buf, exact_len) = self.out_buf_for_len(len)?;
             buf.read_from_npu(start, len).map(|()| exact_len)
         };
+        self.counters.io_since(t_io);
         match dma_res {
             Ok(exact_len) => Ok(Some(WaveRead { start, exact_len })),
             Err(e) => {
@@ -1463,11 +1592,13 @@ impl SharedIoArena {
                 .and_then(|d| usize::try_from(d).ok())
                 .and_then(|off| slice.get(off..))
         } else if shard.out_bytes <= out_cap {
+            let t_io = Instant::now();
             let dma_res = {
                 let (buf, exact_len) = self.out_buf_for_len(shard.out_bytes)?;
                 buf.read_from_npu(shard.out_ddr_addr, shard.out_bytes)
                     .map(|()| exact_len)
             };
+            self.counters.io_since(t_io);
             let exact_len = match dma_res {
                 Ok(el) => el,
                 Err(e) => {
@@ -1531,7 +1662,7 @@ impl SharedIoArena {
         rows_valid: usize,
         x_rows: &[f32],
     ) -> Result<(u32, Vec<Vec<f32>>)> {
-        let mut core_mask = 0u32;
+        let counters = self.counters.clone();
         let mut inv_ratios: Vec<Vec<f32>> = Vec::with_capacity(wave.len());
         let mut row_major_scratch = Vec::new();
         let mut imem_writes: Vec<(u64, &[u8])> = Vec::with_capacity(wave.len().max(2));
@@ -1559,6 +1690,7 @@ impl SharedIoArena {
                 let (ratios, dma_res) = {
                     let in_buf = self.in_buf_for_len(var.in_bytes)?;
                     let dst = &mut in_buf.as_mut_slice()[..var.in_bytes];
+                    let t_quant = Instant::now();
                     let ratios = stage_batched_rows_into(
                         shard,
                         var,
@@ -1568,7 +1700,10 @@ impl SharedIoArena {
                         dst,
                         &mut row_major_scratch,
                     );
+                    counters.quant_since(t_quant);
+                    let t_io = Instant::now();
                     let res = in_buf.write_to_npu(addr, var.in_bytes);
+                    counters.io_since(t_io);
                     (ratios, res)
                 };
                 if let Err(e) = dma_res {
@@ -1582,22 +1717,11 @@ impl SharedIoArena {
                 ratios
             };
             inv_ratios.push(ratios);
-            if matches!(shard.exec_mode, CoreMode::Global4 | CoreMode::Global8) {
-                for &(seq, ref boot) in &var.imem_boots {
-                    let imem_addr = core_seq_to_imem_addr(seq).expect("global core IMEM");
-                    imem_writes.push((imem_addr, boot.as_slice()));
-                    if seq == 0 || seq == 5 {
-                        core_mask |= 1u32 << seq;
-                    }
-                }
-            } else {
-                let seq = LOCAL_CORES[idx];
-                let imem_addr = core_seq_to_imem_addr(seq).expect("local core IMEM");
-                imem_writes.push((imem_addr, var.imem_boots[0].1.as_slice()));
-                core_mask |= 1u32 << seq;
-            }
         }
+        let core_mask = batched_wave_imem_writes(wave, m_rows, &mut imem_writes);
+        let t_io = Instant::now();
         self.upload_imem_batch(dev, &imem_writes)?;
+        counters.io_since(t_io);
         Ok((core_mask, inv_ratios))
     }
 
@@ -1629,10 +1753,12 @@ impl SharedIoArena {
         if len > self.out_pin.len() {
             return Ok(None);
         }
+        let t_io = Instant::now();
         let dma_res = {
             let (buf, exact_len) = self.out_buf_for_len(len)?;
             buf.read_from_npu(start, len).map(|()| exact_len)
         };
+        self.counters.io_since(t_io);
         match dma_res {
             Ok(exact_len) => Ok(Some(WaveRead { start, exact_len })),
             Err(e) => {
@@ -1668,11 +1794,13 @@ impl SharedIoArena {
                 .and_then(|d| usize::try_from(d).ok())
                 .and_then(|off| slice.get(off..))
         } else if var.out_bytes <= out_cap {
+            let t_io = Instant::now();
             let dma_res = {
                 let (buf, exact_len) = self.out_buf_for_len(var.out_bytes)?;
                 buf.read_from_npu(shard.out_ddr_addr, var.out_bytes)
                     .map(|()| exact_len)
             };
+            self.counters.io_since(t_io);
             let exact_len = match dma_res {
                 Ok(el) => el,
                 Err(e) => {
@@ -1701,6 +1829,36 @@ impl SharedIoArena {
                 ))
             })
     }
+}
+
+/// Append the IMEM bootstrap writes of one batched wave (variant `m_rows`) and return the
+/// dispatch core mask. Every shard must have a variant for `m_rows`.
+fn batched_wave_imem_writes<'a>(
+    wave: &'a [ResidentSubgraph],
+    m_rows: usize,
+    imem_writes: &mut Vec<(u64, &'a [u8])>,
+) -> u32 {
+    let mut core_mask = 0u32;
+    for (idx, shard) in wave.iter().enumerate() {
+        let var = shard
+            .variant_for_rows(m_rows)
+            .expect("validated batched variant");
+        if matches!(shard.exec_mode, CoreMode::Global4 | CoreMode::Global8) {
+            for &(seq, ref boot) in &var.imem_boots {
+                let imem_addr = core_seq_to_imem_addr(seq).expect("global core IMEM");
+                imem_writes.push((imem_addr, boot.as_slice()));
+                if seq == 0 || seq == 5 {
+                    core_mask |= 1u32 << seq;
+                }
+            }
+        } else {
+            let seq = LOCAL_CORES[idx];
+            let imem_addr = core_seq_to_imem_addr(seq).expect("local core IMEM");
+            imem_writes.push((imem_addr, var.imem_boots[0].1.as_slice()));
+            core_mask |= 1u32 << seq;
+        }
+    }
+    core_mask
 }
 
 struct BatchedVariant {
@@ -3573,6 +3731,7 @@ pub(crate) fn run_sharded_proj(
     let io = io.expect("SharedIoArena required");
     io.ensure_usable()?;
     io.validate_pin_capacity(&proj.shards)?;
+    let counters = io.counters();
     let mut global_off = 0usize;
 
     for chunk in proj.shards.chunks(proj.wave_size()) {
@@ -3599,6 +3758,7 @@ pub(crate) fn run_sharded_proj(
             }
         }
         *npu_ns += t_submit.elapsed().as_nanos() as u64;
+        counters.dispatch();
 
         let wave_start = io.read_wave_output(chunk)?;
         for (idx, p) in chunk.iter().enumerate() {
@@ -3610,11 +3770,13 @@ pub(crate) fn run_sharded_proj(
                 ))
             })?;
             let raw = io.read_shard_output(p, wave_start)?;
+            let t_dequant = Instant::now();
             if p.out_is_16 {
                 dequant_o16_into(raw, p.n, &p.out_scales, inv_ratios[idx], output);
             } else {
                 dequant_into(raw, &p.out_scales, inv_ratios[idx], output);
             }
+            counters.dequant_since(t_dequant);
             global_off = end;
         }
     }
@@ -3902,6 +4064,443 @@ fn stage_batched_rows_into(
     inv_ratios
 }
 
+/// Projection dispatch context shared by the phases of an overlapped batched prefill.
+pub(crate) struct PrefillNpu<'a> {
+    pub(crate) backend: &'a PackBackend,
+    pub(crate) dev: Option<&'a Arc<dyn AriesDevice>>,
+    pub(crate) io: Option<&'a mut SharedIoArena>,
+    pub(crate) timeout_ms: u32,
+    pub(crate) npu_ns: &'a mut u64,
+}
+
+/// One projection of an overlapped-prefill NPU phase: reads chunk buffer `input` and writes
+/// `rows * proj` outputs into chunk buffer `output`.
+pub(crate) struct PrefillJob<'p, B> {
+    pub(crate) proj: &'p ShardedProj,
+    pub(crate) input: B,
+    pub(crate) output: B,
+}
+
+/// Host-quantized input of a single-dispatch batched projection, prepared before its dispatch.
+pub(crate) struct StagedRows {
+    m_rows: usize,
+    rows: usize,
+    bytes: Vec<u8>,
+    inv_ratios: Vec<f32>,
+    quant_ns: u64,
+}
+
+/// Raw output of a completed single-dispatch batched projection awaiting dequantization.
+pub(crate) struct RawRows {
+    m_rows: usize,
+    rows: usize,
+    bytes: Vec<u8>,
+    inv_ratios: Vec<f32>,
+}
+
+/// Chunk activation buffers addressed by a model-specific buffer id, plus the staged inputs of
+/// the next NPU phase and the deferred outputs of the last one.
+pub(crate) trait PrefillChunk<B: Copy> {
+    fn rows(&self) -> usize;
+    fn buf(&mut self, id: B) -> &mut Vec<f32>;
+    fn staged(&mut self) -> &mut Vec<Option<StagedRows>>;
+    fn pending(&mut self) -> &mut Vec<(usize, RawRows)>;
+}
+
+impl ShardedProj {
+    fn total_n(&self) -> usize {
+        self.shards.iter().map(|s| s.n).sum()
+    }
+
+    /// Batched variant rows when `rows` inputs run as exactly one dispatch of one shard, matching
+    /// the variant [`run_sharded_proj_batched`] picks for the same rows.
+    fn single_dispatch_rows(&self, rows: usize) -> Option<usize> {
+        if self.shards.len() != 1 || rows < 2 {
+            return None;
+        }
+        self.common_prefill_rows().into_iter().find(|&m| m >= rows)
+    }
+}
+
+/// Quantize `rows` input rows of `proj` into its batched device layout, or `None` when the
+/// projection does not run as one batched dispatch (it then runs on the regular path).
+fn stage_single_dispatch(proj: &ShardedProj, rows: usize, x_rows: &[f32]) -> Option<StagedRows> {
+    let m_rows = proj.single_dispatch_rows(rows)?;
+    let shard = &proj.shards[0];
+    let var = shard.variant_for_rows(m_rows)?;
+    if x_rows.len() < rows.checked_mul(shard.k)? {
+        return None;
+    }
+    let max_w_l2 = if shard.in_is_16 {
+        [shard.max_w_l2].into_iter().fold(0.0, f32::max)
+    } else {
+        0.0
+    };
+    let t_quant = Instant::now();
+    let mut bytes = vec![0u8; var.in_bytes];
+    let mut row_major_scratch = Vec::new();
+    let inv_ratios = stage_batched_rows_into(
+        shard,
+        var,
+        rows,
+        x_rows,
+        max_w_l2,
+        &mut bytes,
+        &mut row_major_scratch,
+    );
+    Some(StagedRows {
+        m_rows,
+        rows,
+        bytes,
+        inv_ratios,
+        quant_ns: u64::try_from(t_quant.elapsed().as_nanos()).unwrap_or(u64::MAX),
+    })
+}
+
+impl PrefillNpu<'_> {
+    pub(crate) fn has_device(&self) -> bool {
+        !matches!(self.backend, PackBackend::CpuSim) && self.dev.is_some() && self.io.is_some()
+    }
+
+    /// Run `proj` on `rows` input rows; the first call that finds `overlap` set consumes it and
+    /// runs it while its first dispatch executes.
+    pub(crate) fn run(
+        &mut self,
+        proj: &ShardedProj,
+        rows: usize,
+        x_rows: &[f32],
+        dst_rows: &mut [f32],
+        overlap: &mut Option<OverlapFn<'_>>,
+    ) -> Result<()> {
+        match overlap.take() {
+            Some(f) => run_sharded_proj_batched_overlap(
+                proj,
+                rows,
+                x_rows,
+                self.backend,
+                self.dev,
+                self.io.as_deref_mut(),
+                self.timeout_ms,
+                dst_rows,
+                self.npu_ns,
+                f,
+            ),
+            None => run_sharded_proj_batched(
+                proj,
+                rows,
+                x_rows,
+                self.backend,
+                self.dev,
+                self.io.as_deref_mut(),
+                self.timeout_ms,
+                dst_rows,
+                self.npu_ns,
+            ),
+        }
+    }
+
+    /// Upload a staged input and submit its dispatch without waiting; returns the core mask.
+    fn launch(&mut self, proj: &ShardedProj, staged: &StagedRows) -> Result<u32> {
+        let dev = self.dev.expect("device required");
+        let io = self.io.as_deref_mut().expect("SharedIoArena required");
+        io.ensure_usable()?;
+        proj.validate_input_dimensions()?;
+        validate_shared_inputs(&proj.shards)?;
+        validate_shared_batched_inputs(&proj.shards, staged.m_rows)?;
+        io.validate_pin_capacity_batched(&proj.shards, staged.m_rows)?;
+        let shard = &proj.shards[0];
+        let m_rows = staged.m_rows;
+        let var = shard
+            .variant_for_rows(m_rows)
+            .expect("validated batched variant");
+        let counters = io.counters();
+        counters.quant(staged.quant_ns);
+        let t_io = Instant::now();
+        let dma = {
+            let in_buf = io.in_buf_for_len(var.in_bytes)?;
+            in_buf.as_mut_slice()[..var.in_bytes].copy_from_slice(&staged.bytes);
+            in_buf.write_to_npu(shard.in_ddr_addr, var.in_bytes)
+        };
+        if let Err(e) = dma {
+            let msg = format!(
+                "{}: batched(M={m_rows}) input DMA write failed: {e}",
+                shard.name
+            );
+            io.mark_aborted(msg.clone());
+            return Err(ExtRuntimeError::Validation(msg));
+        }
+        let mut imem_writes = Vec::with_capacity(2);
+        let core_mask = batched_wave_imem_writes(&proj.shards, m_rows, &mut imem_writes);
+        io.upload_imem_batch(dev.as_ref(), &imem_writes)?;
+        counters.io_since(t_io);
+        let op = CqBatchOp {
+            core_mask,
+            cq_value: 0,
+            flags: 0,
+            timeout_ms: self.timeout_ms,
+        };
+        let t_submit = Instant::now();
+        match dev.submit_batch(&[op]) {
+            Ok(1) => {}
+            Ok(n) => {
+                let msg = format!(
+                    "{}: batched(M={m_rows}) submit_batch returned {n}, expected 1",
+                    shard.name
+                );
+                io.mark_aborted(msg.clone());
+                return Err(ExtRuntimeError::Validation(msg));
+            }
+            Err(e) => {
+                let msg = format!("{}: batched(M={m_rows}) submit_batch: {e}", shard.name);
+                io.mark_aborted(msg.clone());
+                return Err(ExtRuntimeError::Validation(msg));
+            }
+        }
+        *self.npu_ns += t_submit.elapsed().as_nanos() as u64;
+        counters.dispatch();
+        Ok(core_mask)
+    }
+
+    /// Wait for a launched dispatch and copy its raw output out of the shared I/O arena.
+    fn complete(
+        &mut self,
+        proj: &ShardedProj,
+        staged: StagedRows,
+        core_mask: u32,
+    ) -> Result<RawRows> {
+        let dev = self.dev.expect("device required");
+        let io = self.io.as_deref_mut().expect("SharedIoArena required");
+        let shard = &proj.shards[0];
+        let m_rows = staged.m_rows;
+        let t_wait = Instant::now();
+        let wait_ms = if self.timeout_ms == 0 {
+            5_000
+        } else {
+            u64::from(self.timeout_ms)
+        };
+        if let Err(e) = dev.wait_done(CoreSelection::from_bitmask(core_mask), wait_ms) {
+            let msg = format!("{}: batched(M={m_rows}) wait_done: {e}", shard.name);
+            io.mark_aborted(msg.clone());
+            return Err(ExtRuntimeError::Validation(msg));
+        }
+        *self.npu_ns += t_wait.elapsed().as_nanos() as u64;
+        let var = shard
+            .variant_for_rows(m_rows)
+            .expect("validated batched variant");
+        let wave_start = io.read_wave_output_batched(&proj.shards, m_rows)?;
+        let t_copy = Instant::now();
+        let bytes = io
+            .read_shard_output_batched(shard, var, wave_start)?
+            .to_vec();
+        io.counters().io_since(t_copy);
+        Ok(RawRows {
+            m_rows,
+            rows: staged.rows,
+            bytes,
+            inv_ratios: staged.inv_ratios,
+        })
+    }
+}
+
+/// Dequantize a deferred single-dispatch output into row-major `[rows, n]`.
+fn finish_raw_rows(proj: &ShardedProj, raw: &RawRows, dst_rows: &mut [f32]) {
+    let shard = &proj.shards[0];
+    let var = shard
+        .variant_for_rows(raw.m_rows)
+        .expect("validated batched variant");
+    dequant_batched_shard_into(
+        shard,
+        var,
+        &raw.bytes,
+        &raw.inv_ratios,
+        raw.rows,
+        0,
+        shard.n,
+        0,
+        dst_rows,
+    );
+}
+
+/// Quantize the inputs of NPU phase `jobs` ahead of its dispatch (host only; device backends).
+pub(crate) fn prefill_stage<B: Copy, S: PrefillChunk<B>>(
+    has_device: bool,
+    jobs: &[PrefillJob<'_, B>],
+    st: &mut S,
+) {
+    let rows = st.rows();
+    let mut staged = Vec::with_capacity(jobs.len());
+    for job in jobs {
+        staged.push(if has_device {
+            let x = std::mem::take(st.buf(job.input));
+            let s = stage_single_dispatch(job.proj, rows, &x);
+            *st.buf(job.input) = x;
+            s
+        } else {
+            None
+        });
+    }
+    *st.staged() = staged;
+}
+
+/// Dispatch NPU phase `jobs`. Staged jobs are launched, overlapped, waited for, and leave their
+/// raw output pending for [`prefill_finish`]; other jobs run on the regular batched path.
+pub(crate) fn prefill_dispatch<B: Copy, S: PrefillChunk<B>>(
+    npu: &mut PrefillNpu<'_>,
+    jobs: &[PrefillJob<'_, B>],
+    st: &mut S,
+    overlap: Option<OverlapFn<'_>>,
+) -> Result<()> {
+    let mut overlap = overlap;
+    let rows = st.rows();
+    let mut staged = std::mem::take(st.staged());
+    staged.resize_with(jobs.len(), || None);
+    if !npu.has_device() {
+        staged.iter_mut().for_each(|s| *s = None);
+    }
+    let mut pending = Vec::new();
+    for (i, (job, staged)) in jobs.iter().zip(staged).enumerate() {
+        let mut out = std::mem::take(st.buf(job.output));
+        out.clear();
+        out.resize(rows * job.proj.total_n(), 0.0);
+        let res = match staged {
+            Some(staged) => {
+                let core_mask = npu.launch(job.proj, &staged);
+                match core_mask {
+                    Ok(core_mask) => {
+                        // The dispatch is in flight; always wait for it, even if host work fails.
+                        let host_res = overlap.take().map_or(Ok(()), |f| f());
+                        let raw = npu.complete(job.proj, staged, core_mask);
+                        match (raw, host_res) {
+                            (Ok(raw), Ok(())) => {
+                                pending.push((i, raw));
+                                Ok(())
+                            }
+                            (Err(e), _) | (Ok(_), Err(e)) => Err(e),
+                        }
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            None => {
+                let x = std::mem::take(st.buf(job.input));
+                let r = npu.run(job.proj, rows, &x, &mut out, &mut overlap);
+                *st.buf(job.input) = x;
+                r
+            }
+        };
+        *st.buf(job.output) = out;
+        res?;
+    }
+    *st.pending() = pending;
+    // A phase always consumes its overlap work, even when it issued no dispatch.
+    match overlap.take() {
+        Some(f) => f(),
+        None => Ok(()),
+    }
+}
+
+/// Dequantize the deferred outputs of NPU phase `jobs` into their chunk buffers.
+pub(crate) fn prefill_finish<B: Copy, S: PrefillChunk<B>>(
+    jobs: &[PrefillJob<'_, B>],
+    st: &mut S,
+    counters: Option<&DispatchCounters>,
+) {
+    for (i, raw) in std::mem::take(st.pending()) {
+        let job = &jobs[i];
+        let mut out = std::mem::take(st.buf(job.output));
+        let t_dequant = Instant::now();
+        finish_raw_rows(job.proj, &raw, &mut out);
+        if let Some(c) = counters {
+            c.dequant_since(t_dequant);
+        }
+        *st.buf(job.output) = out;
+    }
+}
+
+/// Split `[0, len)` into consecutive batched-prefill chunks of at most `cap` rows.
+pub(crate) fn prefill_chunk_bounds(len: usize, cap: usize) -> Vec<(usize, usize)> {
+    let cap = cap.max(1);
+    let mut out = Vec::with_capacity(len.div_ceil(cap));
+    let mut start = 0usize;
+    while start < len {
+        let end = (start + cap).min(len);
+        out.push((start, end));
+        start = end;
+    }
+    out
+}
+
+/// Drive one or two prompt chunks through `n_npu` NPU phases, each followed by a host phase.
+///
+/// `host(chunk, k)` runs host phase `k` (`0` before the first NPU phase, `k` after NPU phase
+/// `k - 1`, starting with that phase's deferred dequantization); `stage(chunk, k)` quantizes the
+/// inputs of NPU phase `k`; `npu(chunk, k, overlap)` dispatches NPU phase `k` and, when `overlap`
+/// is set, runs it on the host while the first dispatch executes. With two chunks `a` (earlier
+/// tokens) and `b`, each NPU phase of one chunk overlaps the next host phase of the other:
+///
+/// `host(a,0) | npu(a,0)+host(b,0) | npu(b,0)+host(a,1) | npu(a,1)+host(b,1) | ... | host(b,n)`.
+///
+/// `b`'s host phase `k` always starts after `a`'s host phase `k` has finished, so every per-layer
+/// cache or recurrent-state update of the earlier chunk lands before the later chunk reads it, and
+/// each chunk sees exactly the values the sequential path produces.
+pub(crate) fn run_prefill_pair<S>(
+    a: &mut S,
+    b: Option<&mut S>,
+    n_npu: usize,
+    host: &mut dyn FnMut(&mut S, usize) -> Result<()>,
+    stage: &mut dyn FnMut(&mut S, usize),
+    npu: PrefillNpuFn<'_, S>,
+) -> Result<()> {
+    host(a, 0)?;
+    if n_npu > 0 {
+        stage(a, 0);
+    }
+    match b {
+        None => {
+            for k in 0..n_npu {
+                npu(a, k, None)?;
+                host(a, k + 1)?;
+                if k + 1 < n_npu {
+                    stage(a, k + 1);
+                }
+            }
+        }
+        Some(b) => {
+            for k in 0..n_npu {
+                npu(
+                    a,
+                    k,
+                    Some(&mut || {
+                        host(b, k)?;
+                        stage(b, k);
+                        Ok(())
+                    }),
+                )?;
+                npu(
+                    b,
+                    k,
+                    Some(&mut || {
+                        host(a, k + 1)?;
+                        if k + 1 < n_npu {
+                            stage(a, k + 1);
+                        }
+                        Ok(())
+                    }),
+                )?;
+            }
+            host(b, n_npu)?;
+        }
+    }
+    Ok(())
+}
+
+/// Host work run while one NPU dispatch executes (see [`run_sharded_proj_batched_overlap`]).
+pub(crate) type OverlapFn<'a> = &'a mut dyn FnMut() -> Result<()>;
+
+/// NPU phase callback of [`run_prefill_pair`]: `(chunk, phase, overlap)`.
+pub(crate) type PrefillNpuFn<'a, S> =
+    &'a mut dyn FnMut(&mut S, usize, Option<OverlapFn<'_>>) -> Result<()>;
+
 /// Execute `proj` on `rows_valid` contiguous input rows (`x_rows`: `[rows_valid, k]`), writing
 /// `[rows_valid, total_n]` into `dst_rows`. Uses resident multi-variant MXQv8 prefill variants
 /// (`M > 1`) when present and falls back seamlessly to `M = 1` per row otherwise.
@@ -3912,10 +4511,77 @@ pub(crate) fn run_sharded_proj_batched(
     x_rows: &[f32],
     backend: &PackBackend,
     dev: Option<&Arc<dyn AriesDevice>>,
+    io: Option<&mut SharedIoArena>,
+    timeout_ms: u32,
+    dst_rows: &mut [f32],
+    npu_ns: &mut u64,
+) -> Result<()> {
+    let mut overlap = None;
+    run_sharded_proj_batched_impl(
+        proj,
+        rows_valid,
+        x_rows,
+        backend,
+        dev,
+        io,
+        timeout_ms,
+        dst_rows,
+        npu_ns,
+        &mut overlap,
+    )
+}
+
+/// [`run_sharded_proj_batched`] that also runs `overlap` exactly once on success.
+///
+/// On the batched device path the first dispatch is submitted without `WAIT_DONE`, `overlap` runs
+/// on the host while the NPU executes, and the dispatch is then waited for before its output is
+/// read. `overlap` must not touch the device or the `SharedIoArena`. On the per-row and `CpuSim`
+/// paths it runs after the projection completes. `npu_ns` charges only the blocking submit and
+/// wait time, so NPU time hidden behind `overlap` is not counted.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_sharded_proj_batched_overlap(
+    proj: &ShardedProj,
+    rows_valid: usize,
+    x_rows: &[f32],
+    backend: &PackBackend,
+    dev: Option<&Arc<dyn AriesDevice>>,
+    io: Option<&mut SharedIoArena>,
+    timeout_ms: u32,
+    dst_rows: &mut [f32],
+    npu_ns: &mut u64,
+    overlap: OverlapFn<'_>,
+) -> Result<()> {
+    let mut pending = Some(overlap);
+    run_sharded_proj_batched_impl(
+        proj,
+        rows_valid,
+        x_rows,
+        backend,
+        dev,
+        io,
+        timeout_ms,
+        dst_rows,
+        npu_ns,
+        &mut pending,
+    )?;
+    match pending.take() {
+        Some(f) => f(),
+        None => Ok(()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_sharded_proj_batched_impl(
+    proj: &ShardedProj,
+    rows_valid: usize,
+    x_rows: &[f32],
+    backend: &PackBackend,
+    dev: Option<&Arc<dyn AriesDevice>>,
     mut io: Option<&mut SharedIoArena>,
     timeout_ms: u32,
     dst_rows: &mut [f32],
     npu_ns: &mut u64,
+    overlap: &mut Option<OverlapFn<'_>>,
 ) -> Result<()> {
     if rows_valid == 0 {
         return Ok(());
@@ -3969,6 +4635,7 @@ pub(crate) fn run_sharded_proj_batched(
     let dev_ref = dev.expect("device required");
     let io_ref = io.expect("SharedIoArena required");
     io_ref.ensure_usable()?;
+    let counters = io_ref.counters();
 
     let mut row_off = 0usize;
     while row_off < rows_valid {
@@ -4003,10 +4670,15 @@ pub(crate) fn run_sharded_proj_batched(
         for chunk in proj.shards.chunks(proj.wave_size()) {
             let (core_mask, inv_ratios) =
                 io_ref.stage_wave_batched(dev_ref.as_ref(), chunk, m_var, take, chunk_x)?;
+            let host_work = overlap.take();
             let op = CqBatchOp {
                 core_mask,
                 cq_value: 0,
-                flags: ARIES_OPEN_OP_WAIT_DONE,
+                flags: if host_work.is_some() {
+                    0
+                } else {
+                    ARIES_OPEN_OP_WAIT_DONE
+                },
                 timeout_ms,
             };
             let t_submit = Instant::now();
@@ -4027,6 +4699,25 @@ pub(crate) fn run_sharded_proj_batched(
                 }
             }
             *npu_ns += t_submit.elapsed().as_nanos() as u64;
+            counters.dispatch();
+            if let Some(f) = host_work {
+                // The dispatch is in flight: run the caller's host work, then always wait for the
+                // cores before touching the shared I/O arena again, even if the host work failed.
+                let host_res = f();
+                let t_wait = Instant::now();
+                let wait_ms = if timeout_ms == 0 {
+                    5_000
+                } else {
+                    u64::from(timeout_ms)
+                };
+                if let Err(e) = dev_ref.wait_done(CoreSelection::from_bitmask(core_mask), wait_ms) {
+                    let msg = format!("{}: batched(M={m_var}) wait_done: {e}", chunk[0].name);
+                    io_ref.mark_aborted(msg.clone());
+                    return Err(ExtRuntimeError::Validation(msg));
+                }
+                *npu_ns += t_wait.elapsed().as_nanos() as u64;
+                host_res?;
+            }
 
             let wave_start = io_ref.read_wave_output_batched(chunk, m_var)?;
             for (idx, p) in chunk.iter().enumerate() {
@@ -4035,50 +4726,69 @@ pub(crate) fn run_sharded_proj_batched(
                     .expect("validated batched variant");
                 let end = checked_dimension(global_off.checked_add(p.n), &p.name)?;
                 let raw = io_ref.read_shard_output_batched(p, var, wave_start)?;
-                match var.output_layout {
-                    GemmOutputLayout::PlanarPerOcTile => dequant_planar_per_oc_tile_into(
-                        raw,
-                        m_var,
-                        take,
-                        p.n,
-                        p.out_is_16,
-                        &p.out_scales,
-                        &inv_ratios[idx],
-                        row_off,
-                        total_n,
-                        global_off,
-                        dst_rows,
-                    ),
-                    GemmOutputLayout::RowMajor => {
-                        for r in 0..take {
-                            let row_raw = &raw[r * var.out_row_bytes..(r + 1) * var.out_row_bytes];
-                            let out_base = (row_off + r) * total_n;
-                            let output = &mut dst_rows[out_base + global_off..out_base + end];
-                            if p.out_is_16 {
-                                dequant_o16_into(
-                                    row_raw,
-                                    p.n,
-                                    &p.out_scales,
-                                    inv_ratios[idx][r],
-                                    output,
-                                );
-                            } else {
-                                dequant_into(
-                                    &row_raw[..p.n],
-                                    &p.out_scales,
-                                    inv_ratios[idx][r],
-                                    output,
-                                );
-                            }
-                        }
-                    }
-                }
+                let t_dequant = Instant::now();
+                dequant_batched_shard_into(
+                    p,
+                    var,
+                    raw,
+                    &inv_ratios[idx],
+                    take,
+                    row_off,
+                    total_n,
+                    global_off,
+                    dst_rows,
+                );
+                counters.dequant_since(t_dequant);
                 global_off = end;
             }
         }
         row_off += take;
     }
     Ok(())
+}
+
+/// Dequantize one shard's batched output (`take` valid rows of variant `var`) into row-major
+/// `dst_rows[(row_off + r) * total_n + global_off ..][..p.n]`.
+#[allow(clippy::too_many_arguments)]
+fn dequant_batched_shard_into(
+    p: &ResidentSubgraph,
+    var: &BatchedVariant,
+    raw: &[u8],
+    inv_ratios: &[f32],
+    take: usize,
+    row_off: usize,
+    total_n: usize,
+    global_off: usize,
+    dst_rows: &mut [f32],
+) {
+    match var.output_layout {
+        GemmOutputLayout::PlanarPerOcTile => dequant_planar_per_oc_tile_into(
+            raw,
+            var.rows,
+            take,
+            p.n,
+            p.out_is_16,
+            &p.out_scales,
+            inv_ratios,
+            row_off,
+            total_n,
+            global_off,
+            dst_rows,
+        ),
+        GemmOutputLayout::RowMajor => {
+            let end = global_off + p.n;
+            for r in 0..take {
+                let row_raw = &raw[r * var.out_row_bytes..(r + 1) * var.out_row_bytes];
+                let out_base = (row_off + r) * total_n;
+                let output = &mut dst_rows[out_base + global_off..out_base + end];
+                if p.out_is_16 {
+                    dequant_o16_into(row_raw, p.n, &p.out_scales, inv_ratios[r], output);
+                } else {
+                    dequant_into(&row_raw[..p.n], &p.out_scales, inv_ratios[r], output);
+                }
+            }
+        }
+    }
 }
 
 #[inline]
@@ -4150,6 +4860,7 @@ pub(crate) fn run_sharded_argmax(
     let io = io.expect("SharedIoArena required");
     io.ensure_usable()?;
     io.validate_pin_capacity(&proj.shards)?;
+    let counters = io.counters();
     let mut global_off = 0usize;
     let mut best = (0usize, f32::NEG_INFINITY);
 
@@ -4177,15 +4888,18 @@ pub(crate) fn run_sharded_argmax(
             }
         }
         *npu_ns += t_submit.elapsed().as_nanos() as u64;
+        counters.dispatch();
 
         let wave_start = io.read_wave_output(chunk)?;
         for (idx, p) in chunk.iter().enumerate() {
             let raw = io.read_shard_output(p, wave_start)?;
+            let t_dequant = Instant::now();
             let (li, lv) = if p.out_is_16 {
                 argmax_raw_o16_bytes(raw, p.n, &p.out_scales, inv_ratios[idx])
             } else {
                 argmax_raw_bytes(raw, &p.out_scales, inv_ratios[idx])
             };
+            counters.dequant_since(t_dequant);
             if lv > best.1 {
                 best = (global_off + li, lv);
             }
@@ -5198,7 +5912,7 @@ impl Gemma4PackRunner {
                 Some(d)
             }
             PackBackend::Mock => {
-                let d: Arc<dyn AriesDevice> = Arc::new(MockDevice::new());
+                let d = open_mock_device(&opts);
                 d.lock_cores(CoreSelection::all(), LockCoreMode::All)?;
                 Some(d)
             }
@@ -5595,6 +6309,13 @@ impl Gemma4PackRunner {
 
     pub fn load_ms(&self) -> f64 {
         self.load_ms
+    }
+
+    fn dispatch_totals(&self) -> DispatchTotals {
+        self.io
+            .as_ref()
+            .map(|io| io.counters.totals())
+            .unwrap_or_default()
     }
 
     pub fn ddr_allocated_bytes(&self) -> u64 {
@@ -6146,6 +6867,22 @@ impl Gemma4PackRunner {
         collect_all_xn: bool,
         npu_ns: &mut u64,
     ) -> Result<Vec<Vec<f32>>> {
+        let chunk_cap = self.batched_prefill_chunk_size().max(1);
+        if self.opts.prefill_overlap && prompt_ids.len() > chunk_cap {
+            self.forward_prompt_batched_overlap(prompt_ids, collect_all_xn, npu_ns, chunk_cap)
+        } else {
+            self.forward_prompt_batched_chunked(prompt_ids, collect_all_xn, npu_ns, chunk_cap)
+        }
+    }
+
+    /// Sequential batched prefill over chunks of at most `chunk_cap` prompt tokens.
+    fn forward_prompt_batched_chunked(
+        &mut self,
+        prompt_ids: &[u32],
+        collect_all_xn: bool,
+        npu_ns: &mut u64,
+        chunk_cap: usize,
+    ) -> Result<Vec<Vec<f32>>> {
         if prompt_ids.is_empty() {
             return Err(ExtRuntimeError::Validation("empty prompt_ids".into()));
         }
@@ -6164,7 +6901,7 @@ impl Gemma4PackRunner {
                 )));
             }
         }
-        let chunk_cap = self.batched_prefill_chunk_size().max(1);
+        let chunk_cap = chunk_cap.max(1);
         let h = self.cfg.hidden_size;
         let eps = self.cfg.rms_norm_eps;
         let hblk = self.hadamard_blk;
@@ -6761,6 +7498,133 @@ impl Gemma4PackRunner {
         Ok(all_xns)
     }
 
+    /// Batched prefill with two prompt chunks in flight (`PackLlmOptions::prefill_overlap`).
+    ///
+    /// Same per-chunk operations as [`Self::forward_prompt_batched`], reordered by
+    /// [`run_prefill_pair`] so one chunk's host phase runs while the other chunk's projection
+    /// executes on the NPU. Results are bit-identical to the sequential path.
+    fn forward_prompt_batched_overlap(
+        &mut self,
+        prompt_ids: &[u32],
+        collect_all_xn: bool,
+        npu_ns: &mut u64,
+        chunk_cap: usize,
+    ) -> Result<Vec<Vec<f32>>> {
+        if prompt_ids.is_empty() {
+            return Err(ExtRuntimeError::Validation("empty prompt_ids".into()));
+        }
+        if prompt_ids.len() > self.opts.max_seq_len {
+            return Err(ExtRuntimeError::Validation(format!(
+                "prompt length {} exceeds max_seq_len {}",
+                prompt_ids.len(),
+                self.opts.max_seq_len
+            )));
+        }
+        if let Some(&tid) = prompt_ids
+            .iter()
+            .find(|&&t| (t as usize) >= self.cfg.vocab_size)
+        {
+            return Err(ExtRuntimeError::Validation(format!(
+                "token_id {tid} >= vocab_size {}",
+                self.cfg.vocab_size
+            )));
+        }
+        let bounds = prefill_chunk_bounds(prompt_ids.len(), chunk_cap);
+        let has_ple = self.cfg.has_ple();
+        let per_layer = GEMMA4_PREFILL_NPU_PHASES + if has_ple { 2 } else { 0 };
+        let n_npu = usize::from(has_ple) + per_layer * self.layers.len();
+        let mut all_xns = if collect_all_xn {
+            Vec::with_capacity(prompt_ids.len())
+        } else {
+            Vec::new()
+        };
+
+        let Self {
+            cfg,
+            opts,
+            dev,
+            io,
+            embed_tokens,
+            embed_ple,
+            ple_proj_norm,
+            ple_model_proj,
+            ple_model_proj_smooth_inv,
+            hadamard_blk,
+            layers,
+            final_norm,
+            rope_sliding,
+            rope_full,
+            kv_caches,
+            scratch,
+            ..
+        } = self;
+        let counters = io.as_ref().map(|io| io.counters());
+        let host_ctx = Gemma4PrefillHost {
+            cfg,
+            counters: counters.as_deref(),
+            hblk: *hadamard_blk,
+            per_layer,
+            embed_tokens,
+            embed_ple: embed_ple.as_ref(),
+            ple_proj_norm: ple_proj_norm.as_deref(),
+            ple_model_proj_smooth_inv: ple_model_proj_smooth_inv.as_deref(),
+            layers,
+            final_norm,
+            rope_sliding,
+            rope_full,
+            prompt_len: prompt_ids.len(),
+            collect_all_xn,
+        };
+        let mut npu = PrefillNpu {
+            backend: &opts.backend,
+            dev: dev.as_ref(),
+            io: io.as_mut(),
+            timeout_ms: opts.timeout_ms,
+            npu_ns,
+        };
+        let plan = Gemma4PrefillPlan {
+            layers,
+            ple_model_proj: if has_ple {
+                Some(ple_model_proj.as_ref().expect("ple_model_proj"))
+            } else {
+                None
+            },
+            per_layer,
+        };
+        let has_device = npu.has_device();
+        let mut host = |st: &mut Gemma4PrefillChunk, k: usize| {
+            host_ctx.phase(
+                st,
+                k,
+                &plan,
+                prompt_ids,
+                kv_caches,
+                &mut scratch.xn,
+                &mut all_xns,
+            )
+        };
+        let mut stage = |st: &mut Gemma4PrefillChunk, k: usize| {
+            prefill_stage(has_device, &plan.jobs(k), st);
+        };
+        let mut npu_phase =
+            |st: &mut Gemma4PrefillChunk, k: usize, overlap: Option<OverlapFn<'_>>| {
+                prefill_dispatch(&mut npu, &plan.jobs(k), st, overlap)
+            };
+        for pair in bounds.chunks(2) {
+            let mut a = Gemma4PrefillChunk::new(pair[0]);
+            let mut b = pair.get(1).map(|&bounds| Gemma4PrefillChunk::new(bounds));
+            run_prefill_pair(
+                &mut a,
+                b.as_mut(),
+                n_npu,
+                &mut host,
+                &mut stage,
+                &mut npu_phase,
+            )?;
+        }
+        Ok(all_xns)
+    }
+
     /// Evaluate one logit row per prompt token in sequence order.
     pub fn eval_prompt_logits(&mut self, prompt_ids: &[u32]) -> Result<Vec<f32>> {
         let mut logits =
@@ -7147,6 +8011,7 @@ impl Gemma4PackRunner {
         if prompt_ids.is_empty() {
             return Err(ExtRuntimeError::Validation("empty prompt_ids".into()));
         }
+        let dispatch_start = self.dispatch_totals();
         let mut prefill_npu_ns = 0u64;
         let t_prefill = Instant::now();
         let mut last_logits = Vec::new();
@@ -7232,6 +8097,7 @@ impl Gemma4PackRunner {
 
         let mut next_tok = last_logits_top5.first().map(|x| x.0 as u32).unwrap_or(0);
         let mut gen_ids = Vec::with_capacity(max_new_tokens);
+        let dispatch_prefill = self.dispatch_totals();
         let mut decode_npu_ns = 0u64;
         let t_decode = Instant::now();
 
@@ -7297,7 +8163,629 @@ impl Gemma4PackRunner {
             npu_ms_per_tok,
             ddr_allocated_mib: self.ddr_allocated_bytes as f64 / (1024.0 * 1024.0),
             last_logits_top5,
+            dispatch: DispatchReport {
+                prefill: dispatch_prefill.since(dispatch_start),
+                decode: self.dispatch_totals().since(dispatch_prefill),
+            },
         })
+    }
+}
+
+// ============================================================================
+// Gemma 4 Overlapped Batched Prefill (two prompt chunks in flight)
+// ============================================================================
+
+/// NPU phases per Gemma 4 layer without PLE: attention input, `o_proj`, gate/up, down. PLE
+/// layers add `ple_gate` and `ple_proj`; PLE models also run `ple_model_proj` once per chunk.
+const GEMMA4_PREFILL_NPU_PHASES: usize = 4;
+
+/// Activations of one prompt chunk between overlapped Gemma 4 prefill phases.
+struct Gemma4PrefillChunk {
+    start: usize,
+    rows: usize,
+    h_rows: Vec<f32>,
+    xn_rows: Vec<f32>,
+    tok_ple_rows: Vec<f32>,
+    ctx_all_rows: Vec<f32>,
+    /// Q, fused QK, or fused QKV projection rows.
+    mix_rows: Vec<f32>,
+    k_rows: Vec<f32>,
+    v_rows: Vec<f32>,
+    attn_rows: Vec<f32>,
+    o_rows: Vec<f32>,
+    /// Fused gate/up rows or separate gate rows.
+    gu_rows: Vec<f32>,
+    u_rows: Vec<f32>,
+    act_rows: Vec<f32>,
+    down_rows: Vec<f32>,
+    pg_rows: Vec<f32>,
+    pp_rows: Vec<f32>,
+    staged: Vec<Option<StagedRows>>,
+    pending: Vec<(usize, RawRows)>,
+}
+
+/// Chunk buffers read or written by overlapped Gemma 4 prefill projections.
+#[derive(Clone, Copy)]
+enum Gemma4Buf {
+    Xn,
+    CtxAll,
+    Mix,
+    K,
+    V,
+    Attn,
+    O,
+    Gu,
+    U,
+    Act,
+    Down,
+    Pg,
+    Pp,
+}
+
+impl PrefillChunk<Gemma4Buf> for Gemma4PrefillChunk {
+    fn rows(&self) -> usize {
+        self.rows
+    }
+
+    fn buf(&mut self, id: Gemma4Buf) -> &mut Vec<f32> {
+        match id {
+            Gemma4Buf::Xn => &mut self.xn_rows,
+            Gemma4Buf::CtxAll => &mut self.ctx_all_rows,
+            Gemma4Buf::Mix => &mut self.mix_rows,
+            Gemma4Buf::K => &mut self.k_rows,
+            Gemma4Buf::V => &mut self.v_rows,
+            Gemma4Buf::Attn => &mut self.attn_rows,
+            Gemma4Buf::O => &mut self.o_rows,
+            Gemma4Buf::Gu => &mut self.gu_rows,
+            Gemma4Buf::U => &mut self.u_rows,
+            Gemma4Buf::Act => &mut self.act_rows,
+            Gemma4Buf::Down => &mut self.down_rows,
+            Gemma4Buf::Pg => &mut self.pg_rows,
+            Gemma4Buf::Pp => &mut self.pp_rows,
+        }
+    }
+
+    fn staged(&mut self) -> &mut Vec<Option<StagedRows>> {
+        &mut self.staged
+    }
+
+    fn pending(&mut self) -> &mut Vec<(usize, RawRows)> {
+        &mut self.pending
+    }
+}
+
+impl Gemma4PrefillChunk {
+    fn new((start, end): (usize, usize)) -> Self {
+        Self {
+            start,
+            rows: end - start,
+            h_rows: Vec::new(),
+            xn_rows: Vec::new(),
+            tok_ple_rows: Vec::new(),
+            ctx_all_rows: Vec::new(),
+            mix_rows: Vec::new(),
+            k_rows: Vec::new(),
+            v_rows: Vec::new(),
+            attn_rows: Vec::new(),
+            o_rows: Vec::new(),
+            gu_rows: Vec::new(),
+            u_rows: Vec::new(),
+            act_rows: Vec::new(),
+            down_rows: Vec::new(),
+            pg_rows: Vec::new(),
+            pp_rows: Vec::new(),
+            staged: Vec::new(),
+            pending: Vec::new(),
+        }
+    }
+}
+
+/// Zero-filled buffer of exactly `len` elements, reusing `buf`'s allocation.
+pub(crate) fn zeroed_rows(buf: &mut Vec<f32>, len: usize) -> &mut [f32] {
+    buf.clear();
+    buf.resize(len, 0.0);
+    buf.as_mut_slice()
+}
+
+/// Contiguous row ranges (`starts`, element lengths) for `n_threads` workers over `rows` rows.
+pub(crate) fn split_rows(
+    rows: usize,
+    n_threads: usize,
+    row_len: usize,
+) -> (Vec<usize>, Vec<usize>) {
+    let rows_per = rows.div_ceil(n_threads);
+    let mut chunk_lens = Vec::with_capacity(n_threads);
+    let mut r_starts = Vec::with_capacity(n_threads);
+    let mut r = 0usize;
+    while r < rows {
+        let take = rows_per.min(rows - r);
+        r_starts.push(r);
+        chunk_lens.push(take * row_len);
+        r += take;
+    }
+    (r_starts, chunk_lens)
+}
+
+/// Read-only model state used by the host phases of overlapped Gemma 4 prefill.
+struct Gemma4PrefillHost<'a> {
+    cfg: &'a Gemma4PackConfig,
+    counters: Option<&'a DispatchCounters>,
+    hblk: usize,
+    per_layer: usize,
+    embed_tokens: &'a HostTable,
+    embed_ple: Option<&'a HostTable>,
+    ple_proj_norm: Option<&'a [f32]>,
+    ple_model_proj_smooth_inv: Option<&'a [f32]>,
+    layers: &'a [Gemma4Layer],
+    final_norm: &'a [f32],
+    rope_sliding: &'a RopeTable,
+    rope_full: &'a RopeTable,
+    prompt_len: usize,
+    collect_all_xn: bool,
+}
+
+impl Gemma4PrefillHost<'_> {
+    /// Host phase `k`: `0` embeds the chunk; with PLE, phase `1` combines the per-layer inputs;
+    /// later phases follow NPU phase `k - 1`.
+    #[allow(clippy::too_many_arguments)]
+    fn phase(
+        &self,
+        st: &mut Gemma4PrefillChunk,
+        k: usize,
+        plan: &Gemma4PrefillPlan<'_>,
+        prompt_ids: &[u32],
+        kv_caches: &mut HashMap<usize, FlatKvCache>,
+        final_xn: &mut [f32],
+        all_xns: &mut Vec<Vec<f32>>,
+    ) -> Result<()> {
+        let has_ple = self.cfg.has_ple();
+        if k > 0 {
+            prefill_finish(&plan.jobs(k - 1), st, self.counters);
+        }
+        if k == 0 {
+            self.embed(st, prompt_ids);
+            if !has_ple {
+                self.pre_layer(st, 0);
+            }
+            return Ok(());
+        }
+        if has_ple && k == 1 {
+            self.combine_ple(st);
+            self.pre_layer(st, 0);
+            return Ok(());
+        }
+        let done = k - 1 - usize::from(has_ple);
+        let l = done / self.per_layer;
+        let layer = &self.layers[l];
+        let h = self.cfg.hidden_size;
+        let eps = self.cfg.rms_norm_eps;
+        let c = st.rows;
+        match done % self.per_layer {
+            0 => self.attention(st, l, kv_caches),
+            1 => {
+                for r in 0..c {
+                    rms_norm_add_into(
+                        &st.o_rows[r * h..(r + 1) * h],
+                        &layer.post_attn_ln,
+                        eps,
+                        &mut st.h_rows[r * h..(r + 1) * h],
+                    );
+                    let xn_r = &mut st.xn_rows[r * h..(r + 1) * h];
+                    rms_norm_into(&st.h_rows[r * h..(r + 1) * h], &layer.pre_ff_ln, eps, xn_r);
+                    if self.hblk > 1 {
+                        fwht_blocks_inplace(xn_r, self.hblk);
+                    }
+                }
+            }
+            2 => self.mlp_act(st, layer),
+            3 => {
+                for r in 0..c {
+                    rms_norm_add_into(
+                        &st.down_rows[r * h..(r + 1) * h],
+                        &layer.post_ff_ln,
+                        eps,
+                        &mut st.h_rows[r * h..(r + 1) * h],
+                    );
+                }
+                if has_ple {
+                    for r in 0..c {
+                        let xn_r = &mut st.xn_rows[r * h..(r + 1) * h];
+                        xn_r.copy_from_slice(&st.h_rows[r * h..(r + 1) * h]);
+                        apply_prep_inplace(xn_r, self.hblk, layer.ple_gate_smooth_inv.as_deref());
+                    }
+                } else {
+                    self.end_layer(st, l, final_xn, all_xns);
+                }
+            }
+            4 => {
+                let ple_dim = self.cfg.hidden_size_per_layer_input;
+                let total_ple = self.cfg.num_hidden_layers * ple_dim;
+                for r in 0..c {
+                    let pg_r = &mut st.pg_rows[r * ple_dim..(r + 1) * ple_dim];
+                    let ple_slice = &st.tok_ple_rows
+                        [r * total_ple + l * ple_dim..r * total_ple + (l + 1) * ple_dim];
+                    crate::host_simd::gelu_mul_inplace(pg_r, ple_slice);
+                    apply_prep_inplace(pg_r, self.hblk, layer.ple_proj_smooth_inv.as_deref());
+                }
+            }
+            _ => {
+                let post_ple_ln = layer.post_ple_ln.as_ref().expect("post_ple_ln");
+                for r in 0..c {
+                    rms_norm_add_into(
+                        &st.pp_rows[r * h..(r + 1) * h],
+                        post_ple_ln,
+                        eps,
+                        &mut st.h_rows[r * h..(r + 1) * h],
+                    );
+                }
+                self.end_layer(st, l, final_xn, all_xns);
+            }
+        }
+        Ok(())
+    }
+
+    fn embed(&self, st: &mut Gemma4PrefillChunk, prompt_ids: &[u32]) {
+        let h = self.cfg.hidden_size;
+        let c = st.rows;
+        let emb_scale = (h as f32).sqrt();
+        let ids = &prompt_ids[st.start..st.start + c];
+        let h_rows = zeroed_rows(&mut st.h_rows, c * h);
+        for (r, &tid) in ids.iter().enumerate() {
+            self.embed_tokens.decode_row_scaled(
+                tid as usize,
+                emb_scale,
+                &mut h_rows[r * h..(r + 1) * h],
+            );
+        }
+        zeroed_rows(&mut st.xn_rows, c * h);
+        if !self.cfg.has_ple() {
+            return;
+        }
+        let ple_dim = self.cfg.hidden_size_per_layer_input;
+        let n_l = self.cfg.num_hidden_layers;
+        let total_ple = n_l * ple_dim;
+        let ple_scale = (ple_dim as f32).sqrt();
+        let ple = self.embed_ple.expect("embed_ple");
+        let tple = zeroed_rows(&mut st.tok_ple_rows, c * total_ple);
+        for (r, &tid) in ids.iter().enumerate() {
+            let first_row = ((tid as usize) % self.cfg.ple_vocab_size()) * n_l;
+            let dst_tok = &mut tple[r * total_ple..(r + 1) * total_ple];
+            for (layer, dst) in dst_tok.chunks_exact_mut(ple_dim).enumerate() {
+                ple.decode_row_scaled(first_row + layer, ple_scale, dst);
+            }
+            let xn_r = &mut st.xn_rows[r * h..(r + 1) * h];
+            xn_r.copy_from_slice(&st.h_rows[r * h..(r + 1) * h]);
+            apply_prep_inplace(xn_r, self.hblk, self.ple_model_proj_smooth_inv);
+        }
+    }
+
+    fn combine_ple(&self, st: &mut Gemma4PrefillChunk) {
+        let h = self.cfg.hidden_size;
+        let eps = self.cfg.rms_norm_eps;
+        let ple_dim = self.cfg.hidden_size_per_layer_input;
+        let n_l = self.cfg.num_hidden_layers;
+        let total_ple = n_l * ple_dim;
+        let inv_sqrt_h = 1.0 / (h as f32).sqrt();
+        let inv_sqrt_2 = std::f32::consts::FRAC_1_SQRT_2;
+        let pnorm = self.ple_proj_norm.expect("ple_proj_norm");
+        let mut tmp_s = vec![0.0f32; ple_dim];
+        let mut tmp_n = vec![0.0f32; ple_dim];
+        for r in 0..st.rows {
+            let row_base = r * total_ple;
+            for l in 0..n_l {
+                let s = row_base + l * ple_dim;
+                for d in 0..ple_dim {
+                    tmp_s[d] = st.ctx_all_rows[s + d] * inv_sqrt_h;
+                }
+                rms_norm_into(&tmp_s, pnorm, eps, &mut tmp_n);
+                for d in 0..ple_dim {
+                    st.tok_ple_rows[s + d] = (tmp_n[d] + st.tok_ple_rows[s + d]) * inv_sqrt_2;
+                }
+            }
+        }
+    }
+
+    fn pre_layer(&self, st: &mut Gemma4PrefillChunk, l: usize) {
+        let h = self.cfg.hidden_size;
+        let in_ln = &self.layers[l].in_ln;
+        for r in 0..st.rows {
+            let xn_r = &mut st.xn_rows[r * h..(r + 1) * h];
+            rms_norm_into(
+                &st.h_rows[r * h..(r + 1) * h],
+                in_ln,
+                self.cfg.rms_norm_eps,
+                xn_r,
+            );
+            if self.hblk > 1 {
+                fwht_blocks_inplace(xn_r, self.hblk);
+            }
+        }
+    }
+
+    /// Scale by the layer scalar, then normalize for the next layer or finish the chunk.
+    fn end_layer(
+        &self,
+        st: &mut Gemma4PrefillChunk,
+        l: usize,
+        final_xn: &mut [f32],
+        all_xns: &mut Vec<Vec<f32>>,
+    ) {
+        crate::host_simd::scale_inplace(&mut st.h_rows, self.layers[l].layer_scalar);
+        if l + 1 < self.layers.len() {
+            self.pre_layer(st, l + 1);
+            return;
+        }
+        let h = self.cfg.hidden_size;
+        let eps = self.cfg.rms_norm_eps;
+        let c = st.rows;
+        if self.collect_all_xn {
+            for r in 0..c {
+                rms_norm_into(
+                    &st.h_rows[r * h..(r + 1) * h],
+                    self.final_norm,
+                    eps,
+                    final_xn,
+                );
+                if self.hblk > 1 {
+                    fwht_blocks_inplace(final_xn, self.hblk);
+                }
+                all_xns.push(final_xn.to_vec());
+            }
+        } else if st.start + c == self.prompt_len {
+            let last = c - 1;
+            rms_norm_into(
+                &st.h_rows[last * h..(last + 1) * h],
+                self.final_norm,
+                eps,
+                final_xn,
+            );
+            if self.hblk > 1 {
+                fwht_blocks_inplace(final_xn, self.hblk);
+            }
+        }
+    }
+
+    fn attention(
+        &self,
+        st: &mut Gemma4PrefillChunk,
+        l_idx: usize,
+        kv_caches: &mut HashMap<usize, FlatKvCache>,
+    ) {
+        let layer = &self.layers[l_idx];
+        let eps = self.cfg.rms_norm_eps;
+        let n_heads = self.cfg.num_attention_heads;
+        let q_dim = layer.q_dim;
+        let kv_dim = layer.kv_dim;
+        let hd = layer.head_dim;
+        let c = st.rows;
+        let start = st.start;
+        let rope = if layer.is_full {
+            self.rope_full
+        } else {
+            self.rope_sliding
+        };
+        let sw = if layer.is_full {
+            None
+        } else {
+            Some(self.cfg.sliding_window)
+        };
+        let attn_rows = zeroed_rows(&mut st.attn_rows, c * q_dim);
+        match &layer.attn_proj {
+            AttnProj::QOnly(_) => {
+                for r in 0..c {
+                    let q_part = &mut st.mix_rows[r * q_dim..(r + 1) * q_dim];
+                    rms_norm_heads_inplace(q_part, &layer.q_norm, eps);
+                    rope.apply_inplace(q_part, start + r);
+                }
+                let kv = &kv_caches[&layer.kv_source];
+                kv.attend_batch_into(start, c, &st.mix_rows, q_dim, n_heads, 1.0, sw, attn_rows);
+            }
+            AttnProj::FusedQk(_) => {
+                let stride = q_dim + kv_dim;
+                let kv = kv_caches.get_mut(&l_idx).expect("kv cache");
+                let mut v_part = vec![0.0f32; kv_dim];
+                for r in 0..c {
+                    let (q_part, k_part) =
+                        st.mix_rows[r * stride..(r + 1) * stride].split_at_mut(q_dim);
+                    v_part.copy_from_slice(k_part);
+                    rms_norm_heads_inplace(q_part, &layer.q_norm, eps);
+                    rms_norm_heads_inplace(k_part, layer.k_norm.as_ref().unwrap(), eps);
+                    rope.apply_inplace(q_part, start + r);
+                    rope.apply_inplace(k_part, start + r);
+                    v_norm_heads_inplace(&mut v_part, hd, eps);
+                    kv.write_pos(start + r, k_part, &v_part);
+                }
+                kv.attend_batch_into(start, c, &st.mix_rows, stride, n_heads, 1.0, sw, attn_rows);
+            }
+            AttnProj::FusedQkv(_) => {
+                let stride = q_dim + 2 * kv_dim;
+                let kv = kv_caches.get_mut(&l_idx).expect("kv cache");
+                for r in 0..c {
+                    let (q_part, rest) =
+                        st.mix_rows[r * stride..(r + 1) * stride].split_at_mut(q_dim);
+                    let (k_part, v_part) = rest.split_at_mut(kv_dim);
+                    rms_norm_heads_inplace(q_part, &layer.q_norm, eps);
+                    rms_norm_heads_inplace(k_part, layer.k_norm.as_ref().unwrap(), eps);
+                    rope.apply_inplace(q_part, start + r);
+                    rope.apply_inplace(k_part, start + r);
+                    v_norm_heads_inplace(v_part, hd, eps);
+                    kv.write_pos(start + r, k_part, v_part);
+                }
+                kv.attend_batch_into(start, c, &st.mix_rows, stride, n_heads, 1.0, sw, attn_rows);
+            }
+            AttnProj::SeparateQk { .. } => {
+                let kv = kv_caches.get_mut(&l_idx).expect("kv cache");
+                let mut v_part = vec![0.0f32; kv_dim];
+                for r in 0..c {
+                    let q_part = &mut st.mix_rows[r * q_dim..(r + 1) * q_dim];
+                    let k_part = &mut st.k_rows[r * kv_dim..(r + 1) * kv_dim];
+                    v_part.copy_from_slice(k_part);
+                    rms_norm_heads_inplace(q_part, &layer.q_norm, eps);
+                    rms_norm_heads_inplace(k_part, layer.k_norm.as_ref().unwrap(), eps);
+                    rope.apply_inplace(q_part, start + r);
+                    rope.apply_inplace(k_part, start + r);
+                    v_norm_heads_inplace(&mut v_part, hd, eps);
+                    kv.write_pos(start + r, k_part, &v_part);
+                }
+                kv.attend_batch_into(start, c, &st.mix_rows, q_dim, n_heads, 1.0, sw, attn_rows);
+            }
+            AttnProj::SeparateQkv { .. } => {
+                let kv = kv_caches.get_mut(&l_idx).expect("kv cache");
+                for r in 0..c {
+                    let q_part = &mut st.mix_rows[r * q_dim..(r + 1) * q_dim];
+                    let k_part = &mut st.k_rows[r * kv_dim..(r + 1) * kv_dim];
+                    let v_part = &mut st.v_rows[r * kv_dim..(r + 1) * kv_dim];
+                    rms_norm_heads_inplace(q_part, &layer.q_norm, eps);
+                    rms_norm_heads_inplace(k_part, layer.k_norm.as_ref().unwrap(), eps);
+                    rope.apply_inplace(q_part, start + r);
+                    rope.apply_inplace(k_part, start + r);
+                    v_norm_heads_inplace(v_part, hd, eps);
+                    kv.write_pos(start + r, k_part, v_part);
+                }
+                kv.attend_batch_into(start, c, &st.mix_rows, q_dim, n_heads, 1.0, sw, attn_rows);
+            }
+        }
+        for r in 0..c {
+            apply_prep_inplace(
+                &mut attn_rows[r * q_dim..(r + 1) * q_dim],
+                self.hblk,
+                layer.o_smooth_inv.as_deref(),
+            );
+        }
+    }
+
+    fn mlp_act(&self, st: &mut Gemma4PrefillChunk, layer: &Gemma4Layer) {
+        let inter = layer.inter;
+        let c = st.rows;
+        let act_rows = zeroed_rows(&mut st.act_rows, c * inter);
+        let n_threads = crate::host_simd::host_thread_cap().min(c);
+        let threaded = c >= 16 && c.saturating_mul(inter) >= 65_536 && n_threads > 1;
+        match &layer.gate_up {
+            MlpGateUp::Fused(_) => {
+                let gu_rows = &st.gu_rows;
+                if threaded {
+                    let (r_starts, chunk_lens) = split_rows(c, n_threads, inter);
+                    crate::host_simd::parallel_for_chunks_mut(
+                        act_rows,
+                        &chunk_lens,
+                        n_threads,
+                        |ci, act_c| {
+                            let r0 = r_starts[ci];
+                            let count = act_c.len() / inter;
+                            let gu_c = &gu_rows[r0 * 2 * inter..(r0 + count) * 2 * inter];
+                            for (gu_r, act_r) in gu_c
+                                .chunks_exact(2 * inter)
+                                .zip(act_c.chunks_exact_mut(inter))
+                            {
+                                crate::host_simd::gelu_mul_into(
+                                    &gu_r[..inter],
+                                    &gu_r[inter..2 * inter],
+                                    act_r,
+                                );
+                            }
+                        },
+                    );
+                } else {
+                    for r in 0..c {
+                        let gu_r = &gu_rows[r * 2 * inter..(r + 1) * 2 * inter];
+                        crate::host_simd::gelu_mul_into(
+                            &gu_r[..inter],
+                            &gu_r[inter..2 * inter],
+                            &mut act_rows[r * inter..(r + 1) * inter],
+                        );
+                    }
+                }
+            }
+            MlpGateUp::Separate { .. } => {
+                let (g_rows, u_rows) = (&st.gu_rows, &st.u_rows);
+                if threaded {
+                    let (r_starts, chunk_lens) = split_rows(c, n_threads, inter);
+                    crate::host_simd::parallel_for_chunks_mut(
+                        act_rows,
+                        &chunk_lens,
+                        n_threads,
+                        |ci, act_c| {
+                            let off = r_starts[ci] * inter;
+                            let len = act_c.len();
+                            crate::host_simd::gelu_mul_into(
+                                &g_rows[off..off + len],
+                                &u_rows[off..off + len],
+                                act_c,
+                            );
+                        },
+                    );
+                } else {
+                    crate::host_simd::gelu_mul_into(g_rows, u_rows, act_rows);
+                }
+            }
+        }
+        for r in 0..c {
+            apply_prep_inplace(
+                &mut act_rows[r * inter..(r + 1) * inter],
+                self.hblk,
+                layer.down_smooth_inv.as_deref(),
+            );
+        }
+    }
+}
+
+/// Projections dispatched by the NPU phases of overlapped Gemma 4 prefill.
+struct Gemma4PrefillPlan<'a> {
+    layers: &'a [Gemma4Layer],
+    ple_model_proj: Option<&'a ShardedProj>,
+    per_layer: usize,
+}
+
+impl<'a> Gemma4PrefillPlan<'a> {
+    /// Projections of NPU phase `k` in dispatch order: `ple_model_proj` first on PLE models, then
+    /// per layer attention input, `o_proj`, gate/up, down, and on PLE models `ple_gate`, `ple_proj`.
+    fn jobs(&self, k: usize) -> Vec<PrefillJob<'a, Gemma4Buf>> {
+        let job = |proj, input, output| PrefillJob {
+            proj,
+            input,
+            output,
+        };
+        let pre = usize::from(self.ple_model_proj.is_some());
+        if let (Some(proj), 0) = (self.ple_model_proj, k) {
+            return vec![job(proj, Gemma4Buf::Xn, Gemma4Buf::CtxAll)];
+        }
+        let kk = k - pre;
+        let layer = &self.layers[kk / self.per_layer];
+        match kk % self.per_layer {
+            0 => match &layer.attn_proj {
+                AttnProj::QOnly(p) | AttnProj::FusedQk(p) | AttnProj::FusedQkv(p) => {
+                    vec![job(p, Gemma4Buf::Xn, Gemma4Buf::Mix)]
+                }
+                AttnProj::SeparateQk { q, k } => vec![
+                    job(q, Gemma4Buf::Xn, Gemma4Buf::Mix),
+                    job(k, Gemma4Buf::Xn, Gemma4Buf::K),
+                ],
+                AttnProj::SeparateQkv { q, k, v } => vec![
+                    job(q, Gemma4Buf::Xn, Gemma4Buf::Mix),
+                    job(k, Gemma4Buf::Xn, Gemma4Buf::K),
+                    job(v, Gemma4Buf::Xn, Gemma4Buf::V),
+                ],
+            },
+            1 => vec![job(&layer.o_proj, Gemma4Buf::Attn, Gemma4Buf::O)],
+            2 => match &layer.gate_up {
+                MlpGateUp::Fused(gu) => vec![job(gu, Gemma4Buf::Xn, Gemma4Buf::Gu)],
+                MlpGateUp::Separate { gate, up } => vec![
+                    job(gate, Gemma4Buf::Xn, Gemma4Buf::Gu),
+                    job(up, Gemma4Buf::Xn, Gemma4Buf::U),
+                ],
+            },
+            3 => vec![job(&layer.down_proj, Gemma4Buf::Act, Gemma4Buf::Down)],
+            4 => vec![job(
+                layer.ple_gate.as_ref().expect("ple_gate"),
+                Gemma4Buf::Xn,
+                Gemma4Buf::Pg,
+            )],
+            _ => vec![job(
+                layer.ple_proj.as_ref().expect("ple_proj"),
+                Gemma4Buf::Pg,
+                Gemma4Buf::Pp,
+            )],
+        }
     }
 }
 
@@ -7453,7 +8941,9 @@ impl PackLlmRunner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pack_qwen::tests::{SynthEntry, build_synthetic_i8_mxq, write_synthetic_pack};
+    use crate::pack_qwen::tests::{
+        SynthEntry, TempPack, build_synthetic_i8_mxq, write_synthetic_pack,
+    };
     use serde_json::json;
 
     #[test]
@@ -7686,8 +9176,9 @@ mod tests {
         )
     }
 
-    #[test]
-    fn gemma4_ple_embedding_and_prompt_logits_match_bit_for_bit() {
+    /// Synthetic 4-layer Gemma 4 E2B-style pack: PLE, KV-shared layers, sliding + full attention,
+    /// double-wide MLP and Hadamard prep. Returns the pack plus the raw Q8 embedding tables.
+    fn gemma4_ple_test_pack() -> (TempPack, Vec<u8>, Vec<f32>, Vec<u8>, Vec<f32>) {
         const HIDDEN: usize = 64;
         const PLE_DIM: usize = 32;
         const LAYERS: usize = 4;
@@ -7787,6 +9278,146 @@ mod tests {
         }
 
         let pack = write_synthetic_pack(ArchFamily::Gemma4, config, HADAMARD_BLOCK, &entries);
+        (pack, token_data, token_scales, ple_data, ple_scales)
+    }
+
+    /// Overlapped Gemma 4 prefill (PLE, KV-shared layers, sliding window, double-wide MLP,
+    /// Hadamard prep) must match sequential batched prefill bit for bit for every chunk size.
+    #[test]
+    fn gemma4_overlapped_prefill_matches_sequential_bit_for_bit() {
+        let (pack, ..) = gemma4_ple_test_pack();
+        // Longer than the 3-token sliding window; token 41 wraps the 19-entry PLE vocabulary.
+        let prompt = [2u32, 19, 5, 7, 41, 62, 3];
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+        for (backend, mock_exec_us) in [
+            (PackBackend::CpuSim, 0),
+            (PackBackend::Mock, 0),
+            (PackBackend::Mock, 300),
+        ] {
+            let opts = PackLlmOptions {
+                backend,
+                max_seq_len: 16,
+                mock_exec_us,
+                ..PackLlmOptions::default()
+            };
+            let mut runner = Gemma4PackRunner::load(&pack.0, opts).unwrap();
+            for cap in 1..=prompt.len() {
+                let mut ns = 0u64;
+                let seq_all = runner
+                    .forward_prompt_batched_chunked(&prompt, true, &mut ns, cap)
+                    .unwrap();
+                let ovl_all = runner
+                    .forward_prompt_batched_overlap(&prompt, true, &mut ns, cap)
+                    .unwrap();
+                assert_eq!(seq_all.len(), prompt.len());
+                assert_eq!(ovl_all.len(), prompt.len());
+                for (pos, (a, b)) in seq_all.iter().zip(&ovl_all).enumerate() {
+                    assert_eq!(bits(a), bits(b), "cap {cap} position {pos}");
+                }
+                runner
+                    .forward_prompt_batched_chunked(&prompt, false, &mut ns, cap)
+                    .unwrap();
+                let seq_last = runner.scratch.xn.clone();
+                runner
+                    .forward_prompt_batched_overlap(&prompt, false, &mut ns, cap)
+                    .unwrap();
+                assert_eq!(bits(&runner.scratch.xn), bits(&seq_last), "cap {cap} final");
+                assert_eq!(bits(&seq_last), bits(&ovl_all[prompt.len() - 1]));
+            }
+        }
+    }
+
+    /// The pair schedule runs every host phase of the later chunk after the same phase of the
+    /// earlier chunk and runs each overlap exactly once, inside its NPU phase.
+    #[test]
+    fn prefill_pair_schedule_orders_phases() {
+        let log = std::cell::RefCell::new(Vec::<(char, u8, usize)>::new());
+        let mut host = |s: &mut u8, k: usize| {
+            log.borrow_mut().push(('h', *s, k));
+            Ok(())
+        };
+        let mut stage = |s: &mut u8, k: usize| log.borrow_mut().push(('s', *s, k));
+        let mut npu = |s: &mut u8, k: usize, overlap: Option<OverlapFn<'_>>| {
+            log.borrow_mut().push(('n', *s, k));
+            if let Some(f) = overlap {
+                f()?;
+            }
+            log.borrow_mut().push(('w', *s, k));
+            Ok(())
+        };
+        let (mut a, mut b) = (0u8, 1u8);
+        run_prefill_pair(&mut a, Some(&mut b), 2, &mut host, &mut stage, &mut npu).unwrap();
+        let expected = [
+            ('h', 0, 0),
+            ('s', 0, 0),
+            ('n', 0, 0),
+            ('h', 1, 0),
+            ('s', 1, 0),
+            ('w', 0, 0),
+            ('n', 1, 0),
+            ('h', 0, 1),
+            ('s', 0, 1),
+            ('w', 1, 0),
+            ('n', 0, 1),
+            ('h', 1, 1),
+            ('s', 1, 1),
+            ('w', 0, 1),
+            ('n', 1, 1),
+            ('h', 0, 2),
+            ('w', 1, 1),
+            ('h', 1, 2),
+        ];
+        assert_eq!(log.borrow().as_slice(), &expected);
+
+        log.borrow_mut().clear();
+        run_prefill_pair(&mut a, None, 2, &mut host, &mut stage, &mut npu).unwrap();
+        let single = [
+            ('h', 0, 0),
+            ('s', 0, 0),
+            ('n', 0, 0),
+            ('w', 0, 0),
+            ('h', 0, 1),
+            ('s', 0, 1),
+            ('n', 0, 1),
+            ('w', 0, 1),
+            ('h', 0, 2),
+        ];
+        assert_eq!(log.borrow().as_slice(), &single);
+
+        // A failing host phase stops the schedule after its NPU phase completes.
+        log.borrow_mut().clear();
+        let mut failing_host = |s: &mut u8, k: usize| {
+            log.borrow_mut().push(('h', *s, k));
+            if *s == 1 && k == 1 {
+                Err(ExtRuntimeError::Validation("host phase".into()))
+            } else {
+                Ok(())
+            }
+        };
+        let err = run_prefill_pair(
+            &mut a,
+            Some(&mut b),
+            3,
+            &mut failing_host,
+            &mut stage,
+            &mut npu,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("host phase"), "{err}");
+        assert_eq!(log.borrow().last(), Some(&('h', 1, 1)));
+    }
+
+    #[test]
+    fn gemma4_ple_embedding_and_prompt_logits_match_bit_for_bit() {
+        const HIDDEN: usize = 64;
+        const PLE_DIM: usize = 32;
+        const LAYERS: usize = 4;
+        const VOCAB: usize = 64;
+        const PLE_VOCAB: usize = 19;
+        const HADAMARD_BLOCK: usize = 16;
+
+        let (pack, token_data, token_scales, ple_data, ple_scales) = gemma4_ple_test_pack();
         let archive = MxqPackArchive::open(&pack.0).unwrap();
         assert_eq!(
             archive.header().version,
@@ -11513,6 +13144,185 @@ mod tests {
         }
         assert_f32_bits(&batched_sim, &single_sim);
         assert_eq!(ns_sim, 0);
+
+        // 6. Overlapped dispatch: host work runs while the batched dispatch executes, the result
+        // matches the blocking path, and no DMA or resubmit reaches the busy cores.
+        let shard = &proj.shards[0];
+        let (in_addr, out_addr, out_bytes) = (shard.in_ddr_addr, shard.out_ddr_addr, 4 * n * 2);
+        mock.set_compute_hook(Arc::new(move |_sel, _req, mem| {
+            let mut buf = vec![0u8; out_bytes];
+            mem.read(in_addr, &mut buf[..4 * k * 2]);
+            for (i, b) in buf.iter_mut().enumerate() {
+                *b = b.wrapping_add((i % 7) as u8);
+            }
+            mem.write(out_addr, &buf);
+        }));
+        let exec = std::time::Duration::from_millis(30);
+        mock.set_exec_model(exec, true);
+        let x4 = &x_rows[..4 * k];
+        let t_seq = Instant::now();
+        let mut blocking = vec![0.0f32; 4 * n];
+        run_sharded_proj_batched(
+            &proj,
+            4,
+            x4,
+            &PackBackend::Mock,
+            Some(&dev),
+            Some(&mut io),
+            1000,
+            &mut blocking,
+            &mut npu_ns,
+        )
+        .unwrap();
+        std::thread::sleep(exec);
+        let seq = t_seq.elapsed();
+
+        let mut calls = 0u32;
+        let mut overlapped = vec![0.0f32; 4 * n];
+        let mut ns_overlap = 0u64;
+        let t_ovl = Instant::now();
+        run_sharded_proj_batched_overlap(
+            &proj,
+            4,
+            x4,
+            &PackBackend::Mock,
+            Some(&dev),
+            Some(&mut io),
+            1000,
+            &mut overlapped,
+            &mut ns_overlap,
+            &mut || {
+                calls += 1;
+                std::thread::sleep(exec);
+                Ok(())
+            },
+        )
+        .unwrap();
+        let ovl = t_ovl.elapsed();
+        assert_eq!(calls, 1);
+        assert!(blocking.iter().any(|&v| v != 0.0));
+        assert_f32_bits(&overlapped, &blocking);
+        assert!(seq >= 2 * exec, "sequential {seq:?}");
+        assert!(
+            ovl + exec / 2 < seq,
+            "overlap must hide host work: overlapped {ovl:?} vs sequential {seq:?}"
+        );
+
+        // Host work failing mid-dispatch still waits for the cores before returning.
+        let err = run_sharded_proj_batched_overlap(
+            &proj,
+            4,
+            x4,
+            &PackBackend::Mock,
+            Some(&dev),
+            Some(&mut io),
+            1000,
+            &mut overlapped,
+            &mut ns_overlap,
+            &mut || Err(ExtRuntimeError::Validation("host work".into())),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("host work"), "{err}");
+        io.ensure_usable().unwrap();
+        run_sharded_proj_batched(
+            &proj,
+            4,
+            x4,
+            &PackBackend::Mock,
+            Some(&dev),
+            Some(&mut io),
+            1000,
+            &mut overlapped,
+            &mut ns_overlap,
+        )
+        .unwrap();
+        assert_f32_bits(&overlapped, &blocking);
+
+        // 7. Staged dispatch (quantize ahead, launch, overlap, wait, deferred dequant) matches the
+        // regular batched path bit for bit, including a short chunk padded to the M=4 variant.
+        struct StagedChunk {
+            rows: usize,
+            x: Vec<f32>,
+            y: Vec<f32>,
+            staged: Vec<Option<StagedRows>>,
+            pending: Vec<(usize, RawRows)>,
+        }
+        impl PrefillChunk<u8> for StagedChunk {
+            fn rows(&self) -> usize {
+                self.rows
+            }
+            fn buf(&mut self, id: u8) -> &mut Vec<f32> {
+                if id == 0 { &mut self.x } else { &mut self.y }
+            }
+            fn staged(&mut self) -> &mut Vec<Option<StagedRows>> {
+                &mut self.staged
+            }
+            fn pending(&mut self) -> &mut Vec<(usize, RawRows)> {
+                &mut self.pending
+            }
+        }
+        let jobs = [PrefillJob {
+            proj: &proj,
+            input: 0u8,
+            output: 1u8,
+        }];
+        for rows in [4usize, 3] {
+            let mut st = StagedChunk {
+                rows,
+                x: x_rows[..rows * k].to_vec(),
+                y: Vec::new(),
+                staged: Vec::new(),
+                pending: Vec::new(),
+            };
+            let mut calls = 0u32;
+            {
+                let mut ns = 0u64;
+                let mut npu = PrefillNpu {
+                    backend: &PackBackend::Mock,
+                    dev: Some(&dev),
+                    io: Some(&mut io),
+                    timeout_ms: 1000,
+                    npu_ns: &mut ns,
+                };
+                prefill_stage(npu.has_device(), &jobs, &mut st);
+                assert!(st.staged[0].is_some());
+                prefill_dispatch(
+                    &mut npu,
+                    &jobs,
+                    &mut st,
+                    Some(&mut || {
+                        calls += 1;
+                        Ok(())
+                    }),
+                )
+                .unwrap();
+            }
+            assert_eq!(calls, 1);
+            assert_eq!(st.pending.len(), 1);
+            let before = io.counters().totals();
+            prefill_finish(&jobs, &mut st, Some(&io.counters()));
+            assert!(st.pending.is_empty());
+            let report = io.counters().totals().since(before);
+            assert_eq!(report.dispatches, 0);
+            assert!(report.dequant_ms > 0.0);
+            let mut expect = vec![0.0f32; rows * n];
+            run_sharded_proj_batched(
+                &proj,
+                rows,
+                &x_rows[..rows * k],
+                &PackBackend::Mock,
+                Some(&dev),
+                Some(&mut io),
+                1000,
+                &mut expect,
+                &mut npu_ns,
+            )
+            .unwrap();
+            assert!(expect.iter().any(|&v| v != 0.0));
+            assert_f32_bits(&st.y, &expect);
+        }
+        mock.set_exec_model(std::time::Duration::ZERO, false);
     }
 
     #[test]
