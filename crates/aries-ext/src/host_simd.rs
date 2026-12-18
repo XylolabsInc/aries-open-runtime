@@ -3921,10 +3921,10 @@ pub(crate) fn dot4_f32(q: &[f32], k0: &[f32], k1: &[f32], k2: &[f32], k3: &[f32]
 }
 
 /// [`dot4_f32`] for four query vectors against the same four keys: `out[r] ==
-/// dot4_f32(qs[r], k0, k1, k2, k3)` bit for bit whenever the result is not NaN (a NaN result is
-/// a NaN on both paths, but its payload bits may differ). On AVX-512 with a length that is a
-/// multiple of 16, it loads each key chunk once for all four queries and runs the 16 final
-/// reductions side by side with the same pairings as the scalar reduction tree.
+/// dot4_f32(qs[r], k0, k1, k2, k3)` bit for bit whenever the result is not NaN; a NaN result is
+/// NaN on both paths, but its bit pattern is not guaranteed to match. On AVX-512 with a length
+/// that is a multiple of 16, it loads each key chunk once for all four queries and runs the 16
+/// final reductions side by side with the same pairings as the scalar reduction tree.
 #[inline]
 pub(crate) fn dot4x4_f32(
     qs: [&[f32]; 4],
@@ -4020,9 +4020,9 @@ pub(crate) fn axpy_pv_into(weights: &[f32], v_rows: &[f32], head_dim: usize, dst
 /// row of `v_rows`. Every SIMD level of [`axpy_pv_into`] computes each output lane as the same
 /// sequence of a multiply and then an add per key, starting from zero. Starting from a zeroed
 /// `acc` and calling this on consecutive key ranges therefore gives bit-identical results, so
-/// callers can split the key loop into tiles. The one exception is a lane whose result is NaN:
-/// it is a quiet NaN on both paths, but when several NaN inputs meet, which payload survives may
-/// differ (Rust leaves NaN payload selection unspecified).
+/// callers can split the key loop into tiles. This holds for every non-NaN result; a lane whose
+/// result is NaN is NaN on both paths, but its bit pattern (payload, sign, quiet or signaling) is
+/// not guaranteed to match, since Rust leaves NaN bit patterns unspecified.
 #[inline]
 pub(crate) fn axpy_pv_accumulate(
     weights: &[f32],
