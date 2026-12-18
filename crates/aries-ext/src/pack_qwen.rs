@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use aries_ioctl::{AriesDevice, CoreSelection, LockCoreMode};
-use aries_rt::{AriesRuntime, SimpleTokenizer};
+use aries_rt::{AriesRuntime, DdrKeepSwitch, SimpleTokenizer};
 use serde_json::Value;
 
 use crate::archive::{FEATURE_A16_S8S8_V1, MxqPackArchive};
@@ -1041,6 +1041,8 @@ pub struct QwenLlamaPackRunner {
     rope: PartialRopeTable,
     scratch: QwenLlamaScratch,
     ddr_allocated_bytes: u64,
+    /// Set at teardown when a dispatch is unconfirmed: the DDR stays allocated (see `Drop`).
+    ddr_keep: DdrKeepSwitch,
     load_ms: f64,
     pack_compiler: String,
 }
@@ -1059,12 +1061,10 @@ impl Drop for QwenLlamaPackRunner {
             let _ = dev.unlock_cores(CoreSelection::all());
             return;
         }
-        // A dispatch may still be running: keep the cores locked and leak every DDR allocation it
-        // may reference instead of freeing them. They are released when the process closes the
-        // device or the device is reset.
-        std::mem::forget(std::mem::take(&mut self.layers));
-        std::mem::forget(std::mem::replace(&mut self.lm_head, ShardedProj::empty()));
-        std::mem::forget(self.io.take());
+        // A dispatch may still be running: skip the core unlock and every `free_ddr`, but drop
+        // the device references, so the device closes once its last user is gone and the driver
+        // releases the locked cores and the DDR then (or at a device reset).
+        self.ddr_keep.keep_allocated();
     }
 }
 
@@ -1350,6 +1350,7 @@ impl QwenLlamaPackRunner {
             rope,
             scratch,
             ddr_allocated_bytes: alloc.total_allocated,
+            ddr_keep: alloc.keep_switch(),
             load_ms,
             pack_compiler,
         })
@@ -4402,14 +4403,14 @@ pub(crate) mod tests {
         // Incremental GdnBlock::step_into (dummy out_proj not touched in unit test)
         let block = GdnBlock {
             cfg: GdnConfig::new(h, hk, hv, dk, dv, conv_k).unwrap(),
-            in_proj: GdnInProj::Fused(ShardedProj::empty()),
+            in_proj: GdnInProj::Fused(ShardedProj::empty_for_test()),
             in_proj_a,
             in_proj_b,
             conv1d_w,
             a_log,
             dt_bias,
             gdn_norm,
-            out_proj: ShardedProj::empty(),
+            out_proj: ShardedProj::empty_for_test(),
             o_smooth_inv: None,
         };
         let mut rec = GdnRecurrent {
