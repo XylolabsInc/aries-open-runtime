@@ -262,20 +262,18 @@ enum Command {
         /// Run standalone host CPU reference simulation of ARIES @WEG/@PRM (zero hardware)
         #[arg(long)]
         cpu_sim: bool,
-        /// Batched prefill: overlap one prompt chunk's host work with the next chunk's NPU dispatch (bit-identical logits)
-        #[arg(long)]
+        /// Batched prefill overlap: run one prompt chunk's host work while the NPU executes another chunk's projection. On by default (bit-identical logits); accepted for compatibility
+        #[arg(long, conflicts_with = "no_prefill_overlap")]
         prefill_overlap: bool,
-        /// Add a per-phase breakdown of host time around NPU dispatches (dispatch count, quantization, DMA and IMEM uploads, dequantization) to the report
+        /// Turn off the batched prefill overlap and prefill the chunks one after another
+        #[arg(long)]
+        no_prefill_overlap: bool,
+        /// Add a per-phase breakdown of host time around NPU dispatches (dispatch count, quantization, DMA and IMEM uploads, dequantization) and the prefill overlap settings to the report
         #[arg(long)]
         dispatch_stats: bool,
-        /// With --prefill-overlap: NPU phases the earlier chunk runs ahead of the later one (selects which host work overlaps which projection)
-        #[arg(
-            long,
-            value_name = "PHASES",
-            requires = "prefill_overlap",
-            default_value_t = 0
-        )]
-        prefill_overlap_lag: usize,
+        /// NPU phases the earlier prompt chunk runs ahead of the later one with the overlap on (selects which host work overlaps which projection; default 1 for Qwen/Llama packs, 0 for Gemma 4)
+        #[arg(long, value_name = "PHASES", conflicts_with = "no_prefill_overlap")]
+        prefill_overlap_lag: Option<usize>,
         /// Number of 4 GiB LPDDR4X banks to stripe across
         #[arg(long, default_value_t = 4)]
         banks: usize,
@@ -1523,7 +1521,8 @@ fn main() -> ExitCode {
             mock,
             mock_npu_us,
             cpu_sim,
-            prefill_overlap,
+            prefill_overlap: _,
+            no_prefill_overlap,
             prefill_overlap_lag,
             dispatch_stats,
             banks,
@@ -1552,7 +1551,7 @@ fn main() -> ExitCode {
             mock,
             mock_npu_us,
             cpu_sim,
-            prefill_overlap,
+            !no_prefill_overlap,
             prefill_overlap_lag,
             dispatch_stats,
             banks,
@@ -2567,7 +2566,7 @@ fn cmd_pack_llm(
     mock_npu_us: u32,
     cpu_sim: bool,
     prefill_overlap: bool,
-    prefill_overlap_lag: usize,
+    prefill_overlap_lag: Option<usize>,
     dispatch_stats: bool,
     banks: usize,
     max_seq_len: usize,
@@ -2977,12 +2976,12 @@ fn cmd_pack_llm(
                 "ddr_mib": (runner.ddr_allocated_bytes() as f64) / (1024.0 * 1024.0),
                 "results": results,
             });
-            if prefill_overlap && let Some(obj) = report.as_object_mut() {
-                obj.insert("prefill_overlap".into(), serde_json::json!(true));
-                obj.insert(
-                    "prefill_overlap_lag".into(),
-                    serde_json::json!(prefill_overlap_lag),
-                );
+            if dispatch_stats && let Some(obj) = report.as_object_mut() {
+                let lag = runner.prefill_overlap_lag();
+                obj.insert("prefill_overlap".into(), serde_json::json!(lag.is_some()));
+                if let Some(lag) = lag {
+                    obj.insert("prefill_overlap_lag".into(), serde_json::json!(lag));
+                }
             }
             print_json_report(report)?;
         } else {

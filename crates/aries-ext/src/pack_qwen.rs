@@ -1380,6 +1380,15 @@ impl QwenLlamaPackRunner {
         self.load_ms
     }
 
+    /// Phase lag of the batched prefill overlap, or `None` when the overlap is off.
+    pub fn prefill_overlap_lag(&self) -> Option<usize> {
+        self.opts.prefill_overlap.then(|| {
+            self.opts
+                .prefill_overlap_lag
+                .unwrap_or(QWEN_LLAMA_DEFAULT_PREFILL_OVERLAP_LAG)
+        })
+    }
+
     fn dispatch_totals(&self) -> crate::pack_llm::DispatchTotals {
         self.io
             .as_ref()
@@ -2416,7 +2425,9 @@ impl QwenLlamaPackRunner {
             npu_ns,
         };
         let has_device = npu.has_device();
-        let lag = opts.prefill_overlap_lag;
+        let lag = opts
+            .prefill_overlap_lag
+            .unwrap_or(QWEN_LLAMA_DEFAULT_PREFILL_OVERLAP_LAG);
         let mut host = |st: &mut QwenPrefillChunk, k: usize| {
             host_ctx.phase(st, k, prompt_ids, states, scratch, &mut all_xns)
         };
@@ -2635,6 +2646,10 @@ impl QwenLlamaPackRunner {
 
 /// NPU phases per decoder layer: mixer input projection(s), mixer output, gate/up, down.
 const QWEN_PREFILL_NPU_PHASES: usize = 4;
+
+/// Default prefill overlap lag for Qwen/Llama packs: on Qwen3-1.7B Global8 M=64 silicon, lag 1
+/// gave the lowest NPU wait and TTFT.
+const QWEN_LLAMA_DEFAULT_PREFILL_OVERLAP_LAG: usize = 1;
 
 fn validate_prompt_ids(prompt_ids: &[u32], max_seq_len: usize, vocab_size: usize) -> Result<()> {
     if prompt_ids.is_empty() {
@@ -4705,7 +4720,7 @@ pub(crate) mod tests {
                                 backend: backend.clone(),
                                 max_seq_len: 16,
                                 mock_exec_us,
-                                prefill_overlap_lag: lag,
+                                prefill_overlap_lag: Some(lag),
                                 ..PackLlmOptions::default()
                             },
                         )

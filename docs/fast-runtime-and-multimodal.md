@@ -29,17 +29,19 @@ cargo run --release -p aries-rt --example simd_bench
 - `aries_rt::fast_pipe::SharedIoArena` manages double-buffered pinned host buffers paired with NPU DDR input/output slots, BAR4 instruction-memory uploads, dynamic INT8 input quantization, and zero-dequantization greedy INT8 argmax.
 - `aries_rt::fast_pipe::DoubleBufferedPipeline` overlaps host quantization and output post-processing with asynchronous NPU execution across `SingleCore`, `MultiCore`, `Global4`, and `Global8` core modes.
 
-## Overlapped batched prefill (`--prefill-overlap`)
+## Overlapped batched prefill (on by default)
 
-`aries-rt pack-llm --prefill-overlap` keeps two prompt chunks in flight during batched prefill. While the NPU runs a projection for one chunk, the host runs the other chunk's attention, norms and activations, quantizes its next projection input, and dequantizes its previous output. Each chunk runs the same operations in the same order as the sequential path, and the earlier chunk always updates a layer's KV cache or recurrent state before the later chunk reads it, so logits are bit-identical. Decode is unchanged.
+`aries-rt pack-llm` keeps two prompt chunks in flight during batched prefill. While the NPU runs a projection for one chunk, the host runs the other chunk's attention, norms and activations, quantizes its next projection input, and dequantizes its previous output. Each chunk runs the same operations in the same order as the sequential path, and the earlier chunk always updates a layer's KV cache or recurrent state before the later chunk reads it, so logits are bit-identical. Decode is unchanged. `--no-prefill-overlap` (`PackLlmOptions::prefill_overlap = false`) prefills the chunks one after another instead; `--prefill-overlap` is still accepted.
 
-`--prefill-overlap-lag K` starts the earlier chunk `K` projections ahead of the later one, which changes which host phases run while each projection is on the NPU. The default is 0. Logits are the same for every value.
+On an MLA100 with Global8 M=64 packs, the overlap cut the mean TTFT@512 of two runs by 16-20% on Qwen3-1.7B and by 7-12% on Gemma-4-E2B-it, whose runs varied more. Logits matched the sequential path and `--cpu-sim` exactly.
+
+`--prefill-overlap-lag K` starts the earlier chunk `K` NPU phases ahead of the later one, which changes which host phases run while each projection is on the NPU. The default is 1 for Qwen/Llama packs and 0 for Gemma 4, the faster setting for each on that card. Logits are the same for every value.
 
 If a dispatch fails, times out, or host work panics while it runs, the runner stops using the device. If a dispatch is still unconfirmed when the runner is dropped, the runner waits for it once more and releases the cores and DDR only if that wait succeeds. Otherwise it skips the unlock and the DDR free but still drops its device handles, so the driver reclaims both when the device closes or is reset.
 
 `--mock-npu-us N` gives every `MockDevice` dispatch a simulated execution time of `N` µs and rejects DMA or a resubmit while a dispatch is in flight, which measures the overlap off-device.
 
-`--dispatch-stats` adds `dispatch.prefill` and `dispatch.decode` to JSON reports: the dispatch count and the host time spent on input quantization (`quant_ms`), DMA and IMEM uploads (`io_ms`), and output dequantization (`dequant_ms`). Without the flag, the report has the same fields as before.
+`--dispatch-stats` adds `dispatch.prefill` and `dispatch.decode` to JSON reports: the dispatch count and the host time spent on input quantization (`quant_ms`), DMA and IMEM uploads (`io_ms`), and output dequantization (`dequant_ms`). With `--prompts-file`, it also reports `prefill_overlap` and the lag in use (`prefill_overlap_lag`). Without the flag, the report has the same fields as before.
 
 ## Generalized multimodal sidecars (`--vision-pack`, `--audio-pack`)
 
