@@ -5711,7 +5711,9 @@ impl FlatKvCache {
     /// product uses the same 4-key grouping and the same arithmetic as
     /// [`Self::attend_head_into`] (`dot4x4_f32` matches `dot4_f32` bit for bit). The running
     /// maximum, softmax and normalisation are per row in key order, and the PV sum runs in key
-    /// order through [`axpy_pv_accumulate`], so the output is bit-identical to the per-row path.
+    /// order through [`axpy_pv_accumulate`], so the output is bit-identical to the per-row path
+    /// for every non-NaN output. A NaN output is NaN on both paths, but its payload bits may
+    /// differ when several NaN inputs meet (Rust leaves NaN payload selection unspecified).
     #[allow(clippy::too_many_arguments)]
     fn attend_rows_blocked(
         &self,
@@ -5874,12 +5876,68 @@ impl FlatKvCache {
         }
     }
 
+    /// Query rows `r_lo..r_hi` of a prompt chunk into `out` (row `r_lo` first): the blocked
+    /// kernel at a SIMD level, and main's per-row loop at the scalar level, which stays the
+    /// reference path there.
+    #[allow(clippy::too_many_arguments)]
+    fn attend_row_range(
+        &self,
+        chunk_start: usize,
+        r_lo: usize,
+        r_hi: usize,
+        q_rows: &[f32],
+        q_stride: usize,
+        n_heads: usize,
+        scale: f32,
+        sliding_window: Option<usize>,
+        row_block: usize,
+        out: &mut [f32],
+    ) {
+        if crate::host_simd::simd_level() != crate::host_simd::SimdLevel::Scalar {
+            self.attend_rows_blocked(
+                chunk_start,
+                r_lo,
+                r_hi,
+                q_rows,
+                q_stride,
+                n_heads,
+                scale,
+                sliding_window,
+                row_block,
+                out,
+            );
+            return;
+        }
+        let q_dim = n_heads * self.head_dim;
+        let last_seq_len = chunk_start + r_hi;
+        let max_win = match sliding_window {
+            Some(w) if w > 0 => last_seq_len.min(w),
+            _ => last_seq_len,
+        };
+        let mut scores_buf = vec![0.0f32; max_win];
+        for r in r_lo..r_hi {
+            let q_r = &q_rows[r * q_stride..r * q_stride + q_dim];
+            let local_r = r - r_lo;
+            let out_r = &mut out[local_r * q_dim..(local_r + 1) * q_dim];
+            self.attend_row_inline(
+                q_r,
+                chunk_start + r + 1,
+                n_heads,
+                scale,
+                sliding_window,
+                &mut scores_buf,
+                out_r,
+            );
+        }
+    }
+
     /// Causal batched prefill attention over `rows` contiguous query tokens starting at `chunk_start`.
     ///
     /// Expects `K`/`V` for `chunk_start..chunk_start + rows` to already be written into the cache.
     /// Partitions work across local CPU cores via the persistent host pool by cumulative causal
     /// window length so triangular prefill chunks balance cleanly while remaining 0-ULP bit-exact
-    /// to sequential `attend_into`.
+    /// to sequential `attend_into` (NaN outputs excepted, whose payload bits may differ; see
+    /// [`Self::attend_rows_blocked`]).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn attend_batch_into(
         &self,
@@ -5927,7 +5985,7 @@ impl FlatKvCache {
         };
 
         if rows == 1 || n_threads <= 1 || total_macs < 262_144 {
-            self.attend_rows_blocked(
+            self.attend_row_range(
                 chunk_start,
                 0,
                 rows,
@@ -5972,7 +6030,7 @@ impl FlatKvCache {
             n_threads,
             |ci, slice_out| {
                 let (r_start, r_end) = ranges[ci];
-                self.attend_rows_blocked(
+                self.attend_row_range(
                     chunk_start,
                     r_start,
                     r_end,
@@ -9813,70 +9871,132 @@ mod tests {
         }
     }
 
-    /// Blocked batched attention gives the same bits as attending each row on its own, for MHA,
-    /// GQA and MQA head layouts, odd head sizes, chunk offsets, single rows, partial row blocks
-    /// and key tiles, sliding windows that cover the chunk (blocked) or not (per-row fallback),
-    /// and both the single-thread and the threaded path.
+    /// Batched attention gives the same bits as attending each row on its own, at every SIMD level
+    /// the host supports (blocked kernel, or main's per-row loop at the scalar level), for MHA,
+    /// GQA and MQA head layouts, head sizes with and without a 16-lane remainder, chunk offsets,
+    /// single rows, partial row blocks and key tiles, sliding windows that cover the chunk
+    /// (blocked), shift inside it (per-row fallback) or are degenerate, and both the single-thread
+    /// and the threaded row split.
     #[test]
     fn blocked_batch_attention_matches_per_row_attention_bit_for_bit() {
-        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+        for level in crate::host_simd::supported_simd_levels() {
+            crate::host_simd::with_simd_level(level, || {
+                let mut seed = 0x2545_f491_4f6c_dd1du64;
+                let mut rnd = move || {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    ((seed >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 4.0
+                };
+                for (n_heads, n_kv, hd) in [
+                    (16, 8, 128),
+                    (8, 1, 256),
+                    (4, 4, 64),
+                    (6, 2, 80),
+                    (3, 1, 32),
+                    (9, 3, 81),
+                ] {
+                    for chunk_start in [0usize, 5, 61, 130] {
+                        for rows in [1usize, 2, 7, 8, 9, 33, 64, 70] {
+                            let seq = chunk_start + rows;
+                            let mut kv = FlatKvCache::new(seq + 3, n_kv, hd).unwrap();
+                            for pos in 0..seq {
+                                let k: Vec<f32> = (0..n_kv * hd).map(|_| rnd()).collect();
+                                let v: Vec<f32> = (0..n_kv * hd).map(|_| rnd()).collect();
+                                kv.write_pos(pos, &k, &v);
+                            }
+                            let q_stride = n_heads * hd + 2 * n_kv * hd;
+                            let q_rows: Vec<f32> = (0..rows * q_stride).map(|_| rnd()).collect();
+                            let q_dim = n_heads * hd;
+                            for window in
+                                [None, Some(seq), Some(seq + 4), Some(17), Some(0), Some(1)]
+                            {
+                                let mut got = vec![f32::NAN; rows * q_dim];
+                                kv.attend_batch_into(
+                                    chunk_start,
+                                    rows,
+                                    &q_rows,
+                                    q_stride,
+                                    n_heads,
+                                    0.0883,
+                                    window,
+                                    &mut got,
+                                );
+                                let mut want = vec![f32::NAN; rows * q_dim];
+                                let mut scores = vec![0.0f32; seq];
+                                for r in 0..rows {
+                                    kv.attend_into(
+                                        &q_rows[r * q_stride..r * q_stride + q_dim],
+                                        chunk_start + r + 1,
+                                        n_heads,
+                                        0.0883,
+                                        window,
+                                        &mut scores,
+                                        &mut want[r * q_dim..(r + 1) * q_dim],
+                                    );
+                                }
+                                assert_eq!(
+                                    bits(&got),
+                                    bits(&want),
+                                    "{level:?} heads {n_heads}/{n_kv} hd {hd} start {chunk_start} \
+                                     rows {rows} window {window:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        // The native level once more, with the host pool on, for the threaded row split.
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
         let mut rnd = move || {
             seed ^= seed << 13;
             seed ^= seed >> 7;
             seed ^= seed << 17;
             ((seed >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 4.0
         };
-        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
-        for (n_heads, n_kv, hd) in [
-            (16, 8, 128),
-            (8, 1, 256),
-            (4, 4, 64),
-            (6, 2, 80),
-            (3, 1, 32),
-        ] {
-            for chunk_start in [0usize, 5, 61, 130] {
-                for rows in [1usize, 2, 7, 8, 9, 33, 64, 70] {
-                    let seq = chunk_start + rows;
-                    let mut kv = FlatKvCache::new(seq + 3, n_kv, hd).unwrap();
-                    for pos in 0..seq {
-                        let k: Vec<f32> = (0..n_kv * hd).map(|_| rnd()).collect();
-                        let v: Vec<f32> = (0..n_kv * hd).map(|_| rnd()).collect();
-                        kv.write_pos(pos, &k, &v);
-                    }
-                    let q_stride = n_heads * hd + 2 * n_kv * hd;
-                    let q_rows: Vec<f32> = (0..rows * q_stride).map(|_| rnd()).collect();
-                    let q_dim = n_heads * hd;
-                    for window in [None, Some(seq), Some(seq + 4), Some(17)] {
-                        let mut got = vec![f32::NAN; rows * q_dim];
-                        kv.attend_batch_into(
-                            chunk_start,
-                            rows,
-                            &q_rows,
-                            q_stride,
+        for (n_heads, n_kv, hd) in [(16, 8, 128), (9, 3, 81)] {
+            for (chunk_start, rows) in [(0usize, 70usize), (130, 64)] {
+                let seq = chunk_start + rows;
+                let mut kv = FlatKvCache::new(seq + 3, n_kv, hd).unwrap();
+                for pos in 0..seq {
+                    let k: Vec<f32> = (0..n_kv * hd).map(|_| rnd()).collect();
+                    let v: Vec<f32> = (0..n_kv * hd).map(|_| rnd()).collect();
+                    kv.write_pos(pos, &k, &v);
+                }
+                let q_dim = n_heads * hd;
+                let q_rows: Vec<f32> = (0..rows * q_dim).map(|_| rnd()).collect();
+                for window in [None, Some(17)] {
+                    let mut got = vec![f32::NAN; rows * q_dim];
+                    kv.attend_batch_into(
+                        chunk_start,
+                        rows,
+                        &q_rows,
+                        q_dim,
+                        n_heads,
+                        0.0883,
+                        window,
+                        &mut got,
+                    );
+                    let mut want = vec![f32::NAN; rows * q_dim];
+                    let mut scores = vec![0.0f32; seq];
+                    for r in 0..rows {
+                        kv.attend_into(
+                            &q_rows[r * q_dim..(r + 1) * q_dim],
+                            chunk_start + r + 1,
                             n_heads,
                             0.0883,
                             window,
-                            &mut got,
-                        );
-                        let mut want = vec![f32::NAN; rows * q_dim];
-                        let mut scores = vec![0.0f32; seq];
-                        for r in 0..rows {
-                            kv.attend_into(
-                                &q_rows[r * q_stride..r * q_stride + q_dim],
-                                chunk_start + r + 1,
-                                n_heads,
-                                0.0883,
-                                window,
-                                &mut scores,
-                                &mut want[r * q_dim..(r + 1) * q_dim],
-                            );
-                        }
-                        assert_eq!(
-                            bits(&got),
-                            bits(&want),
-                            "heads {n_heads}/{n_kv} hd {hd} start {chunk_start} rows {rows} window {window:?}"
+                            &mut scores,
+                            &mut want[r * q_dim..(r + 1) * q_dim],
                         );
                     }
+                    assert_eq!(
+                        bits(&got),
+                        bits(&want),
+                        "threaded hd {hd} window {window:?}"
+                    );
                 }
             }
         }
