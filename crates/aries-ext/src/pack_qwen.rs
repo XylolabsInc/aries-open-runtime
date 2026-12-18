@@ -1054,6 +1054,12 @@ impl Drop for QwenLlamaPackRunner {
 }
 
 impl QwenLlamaPackRunner {
+    /// Physical `(input, output)` DDR bases of the runner's shared I/O arena.
+    #[cfg(test)]
+    pub(crate) fn io_phys(&self) -> Option<(u64, u64)> {
+        self.io.as_ref().map(SharedIoArena::phys)
+    }
+
     pub fn load(pack_path: &Path, opts: PackLlmOptions) -> Result<Self> {
         if opts.max_seq_len == 0 {
             return Err(ExtRuntimeError::Validation(
@@ -3439,6 +3445,28 @@ pub(crate) mod tests {
         hadamard_entry: Option<&SynthEntry>,
         entries: &[SynthEntry],
     ) -> TempPack {
+        write_synthetic_pack_full(
+            family,
+            config,
+            require_hadamard,
+            hadamard_entry,
+            entries,
+            &[],
+            0,
+        )
+    }
+
+    /// [`write_synthetic_pack`] that also declares `extra_features` and header `extra_flags`
+    /// (an extended-format pack whenever any feature is required).
+    pub(crate) fn write_synthetic_pack_full(
+        family: ArchFamily,
+        config: Value,
+        require_hadamard: bool,
+        hadamard_entry: Option<&SynthEntry>,
+        entries: &[SynthEntry],
+        extra_features: &[&str],
+        extra_flags: u16,
+    ) -> TempPack {
         let mut arch = XyloArch::new(family);
         arch.model_name = config
             .get("model_name")
@@ -3449,14 +3477,17 @@ pub(crate) mod tests {
             xylo_arch: Some(arch),
             ..XyloExt::default()
         };
-        let mut required_features = Vec::new();
-        let mut flags = FLAG_HAS_XYLO_EXT;
-        let version = if require_hadamard {
+        let mut required_features: Vec<String> =
+            extra_features.iter().map(|f| (*f).to_string()).collect();
+        let mut flags = FLAG_HAS_XYLO_EXT | extra_flags;
+        if require_hadamard {
             required_features.push(FEATURE_HADAMARD_BLOCK_V1.to_string());
             flags |= FLAG_HAS_HADAMARD_ROTATION;
-            MXQP_VERSION_EXTENDED
-        } else {
+        }
+        let version = if required_features.is_empty() {
             MXQP_VERSION
+        } else {
+            MXQP_VERSION_EXTENDED
         };
 
         let config_entry = SynthEntry {
@@ -4641,6 +4672,7 @@ pub(crate) mod tests {
         let hybrid = qwen35_hybrid_test_pack();
         let separate = qwen25_separate_proj_test_pack();
         let prompt = [3u32, 1, 4, 1, 5, 9, 2];
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
         for pack in [&hybrid, &separate] {
             for (backend, mock_exec_us) in [
                 (PackBackend::CpuSim, 0),
@@ -4648,49 +4680,48 @@ pub(crate) mod tests {
                 (PackBackend::Mock, 300),
             ] {
                 for lag in [0usize, 1, 3] {
-                    let mut runner = QwenLlamaPackRunner::load(
-                        &pack.0,
-                        PackLlmOptions {
-                            backend: backend.clone(),
-                            max_seq_len: 16,
-                            mock_exec_us,
-                            prefill_overlap_lag: lag,
-                            ..PackLlmOptions::default()
-                        },
-                    )
-                    .expect("load pack");
+                    // Every pass gets a fresh runner, so no pass can read KV or recurrent state
+                    // written by another.
+                    let fresh = || {
+                        QwenLlamaPackRunner::load(
+                            &pack.0,
+                            PackLlmOptions {
+                                backend: backend.clone(),
+                                max_seq_len: 16,
+                                mock_exec_us,
+                                prefill_overlap_lag: lag,
+                                ..PackLlmOptions::default()
+                            },
+                        )
+                        .expect("load pack")
+                    };
                     for cap in 1..=prompt.len() {
                         let mut ns = 0u64;
-                        runner.reset_state();
-                        let seq_all = runner
+                        let seq_all = fresh()
                             .forward_prompt_batched_chunked(&prompt, true, &mut ns, cap)
                             .unwrap();
-                        runner.reset_state();
-                        let ovl_all = runner
+                        let ovl_all = fresh()
                             .forward_prompt_batched_overlap(&prompt, true, &mut ns, cap)
                             .unwrap();
                         assert_eq!(seq_all.len(), prompt.len());
                         assert_eq!(ovl_all.len(), prompt.len());
                         for (pos, (a, b)) in seq_all.iter().zip(&ovl_all).enumerate() {
-                            let a_bits: Vec<u32> = a.iter().map(|v| v.to_bits()).collect();
-                            let b_bits: Vec<u32> = b.iter().map(|v| v.to_bits()).collect();
-                            assert_eq!(a_bits, b_bits, "cap {cap} position {pos}");
+                            assert_eq!(bits(a), bits(b), "cap {cap} position {pos}");
                         }
 
-                        runner.reset_state();
-                        runner
-                            .forward_prompt_batched_chunked(&prompt, false, &mut ns, cap)
+                        let mut seq = fresh();
+                        seq.forward_prompt_batched_chunked(&prompt, false, &mut ns, cap)
                             .unwrap();
-                        let seq_last = runner.scratch.xn_rot.clone();
-                        runner.reset_state();
-                        runner
-                            .forward_prompt_batched_overlap(&prompt, false, &mut ns, cap)
+                        let mut ovl = fresh();
+                        ovl.forward_prompt_batched_overlap(&prompt, false, &mut ns, cap)
                             .unwrap();
-                        let last_bits: Vec<u32> =
-                            runner.scratch.xn_rot.iter().map(|v| v.to_bits()).collect();
-                        let seq_bits: Vec<u32> = seq_last.iter().map(|v| v.to_bits()).collect();
-                        assert_eq!(last_bits, seq_bits, "cap {cap} final row");
-                        assert_eq!(seq_last, ovl_all[prompt.len() - 1]);
+                        let seq_last = &seq.scratch.xn_rot;
+                        assert_eq!(
+                            bits(&ovl.scratch.xn_rot),
+                            bits(seq_last),
+                            "cap {cap} final row"
+                        );
+                        assert_eq!(bits(seq_last), bits(&ovl_all[prompt.len() - 1]));
                     }
                 }
             }
