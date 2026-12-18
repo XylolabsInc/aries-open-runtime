@@ -1166,6 +1166,8 @@ pub(crate) struct SharedIoArena {
     shared_io_enabled: bool,
     aborted_reason: Option<String>,
     counters: Arc<DispatchCounters>,
+    /// Core mask of dispatches whose completion has not been confirmed (`0` = none).
+    inflight: u32,
 }
 
 impl SharedIoArena {
@@ -1225,7 +1227,39 @@ impl SharedIoArena {
             shared_io_enabled,
             aborted_reason: None,
             counters: Arc::default(),
+            inflight: 0,
         })
+    }
+
+    /// Record a dispatch on `core_mask` before submitting it; it stays unconfirmed until a wait
+    /// on it succeeds.
+    fn begin_dispatch(&mut self, core_mask: u32) {
+        self.inflight |= core_mask;
+    }
+
+    /// Confirm that every recorded dispatch completed.
+    fn end_dispatch(&mut self) {
+        self.inflight = 0;
+    }
+
+    /// Wait for any dispatch whose completion is still unconfirmed and report whether the cores
+    /// are idle. Teardown may unlock cores and free DDR only when this returns `true`.
+    pub(crate) fn confirm_idle(&mut self, dev: &dyn AriesDevice, timeout_ms: u32) -> bool {
+        if self.inflight == 0 {
+            return true;
+        }
+        if dev
+            .wait_done(
+                CoreSelection::from_bitmask(self.inflight),
+                wait_timeout_ms(timeout_ms),
+            )
+            .is_ok()
+        {
+            self.inflight = 0;
+            true
+        } else {
+            false
+        }
     }
 
     pub(crate) fn counters(&self) -> Arc<DispatchCounters> {
@@ -2062,8 +2096,8 @@ impl ShardedProj {
         self.common_prefill_rows().into_iter().max().unwrap_or(1)
     }
 
-    #[cfg(test)]
-    pub(crate) fn empty_for_test() -> Self {
+    /// A projection with no resident shards.
+    pub(crate) fn empty() -> Self {
         Self {
             shards: Vec::new(),
             shared_io: true,
@@ -3769,8 +3803,9 @@ pub(crate) fn run_sharded_proj(
             timeout_ms,
         };
         let t_submit = Instant::now();
+        io.begin_dispatch(core_mask);
         match dev.submit_batch(&[op]) {
-            Ok(1) => {}
+            Ok(1) => io.end_dispatch(),
             Ok(n) => {
                 let msg = format!("{}: submit_batch returned {n}, expected 1", chunk[0].name);
                 io.mark_aborted(msg.clone());
@@ -4265,6 +4300,7 @@ impl PrefillNpu<'_> {
             timeout_ms: self.timeout_ms,
         };
         let t_submit = Instant::now();
+        io.begin_dispatch(core_mask);
         match dev.submit_batch(&[op]) {
             Ok(1) => {}
             Ok(n) => {
@@ -4286,29 +4322,30 @@ impl PrefillNpu<'_> {
         Ok(core_mask)
     }
 
-    /// Wait for a launched dispatch and copy its raw output out of the shared I/O arena.
+    /// Run `host_work` (if any) while a launched dispatch executes, wait for it, then copy its raw
+    /// output out of the shared I/O arena.
     fn complete(
         &mut self,
         proj: &ShardedProj,
         staged: StagedRows,
         core_mask: u32,
+        host_work: Option<OverlapFn<'_>>,
     ) -> Result<RawRows> {
         let dev = self.dev.expect("device required");
         let io = self.io.as_deref_mut().expect("SharedIoArena required");
         let shard = &proj.shards[0];
         let m_rows = staged.m_rows;
-        let t_wait = Instant::now();
-        let wait_ms = if self.timeout_ms == 0 {
-            5_000
-        } else {
-            u64::from(self.timeout_ms)
-        };
-        if let Err(e) = dev.wait_done(CoreSelection::from_bitmask(core_mask), wait_ms) {
-            let msg = format!("{}: batched(M={m_rows}) wait_done: {e}", shard.name);
-            io.mark_aborted(msg.clone());
-            return Err(ExtRuntimeError::Validation(msg));
-        }
-        *self.npu_ns += t_wait.elapsed().as_nanos() as u64;
+        let label = format!("{}: batched(M={m_rows})", shard.name);
+        let mut no_work = || Ok(());
+        overlap_then_wait(
+            dev.as_ref(),
+            io,
+            core_mask,
+            self.timeout_ms,
+            &label,
+            self.npu_ns,
+            host_work.unwrap_or(&mut no_work),
+        )?;
         let var = shard
             .variant_for_rows(m_rows)
             .expect("validated batched variant");
@@ -4391,18 +4428,9 @@ pub(crate) fn prefill_dispatch<B: Copy, S: PrefillChunk<B>>(
             Some(staged) => {
                 let core_mask = npu.launch(job.proj, &staged);
                 match core_mask {
-                    Ok(core_mask) => {
-                        // The dispatch is in flight; always wait for it, even if host work fails.
-                        let host_res = overlap.take().map_or(Ok(()), |f| f());
-                        let raw = npu.complete(job.proj, staged, core_mask);
-                        match (raw, host_res) {
-                            (Ok(raw), Ok(())) => {
-                                pending.push((i, raw));
-                                Ok(())
-                            }
-                            (Err(e), _) | (Ok(_), Err(e)) => Err(e),
-                        }
-                    }
+                    Ok(core_mask) => npu
+                        .complete(job.proj, staged, core_mask, overlap.take())
+                        .map(|raw| pending.push((i, raw))),
                     Err(e) => Err(e),
                 }
             }
@@ -4537,6 +4565,72 @@ pub(crate) fn run_prefill_pair<S>(
         }
     }
     host(b, n_npu)
+}
+
+/// `wait_done` timeout for a dispatch submitted with `timeout_ms` (`0` = driver default).
+fn wait_timeout_ms(timeout_ms: u32) -> u64 {
+    if timeout_ms == 0 {
+        5_000
+    } else {
+        u64::from(timeout_ms)
+    }
+}
+
+/// Wait for the dispatch on `core_mask`. On failure the arena is poisoned and the dispatch stays
+/// unconfirmed, so teardown keeps the cores locked and the DDR allocated.
+fn wait_dispatch(
+    dev: &dyn AriesDevice,
+    io: &mut SharedIoArena,
+    core_mask: u32,
+    timeout_ms: u32,
+    label: &str,
+    npu_ns: &mut u64,
+) -> Result<()> {
+    let t_wait = Instant::now();
+    let waited = dev.wait_done(
+        CoreSelection::from_bitmask(core_mask),
+        wait_timeout_ms(timeout_ms),
+    );
+    *npu_ns += t_wait.elapsed().as_nanos() as u64;
+    match waited {
+        Ok(()) => {
+            io.end_dispatch();
+            Ok(())
+        }
+        Err(e) => {
+            let msg = format!("{label} wait_done: {e}");
+            io.mark_aborted(msg.clone());
+            Err(ExtRuntimeError::Validation(msg))
+        }
+    }
+}
+
+/// Run `host_work` while the dispatch on `core_mask` executes, then wait for the dispatch whether
+/// the host work returned, failed, or panicked. A panic poisons the arena and resumes after the
+/// wait, so no caller can reuse the arena while the wave may still be running.
+fn overlap_then_wait(
+    dev: &dyn AriesDevice,
+    io: &mut SharedIoArena,
+    core_mask: u32,
+    timeout_ms: u32,
+    label: &str,
+    npu_ns: &mut u64,
+    host_work: OverlapFn<'_>,
+) -> Result<()> {
+    let host = std::panic::catch_unwind(std::panic::AssertUnwindSafe(host_work));
+    let waited = wait_dispatch(dev, io, core_mask, timeout_ms, label, npu_ns);
+    match host {
+        Ok(host_res) => {
+            waited?;
+            host_res
+        }
+        Err(payload) => {
+            io.mark_aborted(format!(
+                "{label}: host work panicked while the dispatch was in flight"
+            ));
+            std::panic::resume_unwind(payload)
+        }
+    }
 }
 
 /// Host work run while one NPU dispatch executes (see [`run_sharded_proj_batched_overlap`]).
@@ -4727,7 +4821,9 @@ fn run_sharded_proj_batched_impl(
                 timeout_ms,
             };
             let t_submit = Instant::now();
+            io_ref.begin_dispatch(core_mask);
             match dev_ref.submit_batch(&[op]) {
+                Ok(1) if host_work.is_none() => io_ref.end_dispatch(),
                 Ok(1) => {}
                 Ok(n) => {
                     let msg = format!(
@@ -4746,22 +4842,16 @@ fn run_sharded_proj_batched_impl(
             *npu_ns += t_submit.elapsed().as_nanos() as u64;
             counters.dispatch();
             if let Some(f) = host_work {
-                // The dispatch is in flight: run the caller's host work, then always wait for the
-                // cores before touching the shared I/O arena again, even if the host work failed.
-                let host_res = f();
-                let t_wait = Instant::now();
-                let wait_ms = if timeout_ms == 0 {
-                    5_000
-                } else {
-                    u64::from(timeout_ms)
-                };
-                if let Err(e) = dev_ref.wait_done(CoreSelection::from_bitmask(core_mask), wait_ms) {
-                    let msg = format!("{}: batched(M={m_var}) wait_done: {e}", chunk[0].name);
-                    io_ref.mark_aborted(msg.clone());
-                    return Err(ExtRuntimeError::Validation(msg));
-                }
-                *npu_ns += t_wait.elapsed().as_nanos() as u64;
-                host_res?;
+                let label = format!("{}: batched(M={m_var})", chunk[0].name);
+                overlap_then_wait(
+                    dev_ref.as_ref(),
+                    io_ref,
+                    core_mask,
+                    timeout_ms,
+                    &label,
+                    npu_ns,
+                    f,
+                )?;
             }
 
             let wave_start = io_ref.read_wave_output_batched(chunk, m_var)?;
@@ -4919,8 +5009,9 @@ pub(crate) fn run_sharded_argmax(
             timeout_ms,
         };
         let t_submit = Instant::now();
+        io.begin_dispatch(core_mask);
         match dev.submit_batch(&[op]) {
-            Ok(1) => {}
+            Ok(1) => io.end_dispatch(),
             Ok(n) => {
                 let msg = format!("{}: submit_batch returned {n}, expected 1", chunk[0].name);
                 io.mark_aborted(msg.clone());
@@ -5867,9 +5958,25 @@ pub struct Gemma4PackRunner {
 
 impl Drop for Gemma4PackRunner {
     fn drop(&mut self) {
-        if let Some(ref d) = self.dev {
-            let _ = d.unlock_cores(CoreSelection::all());
+        let Some(dev) = self.dev.clone() else {
+            return;
+        };
+        let timeout_ms = self.opts.timeout_ms;
+        if self
+            .io
+            .as_mut()
+            .is_none_or(|io| io.confirm_idle(dev.as_ref(), timeout_ms))
+        {
+            let _ = dev.unlock_cores(CoreSelection::all());
+            return;
         }
+        // A dispatch may still be running: keep the cores locked and leak every DDR allocation it
+        // may reference instead of freeing them. They are released when the process closes the
+        // device or the device is reset.
+        std::mem::forget(std::mem::take(&mut self.layers));
+        std::mem::forget(self.ple_model_proj.take());
+        std::mem::forget(std::mem::replace(&mut self.lm_head, ShardedProj::empty()));
+        std::mem::forget(self.io.take());
     }
 }
 
@@ -11868,6 +11975,15 @@ mod tests {
         bar4_block_delay_ms: u64,
         submit_calls: std::sync::atomic::AtomicUsize,
         imem_write_calls: std::sync::atomic::AtomicUsize,
+        /// Number of upcoming `wait_done` calls that fail with a timeout.
+        fail_waits: std::sync::Mutex<usize>,
+        /// Submit to the device, then report a timeout: the dispatch runs but the caller cannot
+        /// know.
+        fail_submit_after_post: std::sync::atomic::AtomicBool,
+        unlock_calls: std::sync::atomic::AtomicUsize,
+        free_calls: std::sync::atomic::AtomicUsize,
+        /// Ordered log of submits, waits, and DMA transfers.
+        events: std::sync::Mutex<Vec<&'static str>>,
     }
 
     impl FaultDevice {
@@ -11880,7 +11996,20 @@ mod tests {
                 bar4_block_delay_ms: 0,
                 submit_calls: std::sync::atomic::AtomicUsize::new(0),
                 imem_write_calls: std::sync::atomic::AtomicUsize::new(0),
+                fail_waits: std::sync::Mutex::new(0),
+                fail_submit_after_post: std::sync::atomic::AtomicBool::new(false),
+                unlock_calls: std::sync::atomic::AtomicUsize::new(0),
+                free_calls: std::sync::atomic::AtomicUsize::new(0),
+                events: std::sync::Mutex::new(Vec::new()),
             }
+        }
+
+        fn log(&self, event: &'static str) {
+            self.events.lock().unwrap().push(event);
+        }
+
+        fn count(counter: &std::sync::atomic::AtomicUsize) -> usize {
+            counter.load(std::sync::atomic::Ordering::SeqCst)
         }
     }
 
@@ -11906,9 +12035,12 @@ mod tests {
             self.inner.alloc_ddr(byte_size, align_log2, fixed_addr)
         }
         fn free_ddr(&self, phy_addr: u64) -> aries_ioctl::Result<()> {
+            self.free_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.inner.free_ddr(phy_addr)
         }
         fn dma_write(&self, npu_phy_addr: u64, src: &[u8]) -> aries_ioctl::Result<()> {
+            self.log("dma_write");
             if npu_phy_addr < ARIES_DRAM_BASE {
                 self.imem_write_calls
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -11919,6 +12051,7 @@ mod tests {
             self.inner.dma_write(npu_phy_addr, src)
         }
         fn dma_read(&self, npu_phy_addr: u64, dst: &mut [u8]) -> aries_ioctl::Result<()> {
+            self.log("dma_read");
             self.inner.dma_read(npu_phy_addr, dst)
         }
         fn lock_cores(
@@ -11929,6 +12062,8 @@ mod tests {
             self.inner.lock_cores(requested, mode)
         }
         fn unlock_cores(&self, selection: CoreSelection) -> aries_ioctl::Result<()> {
+            self.unlock_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.inner.unlock_cores(selection)
         }
         fn post_infer(&self, selection: CoreSelection) -> aries_ioctl::Result<()> {
@@ -11942,9 +12077,20 @@ mod tests {
             self.inner.post_infer_cq(selection, cq_value)
         }
         fn wait_done(&self, selection: CoreSelection, timeout_ms: u64) -> aries_ioctl::Result<()> {
+            self.log("wait");
+            let failing = {
+                let mut left = self.fail_waits.lock().unwrap();
+                let failing = *left > 0;
+                *left = left.saturating_sub(1);
+                failing
+            };
+            if failing {
+                return Err(aries_ioctl::IoctlError::Timeout { timeout_ms });
+            }
             self.inner.wait_done(selection, timeout_ms)
         }
         fn submit_batch(&self, ops: &[CqBatchOp]) -> aries_ioctl::Result<u32> {
+            self.log("submit");
             self.submit_calls
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if self
@@ -11953,7 +12099,14 @@ mod tests {
             {
                 return Err(aries_ioctl::IoctlError::Timeout { timeout_ms: 1000 });
             }
-            self.inner.submit_batch(ops)
+            let posted = self.inner.submit_batch(ops);
+            if self
+                .fail_submit_after_post
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(aries_ioctl::IoctlError::Timeout { timeout_ms: 1000 });
+            }
+            posted
         }
         fn process_snapshots(&self) -> aries_ioctl::Result<Vec<aries_ioctl::ProcessInfo>> {
             self.inner.process_snapshots()
@@ -13377,6 +13530,157 @@ mod tests {
         assert!(report.dispatch.is_none());
         let json = serde_json::to_value(&report).unwrap();
         assert!(json.get("dispatch").is_none());
+    }
+
+    /// A dispatch whose completion cannot be confirmed keeps its cores locked and its DDR
+    /// allocated through runner teardown; once a later wait confirms completion, teardown
+    /// releases them as usual.
+    #[test]
+    fn unconfirmed_dispatch_quarantines_cores_and_ddr_at_teardown() {
+        let pack = synthetic_mxqv8_qwen3_pack(&[4, 8]);
+        let prompt: Vec<u32> = (0..12).map(|i| ((i * 37 + 11) % 509) as u32).collect();
+        for (overlap, extra_failed_waits, released) in [
+            (true, 0usize, true),
+            (true, 1, false),
+            (false, 0, true),
+            (false, 1, false),
+        ] {
+            let mock = Arc::new(MockDevice::new());
+            let fault = Arc::new(FaultDevice::new(mock.clone()));
+            let mut runner = load_on_device(&pack, &mock, fault.clone(), overlap, 0);
+            let frees_after_load = FaultDevice::count(&fault.free_calls);
+            if overlap {
+                // The first wait (an overlapped prefill dispatch) fails.
+                *fault.fail_waits.lock().unwrap() = 1 + extra_failed_waits;
+            } else {
+                // A blocking submit reaches the device but reports a timeout: completion is
+                // uncertain.
+                fault
+                    .fail_submit_after_post
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                *fault.fail_waits.lock().unwrap() = extra_failed_waits;
+            }
+            let err = runner.generate_ids(&prompt, 2, false).unwrap_err();
+            assert!(err.to_string().contains("1000"), "{err}");
+            // The runner is poisoned: no further dispatch, DMA, or IMEM upload reaches the device.
+            fault
+                .fail_submit_after_post
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            let events_before = fault.events.lock().unwrap().len();
+            assert!(runner.generate_ids(&prompt, 2, false).is_err());
+            assert_eq!(fault.events.lock().unwrap().len(), events_before);
+            drop(runner);
+            let unlocked = FaultDevice::count(&fault.unlock_calls) > 0;
+            let freed = FaultDevice::count(&fault.free_calls) > frees_after_load;
+            assert_eq!(
+                (unlocked, freed),
+                (released, released),
+                "overlap={overlap} extra_failed_waits={extra_failed_waits}"
+            );
+            // Teardown always tried to confirm completion before deciding.
+            assert_eq!(fault.events.lock().unwrap().last(), Some(&"wait"));
+        }
+    }
+
+    /// The Gemma 4 runner applies the same teardown rule after a submit that reaches the device but
+    /// reports a failure.
+    #[test]
+    fn gemma4_unconfirmed_dispatch_quarantines_cores_and_ddr_at_teardown() {
+        let (pack, ..) = gemma4_ple_test_pack();
+        for (failed_waits, released) in [(0usize, true), (1, false)] {
+            let fault = Arc::new(FaultDevice::new(Arc::new(MockDevice::new())));
+            TEST_MOCK_DEVICE.with(|d| *d.borrow_mut() = Some(fault.clone()));
+            let runner = PackLlmRunner::load(
+                &pack.0,
+                PackLlmOptions {
+                    backend: PackBackend::Mock,
+                    max_seq_len: 16,
+                    timeout_ms: 1000,
+                    ..PackLlmOptions::default()
+                },
+            );
+            TEST_MOCK_DEVICE.with(|d| *d.borrow_mut() = None);
+            let mut runner = runner.unwrap();
+            let frees_after_load = FaultDevice::count(&fault.free_calls);
+            fault
+                .fail_submit_after_post
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            *fault.fail_waits.lock().unwrap() = failed_waits;
+            assert!(runner.generate_ids(&[2, 19, 5, 7], 2, false).is_err());
+            drop(runner);
+            let unlocked = FaultDevice::count(&fault.unlock_calls) > 0;
+            let freed = FaultDevice::count(&fault.free_calls) > frees_after_load;
+            assert_eq!((unlocked, freed), (released, released), "{failed_waits}");
+            assert_eq!(fault.events.lock().unwrap().last(), Some(&"wait"));
+        }
+    }
+
+    /// Host work that panics while an overlapped dispatch runs still waits for the dispatch before
+    /// unwinding, poisons the arena, and leaves no unconfirmed dispatch behind.
+    #[test]
+    fn panicking_overlap_work_waits_for_the_dispatch_and_poisons_the_arena() {
+        let pack = synthetic_mxqv8_qwen3_pack(&[4, 8]);
+        let reader = MxqPackArchive::open(&pack.0).unwrap();
+        let mock = Arc::new(MockDevice::new());
+        let fault = Arc::new(FaultDevice::new(mock.clone()));
+        let dev: Arc<dyn AriesDevice> = fault.clone();
+        dev.lock_cores(CoreSelection::all(), LockCoreMode::All)
+            .unwrap();
+        let mut alloc = BankAllocator::new(4);
+        let (req_in, req_out) = pack_batched_arena_requirements(&reader, 4096, 4096).unwrap();
+        let mut io = SharedIoArena::new(&dev, &mut alloc, req_in, req_out, false, true).unwrap();
+        mock.set_compute_hook(synthetic_gemm_hook(io.phys()));
+        let proj = load_sharded_proj(
+            &reader,
+            "layer_00_o_proj",
+            &PackBackend::Mock,
+            Some(&dev),
+            &mut alloc,
+            Some(&io),
+            true,
+        )
+        .unwrap();
+        let x = vec![0.25f32; 8 * 512];
+        let mut out = vec![0.0f32; 8 * 512];
+        let mut npu_ns = 0u64;
+        for staged in [false, true] {
+            fault.events.lock().unwrap().clear();
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut panicking = || -> Result<()> { panic!("host work") };
+                if staged {
+                    let mut npu = PrefillNpu {
+                        backend: &PackBackend::Mock,
+                        dev: Some(&dev),
+                        io: Some(&mut io),
+                        timeout_ms: 1000,
+                        npu_ns: &mut npu_ns,
+                    };
+                    let staged = stage_single_dispatch(&proj, 8, &x).unwrap();
+                    let mask = npu.launch(&proj, &staged).unwrap();
+                    let _ = npu.complete(&proj, staged, mask, Some(&mut panicking));
+                } else {
+                    let _ = run_sharded_proj_batched_overlap(
+                        &proj,
+                        8,
+                        &x,
+                        &PackBackend::Mock,
+                        Some(&dev),
+                        Some(&mut io),
+                        1000,
+                        &mut out,
+                        &mut npu_ns,
+                        &mut panicking,
+                    );
+                }
+            }));
+            assert!(unwound.is_err(), "staged={staged}");
+            let events = fault.events.lock().unwrap().clone();
+            let submit = events.iter().rposition(|e| *e == "submit").unwrap();
+            assert_eq!(&events[submit..], &["submit", "wait"], "staged={staged}");
+            assert!(io.ensure_usable().is_err());
+            assert_eq!(io.inflight, 0);
+            io.aborted_reason = None;
+        }
     }
 
     #[test]
