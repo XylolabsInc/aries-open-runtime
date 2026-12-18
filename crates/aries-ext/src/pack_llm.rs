@@ -4503,7 +4503,7 @@ pub(crate) fn v_norm_heads_inplace(x: &mut [f32], head_dim: usize, eps: f32) {
 
 #[inline]
 pub(crate) fn fast_tanh_f32(x: f32) -> f32 {
-    // Padé [7/6] rational approximation: < 5e-6 error across all f32, 100% SIMD auto-vectorizable.
+    // Clipped Padé [7/6] rational approximation (`<= 9.6e-5` max abs error at `|x| = 4.97`).
     let c = x.clamp(-4.97, 4.97);
     let x2 = c * c;
     let num = c * (135_135.0 + x2 * (17_325.0 + x2 * (378.0 + x2)));

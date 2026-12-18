@@ -170,6 +170,114 @@ pub(crate) const ROUND_TIES_EVEN_BIAS_F64: f64 = f64::from_bits(0x4338_0000_0000
 /// Largest binary64 input whose `exp(x)` rounds to a finite binary64 value (`0x7fefffffffffff2a`).
 const EXP_F64_MAX_FINITE: f64 = f64::from_bits(0x4086_2e42_fefa_39ef);
 
+/// Exact binary32 range bounds for `portable_exp_f32` (`EXP_F32_LO < x < EXP_F32_HI` stays finite
+/// and nonzero in `exp_f64_core` without subnormal/overflow scaling).
+pub(crate) const EXP_F32_LO: f32 = -103.972_084_f32;
+pub(crate) const EXP_F32_HI: f32 = 88.722_84_f32;
+pub(crate) const EXP_F32_LO_F64: f64 = EXP_F32_LO as f64;
+pub(crate) const EXP_F32_HI_F64: f64 = EXP_F32_HI as f64;
+
+/// Exact binary64 range bounds for `portable_exp_f64` softmax normal fast path
+/// (`EXP_F64_NORMAL_LO <= x <= EXP_F64_NORMAL_HI` guarantees `-1022 <= (k >> 6) <= 0`).
+pub(crate) const EXP_F64_NORMAL_LO: f64 = -708.0;
+pub(crate) const EXP_F64_NORMAL_HI: f64 = 0.0;
+
+#[inline(always)]
+fn splat_f64(v: f64) -> f64 {
+    v
+}
+#[inline(always)]
+fn add_f64(a: f64, b: f64) -> f64 {
+    a + b
+}
+#[inline(always)]
+fn sub_f64(a: f64, b: f64) -> f64 {
+    a - b
+}
+#[inline(always)]
+fn mul_f64(a: f64, b: f64) -> f64 {
+    a * b
+}
+
+#[inline(always)]
+pub(crate) fn exp2_scale_from_k(k: i32) -> f64 {
+    let exp2 = k >> 6;
+    f64::from_bits(((exp2 + 1023) as u64) << 52)
+}
+
+#[inline(always)]
+fn lookup_scale_f32_scalar(kf: f64) -> (f64, f64) {
+    let k = kf as i32;
+    let idx = (k & 63) as usize;
+    (f64::from_bits(EXP2_TAB[idx]), exp2_scale_from_k(k))
+}
+
+/// Single canonical `exp(x)` binary64 core for `portable_exp_f32` (`EXP_F32_LO < x < EXP_F32_HI`),
+/// shared verbatim between scalar `portable_exp_f32` and all vector backends (`AVX-512`, `AVX2`,
+/// `NEON`) so reduction, polynomial, table lookup, and scaling stay 0-ULP identical.
+macro_rules! exp_f32_core_eval {
+    ($x:expr, $splat:ident, $add:ident, $sub:ident, $mul:ident, $lookup_scale:ident) => {{
+        let __x = $x;
+        let __bias = $splat($crate::portable_math::ROUND_TIES_EVEN_BIAS_F64);
+        let __kf = $sub(
+            $add($mul(__x, $splat($crate::portable_math::INV_LN2_64)), __bias),
+            __bias,
+        );
+        let (__th, __sc) = $lookup_scale(__kf);
+        let __r = $sub(
+            $sub(__x, $mul(__kf, $splat($crate::portable_math::LN2_64_HI))),
+            $mul(__kf, $splat($crate::portable_math::LN2_64_LO)),
+        );
+        let __c1 = $splat(1.0);
+        let mut __poly = $add($splat(1.0 / 120.0), $mul(__r, $splat(1.0 / 720.0)));
+        __poly = $add($splat(1.0 / 24.0), $mul(__r, __poly));
+        __poly = $add($splat(1.0 / 6.0), $mul(__r, __poly));
+        __poly = $add($splat(0.5), $mul(__r, __poly));
+        __poly = $add(__c1, $mul(__r, __poly));
+        __poly = $add(__c1, $mul(__r, __poly));
+        $mul($mul(__th, __poly), __sc)
+    }};
+}
+pub(crate) use exp_f32_core_eval;
+
+/// Single canonical `exp(x)` binary64 Horner polynomial `p(r) = exp(r) - 1`, shared verbatim
+/// between scalar `portable_exp_f64` and `exp_f64_normal_eval!`.
+macro_rules! exp_f64_poly_eval {
+    ($x:expr, $kf:expr, $splat:ident, $add:ident, $sub:ident, $mul:ident) => {{
+        let __r = $sub(
+            $sub($x, $mul($kf, $splat($crate::portable_math::LN2_64_HI))),
+            $mul($kf, $splat($crate::portable_math::LN2_64_LO)),
+        );
+        let mut __p = $add($splat(1.0 / 720.0), $mul(__r, $splat(1.0 / 5040.0)));
+        __p = $add($splat(1.0 / 120.0), $mul(__r, __p));
+        __p = $add($splat(1.0 / 24.0), $mul(__r, __p));
+        __p = $add($splat(1.0 / 6.0), $mul(__r, __p));
+        __p = $add($splat(0.5), $mul(__r, __p));
+        __p = $add($splat(1.0), $mul(__r, __p));
+        $mul(__r, __p)
+    }};
+}
+pub(crate) use exp_f64_poly_eval;
+
+/// Single canonical normal-range `exp(x)` binary64 evaluation (`EXP_F64_NORMAL_LO <= x <=
+/// EXP_F64_NORMAL_HI`), shared verbatim between scalar `portable_exp_f64` and all vector backends
+/// (`AVX-512`, `AVX2`, `NEON`). Exceptional or out-of-range lanes fall back to `portable_exp_f64`.
+macro_rules! exp_f64_normal_eval {
+    ($x:expr, $splat:ident, $add:ident, $sub:ident, $mul:ident, $lookup_scale:ident) => {{
+        let __x = $x;
+        let __bias = $splat($crate::portable_math::ROUND_TIES_EVEN_BIAS_F64);
+        let __kf = $sub(
+            $add($mul(__x, $splat($crate::portable_math::INV_LN2_64)), __bias),
+            __bias,
+        );
+        let (__th, __tl, __sc) = $lookup_scale(__kf);
+        let __p = $crate::portable_math::exp_f64_poly_eval!(__x, __kf, $splat, $add, $sub, $mul);
+        let __base = $add(__th, $add(__tl, $mul(__th, __p)));
+        $mul(__base, __sc)
+    }};
+}
+pub(crate) use exp_f64_normal_eval;
+
 #[inline]
 fn round_ties_even_bounded_f64(z: f64) -> f64 {
     (z + ROUND_TIES_EVEN_BIAS_F64) - ROUND_TIES_EVEN_BIAS_F64
@@ -179,18 +287,14 @@ fn round_ties_even_bounded_f64(z: f64) -> f64 {
 /// (more than 28 extra bits beyond binary32) using only IEEE-754 `+`, `-`, `*`, and bit shifts.
 #[inline]
 fn exp_f64_core(x: f64) -> f64 {
-    let kf = round_ties_even_bounded_f64(x * INV_LN2_64);
-    let k = kf as i32;
-    let r = (x - kf * LN2_64_HI) - kf * LN2_64_LO;
-    let poly = 1.0
-        + r * (1.0
-            + r * (0.5
-                + r * ((1.0 / 6.0)
-                    + r * ((1.0 / 24.0) + r * ((1.0 / 120.0) + r * (1.0 / 720.0))))));
-    let exp2 = k >> 6;
-    let idx = (k & 63) as usize;
-    let scale = f64::from_bits(((exp2 + 1023) as u64) << 52);
-    (f64::from_bits(EXP2_TAB[idx]) * poly) * scale
+    exp_f32_core_eval!(
+        x,
+        splat_f64,
+        add_f64,
+        sub_f64,
+        mul_f64,
+        lookup_scale_f32_scalar
+    )
 }
 
 /// Deterministic, cross-platform `expf(x)` returning identical binary32 bits on every IEEE-754
@@ -200,10 +304,10 @@ pub(crate) fn portable_exp_f32(x: f32) -> f32 {
     if x.is_nan() {
         return f32::NAN;
     }
-    if x >= 88.722_84_f32 {
+    if x >= EXP_F32_HI {
         return f32::INFINITY;
     }
-    if x <= -103.972_084_f32 {
+    if x <= EXP_F32_LO {
         return 0.0;
     }
     exp_f64_core(f64::from(x)) as f32
@@ -228,13 +332,7 @@ pub(crate) fn portable_exp_f64(x: f64) -> f64 {
     }
     let kf = round_ties_even_bounded_f64(x * INV_LN2_64);
     let k = kf as i32;
-    let r = (x - kf * LN2_64_HI) - kf * LN2_64_LO;
-    let p = r
-        * (1.0
-            + r * (0.5
-                + r * ((1.0 / 6.0)
-                    + r * ((1.0 / 24.0)
-                        + r * ((1.0 / 120.0) + r * ((1.0 / 720.0) + r * (1.0 / 5040.0)))))));
+    let p = exp_f64_poly_eval!(x, kf, splat_f64, add_f64, sub_f64, mul_f64);
     let exp2 = k >> 6;
     let idx = (k & 63) as usize;
     let th = f64::from_bits(EXP2_TAB[idx]);
@@ -251,8 +349,7 @@ pub(crate) fn portable_exp_f64(x: f64) -> f64 {
         let s2 = f64::from_bits(((exp2 - 512 + 1023) as u64) << 52);
         (base * s2) * s1
     } else {
-        let scale = f64::from_bits(((exp2 + 1023) as u64) << 52);
-        base * scale
+        base * exp2_scale_from_k(k)
     }
 }
 
