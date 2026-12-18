@@ -29,6 +29,14 @@ cargo run --release -p aries-rt --example simd_bench
 - `aries_rt::fast_pipe::SharedIoArena` manages double-buffered pinned host buffers paired with NPU DDR input/output slots, BAR4 instruction-memory uploads, dynamic INT8 input quantization, and zero-dequantization greedy INT8 argmax.
 - `aries_rt::fast_pipe::DoubleBufferedPipeline` overlaps host quantization and output post-processing with asynchronous NPU execution across `SingleCore`, `MultiCore`, `Global4`, and `Global8` core modes.
 
+## Overlapped batched prefill (`--prefill-overlap`)
+
+`aries-rt pack-llm --prefill-overlap` keeps two prompt chunks in flight during batched prefill. While the NPU runs a projection for one chunk, the host runs the other chunk's attention, norms and activations, quantizes its next projection input, and dequantizes its previous output. Each chunk runs the same operations in the same order as the sequential path, and the earlier chunk always updates a layer's KV cache or recurrent state before the later chunk reads it, so logits are bit-identical. Decode is unchanged.
+
+`--mock-npu-us N` gives every `MockDevice` dispatch a simulated execution time of `N` µs and rejects DMA or a resubmit while a dispatch is in flight, which measures the overlap off-device.
+
+JSON reports include `dispatch.prefill` and `dispatch.decode`: the dispatch count and the host time spent on input quantization (`quant_ms`), DMA and IMEM uploads (`io_ms`), and output dequantization (`dequant_ms`).
+
 ## Generalized multimodal sidecars (`--vision-pack`, `--audio-pack`)
 
 `aries_ext::multimodal_pack` adds family-aware `.mxqpack` sidecar loaders and prompt splicing beyond single-model VLM runners:

@@ -6,24 +6,28 @@
 //! DeltaNet `conv1d` + recurrent delta rule + gated full attention + partial RoPE), and `Llama3`
 //! across `Device`, `Mock`, and `CpuSim` backends.
 
+use std::cell::RefCell;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Instant;
 
-use aries_ioctl::{AriesDevice, CoreSelection, LockCoreMode, MockDevice};
+use aries_ioctl::{AriesDevice, CoreSelection, LockCoreMode};
 use aries_rt::{AriesRuntime, SimpleTokenizer};
 use serde_json::Value;
 
 use crate::archive::{FEATURE_A16_S8S8_V1, MxqPackArchive};
 use crate::error::{ExtRuntimeError, Result};
 use crate::pack_llm::{
-    BankAllocator, FlatKvCache, HostTable, MlpGateUp, PackBackend, PackGenReport, PackLlmOptions,
-    ShardedProj, SharedIoArena, apply_prep_inplace, checked_arena_bytes, checked_dimension,
-    extract_pack_compiler_info, fwht_blocks_inplace, has_proj_entry, load_sharded_proj,
-    pack_batched_arena_requirements, parse_hadamard_max_block, prompt_logits_buffer, read_host_f32,
-    read_host_table, rms_norm_heads_inplace, rms_norm_into, run_sharded_argmax, run_sharded_proj,
-    run_sharded_proj_batched, runtime_build_info, validate_length, zeroed_f32,
+    BankAllocator, DispatchCounters, DispatchReport, FlatKvCache, HostTable, MlpGateUp, OverlapFn,
+    PackBackend, PackGenReport, PackLlmOptions, PrefillChunk, PrefillJob, PrefillNpu, RawRows,
+    ShardedProj, SharedIoArena, StagedRows, apply_prep_inplace, checked_arena_bytes,
+    checked_dimension, extract_pack_compiler_info, fwht_blocks_inplace, has_proj_entry,
+    load_sharded_proj, pack_batched_arena_requirements, parse_hadamard_max_block,
+    prefill_chunk_bounds, prefill_dispatch, prefill_finish, prefill_stage, prompt_logits_buffer,
+    read_host_f32, read_host_table, rms_norm_heads_inplace, rms_norm_into, run_prefill_pair,
+    run_sharded_argmax, run_sharded_proj, run_sharded_proj_batched, runtime_build_info, split_rows,
+    validate_length, zeroed_f32, zeroed_rows,
 };
 use crate::schema::{ArchFamily, XyloArch};
 
@@ -810,7 +814,9 @@ struct FullAttnBlock {
     k_norm: Option<Vec<f32>>,
     o_proj: ShardedProj,
     o_smooth_inv: Option<Vec<f32>>,
-    kv_cache: FlatKvCache,
+    /// Interior mutability lets overlapped prefill update one chunk's cache while another chunk's
+    /// projection of the same layer is in flight; sequential paths use `get_mut` (no runtime check).
+    kv_cache: RefCell<FlatKvCache>,
 }
 
 struct GdnBlock {
@@ -824,21 +830,27 @@ struct GdnBlock {
     gdn_norm: Vec<f32>,  // [dv]
     out_proj: ShardedProj,
     o_smooth_inv: Option<Vec<f32>>,
+    rec: RefCell<GdnRecurrent>,
+}
+
+/// Mutable Gated DeltaNet recurrence carried across tokens.
+struct GdnRecurrent {
     conv_hist: Vec<f32>, // [(conv_k - 1) * conv_dim], oldest first
     state: Vec<f32>,     // [hv * dk * dv]
 }
 
 impl GdnBlock {
     fn reset(&mut self) {
-        self.conv_hist.fill(0.0);
-        self.state.fill(0.0);
+        let rec = self.rec.get_mut();
+        rec.conv_hist.fill(0.0);
+        rec.state.fill(0.0);
     }
 
     /// Execute one incremental Gated DeltaNet token step in float32, matching HF
     /// `Qwen3_5GatedDeltaNet` (`conv1d` k + SiLU -> L2-normed recurrent delta rule -> gated RMSNorm).
     #[allow(clippy::too_many_arguments)]
     fn step_into(
-        &mut self,
+        &self,
         xn_raw: &[f32],
         raw_qkv: &[f32],
         z_vec: &[f32],
@@ -863,23 +875,28 @@ impl GdnBlock {
         } = self.cfg;
         let q_scale = (dk as f32).sqrt().recip();
         let hist_slots = conv_k - 1;
+        let mut rec = self.rec.borrow_mut();
+        let GdnRecurrent {
+            conv_hist,
+            state: rec_state,
+        } = &mut *rec;
 
         // 1. Causal depthwise conv1d + SiLU, then shift history buffer
         for c in 0..conv_dim {
             let cw = &self.conv1d_w[c * conv_k..(c + 1) * conv_k];
             let mut acc = 0.0f32;
             for (j, &wj) in cw.iter().take(hist_slots).enumerate() {
-                acc += self.conv_hist[j * conv_dim + c] * wj;
+                acc += conv_hist[j * conv_dim + c] * wj;
             }
             acc += raw_qkv[c] * cw[conv_k - 1];
             mixed_buf[c] = silu_f32(acc);
         }
         if hist_slots > 0 {
             if hist_slots > 1 {
-                self.conv_hist.copy_within(conv_dim.., 0);
+                conv_hist.copy_within(conv_dim.., 0);
             }
             let last_off = (hist_slots - 1) * conv_dim;
-            self.conv_hist[last_off..last_off + conv_dim].copy_from_slice(raw_qkv);
+            conv_hist[last_off..last_off + conv_dim].copy_from_slice(raw_qkv);
         }
 
         // 2. Recurrent Gated Delta Rule per value head + one-centered gated RMSNorm
@@ -917,7 +934,7 @@ impl GdnBlock {
             let decay = crate::portable_math::portable_exp_f32(g);
 
             let s_off = head * dk * dv;
-            let state = &mut self.state[s_off..s_off + dk * dv];
+            let state = &mut rec_state[s_off..s_off + dk * dv];
             // Pass 1: decay state and project k -> kv_mem in a single cache sweep.
             kv_mem[..dv].fill(0.0);
             for (i, &ki) in k_normed[..dk].iter().enumerate() {
@@ -1117,7 +1134,7 @@ impl QwenLlamaPackRunner {
                 Some(d)
             }
             PackBackend::Mock => {
-                let d: Arc<dyn AriesDevice> = Arc::new(MockDevice::new());
+                let d = crate::pack_llm::open_mock_device(&opts);
                 d.lock_cores(CoreSelection::all(), LockCoreMode::All)?;
                 Some(d)
             }
@@ -1179,8 +1196,10 @@ impl QwenLlamaPackRunner {
                     gdn_norm: tensor(&name("gdn_norm"), gdn.value_head_dim)?,
                     out_proj: proj(&name("gdn_out_proj"), gdn.val_dim, h)?,
                     o_smooth_inv: optional_tensor(&name("o_in_smooth_inv"), gdn.val_dim)?,
-                    conv_hist: zeroed_f32(gdn.conv_hist_len, "GDN convolution history")?,
-                    state: zeroed_f32(gdn.state_len, "GDN state")?,
+                    rec: RefCell::new(GdnRecurrent {
+                        conv_hist: zeroed_f32(gdn.conv_hist_len, "GDN convolution history")?,
+                        state: zeroed_f32(gdn.state_len, "GDN state")?,
+                    }),
                 })
             } else {
                 let qkv_name = name("qkv_proj");
@@ -1202,11 +1221,11 @@ impl QwenLlamaPackRunner {
                     k_norm: optional_tensor(&name("k_norm"), cfg.head_dim)?,
                     o_proj: proj(&name("o_proj"), q_dim, h)?,
                     o_smooth_inv: optional_tensor(&name("o_in_smooth_inv"), q_dim)?,
-                    kv_cache: FlatKvCache::new(
+                    kv_cache: RefCell::new(FlatKvCache::new(
                         opts.max_seq_len,
                         cfg.num_key_value_heads,
                         cfg.head_dim,
-                    )?,
+                    )?),
                 })
             };
 
@@ -1315,6 +1334,13 @@ impl QwenLlamaPackRunner {
 
     pub fn load_ms(&self) -> f64 {
         self.load_ms
+    }
+
+    fn dispatch_totals(&self) -> crate::pack_llm::DispatchTotals {
+        self.io
+            .as_ref()
+            .map(|io| io.counters().totals())
+            .unwrap_or_default()
     }
 
     pub fn ddr_allocated_bytes(&self) -> u64 {
@@ -1564,8 +1590,8 @@ impl QwenLlamaPackRunner {
                     }
                     self.rope.apply_inplace(q_slice, pos);
                     self.rope.apply_inplace(k_part, pos);
-                    attn.kv_cache.write_pos(pos, k_part, v_part);
-                    attn.kv_cache.attend_into(
+                    attn.kv_cache.get_mut().write_pos(pos, k_part, v_part);
+                    attn.kv_cache.get_mut().attend_into(
                         q_slice,
                         pos + 1,
                         n_heads,
@@ -1746,6 +1772,22 @@ impl QwenLlamaPackRunner {
         collect_all_xn: bool,
         npu_ns: &mut u64,
     ) -> Result<Vec<Vec<f32>>> {
+        let chunk_cap = self.batched_prefill_chunk_size().max(1);
+        if self.opts.prefill_overlap && prompt_ids.len() > chunk_cap {
+            self.forward_prompt_batched_overlap(prompt_ids, collect_all_xn, npu_ns, chunk_cap)
+        } else {
+            self.forward_prompt_batched_chunked(prompt_ids, collect_all_xn, npu_ns, chunk_cap)
+        }
+    }
+
+    /// Sequential batched prefill over chunks of at most `chunk_cap` prompt tokens.
+    fn forward_prompt_batched_chunked(
+        &mut self,
+        prompt_ids: &[u32],
+        collect_all_xn: bool,
+        npu_ns: &mut u64,
+        chunk_cap: usize,
+    ) -> Result<Vec<Vec<f32>>> {
         if prompt_ids.is_empty() {
             return Err(ExtRuntimeError::Validation("empty prompt_ids".into()));
         }
@@ -1764,7 +1806,7 @@ impl QwenLlamaPackRunner {
                 )));
             }
         }
-        let chunk_cap = self.batched_prefill_chunk_size().max(1);
+        let chunk_cap = chunk_cap.max(1);
         let h = self.cfg.hidden_size;
         let eps = self.cfg.rms_norm_eps;
         let hblk = self.hadamard_blk;
@@ -2036,10 +2078,10 @@ impl QwenLlamaPackRunner {
                             }
                             self.rope.apply_inplace(q_slice, pos);
                             self.rope.apply_inplace(k_part, pos);
-                            attn.kv_cache.write_pos(pos, k_part, v_part);
+                            attn.kv_cache.get_mut().write_pos(pos, k_part, v_part);
                         }
                         if attn_output_gate {
-                            attn.kv_cache.attend_batch_into(
+                            attn.kv_cache.get_mut().attend_batch_into(
                                 chunk_start,
                                 c,
                                 &q_split_rows,
@@ -2050,7 +2092,7 @@ impl QwenLlamaPackRunner {
                                 &mut attn_rows,
                             );
                         } else if is_fused {
-                            attn.kv_cache.attend_batch_into(
+                            attn.kv_cache.get_mut().attend_batch_into(
                                 chunk_start,
                                 c,
                                 &qkv_rows_fused,
@@ -2061,7 +2103,7 @@ impl QwenLlamaPackRunner {
                                 &mut attn_rows,
                             );
                         } else {
-                            attn.kv_cache.attend_batch_into(
+                            attn.kv_cache.get_mut().attend_batch_into(
                                 chunk_start,
                                 c,
                                 &q_rows_sep,
@@ -2272,6 +2314,85 @@ impl QwenLlamaPackRunner {
         Ok(all_xns)
     }
 
+    /// Batched prefill with two prompt chunks in flight (`PackLlmOptions::prefill_overlap`).
+    ///
+    /// Runs the same per-chunk operations as [`Self::forward_prompt_batched`], reordered by
+    /// [`run_prefill_pair`] so one chunk's host phase runs while the other chunk's projection
+    /// executes on the NPU. Results are bit-identical to the sequential path.
+    fn forward_prompt_batched_overlap(
+        &mut self,
+        prompt_ids: &[u32],
+        collect_all_xn: bool,
+        npu_ns: &mut u64,
+        chunk_cap: usize,
+    ) -> Result<Vec<Vec<f32>>> {
+        validate_prompt_ids(prompt_ids, self.opts.max_seq_len, self.cfg.vocab_size)?;
+        let bounds = prefill_chunk_bounds(prompt_ids.len(), chunk_cap);
+        let n_npu = QWEN_PREFILL_NPU_PHASES * self.layers.len();
+        let mut all_xns = if collect_all_xn {
+            Vec::with_capacity(prompt_ids.len())
+        } else {
+            Vec::new()
+        };
+
+        let Self {
+            cfg,
+            opts,
+            dev,
+            io,
+            embed_tokens,
+            hadamard_blk,
+            layers,
+            final_norm,
+            rope,
+            scratch,
+            ..
+        } = self;
+        let counters = io.as_ref().map(|io| io.counters());
+        let host_ctx = QwenPrefillHost {
+            cfg,
+            counters: counters.as_deref(),
+            hblk: *hadamard_blk,
+            embed_tokens,
+            layers,
+            rope,
+            final_norm,
+            prompt_len: prompt_ids.len(),
+            collect_all_xn,
+        };
+        let mut npu = PrefillNpu {
+            backend: &opts.backend,
+            dev: dev.as_ref(),
+            io: io.as_mut(),
+            timeout_ms: opts.timeout_ms,
+            npu_ns,
+        };
+        let has_device = npu.has_device();
+        let mut host = |st: &mut QwenPrefillChunk, k: usize| {
+            host_ctx.phase(st, k, prompt_ids, scratch, &mut all_xns)
+        };
+        let mut stage = |st: &mut QwenPrefillChunk, k: usize| {
+            prefill_stage(has_device, &qwen_prefill_jobs(layers, k), st);
+        };
+        let mut npu_phase =
+            |st: &mut QwenPrefillChunk, k: usize, overlap: Option<OverlapFn<'_>>| {
+                prefill_dispatch(&mut npu, &qwen_prefill_jobs(layers, k), st, overlap)
+            };
+        for pair in bounds.chunks(2) {
+            let mut a = QwenPrefillChunk::new(pair[0]);
+            let mut b = pair.get(1).map(|&bounds| QwenPrefillChunk::new(bounds));
+            run_prefill_pair(
+                &mut a,
+                b.as_mut(),
+                n_npu,
+                &mut host,
+                &mut stage,
+                &mut npu_phase,
+            )?;
+        }
+        Ok(all_xns)
+    }
+
     /// Evaluate one logit row per prompt token in sequence order.
     pub fn eval_prompt_logits(&mut self, prompt_ids: &[u32]) -> Result<Vec<f32>> {
         let mut logits =
@@ -2356,6 +2477,7 @@ impl QwenLlamaPackRunner {
         }
         self.reset_state();
 
+        let dispatch_start = self.dispatch_totals();
         let mut prefill_npu_ns = 0u64;
         let t_prefill = Instant::now();
         let mut last_logits = Vec::new();
@@ -2383,6 +2505,7 @@ impl QwenLlamaPackRunner {
 
         let mut next_tok = last_logits_top5.first().map(|x| x.0 as u32).unwrap_or(0);
         let mut gen_ids = Vec::with_capacity(max_new_tokens);
+        let dispatch_prefill = self.dispatch_totals();
         let mut decode_npu_ns = 0u64;
         let t_decode = Instant::now();
 
@@ -2448,7 +2571,505 @@ impl QwenLlamaPackRunner {
             npu_ms_per_tok,
             ddr_allocated_mib: self.ddr_allocated_bytes as f64 / (1024.0 * 1024.0),
             last_logits_top5,
+            dispatch: DispatchReport {
+                prefill: dispatch_prefill.since(dispatch_start),
+                decode: self.dispatch_totals().since(dispatch_prefill),
+            },
         })
+    }
+}
+
+// ============================================================================
+// Overlapped Batched Prefill (two prompt chunks in flight)
+// ============================================================================
+
+/// NPU phases per decoder layer: mixer input projection(s), mixer output, gate/up, down.
+const QWEN_PREFILL_NPU_PHASES: usize = 4;
+
+fn validate_prompt_ids(prompt_ids: &[u32], max_seq_len: usize, vocab_size: usize) -> Result<()> {
+    if prompt_ids.is_empty() {
+        return Err(ExtRuntimeError::Validation("empty prompt_ids".into()));
+    }
+    if prompt_ids.len() > max_seq_len {
+        return Err(ExtRuntimeError::Validation(format!(
+            "prompt length {} exceeds max_seq_len {max_seq_len}",
+            prompt_ids.len()
+        )));
+    }
+    if let Some(&tid) = prompt_ids.iter().find(|&&t| (t as usize) >= vocab_size) {
+        return Err(ExtRuntimeError::Validation(format!(
+            "token_id {tid} >= vocab_size {vocab_size}"
+        )));
+    }
+    Ok(())
+}
+
+/// Activations of one prompt chunk between overlapped prefill phases.
+struct QwenPrefillChunk {
+    start: usize,
+    rows: usize,
+    h_rows: Vec<f32>,
+    xn_raw_rows: Vec<f32>,
+    xn_rot_rows: Vec<f32>,
+    /// Fused QKV, GDN fused input, GDN QKV, or separate Q projection rows.
+    mix_rows: Vec<f32>,
+    /// Separate K projection rows or GDN Z rows.
+    k_rows: Vec<f32>,
+    /// Separate V projection rows.
+    v_rows: Vec<f32>,
+    q_split_rows: Vec<f32>,
+    q_gate_rows: Vec<f32>,
+    attn_rows: Vec<f32>,
+    o_rows: Vec<f32>,
+    /// Fused gate/up rows or separate gate rows.
+    gu_rows: Vec<f32>,
+    u_rows: Vec<f32>,
+    act_rows: Vec<f32>,
+    down_rows: Vec<f32>,
+    staged: Vec<Option<StagedRows>>,
+    pending: Vec<(usize, RawRows)>,
+}
+
+/// Chunk buffers read or written by overlapped-prefill projections.
+#[derive(Clone, Copy)]
+enum QwenBuf {
+    XnRot,
+    Mix,
+    K,
+    V,
+    Attn,
+    O,
+    Gu,
+    U,
+    Act,
+    Down,
+}
+
+impl PrefillChunk<QwenBuf> for QwenPrefillChunk {
+    fn rows(&self) -> usize {
+        self.rows
+    }
+
+    fn buf(&mut self, id: QwenBuf) -> &mut Vec<f32> {
+        match id {
+            QwenBuf::XnRot => &mut self.xn_rot_rows,
+            QwenBuf::Mix => &mut self.mix_rows,
+            QwenBuf::K => &mut self.k_rows,
+            QwenBuf::V => &mut self.v_rows,
+            QwenBuf::Attn => &mut self.attn_rows,
+            QwenBuf::O => &mut self.o_rows,
+            QwenBuf::Gu => &mut self.gu_rows,
+            QwenBuf::U => &mut self.u_rows,
+            QwenBuf::Act => &mut self.act_rows,
+            QwenBuf::Down => &mut self.down_rows,
+        }
+    }
+
+    fn staged(&mut self) -> &mut Vec<Option<StagedRows>> {
+        &mut self.staged
+    }
+
+    fn pending(&mut self) -> &mut Vec<(usize, RawRows)> {
+        &mut self.pending
+    }
+}
+
+impl QwenPrefillChunk {
+    fn new((start, end): (usize, usize)) -> Self {
+        Self {
+            start,
+            rows: end - start,
+            h_rows: Vec::new(),
+            xn_raw_rows: Vec::new(),
+            xn_rot_rows: Vec::new(),
+            mix_rows: Vec::new(),
+            k_rows: Vec::new(),
+            v_rows: Vec::new(),
+            q_split_rows: Vec::new(),
+            q_gate_rows: Vec::new(),
+            attn_rows: Vec::new(),
+            o_rows: Vec::new(),
+            gu_rows: Vec::new(),
+            u_rows: Vec::new(),
+            act_rows: Vec::new(),
+            down_rows: Vec::new(),
+            staged: Vec::new(),
+            pending: Vec::new(),
+        }
+    }
+}
+
+/// Read-only model state used by the host phases of overlapped prefill.
+struct QwenPrefillHost<'a> {
+    cfg: &'a QwenLlamaPackConfig,
+    counters: Option<&'a DispatchCounters>,
+    hblk: usize,
+    embed_tokens: &'a HostTable,
+    layers: &'a [QwenLlamaLayer],
+    rope: &'a PartialRopeTable,
+    final_norm: &'a [f32],
+    prompt_len: usize,
+    collect_all_xn: bool,
+}
+
+impl QwenPrefillHost<'_> {
+    /// Host phase `k`: `0` embeds the chunk and normalizes layer 0; phase `4 * l + j + 1` follows
+    /// NPU phase `j` of layer `l`.
+    fn phase(
+        &self,
+        st: &mut QwenPrefillChunk,
+        k: usize,
+        prompt_ids: &[u32],
+        sc: &mut QwenLlamaScratch,
+        all_xns: &mut Vec<Vec<f32>>,
+    ) -> Result<()> {
+        let h = self.cfg.hidden_size;
+        let c = st.rows;
+        if k == 0 {
+            let rows = zeroed_rows(&mut st.h_rows, c * h);
+            for (r, &tid) in prompt_ids[st.start..st.start + c].iter().enumerate() {
+                self.embed_tokens.decode_row_scaled(
+                    tid as usize,
+                    1.0,
+                    &mut rows[r * h..(r + 1) * h],
+                );
+            }
+            self.pre_layer(st, 0);
+            return Ok(());
+        }
+        let done = k - 1;
+        prefill_finish(&qwen_prefill_jobs(self.layers, done), st, self.counters);
+        let l = done / QWEN_PREFILL_NPU_PHASES;
+        let layer = &self.layers[l];
+        match done % QWEN_PREFILL_NPU_PHASES {
+            0 => self.mixer(st, layer, sc),
+            1 => {
+                let eps = self.cfg.rms_norm_eps;
+                crate::host_simd::add_inplace(&mut st.h_rows, &st.o_rows);
+                for r in 0..c {
+                    let h_r = &st.h_rows[r * h..(r + 1) * h];
+                    let rot_r = &mut st.xn_rot_rows[r * h..(r + 1) * h];
+                    rms_norm_into(h_r, &layer.post_ln, eps, rot_r);
+                    if self.hblk > 1 {
+                        fwht_blocks_inplace(rot_r, self.hblk);
+                    }
+                }
+            }
+            2 => self.mlp_act(st, layer),
+            _ => {
+                crate::host_simd::add_inplace(&mut st.h_rows, &st.down_rows);
+                if l + 1 < self.layers.len() {
+                    self.pre_layer(st, l + 1);
+                } else {
+                    self.finish(st, sc, all_xns);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn pre_layer(&self, st: &mut QwenPrefillChunk, l: usize) {
+        let h = self.cfg.hidden_size;
+        let c = st.rows;
+        let in_ln = &self.layers[l].in_ln;
+        zeroed_rows(&mut st.xn_raw_rows, c * h);
+        zeroed_rows(&mut st.xn_rot_rows, c * h);
+        for r in 0..c {
+            let h_r = &st.h_rows[r * h..(r + 1) * h];
+            let raw_r = &mut st.xn_raw_rows[r * h..(r + 1) * h];
+            let rot_r = &mut st.xn_rot_rows[r * h..(r + 1) * h];
+            rms_norm_into(h_r, in_ln, self.cfg.rms_norm_eps, raw_r);
+            rot_r.copy_from_slice(raw_r);
+            if self.hblk > 1 {
+                fwht_blocks_inplace(rot_r, self.hblk);
+            }
+        }
+    }
+
+    fn mixer(&self, st: &mut QwenPrefillChunk, layer: &QwenLlamaLayer, sc: &mut QwenLlamaScratch) {
+        let cfg = self.cfg;
+        let h = cfg.hidden_size;
+        let eps = cfg.rms_norm_eps;
+        let c = st.rows;
+        match &layer.mixer {
+            MixerBlock::Gdn(gdn) => {
+                let GdnConfig {
+                    conv_dim,
+                    val_dim,
+                    in_proj_dim,
+                    ..
+                } = gdn.cfg;
+                let attn_rows = zeroed_rows(&mut st.attn_rows, c * val_dim);
+                for r in 0..c {
+                    let (raw_qkv, z_vec) = match &gdn.in_proj {
+                        GdnInProj::Fused(_) => {
+                            st.mix_rows[r * in_proj_dim..(r + 1) * in_proj_dim].split_at(conv_dim)
+                        }
+                        GdnInProj::Separate { .. } => {
+                            let z_dim = in_proj_dim - conv_dim;
+                            (
+                                &st.mix_rows[r * conv_dim..(r + 1) * conv_dim],
+                                &st.k_rows[r * z_dim..(r + 1) * z_dim],
+                            )
+                        }
+                    };
+                    gdn.step_into(
+                        &st.xn_raw_rows[r * h..(r + 1) * h],
+                        raw_qkv,
+                        z_vec,
+                        eps,
+                        &mut sc.gdn_mixed,
+                        &mut sc.gdn_q_norm,
+                        &mut sc.gdn_k_norm,
+                        &mut sc.gdn_kv_mem,
+                        &mut sc.gdn_y_head,
+                        &mut attn_rows[r * val_dim..(r + 1) * val_dim],
+                    );
+                }
+                for r in 0..c {
+                    apply_prep_inplace(
+                        &mut attn_rows[r * val_dim..(r + 1) * val_dim],
+                        self.hblk,
+                        gdn.o_smooth_inv.as_deref(),
+                    );
+                }
+            }
+            MixerBlock::FullAttn(attn) => {
+                let q_dim = cfg.q_dim;
+                let q_proj_dim = cfg.q_proj_out_dim;
+                let kv_dim = cfg.kv_dim;
+                let hd = cfg.head_dim;
+                let n_heads = cfg.num_attention_heads;
+                let attn_scale = (hd as f32).sqrt().recip();
+                let qkv_stride = cfg.qkv_proj_dim;
+                let gated = cfg.attn_output_gate;
+                let is_fused = matches!(attn.qkv, QkvProj::Fused(_));
+                if gated {
+                    zeroed_rows(&mut st.q_split_rows, c * q_dim);
+                    zeroed_rows(&mut st.q_gate_rows, c * q_dim);
+                }
+                let mut kv = attn.kv_cache.borrow_mut();
+                for r in 0..c {
+                    let pos = st.start + r;
+                    let (q_raw, k_part, v_part): (&mut [f32], &mut [f32], &mut [f32]) = if is_fused
+                    {
+                        let (q_raw, rest) = st.mix_rows[r * qkv_stride..(r + 1) * qkv_stride]
+                            .split_at_mut(q_proj_dim);
+                        let (k_part, v_rest) = rest.split_at_mut(kv_dim);
+                        (q_raw, k_part, &mut v_rest[..kv_dim])
+                    } else {
+                        (
+                            &mut st.mix_rows[r * q_proj_dim..(r + 1) * q_proj_dim],
+                            &mut st.k_rows[r * kv_dim..(r + 1) * kv_dim],
+                            &mut st.v_rows[r * kv_dim..(r + 1) * kv_dim],
+                        )
+                    };
+                    add_bias_inplace(q_raw, attn.q_bias.as_deref());
+                    add_bias_inplace(k_part, attn.k_bias.as_deref());
+                    add_bias_inplace(v_part, attn.v_bias.as_deref());
+
+                    let q_slice: &mut [f32] = if gated {
+                        let qs = &mut st.q_split_rows[r * q_dim..(r + 1) * q_dim];
+                        let qg = &mut st.q_gate_rows[r * q_dim..(r + 1) * q_dim];
+                        for h_idx in 0..n_heads {
+                            let src = h_idx * 2 * hd;
+                            let dst = h_idx * hd;
+                            qs[dst..dst + hd].copy_from_slice(&q_raw[src..src + hd]);
+                            qg[dst..dst + hd].copy_from_slice(&q_raw[src + hd..src + 2 * hd]);
+                        }
+                        qs
+                    } else {
+                        &mut q_raw[..q_dim]
+                    };
+                    if let Some(ref qn) = attn.q_norm {
+                        rms_norm_heads_inplace(q_slice, qn, eps);
+                    }
+                    if let Some(ref kn) = attn.k_norm {
+                        rms_norm_heads_inplace(k_part, kn, eps);
+                    }
+                    self.rope.apply_inplace(q_slice, pos);
+                    self.rope.apply_inplace(k_part, pos);
+                    kv.write_pos(pos, k_part, v_part);
+                }
+                let attn_rows = zeroed_rows(&mut st.attn_rows, c * q_dim);
+                let (q_src, q_stride) = if gated {
+                    (&st.q_split_rows, q_dim)
+                } else if is_fused {
+                    (&st.mix_rows, qkv_stride)
+                } else {
+                    (&st.mix_rows, q_proj_dim)
+                };
+                kv.attend_batch_into(
+                    st.start, c, q_src, q_stride, n_heads, attn_scale, None, attn_rows,
+                );
+                drop(kv);
+                for r in 0..c {
+                    let attn_r = &mut attn_rows[r * q_dim..(r + 1) * q_dim];
+                    if gated {
+                        let qg = &st.q_gate_rows[r * q_dim..(r + 1) * q_dim];
+                        for i in 0..q_dim {
+                            attn_r[i] *= sigmoid_f32(qg[i]);
+                        }
+                    }
+                    apply_prep_inplace(attn_r, self.hblk, attn.o_smooth_inv.as_deref());
+                }
+            }
+        }
+    }
+
+    fn mlp_act(&self, st: &mut QwenPrefillChunk, layer: &QwenLlamaLayer) {
+        let inter = self.cfg.intermediate_size;
+        let c = st.rows;
+        let act_rows = zeroed_rows(&mut st.act_rows, c * inter);
+        let n_threads = crate::host_simd::host_thread_cap().min(c);
+        let threaded = c >= 16 && c.saturating_mul(inter) >= 65_536 && n_threads > 1;
+        match &layer.gate_up {
+            MlpGateUp::Fused(_) => {
+                let gu_rows = &st.gu_rows;
+                if threaded {
+                    let (r_starts, chunk_lens) = split_rows(c, n_threads, inter);
+                    crate::host_simd::parallel_for_chunks_mut(
+                        act_rows,
+                        &chunk_lens,
+                        n_threads,
+                        |ci, act_c| {
+                            let r0 = r_starts[ci];
+                            let count = act_c.len() / inter;
+                            let gu_c = &gu_rows[r0 * 2 * inter..(r0 + count) * 2 * inter];
+                            for (gu_r, act_r) in gu_c
+                                .chunks_exact(2 * inter)
+                                .zip(act_c.chunks_exact_mut(inter))
+                            {
+                                crate::host_simd::silu_mul_into(
+                                    &gu_r[..inter],
+                                    &gu_r[inter..2 * inter],
+                                    act_r,
+                                );
+                            }
+                        },
+                    );
+                } else {
+                    for r in 0..c {
+                        let gu_r = &gu_rows[r * 2 * inter..(r + 1) * 2 * inter];
+                        crate::host_simd::silu_mul_into(
+                            &gu_r[..inter],
+                            &gu_r[inter..2 * inter],
+                            &mut act_rows[r * inter..(r + 1) * inter],
+                        );
+                    }
+                }
+            }
+            MlpGateUp::Separate { .. } => {
+                let (g_rows, u_rows) = (&st.gu_rows, &st.u_rows);
+                if threaded {
+                    let (r_starts, chunk_lens) = split_rows(c, n_threads, inter);
+                    crate::host_simd::parallel_for_chunks_mut(
+                        act_rows,
+                        &chunk_lens,
+                        n_threads,
+                        |ci, act_c| {
+                            let off = r_starts[ci] * inter;
+                            let len = act_c.len();
+                            crate::host_simd::silu_mul_into(
+                                &g_rows[off..off + len],
+                                &u_rows[off..off + len],
+                                act_c,
+                            );
+                        },
+                    );
+                } else {
+                    crate::host_simd::silu_mul_into(g_rows, u_rows, act_rows);
+                }
+            }
+        }
+        for r in 0..c {
+            apply_prep_inplace(
+                &mut act_rows[r * inter..(r + 1) * inter],
+                self.hblk,
+                layer.down_smooth_inv.as_deref(),
+            );
+        }
+    }
+
+    fn finish(
+        &self,
+        st: &QwenPrefillChunk,
+        sc: &mut QwenLlamaScratch,
+        all_xns: &mut Vec<Vec<f32>>,
+    ) {
+        let h = self.cfg.hidden_size;
+        let eps = self.cfg.rms_norm_eps;
+        let c = st.rows;
+        if self.collect_all_xn {
+            for r in 0..c {
+                rms_norm_into(
+                    &st.h_rows[r * h..(r + 1) * h],
+                    self.final_norm,
+                    eps,
+                    &mut sc.xn_rot,
+                );
+                if self.hblk > 1 {
+                    fwht_blocks_inplace(&mut sc.xn_rot, self.hblk);
+                }
+                all_xns.push(sc.xn_rot.clone());
+            }
+        } else if st.start + c == self.prompt_len {
+            let last = c - 1;
+            rms_norm_into(
+                &st.h_rows[last * h..(last + 1) * h],
+                self.final_norm,
+                eps,
+                &mut sc.xn_rot,
+            );
+            if self.hblk > 1 {
+                fwht_blocks_inplace(&mut sc.xn_rot, self.hblk);
+            }
+        }
+    }
+}
+
+/// Projections of NPU phase `k`: phase `k % 4` (mixer input, mixer output, gate/up, down) of
+/// layer `k / 4`, in dispatch order.
+fn qwen_prefill_jobs(layers: &[QwenLlamaLayer], k: usize) -> Vec<PrefillJob<'_, QwenBuf>> {
+    let layer = &layers[k / QWEN_PREFILL_NPU_PHASES];
+    let job = |proj, input, output| PrefillJob {
+        proj,
+        input,
+        output,
+    };
+    match k % QWEN_PREFILL_NPU_PHASES {
+        0 => match &layer.mixer {
+            MixerBlock::Gdn(gdn) => match &gdn.in_proj {
+                GdnInProj::Fused(fused) => vec![job(fused, QwenBuf::XnRot, QwenBuf::Mix)],
+                GdnInProj::Separate { qkv, z } => vec![
+                    job(qkv, QwenBuf::XnRot, QwenBuf::Mix),
+                    job(z, QwenBuf::XnRot, QwenBuf::K),
+                ],
+            },
+            MixerBlock::FullAttn(attn) => match &attn.qkv {
+                QkvProj::Fused(qkv) => vec![job(qkv, QwenBuf::XnRot, QwenBuf::Mix)],
+                QkvProj::Separate { q, k, v } => vec![
+                    job(q, QwenBuf::XnRot, QwenBuf::Mix),
+                    job(k, QwenBuf::XnRot, QwenBuf::K),
+                    job(v, QwenBuf::XnRot, QwenBuf::V),
+                ],
+            },
+        },
+        1 => {
+            let proj = match &layer.mixer {
+                MixerBlock::Gdn(gdn) => &gdn.out_proj,
+                MixerBlock::FullAttn(attn) => &attn.o_proj,
+            };
+            vec![job(proj, QwenBuf::Attn, QwenBuf::O)]
+        }
+        2 => match &layer.gate_up {
+            MlpGateUp::Fused(gu) => vec![job(gu, QwenBuf::XnRot, QwenBuf::Gu)],
+            MlpGateUp::Separate { gate, up } => vec![
+                job(gate, QwenBuf::XnRot, QwenBuf::Gu),
+                job(up, QwenBuf::XnRot, QwenBuf::U),
+            ],
+        },
+        _ => vec![job(&layer.down_proj, QwenBuf::Act, QwenBuf::Down)],
     }
 }
 
@@ -3698,7 +4319,7 @@ pub(crate) mod tests {
         }
 
         // Incremental GdnBlock::step_into (dummy out_proj not touched in unit test)
-        let mut block = GdnBlock {
+        let block = GdnBlock {
             cfg: GdnConfig::new(h, hk, hv, dk, dv, conv_k).unwrap(),
             in_proj: GdnInProj::Fused(ShardedProj::empty_for_test()),
             in_proj_a,
@@ -3709,8 +4330,10 @@ pub(crate) mod tests {
             gdn_norm,
             out_proj: ShardedProj::empty_for_test(),
             o_smooth_inv: None,
-            conv_hist: vec![0.0f32; (conv_k - 1) * conv_dim],
-            state: vec![0.0f32; hv * dk * dv],
+            rec: RefCell::new(GdnRecurrent {
+                conv_hist: vec![0.0f32; (conv_k - 1) * conv_dim],
+                state: vec![0.0f32; hv * dk * dv],
+            }),
         };
         let mut mixed = vec![0.0f32; conv_dim];
         let mut qn = vec![0.0f32; dk];
@@ -3744,8 +4367,9 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn qwen35_hybrid_gdn_and_attn_pack_runs_cpusim_and_mock() {
+    /// Synthetic 2-layer Qwen3.5 pack: one Gated DeltaNet layer and one gated full-attention layer
+    /// with Q/K norm and partial RoPE.
+    fn qwen35_hybrid_test_pack() -> TempPack {
         let h = 64;
         let inter = 64;
         let vocab = 64;
@@ -3854,7 +4478,12 @@ pub(crate) mod tests {
             SynthEntry::mxq("lm_head.mxq", build_synthetic_single_i8_mxq(h, vocab, 1)),
         ];
 
-        let pack = write_synthetic_pack(ArchFamily::Qwen3_5, cfg, 64, &entries);
+        write_synthetic_pack(ArchFamily::Qwen3_5, cfg, 64, &entries)
+    }
+
+    #[test]
+    fn qwen35_hybrid_gdn_and_attn_pack_runs_cpusim_and_mock() {
+        let pack = qwen35_hybrid_test_pack();
 
         // CpuSim via unified PackLlmRunner auto-dispatch
         let mut runner = PackLlmRunner::load(
@@ -3896,6 +4525,137 @@ pub(crate) mod tests {
             .expect("gen mock");
         assert_eq!(rep_mock.generated_ids.len(), 3);
         assert!(rep_mock.ddr_allocated_mib > 0.0);
+    }
+
+    /// Synthetic 2-layer Qwen2.5-style pack with QKV bias and separate Q/K/V and gate/up
+    /// projections (exercises the multi-dispatch phases of overlapped prefill).
+    fn qwen25_separate_proj_test_pack() -> TempPack {
+        let (h, inter, vocab, n_heads, n_kv_heads, hd) = (64, 64, 64, 2, 1, 32);
+        let q_dim = n_heads * hd;
+        let kv_dim = n_kv_heads * hd;
+        let cfg = serde_json::json!({
+            "model_type": "qwen2",
+            "hidden_size": h,
+            "intermediate_size": inter,
+            "num_hidden_layers": 2,
+            "num_attention_heads": n_heads,
+            "num_key_value_heads": n_kv_heads,
+            "head_dim": hd,
+            "vocab_size": vocab,
+            "rope_theta": 1000000.0,
+            "rms_norm_eps": 1e-6,
+            "eos_token_id": [63]
+        });
+        let embed: Vec<f32> = (0..vocab * h)
+            .map(|i| ((i as f32) * 0.07).sin() * 0.5)
+            .collect();
+        let ones_h = vec![1.0f32; h];
+        let mut entries = vec![
+            SynthEntry::tensor("embed_tokens", vec![vocab as u64, h as u64], &embed),
+            SynthEntry::tensor("final_norm", vec![h as u64], &ones_h),
+            SynthEntry::mxq("lm_head.mxq", build_synthetic_single_i8_mxq(h, vocab, 1)),
+        ];
+        for l in 0..2 {
+            let name = |suffix: &str| format!("layer_{l:02}_{suffix}");
+            let w = (l + 1) as i8;
+            entries.extend([
+                SynthEntry::tensor(name("input_layernorm"), vec![h as u64], &ones_h),
+                SynthEntry::mxq(
+                    name("q_proj.mxq"),
+                    build_synthetic_single_i8_mxq(h, q_dim, w),
+                ),
+                SynthEntry::mxq(
+                    name("k_proj.mxq"),
+                    build_synthetic_single_i8_mxq(h, kv_dim, -w),
+                ),
+                SynthEntry::mxq(
+                    name("v_proj.mxq"),
+                    build_synthetic_single_i8_mxq(h, kv_dim, w),
+                ),
+                SynthEntry::tensor(name("q_bias"), vec![q_dim as u64], &vec![0.1f32; q_dim]),
+                SynthEntry::tensor(name("k_bias"), vec![kv_dim as u64], &vec![-0.2f32; kv_dim]),
+                SynthEntry::tensor(name("v_bias"), vec![kv_dim as u64], &vec![0.05f32; kv_dim]),
+                SynthEntry::mxq(
+                    name("o_proj.mxq"),
+                    build_synthetic_single_i8_mxq(q_dim, h, 1),
+                ),
+                SynthEntry::tensor(name("post_attention_layernorm"), vec![h as u64], &ones_h),
+                SynthEntry::mxq(
+                    name("gate_proj.mxq"),
+                    build_synthetic_single_i8_mxq(h, inter, w),
+                ),
+                SynthEntry::mxq(
+                    name("up_proj.mxq"),
+                    build_synthetic_single_i8_mxq(h, inter, 1),
+                ),
+                SynthEntry::mxq(
+                    name("down_proj.mxq"),
+                    build_synthetic_single_i8_mxq(inter, h, 1),
+                ),
+            ]);
+        }
+        write_synthetic_pack(ArchFamily::Qwen2_5, cfg, 0, &entries)
+    }
+
+    /// Overlapped prefill must reproduce sequential batched prefill bit for bit for every chunk
+    /// size (single-token chunks, an odd trailing chunk, one chunk), on CpuSim and on a MockDevice
+    /// with a simulated dispatch time that rejects DMA or resubmits while a dispatch is in flight.
+    #[test]
+    fn overlapped_prefill_matches_sequential_bit_for_bit() {
+        let hybrid = qwen35_hybrid_test_pack();
+        let separate = qwen25_separate_proj_test_pack();
+        let prompt = [3u32, 1, 4, 1, 5, 9, 2];
+        for pack in [&hybrid, &separate] {
+            for (backend, mock_exec_us) in [
+                (PackBackend::CpuSim, 0),
+                (PackBackend::Mock, 0),
+                (PackBackend::Mock, 300),
+            ] {
+                let mut runner = QwenLlamaPackRunner::load(
+                    &pack.0,
+                    PackLlmOptions {
+                        backend,
+                        max_seq_len: 16,
+                        mock_exec_us,
+                        ..PackLlmOptions::default()
+                    },
+                )
+                .expect("load pack");
+                for cap in 1..=prompt.len() {
+                    let mut ns = 0u64;
+                    runner.reset_state();
+                    let seq_all = runner
+                        .forward_prompt_batched_chunked(&prompt, true, &mut ns, cap)
+                        .unwrap();
+                    runner.reset_state();
+                    let ovl_all = runner
+                        .forward_prompt_batched_overlap(&prompt, true, &mut ns, cap)
+                        .unwrap();
+                    assert_eq!(seq_all.len(), prompt.len());
+                    assert_eq!(ovl_all.len(), prompt.len());
+                    for (pos, (a, b)) in seq_all.iter().zip(&ovl_all).enumerate() {
+                        let a_bits: Vec<u32> = a.iter().map(|v| v.to_bits()).collect();
+                        let b_bits: Vec<u32> = b.iter().map(|v| v.to_bits()).collect();
+                        assert_eq!(a_bits, b_bits, "cap {cap} position {pos}");
+                    }
+
+                    runner.reset_state();
+                    runner
+                        .forward_prompt_batched_chunked(&prompt, false, &mut ns, cap)
+                        .unwrap();
+                    let seq_last = runner.scratch.xn_rot.clone();
+                    runner.reset_state();
+                    runner
+                        .forward_prompt_batched_overlap(&prompt, false, &mut ns, cap)
+                        .unwrap();
+                    let last_bits: Vec<u32> =
+                        runner.scratch.xn_rot.iter().map(|v| v.to_bits()).collect();
+                    let seq_bits: Vec<u32> = seq_last.iter().map(|v| v.to_bits()).collect();
+                    assert_eq!(last_bits, seq_bits, "cap {cap} final row");
+                    assert_eq!(seq_last, ovl_all[prompt.len() - 1]);
+                }
+            }
+        }
     }
 
     #[test]
