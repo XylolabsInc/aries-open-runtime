@@ -45,9 +45,9 @@ If a dispatch fails, times out, or host code panics while a dispatch is in fligh
 
 `--dispatch-stats` adds `dispatch.prefill` and `dispatch.decode` to JSON reports: dispatch count plus host time in quantization (`quant_ms`), DMA/IMEM uploads (`io_ms`, split into `dma_in_ms`, `imem_ms`, and `dma_out_ms`), and dequantization (`dequant_ms`). With `--prompts-file`, it also records `prefill_overlap` and `prefill_overlap_lag`.
 
-`--dispatch-trace <file.jsonl>` writes one timing record per NPU dispatch on the device and Mock backends. It creates a new regular file exclusively and fails before device setup if creation fails, including when the path already exists. With `--cpu-sim`, the option is ignored. A later trace write failure disables tracing and generation continues.
+`--dispatch-trace <file.jsonl>` writes per-dispatch timing records on the device and Mock backends. It creates a new regular file exclusively and fails before device setup if creation fails, including when the path already exists. With `--cpu-sim`, the option is ignored. A background writer drains and flushes the queue. When the 1,024-record queue is full, the incoming record is dropped and counted in `dropped_records` in the final `summary` record. At shutdown the runner waits up to 100 ms for the writer and schedules a warning if it times out. A write failure disables tracing and generation continues.
 
-Trace times are in microseconds since pack load. The `variant` field contains the selected `@IVG` entry name or `null` for subgraphs without one. For a dispatch with split transfers, `dma_in_intervals` or `dma_out_intervals` lists the individual transfers. For staged prefill, `t_dma_out_end` marks the end of the device read and `host_copy_us` measures the subsequent host copy, which is included in the aggregate `dma_out_ms`.
+Trace times are in microseconds since pack load. The `variant` and `variant_id` fields contain the selected `@IVG` entry name and numeric ID. Both are `null` for subgraphs without an entry. For a dispatch with split transfers, `dma_in_intervals` or `dma_out_intervals` lists the individual transfers. For staged prefill, `t_dma_out_end` marks the end of the device read and `host_copy_us` measures the subsequent host copy, which is included in the aggregate `dma_out_ms`.
 
 ## Arena DMA registration
 

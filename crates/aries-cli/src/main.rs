@@ -329,7 +329,7 @@ enum Command {
         /// Add a per-phase breakdown of host time around NPU dispatches (dispatch count, quantization, DMA and IMEM uploads, dequantization) to the report; with --prompts-file --json, also the prefill overlap settings
         #[arg(long)]
         dispatch_stats: bool,
-        /// Write one JSONL timing record per NPU dispatch to a new regular file. An existing path fails before device setup. Ignored with --cpu-sim.
+        /// Queue NPU dispatch timings for a new JSONL file. An existing path fails before device setup. Ignored with --cpu-sim.
         #[arg(long, value_name = "FILE.jsonl")]
         dispatch_trace: Option<PathBuf>,
         /// NPU phases the earlier prompt chunk runs ahead of the later one with the overlap on (selects which host work overlaps which projection; default 1 for Qwen/Llama packs, 0 for Gemma 4)

@@ -4,9 +4,11 @@
 use std::fs::OpenOptions;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::time::Instant;
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use aries_mxq::CoreMode;
 use serde::Serialize;
@@ -37,16 +39,31 @@ impl TraceContext {
     }
 }
 
-/// An exclusively created trace file, ready for the runner to write its header.
+const QUEUE_CAPACITY: usize = 1024;
+const SHUTDOWN_WAIT: Duration = Duration::from_millis(100);
+const WARNING_WAIT: Duration = Duration::from_millis(10);
+
+#[derive(Default)]
+struct WriterState {
+    enabled: AtomicBool,
+    dropped: AtomicU64,
+}
+
+struct Writer {
+    records: SyncSender<Vec<u8>>,
+    thread: JoinHandle<()>,
+}
+
+/// The producer for an exclusively created trace file, ready for the runner to send its header.
 pub(crate) struct DispatchTraceFile {
     path: PathBuf,
-    writer: Box<dyn Write + Send>,
+    writer: Option<Writer>,
+    state: Arc<WriterState>,
 }
 
 impl DispatchTraceFile {
-    /// Exclusive creation rejects an existing FIFO before opening it. The descriptor's metadata
-    /// check requires a regular file, so trace writes cannot wait indefinitely for a pipe reader
-    /// to connect or drain the pipe.
+    /// Exclusive creation rejects pre-existing entries, including FIFOs and links. A regular file
+    /// can still stall under writeback or on a network mount, so hand it to the writer thread.
     pub(super) fn create(path: &Path) -> io::Result<Self> {
         let file = OpenOptions::new()
             .write(true)
@@ -67,42 +84,148 @@ impl DispatchTraceFile {
                     format!("cannot create new dispatch trace {}: {err}", path.display()),
                 )
             })?;
-        Ok(Self {
-            path: path.to_owned(),
-            writer: Box::new(file),
-        })
+        Self::start(path.to_owned(), file)
     }
 
     #[cfg(test)]
     pub(super) fn with_writer(path: PathBuf, writer: impl Write + Send + 'static) -> Self {
-        Self {
+        Self::start(path, writer).unwrap()
+    }
+
+    fn start(path: PathBuf, sink: impl Write + Send + 'static) -> io::Result<Self> {
+        let (records, pending) = mpsc::sync_channel(QUEUE_CAPACITY);
+        let state = Arc::new(WriterState::default());
+        let writer_state = state.clone();
+        let writer_path = path.clone();
+        let thread = thread::Builder::new()
+            .name("aries-dispatch-trace".into())
+            .spawn(move || {
+                let mut writer = BufWriter::new(sink);
+                if let Err(err) = write_records(&mut writer, &pending, &writer_state.dropped) {
+                    writer_state.enabled.store(false, Relaxed);
+                    drop(pending);
+                    // Discard the buffered data so drop cannot retry the failed write.
+                    drop(writer.into_parts());
+                    warn(&writer_path, format_args!("disabled: {err}"));
+                }
+            })
+            .map_err(|err| {
+                io::Error::new(
+                    err.kind(),
+                    format!(
+                        "cannot start dispatch trace writer for {}: {err}",
+                        path.display()
+                    ),
+                )
+            })?;
+        Ok(Self {
             path,
-            writer: Box::new(writer),
+            writer: Some(Writer { records, thread }),
+            state,
+        })
+    }
+
+    fn enqueue(&self, record: &impl Serialize) {
+        let dropped = match serde_json::to_vec(record) {
+            Ok(mut line) => {
+                line.push(b'\n');
+                // Keep queued records in order and drop the incoming record if the queue is full.
+                matches!(
+                    self.writer.as_ref().unwrap().records.try_send(line),
+                    Err(TrySendError::Full(_))
+                )
+            }
+            Err(_) => true,
+        };
+        if dropped {
+            self.state.dropped.fetch_add(1, Relaxed);
         }
     }
 }
 
-type TraceWriter = BufWriter<Box<dyn Write + Send>>;
+impl Drop for DispatchTraceFile {
+    fn drop(&mut self) {
+        let Writer { records, thread } = self.writer.take().unwrap();
+        drop(records);
+        let deadline = Instant::now() + SHUTDOWN_WAIT;
+        while !thread.is_finished() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                // The writer may be stuck in the kernel. Even stderr can block, so report
+                // the timeout on a separate thread and let the writer finish if it can.
+                let path = std::mem::take(&mut self.path);
+                let (reported, warning) = mpsc::channel();
+                let _ = thread::Builder::new()
+                    .name("aries-dispatch-trace-warning".into())
+                    .spawn(move || {
+                        warn(
+                            &path,
+                            format_args!(
+                                "writer did not finish within {} ms",
+                                SHUTDOWN_WAIT.as_millis()
+                            ),
+                        );
+                        let _ = reported.send(());
+                    });
+                // Give the warning time to reach stderr before a CLI exits.
+                let _ = warning.recv_timeout(WARNING_WAIT);
+                return;
+            }
+            thread::sleep(remaining.min(Duration::from_millis(1)));
+        }
+        let _ = thread.join();
+    }
+}
+
+fn write_records(
+    writer: &mut impl Write,
+    records: &Receiver<Vec<u8>>,
+    dropped: &AtomicU64,
+) -> io::Result<()> {
+    // A failed load can leave the file empty. Once the header arrives, drain until the producer
+    // goes away. Flush the header and each batch of available records for live readers.
+    let Ok(header) = records.recv() else {
+        return Ok(());
+    };
+    writer.write_all(&header)?;
+    writer.flush()?;
+    while let Ok(line) = records.recv() {
+        writer.write_all(&line)?;
+        for line in records.try_iter() {
+            writer.write_all(&line)?;
+        }
+        writer.flush()?;
+    }
+    serde_json::to_writer(
+        &mut *writer,
+        &serde_json::json!({ "kind": "summary", "dropped_records": dropped.load(Relaxed) }),
+    )?;
+    writer.write_all(b"\n")?;
+    writer.flush()
+}
+
+fn warn(path: &Path, message: impl std::fmt::Display) {
+    let _ = writeln!(
+        io::stderr().lock(),
+        "warning: dispatch trace {} {message}",
+        path.display()
+    );
+}
 
 pub(super) struct DispatchTrace {
-    path: PathBuf,
+    file: DispatchTraceFile,
     load_start: Instant,
     modes: AtomicU32,
     next_seq: AtomicU64,
-    enabled: AtomicBool,
-    // The arena's Arc<DispatchCounters> shares this sink. Taking the writer on error disables it.
-    writer: Mutex<Option<TraceWriter>>,
 }
 
 impl DispatchTrace {
     pub(super) fn new(file: DispatchTraceFile, load_start: Instant) -> Self {
         Self {
-            path: file.path,
+            file,
             load_start,
             modes: AtomicU32::new(0),
             next_seq: AtomicU64::new(0),
-            enabled: AtomicBool::new(false),
-            writer: Mutex::new(Some(BufWriter::new(file.writer))),
         }
     }
 
@@ -117,66 +240,22 @@ impl DispatchTrace {
         } else {
             Some("mixed".to_owned())
         };
-        self.enabled.store(true, Relaxed);
-        self.write_line(&serde_json::json!({
+        self.file.state.enabled.store(true, Relaxed);
+        self.file.enqueue(&serde_json::json!({
             "kind": "header",
             "runtime_commit": runtime_build_info().1,
             "pack": pack.to_string_lossy(),
             "exec_mode": mode,
             "clock": "monotonic_us_since_load",
         }));
-        self.flush();
     }
 
     pub(super) fn is_enabled(&self) -> bool {
-        self.enabled.load(Relaxed)
-    }
-
-    fn warn(&self, err: impl std::fmt::Display) {
-        let _ = writeln!(
-            io::stderr().lock(),
-            "warning: dispatch trace {} disabled: {err}",
-            self.path.display()
-        );
-    }
-
-    fn with_writer(&self, write: impl FnOnce(&mut TraceWriter) -> io::Result<()>) {
-        let mut sink = self.writer.lock().unwrap();
-        if let Some(writer) = sink.as_mut()
-            && let Err(err) = write(writer)
-        {
-            self.enabled.store(false, Relaxed);
-            // Discard buffered data so dropping the writer cannot retry the failed write.
-            let _ = sink.take().unwrap().into_parts();
-            drop(sink);
-            self.warn(err);
-        }
-    }
-
-    fn write_line(&self, record: &impl Serialize) {
-        match serde_json::to_vec(record) {
-            Ok(mut line) => {
-                line.push(b'\n');
-                self.with_writer(|writer| writer.write_all(&line));
-            }
-            Err(err) => self.with_writer(|_| Err(err.into())),
-        }
-    }
-
-    pub(super) fn flush(&self) {
-        if self.is_enabled() {
-            self.with_writer(Write::flush);
-        }
+        self.file.state.enabled.load(Relaxed)
     }
 
     fn us(&self, time: Instant) -> f64 {
         time.saturating_duration_since(self.load_start).as_nanos() as f64 / 1000.0
-    }
-}
-
-impl Drop for DispatchTrace {
-    fn drop(&mut self) {
-        self.flush();
     }
 }
 
@@ -230,6 +309,7 @@ struct DispatchLine<'a> {
     core_mask: u32,
     m_rows: usize,
     variant: Option<&'a str>,
+    variant_id: Option<u32>,
     in_bytes: usize,
     out_bytes: usize,
     t_dma_in_start: Option<f64>,
@@ -332,11 +412,11 @@ impl Drop for TracedDispatch<'_> {
             return;
         };
         let variant = if self.m_rows == 1 {
-            self.shard.one_row_variant_name.as_deref()
+            self.shard.one_row_variant.as_ref()
         } else {
             self.shard
                 .variant_for_rows(self.m_rows)
-                .and_then(|variant| variant.name.as_deref())
+                .and_then(|variant| variant.trace_variant.as_ref())
         };
         let record = DispatchLine {
             kind: "dispatch",
@@ -348,7 +428,8 @@ impl Drop for TracedDispatch<'_> {
             mode: self.shard.exec_mode,
             core_mask,
             m_rows: self.m_rows,
-            variant,
+            variant: variant.map(|variant| variant.name.as_str()),
+            variant_id: variant.map(|variant| variant.id),
             in_bytes: self.input.bytes,
             out_bytes: self.output.bytes,
             t_dma_in_start: self.input.start(),
@@ -365,6 +446,109 @@ impl Drop for TracedDispatch<'_> {
             dma_out_intervals: self.output.split_intervals(),
             host_copy_us: self.host_copy_us,
         };
-        self.trace.write_line(&record);
+        self.trace.file.enqueue(&record);
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    pub(crate) struct MemoryWriter {
+        pub(crate) block: Option<(mpsc::Sender<()>, Receiver<()>)>,
+        pub(crate) bytes: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl Write for MemoryWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if let Some((blocked, release)) = self.block.take() {
+                let _ = blocked.send(());
+                let _ = release.recv();
+            }
+            self.bytes.lock().unwrap().write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn lines(bytes: &[u8]) -> Vec<serde_json::Value> {
+        std::str::from_utf8(bytes)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn full_dispatch_trace_queue_drops_and_counts_incoming_records() {
+        let (blocked, writing) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let trace = DispatchTrace::new(
+            DispatchTraceFile::with_writer(
+                "blocked.jsonl".into(),
+                MemoryWriter {
+                    block: Some((blocked, resume)),
+                    bytes: bytes.clone(),
+                },
+            ),
+            Instant::now(),
+        );
+        trace.write_header(Path::new("test.mxqpack"));
+        writing.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (filled, done) = mpsc::channel();
+        let producer = thread::spawn(move || {
+            for seq in 0..QUEUE_CAPACITY + 3 {
+                trace.file.enqueue(&serde_json::json!({ "seq": seq }));
+            }
+            filled.send(()).unwrap();
+            trace
+        });
+        done.recv_timeout(Duration::from_secs(5))
+            .expect("a full queue must return while the writer is blocked");
+        release.send(()).unwrap();
+        drop(producer.join().unwrap());
+
+        let lines = lines(&bytes.lock().unwrap());
+        assert_eq!(lines.len(), QUEUE_CAPACITY + 2);
+        assert_eq!(lines[0]["kind"], "header");
+        for (seq, line) in lines[1..=QUEUE_CAPACITY].iter().enumerate() {
+            assert_eq!(line["seq"], seq);
+        }
+        assert_eq!(
+            lines.last().unwrap(),
+            &serde_json::json!({ "kind": "summary", "dropped_records": 3 })
+        );
+    }
+
+    #[test]
+    fn dispatch_trace_shutdown_drains_and_flushes() {
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let trace = DispatchTrace::new(
+            DispatchTraceFile::with_writer(
+                "trace.jsonl".into(),
+                MemoryWriter {
+                    block: None,
+                    bytes: bytes.clone(),
+                },
+            ),
+            Instant::now(),
+        );
+        trace.write_header(Path::new("test.mxqpack"));
+        let record = serde_json::json!({ "kind": "dispatch", "seq": 0 });
+        trace.file.enqueue(&record);
+        drop(trace);
+
+        let lines = lines(&bytes.lock().unwrap());
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0]["kind"], "header");
+        assert_eq!(lines[1], record);
+        assert_eq!(
+            lines[2],
+            serde_json::json!({ "kind": "summary", "dropped_records": 0 })
+        );
     }
 }
