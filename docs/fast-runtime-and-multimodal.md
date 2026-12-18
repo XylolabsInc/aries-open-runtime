@@ -41,7 +41,7 @@ If a dispatch fails, times out, or host code panics while a dispatch is in fligh
 
 `--mock-npu-us N` simulates `N` us per `MockDevice` dispatch and rejects DMA or resubmission while a dispatch is active, letting you profile overlap off-device.
 
-`--dispatch-stats` adds `dispatch.prefill` and `dispatch.decode` to JSON reports: dispatch count plus host time in quantization (`quant_ms`), DMA/IMEM uploads (`io_ms`), and dequantization (`dequant_ms`). With `--prompts-file`, it also records `prefill_overlap` and `prefill_overlap_lag`.
+`--dispatch-stats` adds `dispatch.prefill` and `dispatch.decode` to JSON reports: dispatch count plus host time in quantization (`quant_ms`), DMA/IMEM uploads (`io_ms`, split into `dma_in_ms`, `imem_ms`, and `dma_out_ms`), and dequantization (`dequant_ms`). With `--prompts-file`, it also records `prefill_overlap` and `prefill_overlap_lag`.
 
 ## Generalized multimodal sidecars (`--vision-pack`, `--audio-pack`)
 
