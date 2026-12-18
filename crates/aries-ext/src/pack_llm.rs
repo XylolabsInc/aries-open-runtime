@@ -203,15 +203,17 @@ pub struct DispatchPhaseReport {
     /// Output dequantization (and on-host argmax over raw outputs).
     pub dequant_ms: f64,
     /// Part of `io_ms`: input DMA writes (including the copy of staged rows into the pinned
-    /// buffer).
-    #[serde(default)]
-    pub dma_in_ms: f64,
-    /// Part of `io_ms`: IMEM bootstrap uploads.
-    #[serde(default)]
-    pub imem_ms: f64,
+    /// buffer). `None` in reports written before the split existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dma_in_ms: Option<f64>,
+    /// Part of `io_ms`: IMEM bootstrap uploads and their preparation. `None` in reports written
+    /// before the split existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imem_ms: Option<f64>,
     /// Part of `io_ms`: output DMA reads (including the copy of staged outputs out of the arena).
-    #[serde(default)]
-    pub dma_out_ms: f64,
+    /// `None` in reports written before the split existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dma_out_ms: Option<f64>,
 }
 
 /// Per-phase dispatch host-time breakdown of a generation.
@@ -252,6 +254,15 @@ impl DispatchCounters {
         u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX)
     }
 
+    /// Charge `t0..now` to `counter` and return `now`, so back-to-back intervals share their
+    /// boundary and no time between them goes uncounted.
+    fn charge(counter: &std::sync::atomic::AtomicU64, t0: Instant) -> Instant {
+        let now = Instant::now();
+        let ns = u64::try_from(now.saturating_duration_since(t0).as_nanos()).unwrap_or(u64::MAX);
+        Self::add(counter, ns);
+        now
+    }
+
     pub(crate) fn dispatch(&self) {
         Self::add(&self.dispatches, 1);
     }
@@ -260,16 +271,16 @@ impl DispatchCounters {
         Self::add(&self.quant_ns, ns);
     }
 
-    pub(crate) fn dma_in_since(&self, t0: Instant) {
-        Self::add(&self.dma_in_ns, Self::since(t0));
+    pub(crate) fn dma_in_since(&self, t0: Instant) -> Instant {
+        Self::charge(&self.dma_in_ns, t0)
     }
 
-    pub(crate) fn imem_since(&self, t0: Instant) {
-        Self::add(&self.imem_ns, Self::since(t0));
+    pub(crate) fn imem_since(&self, t0: Instant) -> Instant {
+        Self::charge(&self.imem_ns, t0)
     }
 
-    pub(crate) fn dma_out_since(&self, t0: Instant) {
-        Self::add(&self.dma_out_ns, Self::since(t0));
+    pub(crate) fn dma_out_since(&self, t0: Instant) -> Instant {
+        Self::charge(&self.dma_out_ns, t0)
     }
 
     pub(crate) fn quant_since(&self, t0: Instant) {
@@ -305,9 +316,9 @@ impl DispatchTotals {
             quant_ms: ms(self.quant_ns, earlier.quant_ns),
             io_ms: dma_in_ms + imem_ms + dma_out_ms,
             dequant_ms: ms(self.dequant_ns, earlier.dequant_ns),
-            dma_in_ms,
-            imem_ms,
-            dma_out_ms,
+            dma_in_ms: Some(dma_in_ms),
+            imem_ms: Some(imem_ms),
+            dma_out_ms: Some(dma_out_ms),
         }
     }
 }
@@ -4341,10 +4352,10 @@ impl PrefillNpu<'_> {
             io.mark_aborted(msg.clone());
             return Err(ExtRuntimeError::Validation(msg));
         }
-        counters.dma_in_since(t_io);
+        // The IMEM part starts where the input part ends, so the whole interval stays counted.
+        let t_imem = counters.dma_in_since(t_io);
         let mut imem_writes = Vec::with_capacity(2);
         let core_mask = batched_wave_imem_writes(&proj.shards, m_rows, &mut imem_writes);
-        let t_imem = Instant::now();
         io.upload_imem_batch(dev.as_ref(), &imem_writes)?;
         counters.imem_since(t_imem);
         let op = CqBatchOp {
@@ -4403,12 +4414,14 @@ impl PrefillNpu<'_> {
         let var = shard
             .variant_for_rows(m_rows)
             .expect("validated batched variant");
+        let counters = io.counters();
         let wave_start = io.read_wave_output_batched(&proj.shards, m_rows)?;
+        // `read_shard_output_batched` charges any DMA it performs itself; only the copy out of
+        // the arena is charged here.
+        let raw = io.read_shard_output_batched(shard, var, wave_start)?;
         let t_copy = Instant::now();
-        let bytes = io
-            .read_shard_output_batched(shard, var, wave_start)?
-            .to_vec();
-        io.counters().dma_out_since(t_copy);
+        let bytes = raw.to_vec();
+        counters.dma_out_since(t_copy);
         Ok(RawRows {
             m_rows,
             rows: staged.rows,
@@ -12061,6 +12074,10 @@ mod tests {
         free_calls: std::sync::atomic::AtomicUsize,
         /// Ordered log of submits, waits, and DMA transfers.
         events: std::sync::Mutex<Vec<&'static str>>,
+        /// Delay added to every DDR DMA transfer (IMEM writes use `bar4_block_delay_ms`).
+        dma_delay_ms: u64,
+        ddr_writes: std::sync::atomic::AtomicUsize,
+        ddr_reads: std::sync::atomic::AtomicUsize,
     }
 
     impl FaultDevice {
@@ -12078,6 +12095,25 @@ mod tests {
                 unlock_calls: std::sync::atomic::AtomicUsize::new(0),
                 free_calls: std::sync::atomic::AtomicUsize::new(0),
                 events: std::sync::Mutex::new(Vec::new()),
+                dma_delay_ms: 0,
+                ddr_writes: std::sync::atomic::AtomicUsize::new(0),
+                ddr_reads: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        /// `(DDR DMA writes, DDR DMA reads, IMEM writes)` so far.
+        fn transfer_counts(&self) -> (usize, usize, usize) {
+            (
+                Self::count(&self.ddr_writes),
+                Self::count(&self.ddr_reads),
+                Self::count(&self.imem_write_calls),
+            )
+        }
+
+        fn ddr_transfer(&self, counter: &std::sync::atomic::AtomicUsize) {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.dma_delay_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(self.dma_delay_ms));
             }
         }
 
@@ -12124,11 +12160,14 @@ mod tests {
                 if self.bar4_block_delay_ms > 0 {
                     std::thread::sleep(std::time::Duration::from_millis(self.bar4_block_delay_ms));
                 }
+            } else {
+                self.ddr_transfer(&self.ddr_writes);
             }
             self.inner.dma_write(npu_phy_addr, src)
         }
         fn dma_read(&self, npu_phy_addr: u64, dst: &mut [u8]) -> aries_ioctl::Result<()> {
             self.log("dma_read");
+            self.ddr_transfer(&self.ddr_reads);
             self.inner.dma_read(npu_phy_addr, dst)
         }
         fn lock_cores(
@@ -13541,9 +13580,10 @@ mod tests {
                 let dispatch = report.dispatch.unwrap();
                 assert_eq!(dispatch.prefill.dispatches, seq_dispatch.prefill.dispatches);
                 for phase in [&dispatch.prefill, &dispatch.decode] {
-                    assert!(phase.dma_in_ms > 0.0 && phase.imem_ms > 0.0 && phase.dma_out_ms > 0.0);
-                    let parts = phase.dma_in_ms + phase.imem_ms + phase.dma_out_ms;
-                    assert!((phase.io_ms - parts).abs() < 1e-9);
+                    let parts =
+                        [phase.dma_in_ms, phase.imem_ms, phase.dma_out_ms].map(Option::unwrap);
+                    assert!(parts.iter().all(|&ms| ms > 0.0));
+                    assert!((phase.io_ms - parts.iter().sum::<f64>()).abs() < 1e-9);
                 }
             }
         }
@@ -13758,6 +13798,134 @@ mod tests {
             assert_eq!(fault.events.lock().unwrap().last(), Some(&"wait"));
             assert_eq!(Arc::strong_count(&fault), 1);
         }
+    }
+
+    /// Every DDR DMA transfer and IMEM upload is charged exactly once, to its own part of `io_ms`,
+    /// on the staged, regular batched, and blocking M=1 paths, with the shared I/O arena on and
+    /// off. Each transfer sleeps `DELAY_MS`, so a missed interval or a double count moves a part
+    /// by at least that much.
+    #[test]
+    fn dispatch_io_split_charges_each_transfer_once() {
+        const DELAY_MS: u64 = 20;
+        const HOST_SLACK_MS: f64 = 15.0;
+        let pack = synthetic_mxqv8_qwen3_pack(&[4, 8]);
+        let reader = MxqPackArchive::open(&pack.0).unwrap();
+        for shared_io in [true, false] {
+            let mut fault = FaultDevice::new(Arc::new(MockDevice::new()));
+            fault.bar4_block_delay_ms = DELAY_MS;
+            fault.dma_delay_ms = DELAY_MS;
+            let fault = Arc::new(fault);
+            let dev: Arc<dyn AriesDevice> = fault.clone();
+            dev.lock_cores(CoreSelection::all(), LockCoreMode::All)
+                .unwrap();
+            let mut alloc = BankAllocator::new(4);
+            let (req_in, req_out) = pack_batched_arena_requirements(&reader, 4096, 4096).unwrap();
+            let mut io =
+                SharedIoArena::new(&dev, &mut alloc, req_in, req_out, false, shared_io).unwrap();
+            let proj = load_sharded_proj(
+                &reader,
+                "layer_00_o_proj",
+                &PackBackend::Mock,
+                Some(&dev),
+                &mut alloc,
+                Some(&io),
+                shared_io,
+            )
+            .unwrap();
+            let x = vec![0.25f32; 8 * 512];
+            let mut out = vec![0.0f32; 8 * 512];
+            let mut npu_ns = 0u64;
+            for path in ["staged", "batched", "m1"] {
+                let before = io.counters().totals();
+                let (w0, r0, i0) = fault.transfer_counts();
+                match path {
+                    "staged" => {
+                        let mut npu = PrefillNpu {
+                            backend: &PackBackend::Mock,
+                            dev: Some(&dev),
+                            io: Some(&mut io),
+                            timeout_ms: 1000,
+                            npu_ns: &mut npu_ns,
+                        };
+                        let staged = stage_single_dispatch(&proj, 8, &x).unwrap();
+                        let mask = npu.launch(&proj, &staged).unwrap();
+                        npu.complete(&proj, staged, mask, None).unwrap();
+                    }
+                    "batched" => run_sharded_proj_batched_overlap(
+                        &proj,
+                        8,
+                        &x,
+                        &PackBackend::Mock,
+                        Some(&dev),
+                        Some(&mut io),
+                        1000,
+                        &mut out,
+                        &mut npu_ns,
+                        &mut || Ok(()),
+                    )
+                    .unwrap(),
+                    _ => run_sharded_proj(
+                        &proj,
+                        &x[..512],
+                        &PackBackend::Mock,
+                        Some(&dev),
+                        Some(&mut io),
+                        1000,
+                        &mut out[..512],
+                        &mut npu_ns,
+                    )
+                    .unwrap(),
+                }
+                let report = io.counters().totals().since(before);
+                let (w, r, i) = fault.transfer_counts();
+                assert!(w > w0 && r > r0 && i > i0, "{path} shared_io={shared_io}");
+                for (part, ms, n) in [
+                    ("dma_in", report.dma_in_ms, w - w0),
+                    ("imem", report.imem_ms, i - i0),
+                    ("dma_out", report.dma_out_ms, r - r0),
+                ] {
+                    let ms = ms.unwrap();
+                    let floor = (n as u64 * DELAY_MS) as f64;
+                    assert!(
+                        ms >= floor && ms < floor + HOST_SLACK_MS,
+                        "{path} shared_io={shared_io} {part}: {ms} ms for {n} transfers"
+                    );
+                }
+                let parts = [report.dma_in_ms, report.imem_ms, report.dma_out_ms];
+                let sum: f64 = parts.iter().map(|ms| ms.unwrap()).sum();
+                assert!((report.io_ms - sum).abs() < 1e-9);
+            }
+        }
+    }
+
+    /// A report written before the io split existed keeps `io_ms` and reads its split as absent,
+    /// not as zero; new reports always carry the split.
+    #[test]
+    fn dispatch_reports_without_the_io_split_read_as_absent() {
+        let old = r#"{"dispatches":114,"quant_ms":0.07,"io_ms":2.0,"dequant_ms":0.18}"#;
+        let report: DispatchPhaseReport = serde_json::from_str(old).unwrap();
+        assert_eq!(report.io_ms, 2.0);
+        assert_eq!(
+            (report.dma_in_ms, report.imem_ms, report.dma_out_ms),
+            (None, None, None)
+        );
+        let json = serde_json::to_value(&report).unwrap();
+        assert!(json.get("dma_in_ms").is_none() && json.get("io_ms").is_some());
+
+        let counters = DispatchCounters::default();
+        let before = counters.totals();
+        // A pause between two back-to-back parts lands in the later part, not nowhere.
+        let t0 = Instant::now();
+        let t1 = counters.dma_in_since(t0);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let t2 = counters.imem_since(t1);
+        counters.dma_out_since(t2);
+        let new = counters.totals().since(before);
+        assert!(new.imem_ms.unwrap() >= 5.0);
+        let round: DispatchPhaseReport =
+            serde_json::from_str(&serde_json::to_string(&new).unwrap()).unwrap();
+        assert_eq!(round, new);
+        assert!(new.dma_in_ms.is_some() && new.imem_ms.is_some() && new.dma_out_ms.is_some());
     }
 
     /// Host work that panics while an overlapped dispatch runs still waits for the dispatch before
