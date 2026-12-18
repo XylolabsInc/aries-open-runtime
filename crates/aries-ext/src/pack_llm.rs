@@ -5510,6 +5510,11 @@ impl RopeTable {
     }
 }
 
+/// Query rows per block in [`FlatKvCache::attend_rows_blocked`].
+const ATTN_ROW_BLOCK: usize = 8;
+/// Keys per V tile of the PV pass in [`FlatKvCache::attend_rows_blocked`].
+const ATTN_KEY_TILE: usize = 64;
+
 pub(crate) struct FlatKvCache {
     max_seq: usize,
     n_kv_heads: usize,
@@ -5695,6 +5700,180 @@ impl FlatKvCache {
         self.attend_row_inline(q, seq_len, n_heads, scale, sliding_window, scores_buf, out);
     }
 
+    /// Causal attention for query rows `r_lo..r_hi` of a prompt chunk starting at `chunk_start`,
+    /// written to `out` (row `r_lo` first).
+    ///
+    /// Rows go in blocks of up to `row_block`, and every row of a block must have its window
+    /// start at the same key: pass 1 unless no row's window starts after key 0. For each block
+    /// and each group of query heads that share a KV head, every group of 4 keys (QK) and every
+    /// V tile of [`ATTN_KEY_TILE`] keys (PV) serves all of those rows and heads before moving on,
+    /// and four queries at a time share each key load in `dot4x4_f32`. Each (row, head, key) dot
+    /// product uses the same 4-key grouping and the same arithmetic as
+    /// [`Self::attend_head_into`] (`dot4x4_f32` matches `dot4_f32` bit for bit). The running
+    /// maximum, softmax and normalisation are per row in key order, and the PV sum runs in key
+    /// order through [`axpy_pv_accumulate`], so the output is bit-identical to the per-row path.
+    #[allow(clippy::too_many_arguments)]
+    fn attend_rows_blocked(
+        &self,
+        chunk_start: usize,
+        r_lo: usize,
+        r_hi: usize,
+        q_rows: &[f32],
+        q_stride: usize,
+        n_heads: usize,
+        scale: f32,
+        sliding_window: Option<usize>,
+        row_block: usize,
+        out: &mut [f32],
+    ) {
+        use crate::host_simd::{
+            axpy_pv_accumulate, dot_f32, dot4_f32, dot4x4_f32, scale_inplace,
+            softmax_exp_sum_inplace,
+        };
+        let hd = self.head_dim;
+        let q_dim = n_heads * hd;
+        let gqa = (n_heads / self.n_kv_heads.max(1)).max(1);
+        let mut scores: Vec<f32> = Vec::new();
+        let mut maxs: Vec<f32> = Vec::new();
+        let mut b0 = r_lo;
+        let t_start = |seq_len: usize| match sliding_window {
+            Some(w) if w > 0 => seq_len.saturating_sub(w),
+            _ => 0,
+        };
+        while b0 < r_hi {
+            let b1 = (b0 + row_block.max(1)).min(r_hi);
+            let nb = b1 - b0;
+            // Keys are indexed from the block's shared window start `t_lo`, as in
+            // `attend_head_into`, so its 4-key groups start there too.
+            let t_lo = t_start(chunk_start + b0 + 1);
+            debug_assert_eq!(t_start(chunk_start + b1), t_lo);
+            // Window of the block's last (longest) row.
+            let max_win = chunk_start + b1 - t_lo;
+            let win = |i: usize| chunk_start + b0 + i + 1 - t_lo;
+            let mut h0 = 0usize;
+            while h0 < n_heads {
+                let kv_h = h0 / gqa;
+                let h1 = ((kv_h + 1) * gqa).min(n_heads);
+                let ng = h1 - h0;
+                let base = (kv_h * self.max_seq + t_lo) * hd;
+                let k = &self.k[base..base + max_win * hd];
+                let v = &self.v[base..base + max_win * hd];
+                scores.clear();
+                scores.resize(nb * ng * max_win, 0.0);
+                maxs.clear();
+                maxs.resize(nb * ng, f32::NEG_INFINITY);
+                let q_of = |i: usize, g: usize| {
+                    let at = (b0 + i) * q_stride + (h0 + g) * hd;
+                    &q_rows[at..at + hd]
+                };
+
+                // QK^T, one group of 4 keys at a time for every row and head of the block. A row
+                // takes a group as a whole (`dot4_f32`, or four rows at once through
+                // `dot4x4_f32`, which gives the same bits) while all 4 keys lie in its window,
+                // and its last 1-3 keys one by one (`dot_f32`), exactly as `attend_head_into`
+                // groups them. Each row still sees its keys in increasing order.
+                let mut wi = 0usize;
+                while wi < max_win {
+                    let ks: [&[f32]; 4] = std::array::from_fn(|j| {
+                        let t = (wi + j).min(max_win - 1);
+                        &k[t * hd..(t + 1) * hd]
+                    });
+                    // Windows grow with the row index, so rows with the full group are a suffix.
+                    let first_full = (0..nb).find(|&i| win(i) >= wi + 4).unwrap_or(nb);
+                    let n_full = (nb - first_full) * ng;
+                    let query = |x: usize| (first_full + x / ng, x % ng);
+                    let mut store = |i: usize, g: usize, dots: [f32; 4]| {
+                        let slot = i * ng + g;
+                        let row = &mut scores[slot * max_win..(slot + 1) * max_win];
+                        let mut m = maxs[slot];
+                        for (jj, &d) in dots.iter().enumerate() {
+                            let sv = d * scale;
+                            row[wi + jj] = sv;
+                            if sv > m {
+                                m = sv;
+                            }
+                        }
+                        maxs[slot] = m;
+                    };
+                    let mut x = 0usize;
+                    while x + 4 <= n_full {
+                        let quad: [(usize, usize); 4] = std::array::from_fn(|y| query(x + y));
+                        let qs: [&[f32]; 4] = quad.map(|(i, g)| q_of(i, g));
+                        let dots = dot4x4_f32(qs, ks[0], ks[1], ks[2], ks[3]);
+                        for (y, (i, g)) in quad.into_iter().enumerate() {
+                            store(i, g, dots[y]);
+                        }
+                        x += 4;
+                    }
+                    while x < n_full {
+                        let (i, g) = query(x);
+                        store(i, g, dot4_f32(q_of(i, g), ks[0], ks[1], ks[2], ks[3]));
+                        x += 1;
+                    }
+                    // Rows whose window ends inside this group: their last keys one by one.
+                    for i in 0..first_full {
+                        let w = win(i);
+                        if w <= wi {
+                            continue;
+                        }
+                        for g in 0..ng {
+                            let q = q_of(i, g);
+                            let slot = i * ng + g;
+                            let mut m = maxs[slot];
+                            for t in wi..w {
+                                let sv = dot_f32(q, &k[t * hd..(t + 1) * hd]) * scale;
+                                scores[slot * max_win + t] = sv;
+                                if sv > m {
+                                    m = sv;
+                                }
+                            }
+                            maxs[slot] = m;
+                        }
+                    }
+                    wi += 4;
+                }
+
+                // Softmax per row and head, then zero the outputs the PV pass accumulates into.
+                for i in 0..nb {
+                    for g in 0..ng {
+                        let slot = i * ng + g;
+                        let row = &mut scores[slot * max_win..slot * max_win + win(i)];
+                        let sum = softmax_exp_sum_inplace(row, maxs[slot]);
+                        let inv = (1.0f64 / sum.max(1e-30)) as f32;
+                        scale_inplace(row, inv);
+                        let o = (b0 - r_lo + i) * q_dim + (h0 + g) * hd;
+                        out[o..o + hd].fill(0.0);
+                    }
+                }
+
+                // PV: one value tile at a time, accumulated in key order.
+                let mut t0 = 0usize;
+                while t0 < max_win {
+                    let t1 = (t0 + ATTN_KEY_TILE).min(max_win);
+                    for i in 0..nb {
+                        let end = t1.min(win(i));
+                        if t0 >= end {
+                            continue;
+                        }
+                        for g in 0..ng {
+                            let slot = i * ng + g;
+                            let o = (b0 - r_lo + i) * q_dim + (h0 + g) * hd;
+                            axpy_pv_accumulate(
+                                &scores[slot * max_win + t0..slot * max_win + end],
+                                &v[t0 * hd..end * hd],
+                                hd,
+                                &mut out[o..o + hd],
+                            );
+                        }
+                    }
+                    t0 = t1;
+                }
+                h0 = h1;
+            }
+            b0 = b1;
+        }
+    }
+
     /// Causal batched prefill attention over `rows` contiguous query tokens starting at `chunk_start`.
     ///
     /// Expects `K`/`V` for `chunk_start..chunk_start + rows` to already be written into the cache.
@@ -5739,26 +5918,29 @@ impl FlatKvCache {
         let total_win: usize = (0..rows).map(win_for).sum();
         let total_macs = total_win.saturating_mul(q_dim);
         let n_threads = crate::host_simd::host_thread_cap().min(rows);
+        // Rows whose windows all start at key 0 (no sliding window, or one that still covers the
+        // whole chunk) share their key grouping and go in blocks; otherwise each row's window
+        // starts at its own key and rows go one at a time (still sharing K/V across heads).
+        let row_block = match sliding_window {
+            Some(w) if w > 0 && chunk_start + rows > w => 1,
+            _ => ATTN_ROW_BLOCK,
+        };
 
         if rows == 1 || n_threads <= 1 || total_macs < 262_144 {
-            let max_win = win_for(rows - 1);
-            let mut scores_buf = vec![0.0f32; max_win];
-            for r in 0..rows {
-                let q_r = &q_rows[r * q_stride..r * q_stride + q_dim];
-                let out_r = &mut out_rows[r * q_dim..(r + 1) * q_dim];
-                self.attend_row_inline(
-                    q_r,
-                    chunk_start + r + 1,
-                    n_heads,
-                    scale,
-                    sliding_window,
-                    &mut scores_buf,
-                    out_r,
-                );
-            }
+            self.attend_rows_blocked(
+                chunk_start,
+                0,
+                rows,
+                q_rows,
+                q_stride,
+                n_heads,
+                scale,
+                sliding_window,
+                row_block,
+                &mut out_rows[..rows * q_dim],
+            );
             return;
         }
-
         // Work-balanced contiguous row splits using cumulative causal window length.
         let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(n_threads);
         let mut chunk_lens: Vec<usize> = Vec::with_capacity(n_threads);
@@ -5790,23 +5972,18 @@ impl FlatKvCache {
             n_threads,
             |ci, slice_out| {
                 let (r_start, r_end) = ranges[ci];
-                let count = r_end - r_start;
-                let max_win = win_for(r_end - 1);
-                let mut scores_buf = vec![0.0f32; max_win];
-                for local_r in 0..count {
-                    let r = r_start + local_r;
-                    let q_r = &q_rows[r * q_stride..r * q_stride + q_dim];
-                    let out_r = &mut slice_out[local_r * q_dim..(local_r + 1) * q_dim];
-                    self.attend_row_inline(
-                        q_r,
-                        chunk_start + r + 1,
-                        n_heads,
-                        scale,
-                        sliding_window,
-                        &mut scores_buf,
-                        out_r,
-                    );
-                }
+                self.attend_rows_blocked(
+                    chunk_start,
+                    r_start,
+                    r_end,
+                    q_rows,
+                    q_stride,
+                    n_heads,
+                    scale,
+                    sliding_window,
+                    row_block,
+                    slice_out,
+                );
             },
         );
     }
@@ -9631,6 +9808,75 @@ mod tests {
                         "cap {cap} final"
                     );
                     assert_eq!(bits(&seq.scratch.xn), bits(&ovl_all[prompt.len() - 1]));
+                }
+            }
+        }
+    }
+
+    /// Blocked batched attention gives the same bits as attending each row on its own, for MHA,
+    /// GQA and MQA head layouts, odd head sizes, chunk offsets, single rows, partial row blocks
+    /// and key tiles, sliding windows that cover the chunk (blocked) or not (per-row fallback),
+    /// and both the single-thread and the threaded path.
+    #[test]
+    fn blocked_batch_attention_matches_per_row_attention_bit_for_bit() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            ((seed >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 4.0
+        };
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+        for (n_heads, n_kv, hd) in [
+            (16, 8, 128),
+            (8, 1, 256),
+            (4, 4, 64),
+            (6, 2, 80),
+            (3, 1, 32),
+        ] {
+            for chunk_start in [0usize, 5, 61, 130] {
+                for rows in [1usize, 2, 7, 8, 9, 33, 64, 70] {
+                    let seq = chunk_start + rows;
+                    let mut kv = FlatKvCache::new(seq + 3, n_kv, hd).unwrap();
+                    for pos in 0..seq {
+                        let k: Vec<f32> = (0..n_kv * hd).map(|_| rnd()).collect();
+                        let v: Vec<f32> = (0..n_kv * hd).map(|_| rnd()).collect();
+                        kv.write_pos(pos, &k, &v);
+                    }
+                    let q_stride = n_heads * hd + 2 * n_kv * hd;
+                    let q_rows: Vec<f32> = (0..rows * q_stride).map(|_| rnd()).collect();
+                    let q_dim = n_heads * hd;
+                    for window in [None, Some(seq), Some(seq + 4), Some(17)] {
+                        let mut got = vec![f32::NAN; rows * q_dim];
+                        kv.attend_batch_into(
+                            chunk_start,
+                            rows,
+                            &q_rows,
+                            q_stride,
+                            n_heads,
+                            0.0883,
+                            window,
+                            &mut got,
+                        );
+                        let mut want = vec![f32::NAN; rows * q_dim];
+                        let mut scores = vec![0.0f32; seq];
+                        for r in 0..rows {
+                            kv.attend_into(
+                                &q_rows[r * q_stride..r * q_stride + q_dim],
+                                chunk_start + r + 1,
+                                n_heads,
+                                0.0883,
+                                window,
+                                &mut scores,
+                                &mut want[r * q_dim..(r + 1) * q_dim],
+                            );
+                        }
+                        assert_eq!(
+                            bits(&got),
+                            bits(&want),
+                            "heads {n_heads}/{n_kv} hd {hd} start {chunk_start} rows {rows} window {window:?}"
+                        );
+                    }
                 }
             }
         }
