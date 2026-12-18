@@ -1,6 +1,9 @@
+<!-- SPDX-License-Identifier: Apache-2.0
+     Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc. -->
+
 # LLM, VLM, and ASR execution paths
 
-Generative text, vision-language, and speech pipelines on `main` in `aries-open-runtime` (MXQv8 single/multi-bank LLMs, `ImemTracker`, 64 MiB chunked DMA, `Qwen2-VL`, `Qwen3-VL`, `Qwen3-ASR`, legacy `320 B` IMEM reload, `0x8003` FP16 I/O, and legacy `< 1.4` `@RMI` broadcast).
+Generative text, vision-language, and speech pipelines in `aries-open-runtime`: MXQv8 single/multi-bank LLMs, `mxcc` `.mxqpack` (`MXQP` v1/v2) LLMs, `Qwen2-VL`, `Qwen3-VL`, and `Qwen3-ASR`.
 
 ## Path 1: public `mobilint/*-aries-rb` MXQv8 LLM bundles
 
@@ -10,23 +13,22 @@ Hugging Face bundles (`Qwen2.5-0.5B-Instruct`, `Qwen3-0.6B`, `Llama-3.2-1B-Instr
 
 MXQv8 shares one weight arena (`@BIN`) across multiple instruction variants (`@INB`) dispatched by an ordered predicate table (`@IVG`) keyed by core mode (`0x80 = Single`, `0x83 = Global4`, `0x84 = Global8`):
 
-- Every step evaluates `S` (new input rows, predicate type `3`, axis `0x2001`) and `P` (cached prefix length, predicate type `8`, axis `2`, op `5` = `<=`). First match wins.
-- Standard 8-entry dispatch schedule (`variant_id` `0..7`; unnamed variant `8` is staged in DDR but undispatched):
+- Every step evaluates `S` (new input rows, predicate type `3`, axis `0x2001`) and `P` (cached prefix length, predicate type `8`, axis `2`, op `5` = `<=`); first match wins.
+- Standard 8-entry schedule (`variant_id 0..7`; unnamed variant `8` stays undispatched):
   - `id 0` (`decode`): `S <= 1` (single-token decode or 1-row final prefill chunk).
-  - `id 1..3` (`prefill_128_cache_le_{4096,8192,12288}`): `S <= 128` with `P` caps (`3968`, `8064`, `12160`).
+  - `id 1..3` (`prefill_128_cache_le_{4096,8192,12288}`): `S <= 128` under `P` caps (`3968`, `8064`, `12160`).
   - `id 4` (`prefill_128`): `S <= 128` above `P = 12,160`.
-  - `id 5..7` (`prefill_cache_le_{4096,8192,12288}`): larger chunks (up to `256` or `512` rows) under model-specific `P` limits (`3584/7680/11776` on `Qwen3-0.6B`; `3072/7168/11264` on `Qwen2.5-0.5B`, `Llama-3.2-1B`, `Qwen3-1.7B`), falling back to `128`-row chunks past the highest limit.
-- Before submitting each step, the runtime activates the selected variant's `0xFF14` IMEM bootstrap (skipped if resident in `ImemTracker`) and writes BAR4 `@RMI` dynamic regs (`in_delta`, `out_delta`, `seq_len`, `cache_end = P + S`) at `0x1_08C0_0000` (Cluster 0) and `0x1_18C0_0000` (Cluster 1).
+  - `id 5..7` (`prefill_cache_le_{4096,8192,12288}`): `256`- or `512`-row chunks under model-specific `P` caps (`3584/7680/11776` on `Qwen3-0.6B`; `3072/7168/11264` on `Qwen2.5-0.5B`, `Llama-3.2-1B`, `Qwen3-1.7B`), falling back to `128`-row chunks past the top cap.
+- Before dispatch, the runtime loads the selected variant's `0xFF14` bootstrap (skipped if resident in `ImemTracker`) and writes BAR4 `@RMI` dynamic regs (`in_delta`, `out_delta`, `seq_len`, `cache_end = P + S`) at `0x1_08C0_0000` (Cluster 0) and `0x1_18C0_0000` (Cluster 1).
 
 ### `@CAD` KV cache and multi-bank 7B-8B models
 
-- `@CAD` declares two DDR buffers per layer (K and V), each `max_seq_len * num_key_value_heads * head_dim` bytes (1 B/elem for 16,384-token INT8 KV: `96 MiB` on `Qwen2.5-0.5B`, `256 MiB` on `Llama-3.2-1B`, `896 MiB` on `Qwen3-0.6B` and `Qwen3-1.7B`).
-- KV cache spans sit inside the relocated DDR plan and are zero-cleared over DMA before each sequence for deterministic KV replay.
-- Models exceeding one `4 GiB` bank (`Llama-3.1-8B-Instruct`, `7,550.8 MiB` in `global8`) allocate across Banks 0 and 1 and patch `MOVI`/`DMA_LOAD`/`DMA_STORE` via `AddressMap::PerBank`.
+- `@CAD` declares two DDR buffers per layer (K and V), `max_seq_len * num_key_value_heads * head_dim` bytes each (16,384-token INT8 KV: `96 MiB` on `Qwen2.5-0.5B`, `256 MiB` on `Llama-3.2-1B`, `896 MiB` on `Qwen3-0.6B` and `Qwen3-1.7B`), zero-cleared over DMA before each sequence for deterministic replay.
+- Models exceeding one `4 GiB` bank (`Llama-3.1-8B-Instruct`, `7,550.8 MiB` in `global8`) allocate across Banks 0 and 1 and relocate via `AddressMap::PerBank`.
 
-### Measured pure-Rust MXQv8 LLM performance (`fw 1.2.8`)
+### Pure-Rust MXQv8 LLM results (`fw 1.2.8`)
 
-Batch-1 greedy generation on MLA100 (`aries-open-driver@a1bfa28`, `aries-open-runtime@215992d` / `514ed02`, `fw 1.2.8`, IOMMU `DMA`, zero vendor user-space libraries; the host runs tokenization and embedding lookup):
+Batch-1 greedy generation on MLA100 (`aries-open-driver@a1bfa28`, `aries-open-runtime@215992d` / `514ed02`, `fw 1.2.8`, IOMMU `DMA`, zero vendor user-space libraries; host runs tokenization and embedding lookup):
 
 | Model | Mode | Resident DDR (MiB) | Prefill (ms) | TTFT (ms) | Decode (tokens/s) | Notes |
 | --- | --- | ---: | ---: | ---: | ---: | --- |
@@ -38,40 +40,30 @@ Batch-1 greedy generation on MLA100 (`aries-open-driver@a1bfa28`, `aries-open-ru
 | `mobilint/Qwen3-1.7B-aries-rb` | `global8` | 3,516.7 | 26.48 | 26.59 | 47.48 | 5 in / 24 out EN (`514ed02`) |
 | `mobilint/Llama-3.1-8B-Instruct-aries-rb` | `global8` | 7,550.8 | 87.72 | 87.83 | 13.92 | 6 in / 24 out EN (`514ed02`); spans DDR Banks 0 and 1 |
 
-## Path 2: `mxcc`-compiled `.mxqpack` LLMs (`skt/A.X-3.1-Light`)
+## Path 2: `mxcc`-compiled `.mxqpack` LLMs (`pack-llm`)
 
-`aries-open-compiler` (`mxcc compile-llm`) compiles HF `LlamaForCausalLM` `.safetensors` into a `.mxqpack` (`MXQP` v1) bundle of ARIES GEMM `.mxq` subgraphs across all 4 LPDDR4X banks (`aries-open-driver@a1bfa28`, `fw 1.2.8`, batch 1, greedy, MTP off):
+`aries-rt pack-llm` executes `.mxqpack` (`MXQP` v1/v2) LLM bundles compiled by `aries-open-compiler` (`mxcc compile-llm`), covering Llama (`skt/A.X-3.1-Light`, `Llama-3.*`), Qwen3, Qwen3.5 (GDN), and Gemma 4 (`E2B`/`E4B`/`12B`), including `MXQP v2` Hadamard rotation (`hadamard_block_v1`), 16-bit `PL_HL_S8S8` activations (`a16_s8s8_v1`), and overlapped batched prefill (`batched_gemm_v1`; see [fast-runtime-and-multimodal.md](fast-runtime-and-multimodal.md)).
 
-- Full 32-layer `skt/A.X-3.1-Light` (7.26B, `hidden_size = 4096`, `intermediate_size = 10880`, MHA 32/32, `vocab_size = 102400`) compiles in two build topologies:
-  - Per-projection 1-core build: `225` resident subgraphs (`32 x 7 = 224` linear projections plus `1` `lm_head` graph) at `3,483.25 MiB` (W4A8 + W8 head, `--parallel-qkv`, `11.87` EN / `11.84` KO tokens/s, `2.61` to `2.74 ms` host per token) or `6,546.94 MiB` (W8A8, `6.56` EN / `6.54` KO tokens/s, `2.95` to `3.51 ms` host per token).
-  - Vertically fused multi-core builds (`--fuse-qkv-mlp --oc-shards N` + `--mmap-imem`, AVX-512 host ops): `258` (2-core, `3,489.31 MiB`, `14.08` KO / `14.07` EN tokens/s), `516` (4-core, `3,497.31 MiB`, `14.70` KO / `14.69` EN tokens/s), or `1,032` (8-core, `3,521.31 MiB`, `14.51` KO / `14.46` EN tokens/s; W8A8 8-core `6,593.31 MiB`, `8.37` EN / `8.36` KO tokens/s) sharded subgraphs (`1.12` to `1.74 ms` host per token).
-- Execution split: linear projections and `lm_head` (single graph in 1-core builds; sharded across cores in fused builds) run on ARIES via `aries-open-driver`; RMSNorm, RoPE, SwiGLU, and cached attention run on host.
+- Linear projections and `lm_head` run on ARIES across all 4 DDR banks; RMSNorm, RoPE, SwiGLU/GeGLU, GDN recurrence, and cached attention run on host with SIMD kernels.
+- Measured 32-layer `skt/A.X-3.1-Light` (7.26B, `aries-open-driver@a1bfa28`, `fw 1.2.8`, batch 1, greedy, MTP off):
+  - 1-core (`225` subgraphs): `3,483.25 MiB` W4A8 + W8 head (`--parallel-qkv`, `11.87` EN / `11.84` KO tokens/s, `2.61-2.74 ms` host per token); `6,546.94 MiB` W8A8 (`6.56` EN / `6.54` KO tokens/s, `2.95-3.51 ms` host per token).
+  - Vertically fused multi-core (`--fuse-qkv-mlp --oc-shards N` + `--mmap-imem`, AVX-512 host ops): `258` subgraphs (2-core, `3,489.31 MiB`, `14.08` KO / `14.07` EN tokens/s), `516` (4-core, `3,497.31 MiB`, `14.70` KO / `14.69` EN tokens/s), `1,032` (8-core, `3,521.31 MiB`, `14.51` KO / `14.46` EN tokens/s; W8A8 8-core `6,593.31 MiB`, `8.37` EN / `8.36` KO tokens/s), with `1.12-1.74 ms` host per token.
 
 ## Path 3: vision-language models (VLM)
 
-Two pure-Rust VLM pipelines use `ImemTracker` so vision encoder and text decoder `.mxq` graphs coexist in DDR without clobbering IMEM:
+Two VLM pipelines share one `AriesRuntime` via `ImemTracker` so vision encoder and text decoder `.mxq` graphs coexist in DDR without clobbering IMEM:
 
 ### Qwen2-VL (`vlm.rs`)
 
-- Loads `*_vision_transformer.mxq` and `*_text_model.mxq` simultaneously.
-- Applies CLIP RGB normalization (`mean = [0.48145466, 0.4578275, 0.40821073]`, `std = [0.26862954, 0.2613026, 0.2757771]`), runs the vision encoder on NPU (`0x8003` FP16 outputs), and splices visual embeddings into `<|image_pad|>` slots of `inputs_embeds` before MXQv8 prefill and decode.
-- Live MLA100 result (`mobilint/Qwen2-VL-2B-Instruct`, `global8`, `fw 1.2.8`, `514ed02`, 64 vision tokens, `0x8003` FP16 + 10-core RMI): vision encode `99.81 ms`, text prefill `90.16 ms`, TTFT `189.97 ms`, decode `18.62` tokens/s.
+Loads `*_vision_transformer.mxq` and `*_text_model.mxq`, applies CLIP RGB normalization (`mean = [0.48145466, 0.4578275, 0.40821073]`, `std = [0.26862954, 0.2613026, 0.2757771]`), runs the vision encoder (`0x8003` FP16 outputs), and splices visual embeddings into `<|image_pad|>` slots before MXQv8 decode. On MLA100 (`mobilint/Qwen2-VL-2B-Instruct`, `global8`, `fw 1.2.8`, `514ed02`, 64 vision tokens): vision encode `99.81 ms`, text prefill `90.16 ms`, TTFT `189.97 ms`, decode `18.62` tokens/s.
 
 ### Qwen3-VL dynamic-resolution (`qwen3_vl.rs`)
 
-- Supports `2B`, `4B` (single-bank), and `8B` (multi-bank) Qwen3-VL bundles.
-- `smart_resize()` chooses aspect-ratio-preserving `(target_h, target_w)` multiples of `patch_size * merge_size` within `[min_pixels, max_pixels]`.
-- Vision encoder (`*_vision-W4V8.mxq`): 3 inputs (folded image patches, bilinear `pos_embed`, 2-D `rotateTensor`) -> 4 outputs (`merger` visual embeddings + 3 DeepStack feature tensors).
-- Text decoder (`*_text-W4V8.mxq`): 5 inputs (spliced `inputs_embeds`, 3 split DeepStack residual streams, interleaved 3-D M-RoPE `rotateTensor`) -> 1 logits output.
-- Live MLA100 result (`mobilint/Qwen3-VL-2B-Instruct`, `global8`, `fw 1.2.8`, `514ed02`, 234 merged vision tokens + 3 DeepStack streams + 3-D M-RoPE -> 24 output tokens): vision encode `128.87 ms`, text prefill `204.57 ms`, TTFT `339.54 ms`, decode `21.74` tokens/s.
+Supports `2B`, `4B` (single-bank), and `8B` (multi-bank) bundles. `smart_resize()` chooses `(target_h, target_w)` multiples of `patch_size * merge_size` within `[min_pixels, max_pixels]`. The vision encoder (`*_vision-W4V8.mxq`) takes folded image patches, bilinear `pos_embed`, and 2-D `rotateTensor` and emits `merger` visual embeddings plus 3 DeepStack feature streams; the text decoder (`*_text-W4V8.mxq`) consumes spliced `inputs_embeds`, 3 DeepStack streams, and interleaved 3-D M-RoPE `rotateTensor`. On MLA100 (`mobilint/Qwen3-VL-2B-Instruct`, `global8`, `fw 1.2.8`, `514ed02`, 234 merged vision tokens): vision encode `128.87 ms`, text prefill `204.57 ms`, TTFT `339.54 ms`, decode `21.74` tokens/s.
 
 ## Path 4: speech recognition (ASR)
 
-`crates/aries-rt/src/asr.rs` implements a pure-Rust audio frontend and NPU ASR pipeline for `Qwen3-ASR` bundles:
-
-- Reads RIFF/WAVE (`.wav`, PCM 16-bit signed or IEEE float 32-bit), downmixes to mono, linearly resamples to `16 kHz`, and computes log-mel spectrograms in Rust with zero external audio libraries.
-- Runs the audio encoder `.mxq` on NPU (`0x8003` FP16 tensors, legacy `< 1.4` `@RMI` broadcast where needed), splices audio embeddings into the prompt, and decodes autoregressively via MXQv8.
-- Live MLA100 results (`mobilint/Qwen3-ASR-1.7B`, `global8`, `fw 1.2.8`, `5f6424e`): EN (`1.97 s`, 2 chunks / 26 audio tokens) encoder `33.14 ms`, prefill `69.15 ms`, TTFT `69.16 ms`, decode `17.46` tokens/s; KO (`3.06 s`, 4 chunks / 40 audio tokens) encoder `62.48 ms`, prefill `92.71 ms`, TTFT `92.71 ms`, decode `17.45` tokens/s.
+`crates/aries-rt/src/asr.rs` decodes RIFF/WAVE (`.wav`, PCM s16 or IEEE f32), downmixes to mono, linearly resamples to `16 kHz`, and computes log-mel spectrograms in Rust with no external audio libraries. It runs the audio encoder `.mxq` on NPU (`0x8003` FP16, legacy `< 1.4` `@RMI` broadcast where needed), splices audio embeddings, and decodes via MXQv8. On MLA100 (`mobilint/Qwen3-ASR-1.7B`, `global8`, `fw 1.2.8`, `5f6424e`): EN (`1.97 s`, 2 chunks / 26 audio tokens) encoder `33.14 ms`, prefill `69.15 ms`, TTFT `69.16 ms`, decode `17.46` tokens/s; KO (`3.06 s`, 4 chunks / 40 audio tokens) encoder `62.48 ms`, prefill `92.71 ms`, TTFT `92.71 ms`, decode `17.45` tokens/s.
 
 ## Trademarks
 

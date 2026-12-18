@@ -3,11 +3,11 @@
 
 # Host SIMD kernels, pipelined execution, and multimodal sidecars
 
-This page describes the host SIMD kernel library, double-buffered execution pipeline, BAR4 write-combining burst helper, and generalized multimodal sidecar packs in `aries-open-runtime`.
+Host SIMD kernels, double-buffered execution, BAR4 write-combining bursts, overlapped batched prefill, and multimodal sidecar packs in `aries-open-runtime`.
 
 ## Host SIMD kernels (`aries-rt::simd_ops`, `quant`, `safetensors`)
 
-All host-side pre/post-processing and hybrid decoder ops dispatch at runtime on x86-64 (AVX-512F / AVX2+FMA / F16C) and statically to NEON on aarch64, with a scalar fallback kept for reference parity testing:
+Host pre/post-processing and hybrid decoder ops dispatch at runtime on x86-64 (AVX-512F / AVX2+FMA / F16C) and statically to NEON on aarch64, with scalar fallbacks for reference parity:
 
 | Module | Kernels | Architecture paths |
 | --- | --- | --- |
@@ -17,7 +17,7 @@ All host-side pre/post-processing and hybrid decoder ops dispatch at runtime on 
 | `aries_rt::asr` | Cached `OnceLock` Whisper 128-bin and 80-bin mel filterbanks with sparse non-zero mel bin spans (bit-identical to scalar) | All targets |
 | `aries_rt::qwen3_vl` | Bit-exact SIMD bilinear `pos_embed` interpolation and reusable `MRoPECache` | All targets |
 
-Run the reproducible microbenchmark comparing scalar baselines against the active SIMD paths:
+Compare scalar baselines against active SIMD paths:
 
 ```sh
 cargo run --release -p aries-rt --example simd_bench
@@ -25,27 +25,27 @@ cargo run --release -p aries-rt --example simd_bench
 
 ## BAR4 WC batching, `SharedIoArena`, and `DoubleBufferedPipeline`
 
-- `crates/aries-ioctl/src/linux.rs` writes strict 32-bit DWORD volatile stores on write-combining BAR4 windows (`MappedBarWindow::write_words32_sync`, `bar4_write_cached`, `bar4_write_blocks_batch`) with per-page last-dword PCIe readback and a 16-block stack fast path before spilling to heap allocation.
-- `aries_rt::fast_pipe::SharedIoArena` manages double-buffered pinned host buffers paired with NPU DDR input/output slots, BAR4 instruction-memory uploads, dynamic INT8 input quantization, and zero-dequantization greedy INT8 argmax.
-- `aries_rt::fast_pipe::DoubleBufferedPipeline` overlaps host quantization and output post-processing with asynchronous NPU execution across `SingleCore`, `MultiCore`, `Global4`, and `Global8` core modes.
+- `crates/aries-ioctl/src/linux.rs` issues 32-bit DWORD volatile stores on write-combining BAR4 windows (`MappedBarWindow::write_words32_sync`, `bar4_write_cached`, `bar4_write_blocks_batch`) with per-page last-dword PCIe readback and a 16-block stack fast path.
+- `aries_rt::fast_pipe::SharedIoArena` pairs double-buffered pinned host buffers with NPU DDR I/O slots, BAR4 IMEM uploads, dynamic INT8 input quantization, and zero-dequantization greedy INT8 argmax.
+- `aries_rt::fast_pipe::DoubleBufferedPipeline` overlaps host quantization and post-processing with asynchronous NPU execution across `SingleCore`, `MultiCore`, `Global4`, and `Global8`.
 
 ## Overlapped batched prefill (on by default)
 
-`aries-rt pack-llm` keeps two prompt chunks in flight during batched prefill. While the NPU runs a projection for one chunk, the host runs the other chunk's attention, norms and activations, quantizes its next projection input, and dequantizes its previous output. Each chunk runs the same operations in the same order as the sequential path, and the earlier chunk always updates a layer's KV cache or recurrent state before the later chunk reads it, so logits are bit-identical. Decode is unchanged. `--no-prefill-overlap` (`PackLlmOptions::prefill_overlap = false`) prefills the chunks one after another instead; `--prefill-overlap` is still accepted.
+`aries-rt pack-llm` keeps two prompt chunks in flight during batched prefill. While the NPU runs a projection for one chunk, the host runs the other chunk's attention, norms, and activations, quantizes its next input, and dequantizes its previous output. Each chunk executes the same ops in the same order as the sequential path, and the earlier chunk updates KV cache or recurrent state before the later chunk reads it, so logits match bit-for-bit. Decode is unchanged. Pass `--no-prefill-overlap` (`PackLlmOptions::prefill_overlap = false`) to run chunks sequentially (`--prefill-overlap` stays accepted).
 
-On an MLA100 with Global8 M=64 packs, the overlap cut the mean TTFT@512 of two runs by 16-20% on Qwen3-1.7B and by 7-12% on Gemma-4-E2B-it, whose runs varied more. Logits matched the sequential path and `--cpu-sim` exactly.
+On an MLA100 with Global8 `M=64` packs, overlap reduced mean TTFT@512 across two runs by 16-20% on Qwen3-1.7B and 7-12% on Gemma-4-E2B-it (higher run-to-run variance), with logits matching the sequential path and `--cpu-sim` bit-for-bit.
 
-`--prefill-overlap-lag K` starts the earlier chunk `K` NPU phases ahead of the later one, which changes which host phases run while each projection is on the NPU. The default is 1 for Qwen/Llama packs and 0 for Gemma 4, the faster setting for each on that card. Logits are the same for every value.
+`--prefill-overlap-lag K` starts the earlier chunk `K` NPU phases ahead of the later one (default `1` for Qwen/Llama packs, `0` for Gemma 4; logits match for every `K`).
 
-If a dispatch fails, times out, or host work panics while it runs, the runner stops using the device. If a dispatch is still unconfirmed when the runner is dropped, the runner waits for it once more and releases the cores and DDR only if that wait succeeds. Otherwise it skips the unlock and the DDR free but still drops its device handles, so the driver reclaims both when the device closes or is reset.
+If a dispatch fails, times out, or host code panics while a dispatch is in flight, the runner stops issuing new work. On drop, if a dispatch remains unconfirmed, it waits once more and releases cores and DDR only if that wait succeeds; otherwise it skips direct core release and DDR free and drops its device handles so the kernel driver reclaims both on close or reset.
 
-`--mock-npu-us N` gives every `MockDevice` dispatch a simulated execution time of `N` µs and rejects DMA or a resubmit while a dispatch is in flight, which measures the overlap off-device.
+`--mock-npu-us N` simulates `N` us per `MockDevice` dispatch and rejects DMA or resubmission while a dispatch is active, letting you profile overlap off-device.
 
-`--dispatch-stats` adds `dispatch.prefill` and `dispatch.decode` to JSON reports: the dispatch count and the host time spent on input quantization (`quant_ms`), DMA and IMEM uploads (`io_ms`), and output dequantization (`dequant_ms`). With `--prompts-file`, it also reports `prefill_overlap` and the lag in use (`prefill_overlap_lag`). Without the flag, the report has the same fields as before.
+`--dispatch-stats` adds `dispatch.prefill` and `dispatch.decode` to JSON reports: dispatch count plus host time in quantization (`quant_ms`), DMA/IMEM uploads (`io_ms`), and dequantization (`dequant_ms`). With `--prompts-file`, it also records `prefill_overlap` and `prefill_overlap_lag`.
 
 ## Generalized multimodal sidecars (`--vision-pack`, `--audio-pack`)
 
-`aries_ext::multimodal_pack` adds family-aware `.mxqpack` sidecar loaders and prompt splicing beyond single-model VLM runners:
+`aries_ext::multimodal_pack` loads family-aware `.mxqpack` sidecars and splices embeddings into prompts:
 
 | Sidecar family | Architecture behavior |
 | --- | --- |
@@ -54,7 +54,7 @@ If a dispatch fails, times out, or host work panics while it runs, the runner st
 | `Qwen2-VL` (`Qwen2VlVision`) | `patch=14`, `2x2` spatial merge, contiguous 3D M-RoPE |
 | `Qwen3-ASR` (`Qwen3AsrAudio`) | Cached 128-bin Whisper log-mel extraction, chunked NPU audio encoder, and `qwen3_asr_tail_tokens` tail trimming |
 
-Both `aries-rt llm` and `aries-rt vlm` wire these paths cleanly:
+Both `aries-rt llm` and `aries-rt vlm` accept these flags:
 
 ```sh
 # Attach Qwen3-VL / Qwen2.5-VL vision and/or Qwen3-ASR audio sidecars to an LLM bundle
@@ -67,11 +67,11 @@ aries-rt llm --model Qwen3-VL-2B-Instruct-aries-rb/ \
 aries-rt vlm Qwen2.5-VL-3B-Instruct-aries-rb/ --image sample.ppm --mock --max-tokens 16
 ```
 
-Sidecar encoders load, execute, and drop before the LLM decoder allocates NPU DDR, keeping peak device memory bounded to one active model at a time.
+Sidecar encoders load, execute, and drop before the text decoder allocates NPU DDR, keeping peak device memory bounded to one active model.
 
 ## License
 
-Licensed under `Apache-2.0`. Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+`Apache-2.0`. Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
 ## Trademarks
 
