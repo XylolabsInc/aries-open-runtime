@@ -16,6 +16,7 @@ pub mod archive;
 pub mod dyn_params;
 pub mod error;
 pub mod expert_cache;
+pub(crate) mod host_simd;
 pub mod mesh;
 pub mod mma;
 pub mod multimodal_pack;

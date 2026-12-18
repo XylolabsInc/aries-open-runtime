@@ -20,14 +20,14 @@
 #![forbid(unsafe_code)]
 
 /// `64 / ln(2)` in binary64.
-const INV_LN2_64: f64 = f64::from_bits(0x4057_1547_652b_82fe);
+pub(crate) const INV_LN2_64: f64 = f64::from_bits(0x4057_1547_652b_82fe);
 /// High 26 mantissa bits of `ln(2) / 64` (exact multiplication with `|k| <= 9600`).
-const LN2_64_HI: f64 = f64::from_bits(0x3f86_2e42_fc00_0000);
+pub(crate) const LN2_64_HI: f64 = f64::from_bits(0x3f86_2e42_fc00_0000);
 /// Residual low bits `ln(2) / 64 - LN2_64_HI` (accurate to >75 bits combined).
-const LN2_64_LO: f64 = f64::from_bits(0x3dd7_d1cf_79ab_c9e4);
+pub(crate) const LN2_64_LO: f64 = f64::from_bits(0x3dd7_d1cf_79ab_c9e4);
 
 /// Exact binary64 encodings of `2^(j / 64)` for `j in 0..64`.
-const EXP2_TAB: [u64; 64] = [
+pub(crate) const EXP2_TAB: [u64; 64] = [
     0x3ff0_0000_0000_0000,
     0x3ff0_2c9a_3e77_8061,
     0x3ff0_59b0_d315_8574,
@@ -95,7 +95,7 @@ const EXP2_TAB: [u64; 64] = [
 ];
 
 /// Residual low bits `2^(j / 64) - EXP2_TAB[j]` in binary64 (>105-bit combined table accuracy).
-const EXP2_TAB_LO: [u64; 64] = [
+pub(crate) const EXP2_TAB_LO: [u64; 64] = [
     0x0000_0000_0000_0000,
     0xbc71_9083_535b_085d,
     0x3c8d_73e2_a475_b465,
@@ -165,7 +165,7 @@ const EXP2_TAB_LO: [u64; 64] = [
 /// IEEE-754 binary64 round-to-nearest-even bias (`1.5 * 2^52 = 0x4338_0000_0000_0000`).
 /// For any bounded finite `|z| <= 2^50`, adding this bias lands inside `[2^52, 2^53)` where ULP
 /// spacing is `1.0`, and subtracting it back is exact without calling platform `libm` (`rint`).
-const ROUND_TIES_EVEN_BIAS_F64: f64 = f64::from_bits(0x4338_0000_0000_0000);
+pub(crate) const ROUND_TIES_EVEN_BIAS_F64: f64 = f64::from_bits(0x4338_0000_0000_0000);
 
 /// Largest binary64 input whose `exp(x)` rounds to a finite binary64 value (`0x7fefffffffffff2a`).
 const EXP_F64_MAX_FINITE: f64 = f64::from_bits(0x4086_2e42_fefa_39ef);
