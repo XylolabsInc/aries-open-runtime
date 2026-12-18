@@ -2801,9 +2801,6 @@ impl QwenLlamaPackRunner {
                 logits.extend_from_slice(&self.scratch.logits);
             }
         }
-        if let Some(io) = &self.io {
-            io.flush_dispatch_trace();
-        }
         Ok(logits)
     }
 
@@ -2849,9 +2846,6 @@ impl QwenLlamaPackRunner {
         self.compute_logits(&mut npu_ns)?;
         let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let prefill_npu_ms = npu_ns as f64 / 1e6;
-        if let Some(io) = &self.io {
-            io.flush_dispatch_trace();
-        }
         Ok((self.scratch.logits.clone(), prefill_ms, prefill_npu_ms))
     }
 
@@ -2985,9 +2979,6 @@ impl QwenLlamaPackRunner {
         };
 
         let (runtime_version, runtime_commit) = runtime_build_info();
-        if let Some(io) = &self.io {
-            io.flush_dispatch_trace();
-        }
         Ok(PackGenReport {
             model_name: self.cfg.model_name.clone(),
             arch_family: format!("{:?}", self.cfg.arch_family),
