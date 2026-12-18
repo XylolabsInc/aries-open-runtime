@@ -9,6 +9,7 @@ use crate::error::{IoctlError, Result};
 use crate::transfer::{self, Limits, TransferBackend};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// Sparse byte-backed simulated NPU memory (DDR + internal IMEM).
 #[derive(Default)]
@@ -128,6 +129,12 @@ struct MockState {
     telemetry: HardwareTelemetry,
     stats: MockStats,
     hook: Option<MockComputeHook>,
+    /// Simulated execution time of every core dispatch (`Duration::ZERO` = completes at submit).
+    exec_time: Duration,
+    /// Reject DMA transfers while any simulated dispatch is still executing.
+    strict_busy_dma: bool,
+    /// Per-core instant at which the last simulated dispatch completes.
+    busy_until: [Option<Instant>; ARIES_NUM_ALL_CORES],
 }
 
 /// Complete simulated Mobilint ARIES / MLA100 card (2 clusters x 5 cores, 16 GiB DDR default).
@@ -185,6 +192,9 @@ impl MockDevice {
                 },
                 stats: MockStats::default(),
                 hook: None,
+                exec_time: Duration::ZERO,
+                strict_busy_dma: false,
+                busy_until: [None; ARIES_NUM_ALL_CORES],
             }),
             transfer_lock: Mutex::new(()),
         }
@@ -214,6 +224,20 @@ impl MockDevice {
         Ok(())
     }
 
+    /// Model a fixed execution time per core dispatch.
+    ///
+    /// Once set, `post_infer` marks the selected cores busy for `exec_time`, a second submit to a
+    /// still-busy core fails with `EBUSY` (the driver's running-core check), and `wait_done` blocks
+    /// until the dispatch completes. With `strict_busy_dma`, any DMA transfer issued while a
+    /// dispatch is executing fails with `EBUSY`, which catches host code that reuses I/O buffers
+    /// before waiting. `Duration::ZERO` restores instant completion.
+    pub fn set_exec_model(&self, exec_time: Duration, strict_busy_dma: bool) {
+        let mut st = self.state.lock().expect("mock lock");
+        st.exec_time = exec_time;
+        st.strict_busy_dma = strict_busy_dma && !exec_time.is_zero();
+        st.busy_until = [None; ARIES_NUM_ALL_CORES];
+    }
+
     pub fn set_compute_hook(&self, hook: MockComputeHook) {
         let mut st = self.state.lock().expect("mock lock");
         st.hook = Some(hook);
@@ -231,6 +255,48 @@ impl MockDevice {
 impl Default for MockDevice {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl MockState {
+    fn any_core_busy(&self, now: Instant) -> bool {
+        self.busy_until.iter().flatten().any(|&t| t > now)
+    }
+
+    /// Mark `selection` busy for one simulated dispatch, rejecting cores still executing.
+    fn start_dispatch(&mut self, selection: &CoreSelection, op: &'static str) -> Result<()> {
+        if self.exec_time.is_zero() {
+            return Ok(());
+        }
+        let now = Instant::now();
+        for i in 0..ARIES_NUM_ALL_CORES {
+            if selection.cores[i] && self.busy_until[i].is_some_and(|t| t > now) {
+                return Err(mock_errno(op, libc::EBUSY));
+            }
+        }
+        let done = now + self.exec_time;
+        for i in 0..ARIES_NUM_ALL_CORES {
+            if selection.cores[i] {
+                self.busy_until[i] = Some(done);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Sleep until `deadline`, spinning for the final stretch so short simulated dispatches stay accurate.
+fn wait_until(deadline: Instant) {
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return;
+        }
+        let left = deadline - now;
+        if left > Duration::from_micros(200) {
+            std::thread::sleep(left - Duration::from_micros(100));
+        } else {
+            std::hint::spin_loop();
+        }
     }
 }
 
@@ -327,6 +393,9 @@ impl TransferBackend for MockDevice {
         }
         if st.registered != Some((buf.as_ptr() as u64, buf.len(), direction)) {
             return Err(mock_errno("DMA_TRANSACTION", libc::EINVAL));
+        }
+        if st.strict_busy_dma && st.any_core_busy(Instant::now()) {
+            return Err(mock_errno("DMA_TRANSACTION", libc::EBUSY));
         }
         match direction {
             DmaDirection::ToDevice => {
@@ -597,6 +666,7 @@ impl AriesDevice for MockDevice {
                 return Err(IoctlError::CoreNotOwned { core: i });
             }
         }
+        st.start_dispatch(&selection, "POST_INFER")?;
         for i in 0..ARIES_NUM_ALL_CORES {
             if selection.cores[i] {
                 st.stats.core_infer_counts[i] += 1;
@@ -616,6 +686,7 @@ impl AriesDevice for MockDevice {
                 return Err(IoctlError::CoreNotOwned { core: i });
             }
         }
+        st.start_dispatch(&selection, "POST_INFER_CQ")?;
         for i in 0..ARIES_NUM_ALL_CORES {
             if selection.cores[i] {
                 st.stats.core_infer_counts[i] += 1;
@@ -628,7 +699,17 @@ impl AriesDevice for MockDevice {
         Ok(())
     }
 
-    fn wait_done(&self, _selection: CoreSelection, _timeout_ms: u64) -> Result<()> {
+    fn wait_done(&self, selection: CoreSelection, _timeout_ms: u64) -> Result<()> {
+        let deadline = {
+            let st = self.state.lock().expect("mock lock");
+            (0..ARIES_NUM_ALL_CORES)
+                .filter(|&i| selection.cores[i])
+                .filter_map(|i| st.busy_until[i])
+                .max()
+        };
+        if let Some(deadline) = deadline {
+            wait_until(deadline);
+        }
         Ok(())
     }
 
@@ -825,5 +906,77 @@ mod dma_tests {
         assert!(dev.dma_write(u64::MAX, &[1, 2]).is_err());
         dev.dma_write(ARIES_DRAM_BASE_ADDR, &[]).unwrap();
         assert_eq!(dev.stats().dma_pin_count, 1);
+    }
+}
+
+#[cfg(test)]
+mod exec_model_tests {
+    use super::*;
+
+    fn locked_mock() -> MockDevice {
+        let dev = MockDevice::new();
+        dev.lock_cores(CoreSelection::all(), LockCoreMode::All)
+            .unwrap();
+        dev
+    }
+
+    #[test]
+    fn zero_exec_time_keeps_instant_completion_and_allows_back_to_back_submits() {
+        let dev = locked_mock();
+        let sel = CoreSelection::from_bitmask(0b10_0001);
+        let op = CqBatchOp {
+            core_mask: sel.to_bitmask(),
+            cq_value: 0,
+            flags: 0,
+            timeout_ms: 100,
+        };
+        assert_eq!(dev.submit_batch(&[op]).unwrap(), 1);
+        assert_eq!(dev.submit_batch(&[op]).unwrap(), 1);
+        dev.dma_write(ARIES_DRAM_BASE_ADDR, &[1, 2, 3]).unwrap();
+        dev.wait_done(sel, 100).unwrap();
+    }
+
+    #[test]
+    fn busy_core_rejects_resubmit_and_dma_until_wait_done_returns() {
+        let dev = locked_mock();
+        dev.set_exec_model(Duration::from_millis(20), true);
+        let sel = CoreSelection::from_bitmask(0b10_0001);
+        let async_op = CqBatchOp {
+            core_mask: sel.to_bitmask(),
+            cq_value: 0,
+            flags: 0,
+            timeout_ms: 100,
+        };
+        let t0 = Instant::now();
+        dev.submit_batch(&[async_op]).unwrap();
+        assert!(t0.elapsed() < Duration::from_millis(20));
+        let busy = dev.submit_batch(&[async_op]).unwrap_err();
+        assert!(matches!(busy, IoctlError::Sys { errno, .. } if errno == libc::EBUSY));
+        assert!(dev.dma_write(ARIES_DRAM_BASE_ADDR, &[7; 64]).is_err());
+        dev.wait_done(sel, 100).unwrap();
+        assert!(t0.elapsed() >= Duration::from_millis(20));
+        dev.dma_write(ARIES_DRAM_BASE_ADDR, &[7; 64]).unwrap();
+
+        // A blocking submit waits for its own dispatch before returning.
+        let t1 = Instant::now();
+        let blocking = CqBatchOp {
+            flags: ARIES_OPEN_OP_WAIT_DONE,
+            ..async_op
+        };
+        dev.submit_batch(&[blocking]).unwrap();
+        assert!(t1.elapsed() >= Duration::from_millis(20));
+        dev.dma_write(ARIES_DRAM_BASE_ADDR, &[9; 64]).unwrap();
+    }
+
+    #[test]
+    fn non_strict_model_allows_dma_while_cores_execute() {
+        let dev = locked_mock();
+        dev.set_exec_model(Duration::from_millis(5), false);
+        let sel = CoreSelection::from_bitmask(0b10);
+        dev.post_infer(sel).unwrap();
+        dev.dma_write(ARIES_DRAM_BASE_ADDR, &[3; 16]).unwrap();
+        dev.wait_done(sel, 100).unwrap();
+        dev.post_infer(sel).unwrap();
+        dev.wait_done(sel, 100).unwrap();
     }
 }
