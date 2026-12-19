@@ -2797,10 +2797,6 @@ impl ShardedProj {
         Ok(total_n)
     }
 
-    pub(crate) fn common_prefill_rows(&self) -> Vec<usize> {
-        self.common_prefill_rows_iter().collect()
-    }
-
     /// Batched variant rows every shard has, in the first shard's order, without allocating.
     fn common_prefill_rows_iter(&self) -> impl Iterator<Item = usize> + '_ {
         let (first, rest) = self
@@ -7245,8 +7241,8 @@ fn run_sharded_proj_batched_impl(
         validate_shared_inputs(wave)?;
     }
 
-    let common_rows = proj.common_prefill_rows();
-    if rows_valid == 1 || common_rows.is_empty() || matches!(backend, PackBackend::CpuSim) {
+    let batched = proj.common_prefill_rows_iter().next().is_some();
+    if rows_valid == 1 || !batched || matches!(backend, PackBackend::CpuSim) {
         for r in 0..rows_valid {
             run_sharded_proj(
                 proj,
@@ -7284,11 +7280,13 @@ fn run_sharded_proj_batched_impl(
             row_off += 1;
             continue;
         }
-        let m_var = common_rows
-            .iter()
-            .copied()
+        let m_var = proj
+            .common_prefill_rows_iter()
             .find(|&m| m >= rem)
-            .unwrap_or(*common_rows.last().expect("non-empty common_rows"));
+            .or_else(|| proj.common_prefill_rows_iter().last())
+            .ok_or_else(|| {
+                ExtRuntimeError::Validation(format!("{}: no batched variant", proj.label()))
+            })?;
         let take = rem.min(m_var);
         for wave in proj.shards.chunks(proj.wave_size()) {
             validate_shared_batched_inputs(wave, m_var)?;
@@ -18232,6 +18230,77 @@ pub(crate) mod tests {
                 .unwrap_err()
                 .to_string();
             assert!(err.contains("row 0 col 3"), "{err}");
+        }
+    }
+
+    /// [`output_offsets`] names the bytes the readback reads for each output, in both layouts
+    /// and both output widths: changing exactly such a byte changes exactly that output, and the
+    /// expected-region codec round-trips in each layout.
+    #[test]
+    fn output_offsets_match_the_readback_in_both_layouts() {
+        let pack = synthetic_mxqv8_qwen3_pack(&[4, 8]);
+        let reader = MxqPackArchive::open(&pack.0).unwrap();
+        let dev: Arc<dyn AriesDevice> = Arc::new(MockDevice::new());
+        dev.lock_cores(CoreSelection::all(), LockCoreMode::All)
+            .unwrap();
+        let mut alloc = BankAllocator::new(4);
+        let (req_in, req_out) = pack_batched_arena_requirements(&reader, 4096, 4096).unwrap();
+        let io = SharedIoArena::new(&dev, &mut alloc, req_in, req_out, false, true).unwrap();
+        let mut proj = load_sharded_proj(
+            &reader,
+            "layer_00_o_proj",
+            &PackBackend::Mock,
+            Some(&dev),
+            &mut alloc,
+            Some(&io),
+            true,
+        )
+        .unwrap();
+        let m = proj.single_dispatch_rows(8).unwrap();
+        let (k, n) = (proj.input_k().unwrap(), proj.output_n());
+        let x: Vec<f32> = (0..8 * k)
+            .map(|i| ((i * 37 % 101) as f32 - 50.0) / 25.0)
+            .collect();
+        let vi = proj.shards[0]
+            .prefill_variants
+            .iter()
+            .position(|v| v.rows == m)
+            .unwrap();
+        let len = proj.shards[0].prefill_variants[vi].out_bytes;
+        let tiles = n.div_ceil(ARIES_TILE_OC);
+        for layout in [
+            GemmOutputLayout::PlanarPerOcTile,
+            GemmOutputLayout::RowMajor,
+        ] {
+            for out_is_16 in [true, false] {
+                let shard = &mut proj.shards[0];
+                shard.out_is_16 = out_is_16;
+                let var = &mut shard.prefill_variants[vi];
+                var.output_layout = layout;
+                // A row-major row holds all of one row's tiles, 128 bytes each in O16.
+                var.out_row_bytes = if out_is_16 { tiles * 128 } else { n };
+                let base: Vec<u8> = (0..len).map(|i| (i * 7 + 1) as u8).collect();
+                let before = proj.decode_output_region(8, &x, &base).unwrap();
+                for (r, c) in [(0, 0), (0, 63), (1, 64), (3, 200), (7, n - 1)] {
+                    let var = &proj.shards[0].prefill_variants[vi];
+                    let (hi, lo) = output_offsets(var, out_is_16, r, c);
+                    for off in std::iter::once(hi).chain(lo) {
+                        let mut raw = base.clone();
+                        raw[off] ^= 0x10;
+                        let after = proj.decode_output_region(8, &x, &raw).unwrap();
+                        let changed: Vec<usize> = (0..before.len())
+                            .filter(|&i| before[i].to_bits() != after[i].to_bits())
+                            .collect();
+                        assert_eq!(
+                            changed,
+                            vec![r * n + c],
+                            "{layout:?} o16={out_is_16} r={r} c={c} byte {off}"
+                        );
+                    }
+                }
+                let (expect, offsets) = proj.expected_output_region(8, &x, &before).unwrap();
+                assert!(offsets.iter().all(|&o| expect[o] == base[o]));
+            }
         }
     }
 
