@@ -188,8 +188,9 @@ enum Command {
     PackProbe {
         /// Path to the .mxqpack bundle
         pack: PathBuf,
-        /// Comma-separated projection base names (e.g. layer_00_qkv_proj,layer_00_o_proj)
-        #[arg(long)]
+        /// Comma-separated projection base names (e.g. layer_00_qkv_proj,layer_00_o_proj); not
+        /// needed with --write-placement
+        #[arg(long, required_unless_present = "write_placement", default_value = "")]
         names: String,
         /// Input rows per dispatch (selects the batched variant)
         #[arg(long, default_value_t = 128)]
@@ -197,10 +198,11 @@ enum Command {
         /// Sequential dispatches per projection and mode
         #[arg(long, default_value_t = 1)]
         repeats: usize,
-        /// Bytes of each host DMA into a scratch DDR region issued while a dispatch runs (0 = none)
+        /// Bytes of each scratch-region DMA transfer issued while a dispatch runs (0 = none):
+        /// host-to-device in split_dma, device-to-host in split_dma_read
         #[arg(long, default_value_t = 0)]
         dma_noise_bytes: usize,
-        /// Host DMA writes issued while each such dispatch runs
+        /// Scratch-region DMA transfers issued while each such dispatch runs
         #[arg(long, default_value_t = 0)]
         dma_noise_reps: usize,
         /// Comma-separated modes per projection and repeat: seq, split, split_dma, split_dma_read
@@ -216,7 +218,8 @@ enum Command {
         /// streams as a pack-llm run; a projection whose digest differs is not dispatched
         #[arg(long)]
         placement: Option<PathBuf>,
-        /// Only trace pack-llm's placement of the whole pack on a MockDevice into this JSON file
+        /// Only trace pack-llm's placement of the whole pack (default pack-llm options apart from
+        /// --banks) on a MockDevice into this JSON file
         #[arg(long)]
         write_placement: Option<PathBuf>,
         /// Seed of the input rows

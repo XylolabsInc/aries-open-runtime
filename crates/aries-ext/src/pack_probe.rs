@@ -42,8 +42,9 @@ pub struct ProbeOptions {
     pub seed: u64,
     /// Sequential dispatches per projection, each compared with the reference.
     pub repeats: usize,
-    /// Bytes of each host-to-device DMA issued into a scratch DDR region while a dispatch runs
-    /// (`0` = none). Each such dispatch is also compared with the reference.
+    /// Bytes of each scratch-region DMA transfer issued while a dispatch runs (`0` = none):
+    /// host-to-device in `split_dma`, device-to-host in `split_dma_read`. Each such dispatch is
+    /// also compared with the reference.
     pub dma_noise_bytes: usize,
     /// DMA writes issued while each such dispatch runs.
     pub dma_noise_reps: usize,
@@ -84,7 +85,8 @@ pub struct ProbeRecord {
     pub host_work_us: f64,
     /// Whole projection call (input staging, DMA, dispatch, output DMA, dequant), in microseconds.
     pub wall_us: f64,
-    /// Host DMA bytes written into the scratch region during the dispatch.
+    /// Scratch-region bytes transferred during the dispatch (written in `split_dma`, read back
+    /// in `split_dma_read`).
     pub dma_noise_bytes: usize,
     pub exact: bool,
     pub mismatches: usize,
@@ -114,14 +116,76 @@ fn input_rows(rows: usize, k: usize, seed: u64) -> Vec<f32> {
         .collect()
 }
 
-fn read_f32(path: &Path, len: usize) -> Result<Vec<f32>> {
-    let bytes = std::fs::read(path)?;
-    if bytes.len() != len * 4 {
+/// Reference file name for projection `name`. Projection names come from the command line, so
+/// only plain names are accepted: no separators, no leading dot.
+fn reference_file_name(name: &str, rows: usize, seed: u64) -> Result<String> {
+    let plain = !name.is_empty()
+        && !name.starts_with('.')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+    if !plain {
         return Err(ExtRuntimeError::Validation(format!(
-            "{}: {} bytes, expected {}",
+            "projection name {name:?} is not a plain file name"
+        )));
+    }
+    Ok(format!("{name}.rows{rows}.seed{seed}.f32"))
+}
+
+/// Open a file under the reference directory without following a symbolic link at its name.
+/// A write creates a new file and never overwrites (`O_CREAT | O_EXCL` does not follow links);
+/// a read refuses a link and checks that the file opened is the one that was inspected.
+fn open_reference(path: &Path, create: bool) -> Result<std::fs::File> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    if create {
+        return Ok(std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .open(path)?);
+    }
+    let seen = std::fs::symlink_metadata(path)?;
+    if !seen.file_type().is_file() {
+        return Err(ExtRuntimeError::Validation(format!(
+            "{}: not a regular file",
+            path.display()
+        )));
+    }
+    let f = std::fs::File::open(path)?;
+    let got = f.metadata()?;
+    if (got.dev(), got.ino()) != (seen.dev(), seen.ino()) {
+        return Err(ExtRuntimeError::Validation(format!(
+            "{}: changed while it was opened",
+            path.display()
+        )));
+    }
+    Ok(f)
+}
+
+fn read_f32(path: &Path, len: usize) -> Result<Vec<f32>> {
+    use std::io::Read;
+    let want = len.checked_mul(4).ok_or_else(|| {
+        ExtRuntimeError::Validation(format!("{}: reference size overflows", path.display()))
+    })?;
+    let mut f = open_reference(path, false)?;
+    let meta = f.metadata()?;
+    if !meta.is_file() || meta.len() != want as u64 {
+        return Err(ExtRuntimeError::Validation(format!(
+            "{}: {} bytes, expected a regular file of {want}",
             path.display(),
-            bytes.len(),
-            len * 4
+            meta.len()
+        )));
+    }
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(want)
+        .map_err(|e| ExtRuntimeError::Validation(format!("{}: {e}", path.display())))?;
+    f.by_ref().take(want as u64).read_to_end(&mut bytes)?;
+    if bytes.len() != want {
+        return Err(ExtRuntimeError::Validation(format!(
+            "{}: short read ({} of {want} bytes)",
+            path.display(),
+            bytes.len()
         )));
     }
     Ok(bytes
@@ -130,6 +194,15 @@ fn read_f32(path: &Path, len: usize) -> Result<Vec<f32>> {
         .iter()
         .map(|c| f32::from_le_bytes(*c))
         .collect())
+}
+
+fn write_f32(path: &Path, values: &[f32]) -> Result<()> {
+    use std::io::Write;
+    let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let mut f = open_reference(path, true)?;
+    f.write_all(&bytes)?;
+    f.sync_all()?;
+    Ok(())
 }
 
 fn compare(reference: &[f32], got: &[f32]) -> (usize, f32) {
@@ -186,13 +259,34 @@ pub fn probe_pack_projections(
             "write_reference needs reference_dir".into(),
         ));
     }
+    const MAX_SCRATCH_TRANSFER: usize = 1 << 30;
+    if opts
+        .dma_noise_bytes
+        .checked_mul(opts.dma_noise_reps)
+        .is_none_or(|t| t > MAX_SCRATCH_TRANSFER)
+    {
+        return Err(ExtRuntimeError::Validation(format!(
+            "scratch transfers per dispatch exceed {MAX_SCRATCH_TRANSFER} bytes"
+        )));
+    }
+    let file_names = names
+        .iter()
+        .map(|n| reference_file_name(n, opts.rows, opts.seed))
+        .collect::<Result<Vec<_>>>()?;
     let reader = MxqPackArchive::open(pack)?;
+    // References use the same input-sharing policy as the device run, which sets the A16 guard
+    // of shards that share an input.
+    let shared_io = opts
+        .placement
+        .as_ref()
+        .and_then(|t| t.arena)
+        .is_none_or(|a| a.shared_io);
 
     // CPU reference for every projection first, so no device work starts on a bad name.
     let mut reference = Vec::with_capacity(names.len());
     {
         let mut alloc = BankAllocator::new(opts.num_banks);
-        for name in names {
+        for (name, file_name) in names.iter().zip(&file_names) {
             let proj = load_sharded_proj(
                 &reader,
                 name,
@@ -200,19 +294,32 @@ pub fn probe_pack_projections(
                 None,
                 &mut alloc,
                 None,
-                false,
+                shared_io,
             )?;
+            // One record must be one hardware dispatch: a projection that needs several waves
+            // (more than one shard) is refused before any device work.
+            if !proj.stages_rows(opts.rows) {
+                return Err(ExtRuntimeError::Validation(format!(
+                    "{name}: {} rows do not run as one dispatch of one shard; pack-probe checks single dispatches",
+                    opts.rows
+                )));
+            }
             let k = proj.input_k()?;
             let n = proj.output_n();
+            let (_, rows_n) = opts
+                .rows
+                .checked_mul(k)
+                .zip(opts.rows.checked_mul(n))
+                .filter(|&(a, b)| a.max(b) <= isize::MAX as usize / 4)
+                .ok_or_else(|| {
+                    ExtRuntimeError::Validation(format!("{name}: rows x width overflows"))
+                })?;
             let x = input_rows(opts.rows, k, opts.seed);
-            let file = opts
-                .reference_dir
-                .as_ref()
-                .map(|d| d.join(format!("{name}.rows{}.seed{}.f32", opts.rows, opts.seed)));
+            let file = opts.reference_dir.as_ref().map(|d| d.join(file_name));
             let dst = match file.as_ref() {
-                Some(f) if !opts.write_reference => read_f32(f, opts.rows * n)?,
+                Some(f) if !opts.write_reference => read_f32(f, rows_n)?,
                 _ => {
-                    let mut dst = vec![0.0f32; opts.rows * n];
+                    let mut dst = vec![0.0f32; rows_n];
                     let mut ns = 0u64;
                     run_sharded_proj_batched(
                         &proj,
@@ -226,8 +333,7 @@ pub fn probe_pack_projections(
                         &mut ns,
                     )?;
                     if let Some(f) = file.as_ref().filter(|_| opts.write_reference) {
-                        let bytes: Vec<u8> = dst.iter().flat_map(|v| v.to_le_bytes()).collect();
-                        std::fs::write(f, bytes)?;
+                        write_f32(f, &dst)?;
                     }
                     dst
                 }
@@ -479,8 +585,18 @@ pub fn probe_pack_projections(
         }
     }
 
-    if !td.finish() && report.stopped.is_none() {
-        report.stopped = Some("a dispatch did not confirm completion at teardown".into());
+    match td.finish() {
+        Ok(true) => {}
+        Ok(false) => {
+            report
+                .stopped
+                .get_or_insert_with(|| "a dispatch did not confirm completion at teardown".into());
+        }
+        Err(e) => {
+            report
+                .stopped
+                .get_or_insert_with(|| format!("teardown failed after idle was confirmed: {e}"));
+        }
     }
     Ok(report)
 }
@@ -501,23 +617,29 @@ struct ProbeTeardown {
 }
 
 impl ProbeTeardown {
-    /// Run teardown once and return whether the cores were confirmed idle.
-    fn finish(&mut self) -> bool {
+    /// Run teardown once and return whether the cores were confirmed idle. After idle is
+    /// confirmed both the arena shutdown and the core unlock always run; the first of their
+    /// errors is returned.
+    fn finish(&mut self) -> Result<bool> {
         if let Some(idle) = self.finished {
-            return idle;
+            return Ok(idle);
         }
         let idle = self
             .io
             .confirm_idle(self.dev.as_ref(), self.timeout_ms.max(5_000));
+        self.finished = Some(idle);
         if idle {
-            let _ = self.io.shutdown();
-            let _ = self.dev.unlock_cores(CoreSelection::all());
+            let arena = self.io.shutdown();
+            let unlock = self
+                .dev
+                .unlock_cores(CoreSelection::all())
+                .map_err(ExtRuntimeError::from);
+            arena.and(unlock)?;
         } else {
             // A dispatch may still run: keep its DDR and the cores locked until the device closes.
             self.keep.keep_allocated();
         }
-        self.finished = Some(idle);
-        idle
+        Ok(idle)
     }
 }
 
@@ -525,13 +647,43 @@ impl Drop for ProbeTeardown {
     fn drop(&mut self) {
         // A panic inside confirm_idle while already unwinding aborts the process, which leaves
         // DDR and the cores held until the device closes, the same as a failed confirmation.
-        self.finish();
+        let _ = self.finish();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reference_names_must_be_plain_files() {
+        assert!(reference_file_name("layer_00_qkv_proj", 64, 1).is_ok());
+        for bad in ["", "../x", "/etc/passwd", ".hidden", "a/b", "a\\b", "a b"] {
+            assert!(reference_file_name(bad, 64, 1).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn references_are_written_once_and_read_without_following_links() {
+        let dir = std::env::temp_dir().join(format!("pack-probe-ref-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("p.rows2.seed1.f32");
+        write_f32(&f, &[1.0, -2.0]).unwrap();
+        assert_eq!(read_f32(&f, 2).unwrap(), vec![1.0, -2.0]);
+        // No overwrite, and a wrong size is refused.
+        assert!(write_f32(&f, &[3.0, 4.0]).is_err());
+        assert!(read_f32(&f, 3).is_err());
+        // A link at the name is refused for reading, and is not followed for writing.
+        let target = dir.join("target.f32");
+        std::fs::write(&target, [0u8; 8]).unwrap();
+        let link = dir.join("link.rows2.seed1.f32");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(read_f32(&link, 2).is_err());
+        assert!(write_f32(&link, &[5.0, 6.0]).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), vec![0u8; 8]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn input_rows_are_deterministic_and_bounded() {
