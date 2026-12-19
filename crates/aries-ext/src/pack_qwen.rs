@@ -3016,7 +3016,29 @@ impl QwenPrefillHost<'_> {
         prefill_finish(&qwen_prefill_jobs(self.layers, done), st, self.counters);
         let l = done / QWEN_PREFILL_NPU_PHASES;
         let layer = &self.layers[l];
-        match done % QWEN_PREFILL_NPU_PHASES {
+        let t_phase = Instant::now();
+        let kind = done % QWEN_PREFILL_NPU_PHASES;
+        let res = self.phase_body(st, kind, l, layer, states, sc, all_xns);
+        if let Some(c) = self.counters {
+            c.host_phase_since(kind, t_phase);
+        }
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn phase_body(
+        &self,
+        st: &mut QwenPrefillChunk,
+        kind: usize,
+        l: usize,
+        layer: &QwenLlamaLayer,
+        states: &mut [LayerState],
+        sc: &mut QwenLlamaScratch,
+        all_xns: &mut Vec<Vec<f32>>,
+    ) -> Result<()> {
+        let h = self.cfg.hidden_size;
+        let c = st.rows;
+        match kind {
             0 => self.mixer(st, layer, &mut states[l], sc),
             1 => {
                 let eps = self.cfg.rms_norm_eps;

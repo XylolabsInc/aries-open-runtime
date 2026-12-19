@@ -234,6 +234,12 @@ pub struct DispatchPhaseReport {
     /// `None` in reports written before the split existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dma_out_ms: Option<f64>,
+    /// Host work between batched-prefill NPU phases, by the NPU phase it follows (Qwen/Llama:
+    /// after qkv = attention, after o = residual and norm, after gate/up = activation, after
+    /// down = residual and the next layer's norm). Dequantization and staging are not included
+    /// (`dequant_ms`, `quant_ms`). `None` when the runner does not split it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_phase_ms: Option<[f64; 4]>,
 }
 
 /// Per-phase dispatch host-time breakdown of a generation.
@@ -252,6 +258,7 @@ pub(crate) struct DispatchCounters {
     imem_ns: std::sync::atomic::AtomicU64,
     dma_out_ns: std::sync::atomic::AtomicU64,
     dequant_ns: std::sync::atomic::AtomicU64,
+    host_phase_ns: [std::sync::atomic::AtomicU64; 4],
 }
 
 /// Snapshot of [`DispatchCounters`].
@@ -263,6 +270,7 @@ pub(crate) struct DispatchTotals {
     imem_ns: u64,
     dma_out_ns: u64,
     dequant_ns: u64,
+    host_phase_ns: [u64; 4],
 }
 
 impl DispatchCounters {
@@ -311,6 +319,13 @@ impl DispatchCounters {
         Self::add(&self.dequant_ns, Self::since(t0));
     }
 
+    /// Charge host work since `t0` to batched-prefill host phase `kind` (`0..4`).
+    pub(crate) fn host_phase_since(&self, kind: usize, t0: Instant) {
+        if let Some(c) = self.host_phase_ns.get(kind) {
+            Self::add(c, Self::since(t0));
+        }
+    }
+
     pub(crate) fn totals(&self) -> DispatchTotals {
         let get = |c: &std::sync::atomic::AtomicU64| c.load(std::sync::atomic::Ordering::Relaxed);
         DispatchTotals {
@@ -320,6 +335,7 @@ impl DispatchCounters {
             imem_ns: get(&self.imem_ns),
             dma_out_ns: get(&self.dma_out_ns),
             dequant_ns: get(&self.dequant_ns),
+            host_phase_ns: std::array::from_fn(|i| get(&self.host_phase_ns[i])),
         }
     }
 }
@@ -331,6 +347,8 @@ impl DispatchTotals {
         let dma_in_ms = ms(self.dma_in_ns, earlier.dma_in_ns);
         let imem_ms = ms(self.imem_ns, earlier.imem_ns);
         let dma_out_ms = ms(self.dma_out_ns, earlier.dma_out_ns);
+        let host_phase_ms: [f64; 4] =
+            std::array::from_fn(|i| ms(self.host_phase_ns[i], earlier.host_phase_ns[i]));
         DispatchPhaseReport {
             dispatches: self.dispatches.saturating_sub(earlier.dispatches),
             quant_ms: ms(self.quant_ns, earlier.quant_ns),
@@ -339,6 +357,10 @@ impl DispatchTotals {
             dma_in_ms: Some(dma_in_ms),
             imem_ms: Some(imem_ms),
             dma_out_ms: Some(dma_out_ms),
+            host_phase_ms: host_phase_ms
+                .iter()
+                .any(|&v| v > 0.0)
+                .then_some(host_phase_ms),
         }
     }
 }
