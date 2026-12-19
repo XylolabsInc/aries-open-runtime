@@ -3296,6 +3296,9 @@ fn cmd_pack_probe(
             serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
         );
     } else {
+        if let Some((phy, len)) = report.scratch {
+            println!("PROBE_SCRATCH phy=0x{phy:010x} bytes={len}");
+        }
         for r in &report.records {
             println!(
                 "PROBE {} mode={} r{} rows={} k={} n={} npu_us={:.1} host_work_us={:.1} wall_us={:.1} dma_noise_bytes={} exact={} mismatches={} max_abs={}",

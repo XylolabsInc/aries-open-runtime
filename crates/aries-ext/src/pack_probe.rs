@@ -97,6 +97,8 @@ pub struct ProbeReport {
     pub records: Vec<ProbeRecord>,
     /// The first mismatch or error, after which no further dispatch was issued.
     pub stopped: Option<String>,
+    /// Physical address and length of the scratch DDR region `split_dma` writes into.
+    pub scratch: Option<(u64, usize)>,
 }
 
 fn input_rows(rows: usize, k: usize, seed: u64) -> Vec<f32> {
@@ -236,6 +238,7 @@ pub fn probe_pack_projections(
             pack: pack.display().to_string(),
             records: Vec::new(),
             stopped: None,
+            scratch: None,
         });
     }
 
@@ -274,6 +277,7 @@ pub fn probe_pack_projections(
         pack: pack.display().to_string(),
         records: Vec::new(),
         stopped: None,
+        scratch: None,
     };
     let mock = matches!(opts.backend, PackBackend::Mock);
     // Load every projection first (at the runner's allocator state when a placement trace is
@@ -346,6 +350,7 @@ pub fn probe_pack_projections(
         let mut buf =
             PinnedHostBuffer::new(dev.clone(), opts.dma_noise_bytes, DmaDirection::ToDevice)?;
         buf.as_mut_slice().fill(0x5A);
+        report.scratch = Some((ddr.phy_addr(), opts.dma_noise_bytes));
         Some((ddr, buf))
     } else {
         None
