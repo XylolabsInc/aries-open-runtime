@@ -1244,11 +1244,11 @@ impl QwenLlamaPackRunner {
                     o_smooth_inv: optional_tensor(&name("o_in_smooth_inv"), gdn.val_dim)?,
                 })
             } else {
-                states.push(LayerState::Attn(FlatKvCache::new(
-                    opts.max_seq_len,
-                    cfg.num_key_value_heads,
-                    cfg.head_dim,
-                )?));
+                states.push(LayerState::Attn(if opts.kv_int8 {
+                    FlatKvCache::new_int8(opts.max_seq_len, cfg.num_key_value_heads, cfg.head_dim)?
+                } else {
+                    FlatKvCache::new(opts.max_seq_len, cfg.num_key_value_heads, cfg.head_dim)?
+                }));
                 let qkv_name = name("qkv_proj");
                 let qkv = if has_proj_entry(&reader, &qkv_name) {
                     QkvProj::Fused(proj(&qkv_name, h, cfg.qkv_proj_dim)?)

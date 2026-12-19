@@ -274,6 +274,11 @@ enum Command {
         /// NPU phases the earlier prompt chunk runs ahead of the later one with the overlap on (selects which host work overlaps which projection; default 1 for Qwen/Llama packs, 0 for Gemma 4)
         #[arg(long, value_name = "PHASES", conflicts_with = "no_prefill_overlap")]
         prefill_overlap_lag: Option<usize>,
+        /// Keep an int8 copy of the host KV cache for decode attention: a quarter of its memory
+        /// traffic, at a small logit change for generated tokens (keys per channel in groups of
+        /// 64 positions, values per position). Prompt processing is unchanged. Off by default
+        #[arg(long)]
+        kv_int8: bool,
         /// Number of 4 GiB LPDDR4X banks to stripe across
         #[arg(long, default_value_t = 4)]
         banks: usize,
@@ -1525,6 +1530,7 @@ fn main() -> ExitCode {
             no_prefill_overlap,
             prefill_overlap_lag,
             dispatch_stats,
+            kv_int8,
             banks,
             max_seq_len,
             json,
@@ -1554,6 +1560,7 @@ fn main() -> ExitCode {
             !no_prefill_overlap,
             prefill_overlap_lag,
             dispatch_stats,
+            kv_int8,
             banks,
             max_seq_len,
             json,
@@ -2568,6 +2575,7 @@ fn cmd_pack_llm(
     prefill_overlap: bool,
     prefill_overlap_lag: Option<usize>,
     dispatch_stats: bool,
+    kv_int8: bool,
     banks: usize,
     max_seq_len: usize,
     json: bool,
@@ -2589,6 +2597,7 @@ fn cmd_pack_llm(
         prefill_overlap_lag,
         dispatch_stats,
         mock_exec_us: mock_npu_us,
+        kv_int8,
         ..PackLlmOptions::default()
     };
 
