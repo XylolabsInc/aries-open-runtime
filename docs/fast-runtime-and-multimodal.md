@@ -68,6 +68,12 @@ On an MLA100 with Global8 `M=64` packs, 64 generated tokens per prompt and media
 
 Decode gains grow with context because the f32 cache stops fitting in the host's cache. Time to first token rises by 2-5%: the copy is written during prompt processing, though no prompt reads it. On Gemma-4-E2B-it the flag did not help: its one KV head and 512-token sliding window keep the f32 cache small, and decode was 0.3-2.2% slower. Use the flag for Qwen- or Llama-style packs with long contexts.
 
+## Second prefill I/O slot (`--prefill-slots 2`)
+
+Overlapped batched prefill runs two prompt chunks at once: one chunk's dispatch executes while the host works on the other. With `--prefill-slots 2` the arena gets a second input/output slot, and each single-shard prefill projection gets a copy of its batched streams that points at it. The later chunk of each pair runs on that slot. Each chunk then writes its next input as soon as it is quantized, while the other chunk's dispatch still runs. The copies are made after every projection is loaded, in the bank of the originals. At load each copy is compared word by word with the loaded streams, read back from the device, and may differ from them only in MOVI address words. A shared dispatch ledger refuses any transfer that would touch the I/O of the dispatch in flight. Decode always uses the one-slot path.
+
+On an MLA100 with the Qwen3-1.7B Global8 `M=64` pack, logits were byte-identical to one slot. Alternating four runs each, TTFT@128 went from 134.2 to 124.8 ms (-7.0%) and TTFT@512 from 544.5 to 513.3 ms (-5.7%). Decode stayed within run-to-run noise. `ARIES_PREFILL_SLOT_DEFER=1` also leaves each output in its slot until the other chunk's dispatch, but reads beside a dispatch run at half speed there, so it gains nothing. Only Qwen and Llama packs take the second slot so far.
+
 ## Generalized multimodal sidecars (`--vision-pack`, `--audio-pack`)
 
 `aries_ext::multimodal_pack` loads family-aware `.mxqpack` sidecars and splices embeddings into prompts:

@@ -80,7 +80,7 @@ ARIES_DMA_CHUNK_BYTES=67108864 cargo run --release -p aries-ioctl \
 - [docs/execution-model.md](docs/execution-model.md): core modes, `ImemTracker`, 64 MiB chunked DMA, and legacy bootstrap/RMI handling.
 - [docs/container-and-io.md](docs/container-and-io.md): `.mxq` v7/v8, relocations, INT8/FP16 flat/tiled64 I/O, `xylo_ext`, `.mxqpack` (`MXQP` v1/v2), and C ABI.
 - [docs/llm-vlm-asr.md](docs/llm-vlm-asr.md): MXQv8 prefill/decode, `@CAD` KV cache, multi-bank LLMs, `mxcc` bundles, VLM, and ASR.
-- [docs/fast-runtime-and-multimodal.md](docs/fast-runtime-and-multimodal.md): host SIMD kernels, BAR4 WC batching, overlapped batched prefill, arena DMA registration, and multimodal sidecars.
+- [docs/fast-runtime-and-multimodal.md](docs/fast-runtime-and-multimodal.md): host SIMD kernels, BAR4 WC batching, overlapped batched prefill, arena DMA registration, the second prefill I/O slot, and multimodal sidecars.
 - [docs/profiler.md](docs/profiler.md): `--profile` Perfetto export, telemetry poller, and `profile-report`.
 
 ## License
