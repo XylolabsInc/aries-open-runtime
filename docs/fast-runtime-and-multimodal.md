@@ -55,7 +55,18 @@ If a dispatch fails, times out, or host code panics while a dispatch is in fligh
 
 The copy adds half the f32 cache's host memory. For Qwen3-1.7B at `--max-seq-len 2048`, the f32 cache is 448 MiB and the copy adds 224 MiB.
 
-Logits of generated tokens change slightly. With every attention read going through the bf16 copy (`--cpu-sim`, three texts of about 1,150 tokens each), mean KL against the f32 cache was 0.00025 on Qwen3-1.7B and 0.00035 on Gemma-4-E2B-it, and top-1 agreement was 99.5% and 99.3%.
+The bf16 copy changes generated-token logits slightly: KL to the f32 cache averaged 0.00025 on Qwen3-1.7B and 0.00035 on Gemma-4-E2B-it over three texts of about 1,150 tokens, measured on `--cpu-sim` with every attention read going through the copy. The top token matched 99.5% and 99.3% of the time.
+
+On an MLA100 with Global8 `M=64` packs, 64 generated tokens per prompt and medians of three runs per setting, the generated tokens were identical with and without the flag. Prompt logits were byte-identical.
+
+| Qwen3-1.7B prompt tokens | 128 | 512 | 1024 | 1920 |
+| --- | --- | --- | --- | --- |
+| Decode tokens/s, off | 29.85 | 27.98 | 26.17 | 23.26 |
+| Decode tokens/s, on | 29.57 | 28.70 | 27.76 | 26.50 |
+| Change | -0.9% | +2.6% | +6.1% | +14.0% |
+| TTFT change | +5.0% | +2.3% | +4.3% | +3.9% |
+
+Decode gains grow with context because the f32 cache stops fitting in the host's cache. Time to first token rises by 2-5%: the copy is written during prompt processing, though no prompt reads it. On Gemma-4-E2B-it the flag did not help: its one KV head and 512-token sliding window keep the f32 cache small, and decode was 0.3-2.2% slower. Use the flag for Qwen- or Llama-style packs with long contexts.
 
 ## Generalized multimodal sidecars (`--vision-pack`, `--audio-pack`)
 
