@@ -46,8 +46,11 @@ pub struct ProbeOptions {
     /// host-to-device in `split_dma`, device-to-host in `split_dma_read`. Each such dispatch is
     /// also compared with the reference.
     pub dma_noise_bytes: usize,
-    /// DMA writes issued while each such dispatch runs.
+    /// Scratch-region DMA transfers issued while each such dispatch runs (written in
+    /// `split_dma`, read in `split_dma_read`).
     pub dma_noise_reps: usize,
+    /// DDR bank of the scratch region (`None`: wherever the driver places it).
+    pub scratch_bank: Option<usize>,
     /// Modes to run, in order, per projection and repeat: `seq` (input DMA, submit with wait,
     /// output DMA), `split` (submit, then wait), `split_dma` (submit, host DMA into the scratch
     /// region, then wait) and `split_dma_read` (submit, DMA reads of the scratch region checked
@@ -104,20 +107,33 @@ pub struct ProbeReport {
     pub scratch: Option<(u64, usize)>,
 }
 
-fn input_rows(rows: usize, k: usize, seed: u64) -> Vec<f32> {
-    let mut s = seed ^ 0x9E37_79B9_7F4A_7C15;
-    (0..rows * k)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 4.0
-        })
-        .collect()
+/// A zeroed `Vec<f32>` of `len`, or an error instead of an abort when it cannot be allocated.
+fn try_zeroed(len: usize, what: &str) -> Result<Vec<f32>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(len)
+        .map_err(|e| ExtRuntimeError::Validation(format!("{what}: {len} values: {e}")))?;
+    v.resize(len, 0.0);
+    Ok(v)
 }
 
-/// Reference file name for projection `name`. Projection names come from the command line, so
-/// only plain names are accepted: no separators, no leading dot.
+fn input_rows(rows: usize, k: usize, seed: u64) -> Result<Vec<f32>> {
+    let len = rows
+        .checked_mul(k)
+        .ok_or_else(|| ExtRuntimeError::Validation(format!("{rows} x {k} input overflows")))?;
+    let mut v = try_zeroed(len, "probe input")?;
+    let mut s = seed ^ 0x9E37_79B9_7F4A_7C15;
+    for x in &mut v {
+        s = s
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        *x = ((s >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 4.0;
+    }
+    Ok(v)
+}
+
+/// Reference file name for projection `name`. Used only with a reference directory: projection
+/// names come from the command line, so only plain names are accepted there (no separators, no
+/// leading dot).
 fn reference_file_name(name: &str, rows: usize, seed: u64) -> Result<String> {
     let plain = !name.is_empty()
         && !name.starts_with('.')
@@ -132,77 +148,155 @@ fn reference_file_name(name: &str, rows: usize, seed: u64) -> Result<String> {
     Ok(format!("{name}.rows{rows}.seed{seed}.f32"))
 }
 
-/// Open a file under the reference directory without following a symbolic link at its name.
-/// A write creates a new file and never overwrites (`O_CREAT | O_EXCL` does not follow links);
-/// a read refuses a link and checks that the file opened is the one that was inspected.
-fn open_reference(path: &Path, create: bool) -> Result<std::fs::File> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    if create {
-        return Ok(std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o644)
-            .open(path)?);
-    }
-    let seen = std::fs::symlink_metadata(path)?;
-    if !seen.file_type().is_file() {
-        return Err(ExtRuntimeError::Validation(format!(
-            "{}: not a regular file",
-            path.display()
-        )));
-    }
-    let f = std::fs::File::open(path)?;
-    let got = f.metadata()?;
-    if (got.dev(), got.ino()) != (seen.dev(), seen.ino()) {
-        return Err(ExtRuntimeError::Validation(format!(
-            "{}: changed while it was opened",
-            path.display()
-        )));
-    }
-    Ok(f)
+/// The reference directory, opened once. Every reference is opened relative to it, without
+/// following a link at its name and without blocking on a FIFO, so a name can neither leave the
+/// directory nor stall the probe.
+struct RefDir {
+    fd: std::os::fd::OwnedFd,
+    path: PathBuf,
 }
 
-fn read_f32(path: &Path, len: usize) -> Result<Vec<f32>> {
-    use std::io::Read;
-    let want = len.checked_mul(4).ok_or_else(|| {
-        ExtRuntimeError::Validation(format!("{}: reference size overflows", path.display()))
-    })?;
-    let mut f = open_reference(path, false)?;
-    let meta = f.metadata()?;
-    if !meta.is_file() || meta.len() != want as u64 {
-        return Err(ExtRuntimeError::Validation(format!(
-            "{}: {} bytes, expected a regular file of {want}",
-            path.display(),
-            meta.len()
-        )));
-    }
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(want)
-        .map_err(|e| ExtRuntimeError::Validation(format!("{}: {e}", path.display())))?;
-    f.by_ref().take(want as u64).read_to_end(&mut bytes)?;
-    if bytes.len() != want {
-        return Err(ExtRuntimeError::Validation(format!(
-            "{}: short read ({} of {want} bytes)",
-            path.display(),
-            bytes.len()
-        )));
-    }
-    Ok(bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| f32::from_le_bytes(*c))
-        .collect())
+fn c_name(name: &str) -> Result<std::ffi::CString> {
+    std::ffi::CString::new(name)
+        .map_err(|_| ExtRuntimeError::Validation(format!("{name:?}: NUL in file name")))
 }
 
-fn write_f32(path: &Path, values: &[f32]) -> Result<()> {
-    use std::io::Write;
-    let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let mut f = open_reference(path, true)?;
-    f.write_all(&bytes)?;
-    f.sync_all()?;
-    Ok(())
+// The descriptor-relative calls std does not offer; every unsafe block states its contract.
+#[allow(unsafe_code)]
+impl RefDir {
+    fn open(path: &Path) -> Result<Self> {
+        use std::os::fd::FromRawFd;
+        use std::os::unix::ffi::OsStrExt;
+        let c = std::ffi::CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| ExtRuntimeError::Validation(format!("{}: NUL in path", path.display())))?;
+        // SAFETY: `c` is a valid NUL-terminated path; the returned descriptor is owned below.
+        let fd = unsafe {
+            libc::open(
+                c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        // SAFETY: `fd` is a fresh descriptor this function owns.
+        let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+        Ok(Self {
+            fd,
+            path: path.to_path_buf(),
+        })
+    }
+
+    fn openat(&self, name: &str, flags: libc::c_int, mode: libc::c_uint) -> Result<std::fs::File> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        let c = c_name(name)?;
+        // SAFETY: the directory descriptor is open for `self`'s lifetime and `c` is a valid
+        // NUL-terminated name; the returned descriptor is owned by the `File` below.
+        let fd = unsafe {
+            libc::openat(
+                self.fd.as_raw_fd(),
+                c.as_ptr(),
+                flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                mode,
+            )
+        };
+        if fd < 0 {
+            let e = std::io::Error::last_os_error();
+            return Err(ExtRuntimeError::Validation(format!(
+                "{}/{name}: {e}",
+                self.path.display()
+            )));
+        }
+        // SAFETY: `fd` is a fresh descriptor this function owns.
+        Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+    }
+
+    fn unlink(&self, name: &str) {
+        use std::os::fd::AsRawFd;
+        if let Ok(c) = c_name(name) {
+            // SAFETY: valid descriptor and NUL-terminated name; failure only leaves a file.
+            unsafe { libc::unlinkat(self.fd.as_raw_fd(), c.as_ptr(), 0) };
+        }
+    }
+
+    /// Read `name` as exactly `len` little-endian f32 values.
+    fn read_f32(&self, name: &str, len: usize) -> Result<Vec<f32>> {
+        use std::io::Read;
+        let want = len.checked_mul(4).ok_or_else(|| {
+            ExtRuntimeError::Validation(format!("{name}: reference size overflows"))
+        })?;
+        let mut f = self.openat(name, libc::O_RDONLY | libc::O_NONBLOCK, 0)?;
+        let meta = f.metadata()?;
+        if !meta.is_file() || meta.len() != want as u64 {
+            return Err(ExtRuntimeError::Validation(format!(
+                "{}/{name}: {} bytes, expected a regular file of {want}",
+                self.path.display(),
+                meta.len()
+            )));
+        }
+        let mut out = try_zeroed(len, name)?;
+        let mut chunk = vec![0u8; 1 << 16];
+        let mut done = 0usize;
+        while done < len {
+            let n = (len - done).min(chunk.len() / 4);
+            f.read_exact(&mut chunk[..n * 4])?;
+            for (dst, src) in out[done..done + n]
+                .iter_mut()
+                .zip(chunk[..n * 4].as_chunks::<4>().0)
+            {
+                *dst = f32::from_le_bytes(*src);
+            }
+            done += n;
+        }
+        Ok(out)
+    }
+
+    /// Write `values` to `name`: into a fresh temporary file first, synced, then published under
+    /// `name` with a hard link that fails if `name` exists. Nothing is ever overwritten, and a
+    /// failed write leaves neither a partial reference nor the temporary file.
+    fn write_f32(&self, name: &str, values: &[f32]) -> Result<()> {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        let tmp = format!(".{name}.tmp{}", std::process::id());
+        let mut f = self.openat(
+            name_ok(&tmp)?,
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+            0o644,
+        )?;
+        let res = (|| -> Result<()> {
+            let mut chunk = Vec::with_capacity(1 << 16);
+            for part in values.chunks((1 << 16) / 4) {
+                chunk.clear();
+                chunk.extend(part.iter().flat_map(|v| v.to_le_bytes()));
+                f.write_all(&chunk)?;
+            }
+            f.sync_all()?;
+            let (t, n) = (c_name(&tmp)?, c_name(name)?);
+            let d = self.fd.as_raw_fd();
+            // SAFETY: valid directory descriptor and NUL-terminated names.
+            if unsafe { libc::linkat(d, t.as_ptr(), d, n.as_ptr(), 0) } != 0 {
+                let e = std::io::Error::last_os_error();
+                return Err(ExtRuntimeError::Validation(format!(
+                    "{}/{name}: {e}",
+                    self.path.display()
+                )));
+            }
+            Ok(())
+        })();
+        self.unlink(&tmp);
+        res
+    }
+}
+
+/// `name` itself, after checking it has no separator (the temporary name embeds a reference
+/// name that was checked already).
+fn name_ok(name: &str) -> Result<&str> {
+    if name.contains('/') || name.contains('\0') {
+        return Err(ExtRuntimeError::Validation(format!(
+            "{name:?}: not a file name"
+        )));
+    }
+    Ok(name)
 }
 
 fn compare(reference: &[f32], got: &[f32]) -> (usize, f32) {
@@ -269,9 +363,21 @@ pub fn probe_pack_projections(
             "scratch transfers per dispatch exceed {MAX_SCRATCH_TRANSFER} bytes"
         )));
     }
+    let ref_dir = opts
+        .reference_dir
+        .as_deref()
+        .map(RefDir::open)
+        .transpose()?;
+    // Names are restricted only where they become file names.
     let file_names = names
         .iter()
-        .map(|n| reference_file_name(n, opts.rows, opts.seed))
+        .map(|n| {
+            if ref_dir.is_some() {
+                reference_file_name(n, opts.rows, opts.seed).map(Some)
+            } else {
+                Ok(None)
+            }
+        })
         .collect::<Result<Vec<_>>>()?;
     let reader = MxqPackArchive::open(pack)?;
     // References use the same input-sharing policy as the device run, which sets the A16 guard
@@ -314,12 +420,12 @@ pub fn probe_pack_projections(
                 .ok_or_else(|| {
                     ExtRuntimeError::Validation(format!("{name}: rows x width overflows"))
                 })?;
-            let x = input_rows(opts.rows, k, opts.seed);
-            let file = opts.reference_dir.as_ref().map(|d| d.join(file_name));
-            let dst = match file.as_ref() {
-                Some(f) if !opts.write_reference => read_f32(f, rows_n)?,
+            let x = input_rows(opts.rows, k, opts.seed)?;
+            let file = ref_dir.as_ref().zip(file_name.as_deref());
+            let dst = match file {
+                Some((d, f)) if !opts.write_reference => d.read_f32(f, rows_n)?,
                 _ => {
-                    let mut dst = vec![0.0f32; rows_n];
+                    let mut dst = try_zeroed(rows_n, name)?;
                     let mut ns = 0u64;
                     run_sharded_proj_batched(
                         &proj,
@@ -332,8 +438,8 @@ pub fn probe_pack_projections(
                         &mut dst,
                         &mut ns,
                     )?;
-                    if let Some(f) = file.as_ref().filter(|_| opts.write_reference) {
-                        write_f32(f, &dst)?;
+                    if let Some((d, f)) = file.filter(|_| opts.write_reference) {
+                        d.write_f32(f, &dst)?;
                     }
                     dst
                 }
@@ -461,7 +567,17 @@ pub fn probe_pack_projections(
         }
     }
     if report.stopped.is_none() && opts.modes.iter().any(|m| m.starts_with("split_dma")) {
-        let mut ddr = DdrAllocation::alloc(dev.clone(), opts.dma_noise_bytes as u64, 12, None)?;
+        let mut ddr = match opts.scratch_bank {
+            None => DdrAllocation::alloc(dev.clone(), opts.dma_noise_bytes as u64, 12, None)?,
+            Some(b) => alloc.alloc_in_bank(&dev, b, opts.dma_noise_bytes as u64)?,
+        };
+        let bank = ddr.phy_addr().saturating_sub(aries_mxq::ARIES_DRAM_BASE) >> 32;
+        if opts.scratch_bank.is_some_and(|b| b as u64 != bank) {
+            return Err(ExtRuntimeError::Validation(format!(
+                "scratch region landed in bank {bank}, not bank {}",
+                opts.scratch_bank.unwrap_or_default()
+            )));
+        }
         ddr.attach_keep_switch(td.keep.clone());
         let mut buf =
             PinnedHostBuffer::new(dev.clone(), opts.dma_noise_bytes, DmaDirection::ToDevice)?;
@@ -489,7 +605,13 @@ pub fn probe_pack_projections(
         let mut mock_ref: Option<Vec<f32>> = None;
         for repeat in 0..opts.repeats {
             for mode in opts.modes.iter().map(String::as_str) {
-                let mut got = vec![0.0f32; opts.rows * n];
+                let mut got = match try_zeroed(opts.rows * n, name) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        report.stopped = Some(e.to_string());
+                        break 'outer;
+                    }
+                };
                 let mut npu_ns = 0u64;
                 let mut noise_written = 0usize;
                 let mut host_work_ns = 0u64;
@@ -618,8 +740,8 @@ struct ProbeTeardown {
 
 impl ProbeTeardown {
     /// Run teardown once and return whether the cores were confirmed idle. After idle is
-    /// confirmed both the arena shutdown and the core unlock always run; the first of their
-    /// errors is returned.
+    /// confirmed the scratch buffers are unpinned, the scratch region freed, the arena shut down
+    /// and the cores unlocked, each attempted; the first of their errors is returned.
     fn finish(&mut self) -> Result<bool> {
         if let Some(idle) = self.finished {
             return Ok(idle);
@@ -629,12 +751,22 @@ impl ProbeTeardown {
             .confirm_idle(self.dev.as_ref(), self.timeout_ms.max(5_000));
         self.finished = Some(idle);
         if idle {
+            let mut scratch: Result<()> = Ok(());
+            if let Some((ddr, buf, rx)) = self.noise.as_mut() {
+                for r in [
+                    buf.try_unpin().map_err(ExtRuntimeError::from),
+                    rx.try_unpin().map_err(ExtRuntimeError::from),
+                    ddr.try_free().map_err(ExtRuntimeError::from),
+                ] {
+                    scratch = scratch.and(r);
+                }
+            }
             let arena = self.io.shutdown();
             let unlock = self
                 .dev
                 .unlock_cores(CoreSelection::all())
                 .map_err(ExtRuntimeError::from);
-            arena.and(unlock)?;
+            scratch.and(arena).and(unlock)?;
         } else {
             // A dispatch may still run: keep its DDR and the cores locked until the device closes.
             self.keep.keep_allocated();
@@ -664,32 +796,44 @@ mod tests {
     }
 
     #[test]
+    #[allow(unsafe_code)]
     fn references_are_written_once_and_read_without_following_links() {
         let dir = std::env::temp_dir().join(format!("pack-probe-ref-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let f = dir.join("p.rows2.seed1.f32");
-        write_f32(&f, &[1.0, -2.0]).unwrap();
-        assert_eq!(read_f32(&f, 2).unwrap(), vec![1.0, -2.0]);
-        // No overwrite, and a wrong size is refused.
-        assert!(write_f32(&f, &[3.0, 4.0]).is_err());
-        assert!(read_f32(&f, 3).is_err());
+        let d = RefDir::open(&dir).unwrap();
+        let f = "p.rows2.seed1.f32";
+        d.write_f32(f, &[1.0, -2.0]).unwrap();
+        assert_eq!(d.read_f32(f, 2).unwrap(), vec![1.0, -2.0]);
+        // No overwrite, no temporary file left behind, and a wrong size is refused.
+        assert!(d.write_f32(f, &[3.0, 4.0]).is_err());
+        assert_eq!(d.read_f32(f, 2).unwrap(), vec![1.0, -2.0]);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        assert!(d.read_f32(f, 3).is_err());
+        assert!(d.read_f32(f, 1).is_err());
         // A link at the name is refused for reading, and is not followed for writing.
         let target = dir.join("target.f32");
         std::fs::write(&target, [0u8; 8]).unwrap();
-        let link = dir.join("link.rows2.seed1.f32");
-        std::os::unix::fs::symlink(&target, &link).unwrap();
-        assert!(read_f32(&link, 2).is_err());
-        assert!(write_f32(&link, &[5.0, 6.0]).is_err());
+        let link = "link.rows2.seed1.f32";
+        std::os::unix::fs::symlink(&target, dir.join(link)).unwrap();
+        assert!(d.read_f32(link, 2).is_err());
+        assert!(d.write_f32(link, &[5.0, 6.0]).is_err());
         assert_eq!(std::fs::read(&target).unwrap(), vec![0u8; 8]);
+        // A FIFO at the name is refused without blocking.
+        let fifo = "fifo.rows2.seed1.f32";
+        let c = std::ffi::CString::new(dir.join(fifo).to_str().unwrap()).unwrap();
+        // SAFETY: valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0);
+        assert!(d.read_f32(fifo, 2).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn input_rows_are_deterministic_and_bounded() {
-        let a = input_rows(4, 64, 7);
-        let b = input_rows(4, 64, 7);
-        let c = input_rows(4, 64, 8);
+        let a = input_rows(4, 64, 7).unwrap();
+        let b = input_rows(4, 64, 7).unwrap();
+        let c = input_rows(4, 64, 8).unwrap();
+        assert!(input_rows(usize::MAX, 2, 7).is_err());
         assert_eq!(a, b);
         assert_ne!(a, c);
         assert!(a.iter().all(|v| v.is_finite() && v.abs() <= 2.0));
@@ -716,6 +860,7 @@ mod tests {
             repeats: 1,
             dma_noise_bytes: 0,
             dma_noise_reps: 0,
+            scratch_bank: None,
             modes: vec!["split_dma".into()],
             reference_dir: None,
             write_reference: false,
