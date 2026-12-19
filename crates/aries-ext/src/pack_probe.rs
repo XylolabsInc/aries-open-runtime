@@ -240,10 +240,14 @@ pub fn probe_pack_projections(
     };
     dev.lock_cores(CoreSelection::all(), LockCoreMode::All)?;
     let mut alloc = BankAllocator::new(opts.num_banks);
+    // Set at teardown if a dispatch stays unconfirmed: every DDR allocation is then kept (not
+    // freed on drop) until the device closes, as `pack-llm` does.
+    let keep = alloc.keep_switch();
     let (max_in, max_out) = pack_batched_arena_requirements(&reader, 65_536, 524_288)?;
     let mut io = SharedIoArena::new(&dev, &mut alloc, max_in, max_out, false, true)?;
     let noise = if opts.modes.iter().any(|m| m == "split_dma") {
-        let ddr = DdrAllocation::alloc(dev.clone(), opts.dma_noise_bytes as u64, 12, None)?;
+        let mut ddr = DdrAllocation::alloc(dev.clone(), opts.dma_noise_bytes as u64, 12, None)?;
+        ddr.attach_keep_switch(keep.clone());
         let mut buf =
             PinnedHostBuffer::new(dev.clone(), opts.dma_noise_bytes, DmaDirection::ToDevice)?;
         buf.as_mut_slice().fill(0x5A);
@@ -259,11 +263,13 @@ pub fn probe_pack_projections(
         stopped: None,
     };
     let mock = matches!(opts.backend, PackBackend::Mock);
+    // Loaded projections stay alive until teardown has confirmed the cores idle.
+    let mut loaded = Vec::with_capacity(names.len());
     'outer: for (name, (k, n, x, cpu_ref)) in names.iter().zip(&reference) {
         // MockDevice does not compute GEMMs: under Mock the first dispatch's output is the
         // reference, so the run checks that every mode moves the same bytes (plumbing only).
         let mut mock_ref: Option<Vec<f32>> = None;
-        let proj = match load_sharded_proj(
+        match load_sharded_proj(
             &reader,
             name,
             &backend,
@@ -272,12 +278,20 @@ pub fn probe_pack_projections(
             Some(&io),
             true,
         ) {
-            Ok(p) => p,
+            Ok(p) => loaded.push(p),
             Err(e) => {
                 report.stopped = Some(format!("{name}: load failed: {e}"));
                 break;
             }
-        };
+        }
+        let proj = loaded.last().expect("just loaded");
+        if !proj.has_batched_variant_for(opts.rows) {
+            report.stopped = Some(format!(
+                "{name}: no batched variant covers {} rows; nothing dispatched",
+                opts.rows
+            ));
+            break;
+        }
         for repeat in 0..opts.repeats {
             for mode in opts.modes.iter().map(String::as_str) {
                 let mut got = vec![0.0f32; opts.rows * n];
@@ -287,7 +301,7 @@ pub fn probe_pack_projections(
                 let t_call = Instant::now();
                 let res = match mode {
                     "seq" => run_sharded_proj_batched(
-                        &proj,
+                        proj,
                         opts.rows,
                         x,
                         &backend,
@@ -313,7 +327,7 @@ pub fn probe_pack_projections(
                             Ok(())
                         };
                         run_sharded_proj_batched_overlap(
-                            &proj,
+                            proj,
                             opts.rows,
                             x,
                             &backend,
@@ -366,9 +380,14 @@ pub fn probe_pack_projections(
     if idle {
         let _ = io.shutdown();
         let _ = dev.unlock_cores(CoreSelection::all());
-    } else if report.stopped.is_none() {
-        report.stopped = Some("a dispatch did not confirm completion at teardown".into());
+    } else {
+        // A dispatch may still run: keep its DDR and the cores locked until the device closes.
+        keep.keep_allocated();
+        if report.stopped.is_none() {
+            report.stopped = Some("a dispatch did not confirm completion at teardown".into());
+        }
     }
+    drop(loaded);
     Ok(report)
 }
 
