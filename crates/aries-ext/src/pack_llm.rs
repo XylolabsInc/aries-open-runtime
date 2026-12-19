@@ -1270,6 +1270,59 @@ fn pin_exact(
     }
 }
 
+/// Failure of one arena transfer: a DMA error, or a panic raised while its jobs ran. The host
+/// pool joins every job before it propagates a panic, so no job of the transfer is still running
+/// when the caller sees either kind.
+enum ArenaDmaError {
+    Dma(aries_rt::RuntimeError),
+    Panic(Box<dyn std::any::Any + Send>),
+}
+
+impl std::fmt::Display for ArenaDmaError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Dma(e) => e.fmt(f),
+            Self::Panic(p) => {
+                let what = p
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| p.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("non-string payload");
+                write!(
+                    f,
+                    "a DMA job panicked ({what}); the transfer state is unknown"
+                )
+            }
+        }
+    }
+}
+
+impl std::fmt::Debug for ArenaDmaError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+impl ArenaDmaError {
+    /// Resume a panic once the caller has marked the arena aborted; a DMA error returns.
+    fn resume_panic(self) {
+        if let Self::Panic(p) = self {
+            std::panic::resume_unwind(p);
+        }
+    }
+}
+
+/// Run one arena transfer, turning a panic inside it into [`ArenaDmaError::Panic`] so the caller
+/// poisons the arena before the panic continues.
+fn guard_arena_dma(
+    f: impl FnOnce() -> aries_rt::Result<()>,
+) -> std::result::Result<(), ArenaDmaError> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(res) => res.map_err(ArenaDmaError::Dma),
+        Err(p) => Err(ArenaDmaError::Panic(p)),
+    }
+}
+
 /// Write `buf[..len]` to `addr`; with `threads >= 2` the buffer's registrations go out on up to
 /// that many host-pool threads at once. Same bytes and addresses either way.
 fn arena_write(
@@ -1277,12 +1330,14 @@ fn arena_write(
     addr: u64,
     len: usize,
     threads: usize,
-) -> aries_rt::Result<()> {
-    if threads < 2 {
-        return buf.write_to_npu(addr, len);
-    }
-    buf.write_to_npu_with(addr, len, &|n, job| {
-        crate::host_simd::parallel_for(n, threads, job);
+) -> std::result::Result<(), ArenaDmaError> {
+    guard_arena_dma(|| {
+        if threads < 2 {
+            return buf.write_to_npu(addr, len);
+        }
+        buf.write_to_npu_with(addr, len, &|n, job| {
+            crate::host_simd::parallel_for(n, threads, job);
+        })
     })
 }
 
@@ -1292,12 +1347,14 @@ fn arena_read(
     addr: u64,
     len: usize,
     threads: usize,
-) -> aries_rt::Result<()> {
-    if threads < 2 {
-        return buf.read_from_npu(addr, len);
-    }
-    buf.read_from_npu_with(addr, len, &|n, job| {
-        crate::host_simd::parallel_for(n, threads, job);
+) -> std::result::Result<(), ArenaDmaError> {
+    guard_arena_dma(|| {
+        if threads < 2 {
+            return buf.read_from_npu(addr, len);
+        }
+        buf.read_from_npu_with(addr, len, &|n, job| {
+            crate::host_simd::parallel_for(n, threads, job);
+        })
     })
 }
 
@@ -1751,6 +1808,7 @@ impl SharedIoArena {
                 if let Err(e) = dma_res {
                     let msg = format!("{}: input DMA write failed: {e}", shard.name);
                     self.mark_aborted(msg.clone());
+                    e.resume_panic();
                     return Err(ExtRuntimeError::Validation(msg));
                 }
                 inv_ratio
@@ -1809,6 +1867,7 @@ impl SharedIoArena {
             Err(e) => {
                 let msg = format!("{}: wave output DMA read failed: {e}", wave[0].name);
                 self.mark_aborted(msg.clone());
+                e.resume_panic();
                 Err(ExtRuntimeError::Validation(msg))
             }
         }
@@ -1848,6 +1907,7 @@ impl SharedIoArena {
                 Err(e) => {
                     let msg = format!("{}: output DMA read failed: {e}", shard.name);
                     self.mark_aborted(msg.clone());
+                    e.resume_panic();
                     return Err(ExtRuntimeError::Validation(msg));
                 }
             };
@@ -1957,6 +2017,7 @@ impl SharedIoArena {
                         shard.name
                     );
                     self.mark_aborted(msg.clone());
+                    e.resume_panic();
                     return Err(ExtRuntimeError::Validation(msg));
                 }
                 ratios
@@ -2013,6 +2074,7 @@ impl SharedIoArena {
                     wave[0].name
                 );
                 self.mark_aborted(msg.clone());
+                e.resume_panic();
                 Err(ExtRuntimeError::Validation(msg))
             }
         }
@@ -2052,6 +2114,7 @@ impl SharedIoArena {
                 Err(e) => {
                     let msg = format!("{}: batched output DMA read failed: {e}", shard.name);
                     self.mark_aborted(msg.clone());
+                    e.resume_panic();
                     return Err(ExtRuntimeError::Validation(msg));
                 }
             };
@@ -4475,6 +4538,7 @@ impl PrefillNpu<'_> {
                 shard.name
             );
             io.mark_aborted(msg.clone());
+            e.resume_panic();
             return Err(ExtRuntimeError::Validation(msg));
         }
         // The IMEM part starts where the input part ends, so the whole interval stays counted.
@@ -10840,6 +10904,35 @@ mod tests {
         assert_eq!(io.in_buf_for_len(4096).unwrap().pinned_chunk_count(), 1);
         io.pin_parts = None;
         assert_eq!(io.in_buf_for_len(262_144).unwrap().pinned_chunk_count(), 4);
+    }
+
+    #[test]
+    fn arena_dma_panic_is_returned_for_the_caller_to_poison_the_arena() {
+        let dev: Arc<dyn AriesDevice> = Arc::new(MockDevice::new());
+        let len = 786_432usize;
+        let addr = dev.alloc_ddr(len as u64, 12, None).unwrap();
+        let buf =
+            PinnedHostBuffer::new_split_or_retain(dev.clone(), len, DmaDirection::ToDevice, 2)
+                .map_err(|b| b.1)
+                .unwrap();
+        assert_eq!(buf.pinned_chunk_count(), 2);
+        // One job runs and then the runner panics: the guard hands the panic back instead of
+        // unwinding past the caller's mark_aborted.
+        let err = guard_arena_dma(|| {
+            buf.write_to_npu_with(addr, len, &|_, job| {
+                job(1);
+                panic!("job 0 panicked");
+            })
+        })
+        .unwrap_err();
+        assert!(matches!(err, ArenaDmaError::Panic(_)));
+        assert!(err.to_string().contains("job 0 panicked"), "{err}");
+        let resumed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| err.resume_panic()));
+        assert!(resumed.is_err());
+        // A plain DMA error stays an error and resume_panic returns.
+        let err = guard_arena_dma(|| buf.write_to_npu(u64::MAX - 100, len)).unwrap_err();
+        assert!(matches!(err, ArenaDmaError::Dma(_)));
+        err.resume_panic();
     }
 
     #[test]
