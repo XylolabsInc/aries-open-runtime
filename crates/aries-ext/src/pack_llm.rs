@@ -5726,18 +5726,23 @@ struct KvCompactCache {
     vb: Vec<u16>,
 }
 
-/// Scratch for reading a [`KvCompactCache`]: four widened key rows and one widened value tile
-/// of [`ATTN_KEY_TILE`] rows.
+/// Scratch for reading a [`KvCompactCache`]: four widened key rows, one widened value tile of up
+/// to [`ATTN_KEY_TILE`] rows (both filled by [`widen_bf16`] without zeroing), and the scores and
+/// running maxima of the query heads that share a KV head. Allocated once per attention call.
 struct KvCompactTiles {
     k: Vec<f32>,
     v: Vec<f32>,
+    scores: Vec<f32>,
+    max: Vec<f32>,
 }
 
 impl KvCompactTiles {
-    fn new(head_dim: usize) -> Self {
+    fn new(head_dim: usize, win_len: usize) -> Self {
         Self {
-            k: vec![0.0; 4 * head_dim],
-            v: vec![0.0; ATTN_KEY_TILE * head_dim],
+            k: Vec::with_capacity(4 * head_dim),
+            v: Vec::with_capacity(ATTN_KEY_TILE.min(win_len) * head_dim),
+            scores: Vec::new(),
+            max: Vec::new(),
         }
     }
 }
@@ -5752,12 +5757,11 @@ fn f32_to_bf16(x: f32) -> u16 {
     (b.wrapping_add(0x7fff + ((b >> 16) & 1)) >> 16) as u16
 }
 
-/// bf16 values `src` widened to `f32` into `dst` (exact).
+/// bf16 values `src` widened (exactly) to `f32`, replacing the contents of `dst`.
 #[inline]
-fn widen_bf16(src: &[u16], dst: &mut [f32]) {
-    for (d, &b) in dst.iter_mut().zip(src) {
-        *d = f32::from_bits(u32::from(b) << 16);
-    }
+fn widen_bf16(src: &[u16], dst: &mut Vec<f32>) {
+    dst.clear();
+    dst.extend(src.iter().map(|&b| f32::from_bits(u32::from(b) << 16)));
 }
 
 fn zeroed_u16(len: usize, name: &str) -> Result<Vec<u16>> {
@@ -5914,78 +5918,103 @@ impl FlatKvCache {
         }
     }
 
-    /// [`Self::attend_head_into`] over the compact copy `c`. Keys are widened four rows at a time
-    /// and values [`ATTN_KEY_TILE`] rows at a time into `tiles`, and go through the same kernels
-    /// in the same key order (`dot4_f32` on the same groups of four keys, then `dot_f32`, and the
-    /// PV sum in key order through [`axpy_pv_accumulate`]), so every non-NaN output has the same
-    /// bits as [`Self::attend_head_into`] on an `f32` cache holding the widened values.
+    /// Query heads `h0..h1` over the compact copy `c`, into `out` (head `h0` first). Keys are
+    /// widened four rows at a time and values [`ATTN_KEY_TILE`] rows at a time into `tiles`, once
+    /// for all heads of the range that share a KV head, and go through the same kernels in the
+    /// same key order as [`Self::attend_head_into`] (`dot4_f32` on the same groups of four keys,
+    /// then `dot_f32`, and the PV sum in key order through [`axpy_pv_accumulate`]). So every
+    /// non-NaN output has the same bits as [`Self::attend_head_into`] on an `f32` cache holding
+    /// the widened values.
     #[allow(clippy::too_many_arguments)]
-    fn attend_head_compact_into(
+    fn attend_heads_compact_into(
         &self,
         c: &KvCompactCache,
-        h: usize,
+        h0: usize,
+        h1: usize,
         gqa: usize,
         t_start: usize,
         seq_len: usize,
         scale: f32,
-        qh: &[f32],
-        scores_buf: &mut [f32],
+        q: &[f32],
         tiles: &mut KvCompactTiles,
-        dst: &mut [f32],
+        out: &mut [f32],
     ) {
         let hd = self.head_dim;
         let win_len = seq_len - t_start;
-        let base = (h / gqa) * self.max_seq * hd + t_start * hd;
-        let kt = &mut tiles.k[..4 * hd];
+        let mut h = h0;
+        while h < h1 {
+            // Heads h..g1 read KV head `kv_h`.
+            let kv_h = h / gqa;
+            let g1 = ((kv_h + 1) * gqa).min(h1);
+            let ng = g1 - h;
+            let base = kv_h * self.max_seq * hd + t_start * hd;
+            let qs = &q[h * hd..g1 * hd];
+            tiles.scores.clear();
+            tiles.scores.resize(ng * win_len, 0.0);
+            tiles.max.clear();
+            tiles.max.resize(ng, f32::NEG_INFINITY);
 
-        let mut max_s = f32::NEG_INFINITY;
-        let mut wi = 0usize;
-        while wi + 4 <= win_len {
-            let off = base + wi * hd;
-            widen_bf16(&c.kb[off..off + 4 * hd], kt);
-            let (k01, k23) = kt.split_at(2 * hd);
-            let (k0, k1) = k01.split_at(hd);
-            let (k2, k3) = k23.split_at(hd);
-            let dots = crate::host_simd::dot4_f32(qh, k0, k1, k2, k3);
-            for j in 0..4 {
-                let s = dots[j] * scale;
-                scores_buf[wi + j] = s;
-                if s > max_s {
-                    max_s = s;
+            let mut wi = 0usize;
+            while wi + 4 <= win_len {
+                let off = base + wi * hd;
+                widen_bf16(&c.kb[off..off + 4 * hd], &mut tiles.k);
+                let (k01, k23) = tiles.k.split_at(2 * hd);
+                let (k0, k1) = k01.split_at(hd);
+                let (k2, k3) = k23.split_at(hd);
+                for (g, qh) in qs.chunks_exact(hd).enumerate() {
+                    let dots = crate::host_simd::dot4_f32(qh, k0, k1, k2, k3);
+                    let max_s = &mut tiles.max[g];
+                    for j in 0..4 {
+                        let s = dots[j] * scale;
+                        tiles.scores[g * win_len + wi + j] = s;
+                        if s > *max_s {
+                            *max_s = s;
+                        }
+                    }
                 }
+                wi += 4;
             }
-            wi += 4;
-        }
-        while wi < win_len {
-            let off = base + wi * hd;
-            widen_bf16(&c.kb[off..off + hd], &mut kt[..hd]);
-            let s = crate::host_simd::dot_f32(qh, &kt[..hd]) * scale;
-            scores_buf[wi] = s;
-            if s > max_s {
-                max_s = s;
+            while wi < win_len {
+                let off = base + wi * hd;
+                widen_bf16(&c.kb[off..off + hd], &mut tiles.k);
+                for (g, qh) in qs.chunks_exact(hd).enumerate() {
+                    let s = crate::host_simd::dot_f32(qh, &tiles.k) * scale;
+                    tiles.scores[g * win_len + wi] = s;
+                    if s > tiles.max[g] {
+                        tiles.max[g] = s;
+                    }
+                }
+                wi += 1;
             }
-            wi += 1;
-        }
-        let scores = &mut scores_buf[..win_len];
-        let sum = crate::host_simd::softmax_exp_sum_inplace(scores, max_s);
-        let inv = (1.0f64 / sum.max(1e-30)) as f32;
-        crate::host_simd::scale_inplace(scores, inv);
-        let dst = &mut dst[..hd];
-        dst.fill(0.0);
-        let mut t0 = 0usize;
-        while t0 < win_len {
-            let t1 = (t0 + ATTN_KEY_TILE).min(win_len);
-            let n = (t1 - t0) * hd;
-            let off = base + t0 * hd;
-            widen_bf16(&c.vb[off..off + n], &mut tiles.v[..n]);
-            crate::host_simd::axpy_pv_accumulate(&scores[t0..t1], &tiles.v[..n], hd, dst);
-            t0 = t1;
+            for (g, scores) in tiles.scores.chunks_exact_mut(win_len).enumerate() {
+                let sum = crate::host_simd::softmax_exp_sum_inplace(scores, tiles.max[g]);
+                let inv = (1.0f64 / sum.max(1e-30)) as f32;
+                crate::host_simd::scale_inplace(scores, inv);
+            }
+            let dst = &mut out[(h - h0) * hd..(g1 - h0) * hd];
+            dst.fill(0.0);
+            let mut t0 = 0usize;
+            while t0 < win_len {
+                let t1 = (t0 + ATTN_KEY_TILE).min(win_len);
+                let off = base + t0 * hd;
+                widen_bf16(&c.vb[off..off + (t1 - t0) * hd], &mut tiles.v);
+                for (g, dst_g) in dst.chunks_exact_mut(hd).enumerate() {
+                    crate::host_simd::axpy_pv_accumulate(
+                        &tiles.scores[g * win_len + t0..g * win_len + t1],
+                        &tiles.v,
+                        hd,
+                        dst_g,
+                    );
+                }
+                t0 = t1;
+            }
+            h = g1;
         }
     }
 
     /// Attention of one query row over positions `..seq_len` (the last `sliding_window` of them
     /// when set). With `compact`, a cache made by [`Self::new_compact`] reads its bf16 copy
-    /// ([`Self::attend_head_compact_into`]); callers set it only for generated tokens, so prompt
+    /// ([`Self::attend_heads_compact_into`]); callers set it only for generated tokens, so prompt
     /// processing reads the `f32` cache on every path. Without it, or without a copy, this is the
     /// `f32` path.
     #[inline]
@@ -6036,36 +6065,35 @@ impl FlatKvCache {
                 |ci, out_chunk| {
                     let h0 = h_starts[ci];
                     let count = out_chunk.len() / hd;
+                    if let Some(c) = compact {
+                        let mut tiles = KvCompactTiles::new(hd, win_len);
+                        self.attend_heads_compact_into(
+                            c,
+                            h0,
+                            h0 + count,
+                            gqa,
+                            t_start,
+                            seq_len,
+                            scale,
+                            q,
+                            &mut tiles,
+                            out_chunk,
+                        );
+                        return;
+                    }
                     let mut local_scores = vec![0.0f32; win_len];
-                    let mut tiles = compact.map(|_| KvCompactTiles::new(hd));
                     for lh in 0..count {
                         let head_idx = h0 + lh;
-                        let qh = &q[head_idx * hd..(head_idx + 1) * hd];
-                        let dst = &mut out_chunk[lh * hd..(lh + 1) * hd];
-                        match (compact, tiles.as_mut()) {
-                            (Some(c), Some(tiles)) => self.attend_head_compact_into(
-                                c,
-                                head_idx,
-                                gqa,
-                                t_start,
-                                seq_len,
-                                scale,
-                                qh,
-                                &mut local_scores,
-                                tiles,
-                                dst,
-                            ),
-                            _ => self.attend_head_into(
-                                head_idx,
-                                gqa,
-                                t_start,
-                                seq_len,
-                                scale,
-                                qh,
-                                &mut local_scores,
-                                dst,
-                            ),
-                        }
+                        self.attend_head_into(
+                            head_idx,
+                            gqa,
+                            t_start,
+                            seq_len,
+                            scale,
+                            &q[head_idx * hd..(head_idx + 1) * hd],
+                            &mut local_scores,
+                            &mut out_chunk[lh * hd..(lh + 1) * hd],
+                        );
                     }
                 },
             );
@@ -6075,21 +6103,19 @@ impl FlatKvCache {
             self.attend_row_inline(q, seq_len, n_heads, scale, sliding_window, scores_buf, out);
             return;
         };
-        let mut tiles = KvCompactTiles::new(hd);
-        for h in 0..n_heads {
-            self.attend_head_compact_into(
-                c,
-                h,
-                gqa,
-                t_start,
-                seq_len,
-                scale,
-                &q[h * hd..(h + 1) * hd],
-                scores_buf,
-                &mut tiles,
-                &mut out[h * hd..(h + 1) * hd],
-            );
-        }
+        let mut tiles = KvCompactTiles::new(hd, win_len);
+        self.attend_heads_compact_into(
+            c,
+            0,
+            n_heads,
+            gqa,
+            t_start,
+            seq_len,
+            scale,
+            q,
+            &mut tiles,
+            &mut out[..n_heads * hd],
+        );
     }
 
     /// Causal attention for query rows `r_lo..r_hi` of a prompt chunk starting at `chunk_start`,
@@ -10438,7 +10464,7 @@ mod tests {
         for nan in [0x7f80_0001u32, 0x7fc0_0000, 0xff80_0001, 0x7fff_ffff] {
             assert!(f32::from_bits(u32::from(r(nan)) << 16).is_nan(), "{nan:#x}");
         }
-        let mut wide = [0.0f32; 1];
+        let mut wide = Vec::new();
         for b in 0..=u16::MAX {
             widen_bf16(&[b], &mut wide);
             if !wide[0].is_nan() {
