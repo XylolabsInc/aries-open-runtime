@@ -43,6 +43,12 @@ If a dispatch fails, times out, or host code panics while a dispatch is in fligh
 
 `--dispatch-stats` adds `dispatch.prefill` and `dispatch.decode` to JSON reports: dispatch count plus host time in quantization (`quant_ms`), DMA/IMEM uploads (`io_ms`, split into `dma_in_ms`, `imem_ms`, and `dma_out_ms`), and dequantization (`dequant_ms`). With `--prompts-file`, it also records `prefill_overlap` and `prefill_overlap_lag`.
 
+## Arena DMA registration
+
+`pack-llm` pins each exact-size buffer of its shared I/O arena as one DMA registration, so every transfer is a single driver job. On an MLA100, that moves 9-13 GB/s host-to-device and 7.5-9.8 GB/s device-to-host for 256 KiB-2 MiB buffers. Splitting the same buffers into 64 KiB polled chunks gives 5.7 and 5.2 GB/s. With Global8 `M=64` packs, the change cut TTFT@128 by 9.5% on Qwen3-1.7B and 9.9% on Gemma-4-E2B-it, and TTFT@512 by 7.3% and 5.2%. Logits were byte-identical, and decode speed was unchanged.
+
+`ARIES_IO_PIN_PARTS=0` restores the 64 KiB polled chunks. `ARIES_IO_PIN_PARTS=N` (2-16) splits each pin into `N` page-aligned registrations, and `ARIES_IO_DMA_THREADS=N` (1-4) issues one transfer's registrations from `N` threads; neither was faster on the MLA100. `cargo run --release -p aries-rt --example dma_bw -- /dev/aries0 200` measures the transfer rates on your card; set `ARIES_NO_CHUNKED_POLL=1` to compare one-registration buffers.
+
 ## Generalized multimodal sidecars (`--vision-pack`, `--audio-pack`)
 
 `aries_ext::multimodal_pack` loads family-aware `.mxqpack` sidecars and splices embeddings into prompts:
