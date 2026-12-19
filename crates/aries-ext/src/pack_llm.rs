@@ -1316,6 +1316,8 @@ fn placement_end(proj: &ShardedProj) {
         };
         use sha2::Digest;
         h.update(b"aries-placement-v2");
+        h.update([u8::from(proj.shared_io)]);
+        h.update((proj.shards.len() as u64).to_le_bytes());
         for sg in &proj.shards {
             digest_field(&mut h, sg.name.as_bytes());
             h.update(sg.in_ddr_addr.to_le_bytes());
@@ -1339,14 +1341,17 @@ fn placement_end(proj: &ShardedProj) {
             );
             let scales: Vec<u8> = sg.out_scales.iter().flat_map(|v| v.to_le_bytes()).collect();
             digest_field(&mut h, &scales);
+            h.update((sg._ddr.len() as u64).to_le_bytes());
             for d in &sg._ddr {
                 h.update(d.phy_addr().to_le_bytes());
                 h.update(d.byte_size().to_le_bytes());
             }
+            h.update((sg.imem_boots.len() as u64).to_le_bytes());
             for (seq, boot) in &sg.imem_boots {
                 h.update((*seq as u64).to_le_bytes());
                 digest_field(&mut h, boot);
             }
+            h.update((sg.prefill_variants.len() as u64).to_le_bytes());
             for v in &sg.prefill_variants {
                 digest_field(
                     &mut h,
@@ -1363,6 +1368,7 @@ fn placement_end(proj: &ShardedProj) {
                     )
                     .as_bytes(),
                 );
+                h.update((v.imem_boots.len() as u64).to_le_bytes());
                 for (seq, boot) in &v.imem_boots {
                     h.update((*seq as u64).to_le_bytes());
                     digest_field(&mut h, boot);

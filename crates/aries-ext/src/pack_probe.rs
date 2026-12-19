@@ -503,6 +503,8 @@ impl ProbeTeardown {
 
 impl Drop for ProbeTeardown {
     fn drop(&mut self) {
+        // A panic inside confirm_idle while already unwinding aborts the process, which leaves
+        // DDR and the cores held until the device closes, the same as a failed confirmation.
         self.finish();
     }
 }
