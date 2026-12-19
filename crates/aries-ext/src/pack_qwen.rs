@@ -1381,7 +1381,8 @@ impl QwenLlamaPackRunner {
             let total: usize = layers.iter_mut().map(|l| l.prefill_projs_mut().len()).sum();
             // No projection took a copy: drop the slot, so dispatches keep no ledger.
             if copied == 0 {
-                arena.drop_second_slot();
+                let freed = arena.drop_second_slot();
+                alloc.total_allocated = alloc.total_allocated.saturating_sub(freed);
             }
             if opts.verbose || copied < total {
                 eprintln!(
@@ -1528,10 +1529,13 @@ impl QwenLlamaPackRunner {
 
     /// Note a prompt that runs token by token (one token, or a pack without batched prefill),
     /// which never uses the second slot.
-    fn note_unbatched(&mut self, len: usize) {
+    fn note_unbatched(&mut self, len: usize, chunk_cap: usize) {
+        if self.opts.prefill_slots < 2 {
+            return;
+        }
         if len <= 1 {
             self.note_one_slot(format!("a {len}-token prompt runs token by token"));
-        } else if self.batched_prefill_chunk_size() <= 1 {
+        } else if chunk_cap <= 1 {
             self.note_one_slot("the pack has no batched prefill".to_string());
         }
     }
@@ -1967,7 +1971,7 @@ impl QwenLlamaPackRunner {
         if self.opts.prefill_overlap && prompt_ids.len() > chunk_cap {
             self.forward_prompt_batched_overlap(prompt_ids, collect_all_xn, npu_ns, chunk_cap)
         } else {
-            if self.opts.prefill_overlap {
+            if self.opts.prefill_overlap && self.opts.prefill_slots >= 2 {
                 self.note_one_slot(format!(
                     "a {}-token prompt fits one {chunk_cap}-row chunk, so there is no pair",
                     prompt_ids.len()
@@ -2713,8 +2717,9 @@ impl QwenLlamaPackRunner {
             prompt_logits_buffer(prompt_ids.len(), self.cfg.vocab_size, self.opts.max_seq_len)?;
         self.reset_state();
         let mut npu_ns = 0;
-        self.note_unbatched(prompt_ids.len());
-        if prompt_ids.len() > 1 && self.batched_prefill_chunk_size() > 1 {
+        let chunk_cap = self.batched_prefill_chunk_size();
+        self.note_unbatched(prompt_ids.len(), chunk_cap);
+        if prompt_ids.len() > 1 && chunk_cap > 1 {
             let xns = self.forward_prompt_batched(prompt_ids, true, &mut npu_ns)?;
             for xn in xns {
                 self.scratch.xn_rot.copy_from_slice(&xn);
@@ -2747,8 +2752,9 @@ impl QwenLlamaPackRunner {
         self.reset_state();
         let mut npu_ns = 0u64;
         let t0 = Instant::now();
-        self.note_unbatched(prompt_ids.len());
-        if prompt_ids.len() > 1 && self.batched_prefill_chunk_size() > 1 {
+        let chunk_cap = self.batched_prefill_chunk_size();
+        self.note_unbatched(prompt_ids.len(), chunk_cap);
+        if prompt_ids.len() > 1 && chunk_cap > 1 {
             self.forward_prompt_batched(prompt_ids, false, &mut npu_ns)?;
         } else {
             for (pos, &id) in prompt_ids.iter().enumerate() {
@@ -2802,8 +2808,9 @@ impl QwenLlamaPackRunner {
         let mut prefill_npu_ns = 0u64;
         let t_prefill = Instant::now();
         let mut last_logits = Vec::new();
-        self.note_unbatched(prompt_ids.len());
-        if prompt_ids.len() > 1 && self.batched_prefill_chunk_size() > 1 {
+        let chunk_cap = self.batched_prefill_chunk_size();
+        self.note_unbatched(prompt_ids.len(), chunk_cap);
+        if prompt_ids.len() > 1 && chunk_cap > 1 {
             self.forward_prompt_batched(prompt_ids, false, &mut prefill_npu_ns)?;
             self.compute_logits(&mut prefill_npu_ns)?;
             last_logits = self.scratch.logits.clone();
@@ -3078,7 +3085,7 @@ impl QwenPrefillHost<'_> {
             return Ok(());
         }
         let done = k - 1;
-        prefill_finish(&qwen_prefill_jobs(self.layers, done), st, self.counters);
+        prefill_finish(&qwen_prefill_jobs(self.layers, done), st, self.counters)?;
         let l = done / QWEN_PREFILL_NPU_PHASES;
         let layer = &self.layers[l];
         let t_phase = self.phase_stats.then(Instant::now);
