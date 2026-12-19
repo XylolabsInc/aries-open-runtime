@@ -1212,6 +1212,71 @@ struct WaveRead {
     exact_len: Option<usize>,
 }
 
+/// `name` parsed as an integer in `lo..=hi`; `None` when unset, malformed or out of range.
+fn io_env_usize(name: &str, lo: usize, hi: usize) -> Option<usize> {
+    std::env::var(name)
+        .ok()?
+        .trim()
+        .parse::<usize>()
+        .ok()
+        .filter(|n| (lo..=hi).contains(n))
+}
+
+type PinResult =
+    std::result::Result<PinnedHostBuffer, Box<(PinnedHostBuffer, aries_rt::RuntimeError)>>;
+
+/// Exact-size arena pin: `parts` page-aligned registrations when `parts` is set and `len` is
+/// above the polled-DMA threshold, otherwise [`PinnedHostBuffer::new_or_retain`]'s policy.
+fn pin_exact(
+    dev: &Arc<dyn AriesDevice>,
+    len: usize,
+    dir: DmaDirection,
+    parts: Option<usize>,
+) -> PinResult {
+    let poll_threshold = dev
+        .fast_info()
+        .ok()
+        .flatten()
+        .map_or(65_536, |fi| fi.poll_dma_threshold as usize);
+    match parts {
+        Some(p) if len > poll_threshold => {
+            PinnedHostBuffer::new_split_or_retain(dev.clone(), len, dir, p)
+        }
+        _ => PinnedHostBuffer::new_or_retain(dev.clone(), len, dir),
+    }
+}
+
+/// Write `buf[..len]` to `addr`; with `threads >= 2` the buffer's registrations go out on up to
+/// that many host-pool threads at once. Same bytes and addresses either way.
+fn arena_write(
+    buf: &PinnedHostBuffer,
+    addr: u64,
+    len: usize,
+    threads: usize,
+) -> aries_rt::Result<()> {
+    if threads < 2 {
+        return buf.write_to_npu(addr, len);
+    }
+    buf.write_to_npu_with(addr, len, &|n, job| {
+        crate::host_simd::parallel_for(n, threads, job);
+    })
+}
+
+/// Read `len` bytes at `addr` into `buf`, like [`arena_write`].
+fn arena_read(
+    buf: &mut PinnedHostBuffer,
+    addr: u64,
+    len: usize,
+    threads: usize,
+) -> aries_rt::Result<()> {
+    if threads < 2 {
+        return buf.read_from_npu(addr, len);
+    }
+    buf.read_from_npu_with(addr, len, &|n, job| {
+        crate::host_simd::parallel_for(n, threads, job);
+    })
+}
+
 pub(crate) struct SharedIoArena {
     dev: Arc<dyn AriesDevice>,
     _in_ddr: DdrAllocation,
@@ -1234,6 +1299,12 @@ pub(crate) struct SharedIoArena {
     counters: Arc<DispatchCounters>,
     /// Core mask of dispatches whose completion has not been confirmed (`0` = none).
     inflight: u32,
+    /// Exact-size pins above the polled-DMA threshold are registered as this many page-aligned
+    /// pieces (`ARIES_IO_PIN_PARTS`); `None` keeps [`PinnedHostBuffer::new_or_retain`]'s policy.
+    pin_parts: Option<usize>,
+    /// Threads that issue the DMA jobs of one multi-registration transfer
+    /// (`ARIES_IO_DMA_THREADS`, `1` = one after another).
+    dma_threads: usize,
 }
 
 impl SharedIoArena {
@@ -1294,6 +1365,8 @@ impl SharedIoArena {
             aborted_reason: None,
             counters: Arc::default(),
             inflight: 0,
+            pin_parts: io_env_usize("ARIES_IO_PIN_PARTS", 1, 16),
+            dma_threads: io_env_usize("ARIES_IO_DMA_THREADS", 1, 4).unwrap_or(1),
         })
     }
 
@@ -1342,7 +1415,7 @@ impl SharedIoArena {
             && self.in_exact_pins.len() + self.out_exact_pins.len() < MAX_EXACT_PIN_SLOTS
             && self.exact_pin_bytes.saturating_add(page_len) <= MAX_EXACT_PIN_TOTAL_BYTES
         {
-            match PinnedHostBuffer::new_or_retain(self.dev.clone(), len, DmaDirection::ToDevice) {
+            match pin_exact(&self.dev, len, DmaDirection::ToDevice, self.pin_parts) {
                 Ok(buf) if buf.is_pinned() => {
                     self.exact_pin_bytes += page_len;
                     self.in_exact_pins.insert(len, buf);
@@ -1377,7 +1450,7 @@ impl SharedIoArena {
             && self.in_exact_pins.len() + self.out_exact_pins.len() < MAX_EXACT_PIN_SLOTS
             && self.exact_pin_bytes.saturating_add(page_len) <= MAX_EXACT_PIN_TOTAL_BYTES
         {
-            match PinnedHostBuffer::new_or_retain(self.dev.clone(), len, DmaDirection::FromDevice) {
+            match pin_exact(&self.dev, len, DmaDirection::FromDevice, self.pin_parts) {
                 Ok(buf) if buf.is_pinned() => {
                     self.exact_pin_bytes += page_len;
                     self.out_exact_pins.insert(len, buf);
@@ -1615,6 +1688,7 @@ impl SharedIoArena {
                     0.0
                 };
                 let (inv_ratio, dma_res) = {
+                    let threads = self.dma_threads;
                     let in_buf = self.in_buf_for_len(shard.in_bytes)?;
                     let dst = &mut in_buf.as_mut_slice()[..shard.in_bytes];
                     let t_quant = Instant::now();
@@ -1626,7 +1700,7 @@ impl SharedIoArena {
                     };
                     counters.quant_since(t_quant);
                     let t_io = Instant::now();
-                    let res = in_buf.write_to_npu(addr, shard.in_bytes);
+                    let res = arena_write(in_buf, addr, shard.in_bytes, threads);
                     counters.dma_in_since(t_io);
                     (inv_ratio, res)
                 };
@@ -1681,8 +1755,9 @@ impl SharedIoArena {
         }
         let t_io = Instant::now();
         let dma_res = {
+            let threads = self.dma_threads;
             let (buf, exact_len) = self.out_buf_for_len(len)?;
-            buf.read_from_npu(start, len).map(|()| exact_len)
+            arena_read(buf, start, len, threads).map(|()| exact_len)
         };
         self.counters.dma_out_since(t_io);
         match dma_res {
@@ -1719,9 +1794,9 @@ impl SharedIoArena {
         } else if shard.out_bytes <= out_cap {
             let t_io = Instant::now();
             let dma_res = {
+                let threads = self.dma_threads;
                 let (buf, exact_len) = self.out_buf_for_len(shard.out_bytes)?;
-                buf.read_from_npu(shard.out_ddr_addr, shard.out_bytes)
-                    .map(|()| exact_len)
+                arena_read(buf, shard.out_ddr_addr, shard.out_bytes, threads).map(|()| exact_len)
             };
             self.counters.dma_out_since(t_io);
             let exact_len = match dma_res {
@@ -1813,6 +1888,7 @@ impl SharedIoArena {
                     0.0
                 };
                 let (ratios, dma_res) = {
+                    let threads = self.dma_threads;
                     let in_buf = self.in_buf_for_len(var.in_bytes)?;
                     let dst = &mut in_buf.as_mut_slice()[..var.in_bytes];
                     let t_quant = Instant::now();
@@ -1827,7 +1903,7 @@ impl SharedIoArena {
                     );
                     counters.quant_since(t_quant);
                     let t_io = Instant::now();
-                    let res = in_buf.write_to_npu(addr, var.in_bytes);
+                    let res = arena_write(in_buf, addr, var.in_bytes, threads);
                     counters.dma_in_since(t_io);
                     (ratios, res)
                 };
@@ -1880,8 +1956,9 @@ impl SharedIoArena {
         }
         let t_io = Instant::now();
         let dma_res = {
+            let threads = self.dma_threads;
             let (buf, exact_len) = self.out_buf_for_len(len)?;
-            buf.read_from_npu(start, len).map(|()| exact_len)
+            arena_read(buf, start, len, threads).map(|()| exact_len)
         };
         self.counters.dma_out_since(t_io);
         match dma_res {
@@ -1921,9 +1998,9 @@ impl SharedIoArena {
         } else if var.out_bytes <= out_cap {
             let t_io = Instant::now();
             let dma_res = {
+                let threads = self.dma_threads;
                 let (buf, exact_len) = self.out_buf_for_len(var.out_bytes)?;
-                buf.read_from_npu(shard.out_ddr_addr, var.out_bytes)
-                    .map(|()| exact_len)
+                arena_read(buf, shard.out_ddr_addr, var.out_bytes, threads).map(|()| exact_len)
             };
             self.counters.dma_out_since(t_io);
             let exact_len = match dma_res {
@@ -4343,9 +4420,10 @@ impl PrefillNpu<'_> {
         counters.quant(staged.quant_ns);
         let t_io = Instant::now();
         let dma = {
+            let threads = io.dma_threads;
             let in_buf = io.in_buf_for_len(var.in_bytes)?;
             in_buf.as_mut_slice()[..var.in_bytes].copy_from_slice(&staged.bytes);
-            in_buf.write_to_npu(shard.in_ddr_addr, var.in_bytes)
+            arena_write(in_buf, shard.in_ddr_addr, var.in_bytes, threads)
         };
         if let Err(e) = dma {
             let msg = format!(
@@ -10666,6 +10744,42 @@ mod tests {
         buf[0..64].copy_from_slice(&hdr);
 
         MxqPackArchive::from_bytes(buf).expect("parse synthetic mxqpack")
+    }
+
+    #[test]
+    fn split_arena_pins_with_dma_threads_round_trip_the_same_bytes() {
+        let mock = Arc::new(MockDevice::new());
+        let dev: Arc<dyn AriesDevice> = mock.clone();
+        let mut alloc = BankAllocator::new(4);
+        let len = 786_432usize;
+        let mut io = SharedIoArena::new(&dev, &mut alloc, 4 << 20, 4 << 20, false, true).unwrap();
+        io.pin_parts = Some(2);
+        io.dma_threads = 2;
+        let (in_phy, out_phy) = io.phys();
+        let pattern: Vec<u8> = (0..len).map(|i| ((i * 131 + 7) >> 3) as u8).collect();
+
+        let threads = io.dma_threads;
+        let in_buf = io.in_buf_for_len(len).unwrap();
+        assert_eq!(in_buf.pinned_chunk_count(), 2);
+        in_buf.as_mut_slice()[..len].copy_from_slice(&pattern);
+        arena_write(in_buf, in_phy, len, threads).unwrap();
+
+        // The device sees the bytes in place.
+        let mut direct = vec![0u8; len];
+        dev.dma_read(in_phy, &mut direct).unwrap();
+        assert_eq!(direct, pattern);
+
+        // Read back through a split output pin from a second address.
+        dev.dma_write(out_phy, &pattern).unwrap();
+        let (out_buf, exact) = io.out_buf_for_len(len).unwrap();
+        assert_eq!(exact, Some(len));
+        assert_eq!(out_buf.pinned_chunk_count(), 2);
+        arena_read(out_buf, out_phy, len, threads).unwrap();
+        assert_eq!(&out_buf.as_slice()[..len], &pattern[..]);
+
+        // Small decode-sized transfers keep one polled registration.
+        let small = io.in_buf_for_len(4096).unwrap();
+        assert_eq!(small.pinned_chunk_count(), 1);
     }
 
     #[test]

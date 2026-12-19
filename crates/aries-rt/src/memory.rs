@@ -553,11 +553,6 @@ impl PinnedHostBuffer {
         }
         const PAGE_SIZE: usize = 4096;
         const MAX_POLL_CHUNKS: usize = 16;
-        let storage = vec![0u8; byte_len + PAGE_SIZE].into_boxed_slice();
-        let raw_ptr = storage.as_ptr() as usize;
-        let align_off = (PAGE_SIZE - (raw_ptr & (PAGE_SIZE - 1))) & (PAGE_SIZE - 1);
-        let base_ptr = (raw_ptr + align_off) as u64;
-
         let poll_threshold = device
             .fast_info()
             .ok()
@@ -582,10 +577,52 @@ impl PinnedHostBuffer {
         } else {
             vec![(0, byte_len)]
         };
+        Self::pin_planned(device, byte_len, dir, &planned_chunks)
+    }
+
+    /// Like [`Self::new_or_retain`], but pins the buffer as `parts` page-aligned registrations of
+    /// near-equal size (the last takes the remainder), whatever the polled-DMA threshold. Each
+    /// registration is then one driver DMA job, and [`Self::write_to_npu_with`] /
+    /// [`Self::read_from_npu_with`] can run the jobs concurrently.
+    pub fn new_split_or_retain(
+        device: Arc<dyn AriesDevice>,
+        byte_len: usize,
+        dir: DmaDirection,
+        parts: usize,
+    ) -> std::result::Result<Self, Box<(Self, RuntimeError)>> {
+        const PAGE_SIZE: usize = 4096;
+        if byte_len == 0 || parts == 0 {
+            return Self::new_or_retain(device, byte_len, dir);
+        }
+        let piece = byte_len.div_ceil(parts).div_ceil(PAGE_SIZE) * PAGE_SIZE;
+        let mut planned_chunks = Vec::with_capacity(parts);
+        let mut off = 0usize;
+        while off < byte_len {
+            let clen = (byte_len - off).min(piece);
+            planned_chunks.push((off, clen));
+            off += clen;
+        }
+        Self::pin_planned(device, byte_len, dir, &planned_chunks)
+    }
+
+    /// Allocate a 4 KiB-aligned buffer of `byte_len` bytes and pin it as `planned_chunks`
+    /// (contiguous `(offset, len)` registrations covering the buffer), with the rollback contract
+    /// of [`Self::new_or_retain`].
+    fn pin_planned(
+        device: Arc<dyn AriesDevice>,
+        byte_len: usize,
+        dir: DmaDirection,
+        planned_chunks: &[(usize, usize)],
+    ) -> std::result::Result<Self, Box<(Self, RuntimeError)>> {
+        const PAGE_SIZE: usize = 4096;
+        let storage = vec![0u8; byte_len + PAGE_SIZE].into_boxed_slice();
+        let raw_ptr = storage.as_ptr() as usize;
+        let align_off = (PAGE_SIZE - (raw_ptr & (PAGE_SIZE - 1))) & (PAGE_SIZE - 1);
+        let base_ptr = (raw_ptr + align_off) as u64;
 
         let mut pinned_chunks = Vec::with_capacity(planned_chunks.len());
         let mut pin_ok = true;
-        for &(off, clen) in &planned_chunks {
+        for &(off, clen) in planned_chunks {
             if device
                 .dma_pin(base_ptr + off as u64, clen as u64, dir)
                 .is_ok()
@@ -762,7 +799,101 @@ impl PinnedHostBuffer {
         }
         Ok(())
     }
+
+    /// The `(offset, length)` pieces of a `len`-byte transfer, one per pinned registration.
+    fn transfer_pieces(&self, len: usize) -> Vec<(usize, usize)> {
+        self.pinned_chunks
+            .iter()
+            .take_while(|&&(off, _)| off < len)
+            .map(|&(off, clen)| (off, (len - off).min(clen)))
+            .collect()
+    }
+
+    /// Same transfer as [`Self::write_to_npu`]; when the buffer has two or more registrations,
+    /// each registration's DMA job is handed to `run`, which may execute them concurrently. The
+    /// bytes written and their device addresses are those of [`Self::write_to_npu`].
+    pub fn write_to_npu_with(
+        &self,
+        npu_phy_addr: u64,
+        len: usize,
+        run: ChunkRunner<'_>,
+    ) -> Result<()> {
+        let n = self.verify_dma_coverage(len)?;
+        let pieces = self.transfer_pieces(n);
+        if pieces.len() < 2 {
+            return self.write_to_npu(npu_phy_addr, len);
+        }
+        let slice = self.as_slice();
+        let base_ptr = slice.as_ptr() as u64;
+        let first_err = Mutex::new(None);
+        run(pieces.len(), &|i| {
+            let (off, take) = pieces[i];
+            if let Err(e) = self.device.dma_write_pinned(
+                npu_phy_addr + off as u64,
+                base_ptr + off as u64,
+                0,
+                &slice[off..off + take],
+            ) {
+                first_err
+                    .lock()
+                    .expect("dma error slot")
+                    .get_or_insert(RuntimeError::Ioctl(e));
+            }
+        });
+        match first_err.into_inner().expect("dma error slot") {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// Same transfer as [`Self::read_from_npu`], with the per-registration DMA jobs handed to
+    /// `run` as in [`Self::write_to_npu_with`]. Each job fills its own disjoint byte range.
+    pub fn read_from_npu_with(
+        &mut self,
+        npu_phy_addr: u64,
+        len: usize,
+        run: ChunkRunner<'_>,
+    ) -> Result<()> {
+        let n = self.verify_dma_coverage(len)?;
+        let pieces = self.transfer_pieces(n);
+        if pieces.len() < 2 {
+            return self.read_from_npu(npu_phy_addr, len);
+        }
+        let device = self.device.clone();
+        let base_ptr = self.as_slice().as_ptr() as u64;
+        let mut rest = &mut self.storage[self.align_off..self.align_off + n];
+        let mut dsts = Vec::with_capacity(pieces.len());
+        for &(_, take) in &pieces {
+            let (head, tail) = rest.split_at_mut(take);
+            dsts.push(Mutex::new(head));
+            rest = tail;
+        }
+        let first_err = Mutex::new(None);
+        run(pieces.len(), &|i| {
+            let off = pieces[i].0;
+            let mut dst = dsts[i].lock().expect("dma piece");
+            if let Err(e) = device.dma_read_pinned(
+                npu_phy_addr + off as u64,
+                base_ptr + off as u64,
+                0,
+                &mut dst,
+            ) {
+                first_err
+                    .lock()
+                    .expect("dma error slot")
+                    .get_or_insert(RuntimeError::Ioctl(e));
+            }
+        });
+        match first_err.into_inner().expect("dma error slot") {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
 }
+
+/// Executes `job(i)` for every `i` in `0..n`, possibly on several threads at once, and returns
+/// after all of them finished.
+pub type ChunkRunner<'a> = &'a (dyn Fn(usize, &(dyn Fn(usize) + Sync)) + Sync);
 
 impl Drop for PinnedHostBuffer {
     fn drop(&mut self) {
@@ -3349,5 +3480,122 @@ mod keep_switch_tests {
         assert!(dev.alloc_ddr(1 << 16, 16, Some(freed_addr)).is_ok());
         drop(dev);
         assert_eq!(Arc::strong_count(&mock), 1);
+    }
+}
+
+#[cfg(test)]
+mod split_pin_tests {
+    use super::*;
+    use aries_ioctl::MockDevice;
+
+    fn fill(buf: &mut [u8], seed: u32) {
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = ((i as u32).wrapping_mul(2_654_435_761).wrapping_add(seed) >> 13) as u8;
+        }
+    }
+
+    #[test]
+    fn split_pins_are_page_aligned_and_cover_the_buffer() {
+        let dev: Arc<dyn AriesDevice> = Arc::new(MockDevice::new());
+        for (len, parts) in [(786_432, 2), (1_572_864, 2), (300_001, 3), (8_192, 4)] {
+            let buf = PinnedHostBuffer::new_split_or_retain(
+                dev.clone(),
+                len,
+                DmaDirection::ToDevice,
+                parts,
+            )
+            .map_err(|b| b.1)
+            .unwrap();
+            assert!(buf.is_pinned());
+            assert!(buf.pinned_chunk_count() <= parts);
+            let mut covered = 0usize;
+            for &(off, clen) in &buf.pinned_chunks {
+                assert_eq!(off, covered);
+                assert_eq!(off % 4096, 0);
+                assert!(clen > 0);
+                covered += clen;
+            }
+            assert_eq!(covered, len);
+            // A full-length transfer issues exactly one job per registration, each covering
+            // its whole registration (the driver's pre-mapped path).
+            assert_eq!(buf.transfer_pieces(len), buf.pinned_chunks);
+        }
+    }
+
+    #[test]
+    fn threaded_split_transfers_move_the_same_bytes_as_sequential_ones() {
+        let dev: Arc<dyn AriesDevice> = Arc::new(MockDevice::new());
+        let run: ChunkRunner<'_> = &|n, job| {
+            std::thread::scope(|s| {
+                for i in 0..n {
+                    s.spawn(move || job(i));
+                }
+            });
+        };
+        for (len, parts) in [(786_432, 2), (1_572_864, 2), (300_001, 3)] {
+            let a = dev.alloc_ddr(len as u64, 12, None).unwrap();
+            let b = dev.alloc_ddr(len as u64, 12, None).unwrap();
+            let mut tx = PinnedHostBuffer::new_split_or_retain(
+                dev.clone(),
+                len,
+                DmaDirection::ToDevice,
+                parts,
+            )
+            .map_err(|b| b.1)
+            .unwrap();
+            fill(tx.as_mut_slice(), len as u32);
+            // Threaded write, sequential read-back.
+            tx.write_to_npu_with(a, len, run).unwrap();
+            let mut seq_rx =
+                PinnedHostBuffer::new(dev.clone(), len, DmaDirection::FromDevice).unwrap();
+            seq_rx.read_from_npu(a, len).unwrap();
+            assert_eq!(seq_rx.as_slice(), tx.as_slice());
+            // Sequential write, threaded read-back.
+            fill(tx.as_mut_slice(), 7 + len as u32);
+            tx.write_to_npu(b, len).unwrap();
+            let mut par_rx = PinnedHostBuffer::new_split_or_retain(
+                dev.clone(),
+                len,
+                DmaDirection::FromDevice,
+                parts,
+            )
+            .map_err(|b| b.1)
+            .unwrap();
+            par_rx.read_from_npu_with(b, len, run).unwrap();
+            assert_eq!(par_rx.as_slice(), tx.as_slice());
+            // A shorter transfer touches only its prefix.
+            let short = len - 5_000;
+            fill(tx.as_mut_slice(), 11 + len as u32);
+            tx.write_to_npu_with(a, short, run).unwrap();
+            seq_rx.read_from_npu(a, len).unwrap();
+            assert_eq!(&seq_rx.as_slice()[..short], &tx.as_slice()[..short]);
+            dev.free_ddr(a).unwrap();
+            dev.free_ddr(b).unwrap();
+        }
+    }
+
+    #[test]
+    fn runner_receives_one_job_per_registration_and_single_pins_bypass_it() {
+        let dev: Arc<dyn AriesDevice> = Arc::new(MockDevice::new());
+        let seen = Mutex::new(Vec::new());
+        let run: ChunkRunner<'_> = &|n, job| {
+            seen.lock().unwrap().push(n);
+            for i in 0..n {
+                job(i);
+            }
+        };
+        let addr = dev.alloc_ddr(1 << 20, 12, None).unwrap();
+        let split =
+            PinnedHostBuffer::new_split_or_retain(dev.clone(), 1 << 20, DmaDirection::ToDevice, 4)
+                .map_err(|b| b.1)
+                .unwrap();
+        split.write_to_npu_with(addr, 1 << 20, run).unwrap();
+        let single =
+            PinnedHostBuffer::new_split_or_retain(dev.clone(), 1 << 20, DmaDirection::ToDevice, 1)
+                .map_err(|b| b.1)
+                .unwrap();
+        assert_eq!(single.pinned_chunk_count(), 1);
+        single.write_to_npu_with(addr, 1 << 20, run).unwrap();
+        assert_eq!(*seen.lock().unwrap(), vec![4]);
     }
 }
