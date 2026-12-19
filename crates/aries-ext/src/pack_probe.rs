@@ -22,8 +22,9 @@ use serde::Serialize;
 use crate::archive::MxqPackArchive;
 use crate::error::{ExtRuntimeError, Result};
 use crate::pack_llm::{
-    BankAllocator, PackBackend, SharedIoArena, load_sharded_proj, pack_batched_arena_requirements,
-    run_sharded_proj_batched, run_sharded_proj_batched_overlap,
+    BankAllocator, PackBackend, PlacementTrace, SharedIoArena, load_sharded_proj,
+    pack_batched_arena_requirements, record_placement, run_sharded_proj_batched,
+    run_sharded_proj_batched_overlap,
 };
 
 /// Options of [`probe_pack_projections`].
@@ -56,6 +57,11 @@ pub struct ProbeOptions {
     pub reference_dir: Option<PathBuf>,
     /// Only compute the CPU references and write them into `reference_dir`; no device is opened.
     pub write_reference: bool,
+    /// `pack-llm` placement of the pack ([`crate::trace_pack_placement`]). When set, the arena is
+    /// built with the runner's arguments, each projection is loaded at the allocator state the
+    /// runner had (names must follow load order), and a projection whose uploads, addresses and
+    /// IMEM boots do not hash to the runner's digest is not dispatched.
+    pub placement: Option<PlacementTrace>,
 }
 
 /// Result of one probed dispatch.
@@ -243,17 +249,24 @@ pub fn probe_pack_projections(
     // Set at teardown if a dispatch stays unconfirmed: every DDR allocation is then kept (not
     // freed on drop) until the device closes, as `pack-llm` does.
     let keep = alloc.keep_switch();
-    let (max_in, max_out) = pack_batched_arena_requirements(&reader, 65_536, 524_288)?;
-    let mut io = SharedIoArena::new(&dev, &mut alloc, max_in, max_out, false, true)?;
-    let noise = if opts.modes.iter().any(|m| m == "split_dma") {
-        let mut ddr = DdrAllocation::alloc(dev.clone(), opts.dma_noise_bytes as u64, 12, None)?;
-        ddr.attach_keep_switch(keep.clone());
-        let mut buf =
-            PinnedHostBuffer::new(dev.clone(), opts.dma_noise_bytes, DmaDirection::ToDevice)?;
-        buf.as_mut_slice().fill(0x5A);
-        Some((ddr, buf))
-    } else {
-        None
+    let mut io = match opts.placement.as_ref() {
+        Some(trace) => {
+            let a = trace.arena.ok_or_else(|| {
+                ExtRuntimeError::Validation("placement trace has no arena".into())
+            })?;
+            SharedIoArena::new(
+                &dev,
+                &mut alloc,
+                a.max_in,
+                a.max_out,
+                a.use_mmap_imem,
+                a.shared_io,
+            )?
+        }
+        None => {
+            let (max_in, max_out) = pack_batched_arena_requirements(&reader, 65_536, 524_288)?;
+            SharedIoArena::new(&dev, &mut alloc, max_in, max_out, true, true)?
+        }
     };
 
     let backend = opts.backend.clone();
@@ -263,35 +276,91 @@ pub fn probe_pack_projections(
         stopped: None,
     };
     let mock = matches!(opts.backend, PackBackend::Mock);
-    // Loaded projections stay alive until teardown has confirmed the cores idle.
+    // Load every projection first (at the runner's allocator state when a placement trace is
+    // given), then the scratch region, so neither shifts the other. Loaded projections stay
+    // alive until teardown has confirmed the cores idle.
     let mut loaded = Vec::with_capacity(names.len());
-    'outer: for (name, (k, n, x, cpu_ref)) in names.iter().zip(&reference) {
-        // MockDevice does not compute GEMMs: under Mock the first dispatch's output is the
-        // reference, so the run checks that every mode moves the same bytes (plumbing only).
-        let mut mock_ref: Option<Vec<f32>> = None;
-        match load_sharded_proj(
-            &reader,
-            name,
-            &backend,
-            Some(&dev),
-            &mut alloc,
-            Some(&io),
-            true,
-        ) {
-            Ok(p) => loaded.push(p),
+    for name in names {
+        let point = match opts.placement.as_ref() {
+            Some(trace) => match trace.loads.iter().find(|p| &p.base_name == name) {
+                Some(p) => Some(p),
+                None => {
+                    report.stopped = Some(format!("{name}: not in the placement trace"));
+                    break;
+                }
+            },
+            None => None,
+        };
+        if let Some(p) = point
+            && let Err(e) = alloc.restore(p)
+        {
+            report.stopped = Some(e.to_string());
+            break;
+        }
+        let shared_io = io.shared_io_on();
+        let (res, rec) = record_placement(|| {
+            load_sharded_proj(
+                &reader,
+                name,
+                &backend,
+                Some(&dev),
+                &mut alloc,
+                Some(&io),
+                shared_io,
+            )
+        });
+        let proj = match res {
+            Ok(p) => p,
             Err(e) => {
                 report.stopped = Some(format!("{name}: load failed: {e}"));
                 break;
             }
+        };
+        let digest = rec
+            .loads
+            .last()
+            .map(|l| l.digest.clone())
+            .unwrap_or_default();
+        let batched = proj.has_batched_variant_for(opts.rows);
+        loaded.push(proj);
+        if let Some(p) = point
+            && p.digest != digest
+        {
+            report.stopped = Some(format!(
+                "{name}: placement digest {digest} differs from the runner's {}; nothing dispatched",
+                p.digest
+            ));
+            break;
         }
-        let proj = loaded.last().expect("just loaded");
-        if !proj.has_batched_variant_for(opts.rows) {
+        if !batched {
             report.stopped = Some(format!(
                 "{name}: no batched variant covers {} rows; nothing dispatched",
                 opts.rows
             ));
             break;
         }
+    }
+    let noise = if report.stopped.is_none() && opts.modes.iter().any(|m| m == "split_dma") {
+        let mut ddr = DdrAllocation::alloc(dev.clone(), opts.dma_noise_bytes as u64, 12, None)?;
+        ddr.attach_keep_switch(keep.clone());
+        let mut buf =
+            PinnedHostBuffer::new(dev.clone(), opts.dma_noise_bytes, DmaDirection::ToDevice)?;
+        buf.as_mut_slice().fill(0x5A);
+        Some((ddr, buf))
+    } else {
+        None
+    };
+    let to_run = if report.stopped.is_none() {
+        loaded.len()
+    } else {
+        0
+    };
+    'outer: for ((name, (k, n, x, cpu_ref)), proj) in
+        names.iter().zip(&reference).zip(loaded.iter()).take(to_run)
+    {
+        // MockDevice does not compute GEMMs: under Mock the first dispatch's output is the
+        // reference, so the run checks that every mode moves the same bytes (plumbing only).
+        let mut mock_ref: Option<Vec<f32>> = None;
         for repeat in 0..opts.repeats {
             for mode in opts.modes.iter().map(String::as_str) {
                 let mut got = vec![0.0f32; opts.rows * n];
@@ -429,6 +498,7 @@ mod tests {
             modes: vec!["split_dma".into()],
             reference_dir: None,
             write_reference: false,
+            placement: None,
         };
         let err = probe_pack_projections(Path::new("/nonexistent.mxqpack"), &[], &opts)
             .unwrap_err()
