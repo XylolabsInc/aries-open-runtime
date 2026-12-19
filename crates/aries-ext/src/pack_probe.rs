@@ -16,13 +16,13 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use aries_ioctl::{AriesDevice, CoreSelection, DmaDirection, LockCoreMode};
-use aries_rt::{AriesRuntime, DdrAllocation, PinnedHostBuffer};
+use aries_rt::{AriesRuntime, DdrAllocation, DdrKeepSwitch, PinnedHostBuffer};
 use serde::Serialize;
 
 use crate::archive::MxqPackArchive;
 use crate::error::{ExtRuntimeError, Result};
 use crate::pack_llm::{
-    BankAllocator, PackBackend, PlacementTrace, SharedIoArena, load_sharded_proj,
+    BankAllocator, PackBackend, PlacementTrace, ShardedProj, SharedIoArena, load_sharded_proj,
     pack_batched_arena_requirements, record_placement, run_sharded_proj_batched,
     run_sharded_proj_batched_overlap,
 };
@@ -252,7 +252,7 @@ pub fn probe_pack_projections(
     // Set at teardown if a dispatch stays unconfirmed: every DDR allocation is then kept (not
     // freed on drop) until the device closes, as `pack-llm` does.
     let keep = alloc.keep_switch();
-    let mut io = match opts.placement.as_ref() {
+    let io = match opts.placement.as_ref() {
         Some(trace) => {
             let a = trace.arena.ok_or_else(|| {
                 ExtRuntimeError::Validation("placement trace has no arena".into())
@@ -271,6 +271,15 @@ pub fn probe_pack_projections(
             SharedIoArena::new(&dev, &mut alloc, max_in, max_out, true, true)?
         }
     };
+    let mut td = ProbeTeardown {
+        dev: dev.clone(),
+        io,
+        keep,
+        loaded: Vec::with_capacity(names.len()),
+        noise: None,
+        timeout_ms: opts.timeout_ms,
+        finished: None,
+    };
 
     let backend = opts.backend.clone();
     let mut report = ProbeReport {
@@ -281,9 +290,8 @@ pub fn probe_pack_projections(
     };
     let mock = matches!(opts.backend, PackBackend::Mock);
     // Load every projection first (at the runner's allocator state when a placement trace is
-    // given), then the scratch region, so neither shifts the other. Loaded projections stay
-    // alive until teardown has confirmed the cores idle.
-    let mut loaded = Vec::with_capacity(names.len());
+    // given), then the scratch region, so neither shifts the other. `td` owns them and frees
+    // them only after teardown has confirmed the cores idle, on every exit path.
     for name in names {
         let point = match opts.placement.as_ref() {
             Some(trace) => match trace.loads.iter().find(|p| &p.base_name == name) {
@@ -301,7 +309,7 @@ pub fn probe_pack_projections(
             report.stopped = Some(e.to_string());
             break;
         }
-        let shared_io = io.shared_io_on();
+        let shared_io = td.io.shared_io_on();
         let (res, rec) = record_placement(|| {
             load_sharded_proj(
                 &reader,
@@ -309,7 +317,7 @@ pub fn probe_pack_projections(
                 &backend,
                 Some(&dev),
                 &mut alloc,
-                Some(&io),
+                Some(&td.io),
                 shared_io,
             )
         });
@@ -326,7 +334,7 @@ pub fn probe_pack_projections(
             .map(|l| l.digest.clone())
             .unwrap_or_default();
         let batched = proj.has_batched_variant_for(opts.rows);
-        loaded.push(proj);
+        td.loaded.push(proj);
         if let Some(p) = point
             && p.digest != digest
         {
@@ -344,24 +352,25 @@ pub fn probe_pack_projections(
             break;
         }
     }
-    let noise = if report.stopped.is_none() && opts.modes.iter().any(|m| m == "split_dma") {
+    if report.stopped.is_none() && opts.modes.iter().any(|m| m == "split_dma") {
         let mut ddr = DdrAllocation::alloc(dev.clone(), opts.dma_noise_bytes as u64, 12, None)?;
-        ddr.attach_keep_switch(keep.clone());
+        ddr.attach_keep_switch(td.keep.clone());
         let mut buf =
             PinnedHostBuffer::new(dev.clone(), opts.dma_noise_bytes, DmaDirection::ToDevice)?;
         buf.as_mut_slice().fill(0x5A);
         report.scratch = Some((ddr.phy_addr(), opts.dma_noise_bytes));
-        Some((ddr, buf))
-    } else {
-        None
-    };
+        td.noise = Some((ddr, buf));
+    }
     let to_run = if report.stopped.is_none() {
-        loaded.len()
+        td.loaded.len()
     } else {
         0
     };
-    'outer: for ((name, (k, n, x, cpu_ref)), proj) in
-        names.iter().zip(&reference).zip(loaded.iter()).take(to_run)
+    'outer: for ((name, (k, n, x, cpu_ref)), proj) in names
+        .iter()
+        .zip(&reference)
+        .zip(td.loaded.iter())
+        .take(to_run)
     {
         // MockDevice does not compute GEMMs: under Mock the first dispatch's output is the
         // reference, so the run checks that every mode moves the same bytes (plumbing only).
@@ -380,7 +389,7 @@ pub fn probe_pack_projections(
                         x,
                         &backend,
                         Some(&dev),
-                        Some(&mut io),
+                        Some(&mut td.io),
                         opts.timeout_ms,
                         &mut got,
                         &mut npu_ns,
@@ -389,7 +398,7 @@ pub fn probe_pack_projections(
                         let mut work = || -> Result<()> {
                             let t_work = Instant::now();
                             if mode == "split_dma"
-                                && let Some((ddr, buf)) = noise.as_ref()
+                                && let Some((ddr, buf)) = td.noise.as_ref()
                             {
                                 for _ in 0..opts.dma_noise_reps {
                                     buf.write_to_npu(ddr.phy_addr(), buf.len())?;
@@ -406,7 +415,7 @@ pub fn probe_pack_projections(
                             x,
                             &backend,
                             Some(&dev),
-                            Some(&mut io),
+                            Some(&mut td.io),
                             opts.timeout_ms,
                             &mut got,
                             &mut npu_ns,
@@ -450,19 +459,52 @@ pub fn probe_pack_projections(
         }
     }
 
-    let idle = io.confirm_idle(dev.as_ref(), opts.timeout_ms.max(5_000));
-    if idle {
-        let _ = io.shutdown();
-        let _ = dev.unlock_cores(CoreSelection::all());
-    } else {
-        // A dispatch may still run: keep its DDR and the cores locked until the device closes.
-        keep.keep_allocated();
-        if report.stopped.is_none() {
-            report.stopped = Some("a dispatch did not confirm completion at teardown".into());
-        }
+    if !td.finish() && report.stopped.is_none() {
+        report.stopped = Some("a dispatch did not confirm completion at teardown".into());
     }
-    drop(loaded);
     Ok(report)
+}
+
+/// Everything a probe put on the device. Teardown first confirms the cores idle; only then does
+/// it shut the arena down and unlock the cores, and the projections and scratch region are freed
+/// after it. When idle is not confirmed, every DDR allocation is kept and the cores stay locked
+/// until the device closes. Dropping it runs the same teardown, so an early return or a panic
+/// cannot free DDR under a dispatch that may still be running.
+struct ProbeTeardown {
+    dev: Arc<dyn AriesDevice>,
+    io: SharedIoArena,
+    keep: DdrKeepSwitch,
+    loaded: Vec<ShardedProj>,
+    noise: Option<(DdrAllocation, PinnedHostBuffer)>,
+    timeout_ms: u32,
+    finished: Option<bool>,
+}
+
+impl ProbeTeardown {
+    /// Run teardown once and return whether the cores were confirmed idle.
+    fn finish(&mut self) -> bool {
+        if let Some(idle) = self.finished {
+            return idle;
+        }
+        let idle = self
+            .io
+            .confirm_idle(self.dev.as_ref(), self.timeout_ms.max(5_000));
+        if idle {
+            let _ = self.io.shutdown();
+            let _ = self.dev.unlock_cores(CoreSelection::all());
+        } else {
+            // A dispatch may still run: keep its DDR and the cores locked until the device closes.
+            self.keep.keep_allocated();
+        }
+        self.finished = Some(idle);
+        idle
+    }
+}
+
+impl Drop for ProbeTeardown {
+    fn drop(&mut self) {
+        self.finish();
+    }
 }
 
 #[cfg(test)]
