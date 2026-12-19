@@ -11,7 +11,7 @@ Reference for `aries-open-runtime`, the pure-Rust (`Apache-2.0`) user-space runt
 | --- | --- |
 | [execution-model.md](execution-model.md) | Core modes (`single`, `multi`, `global4`, `global8`), cluster scheduling, `ImemTracker`, pre-pinned polled DMA pools, 64 MiB chunked staging, and legacy IMEM/RMI compatibility |
 | [container-and-io.md](container-and-io.md) | Zero-copy `.mxq` v7/v8 loading, single/multi-bank relocations, `0x0007` INT8 and `0x8003` FP16 I/O, `xylo_ext`, `.mxqpack` (`MXQP` v1/v2), and `libaries_open_rt` C ABI |
-| [llm-vlm-asr.md](llm-vlm-asr.md) | MXQv8 prefill/decode `@IVG` dispatch, `@CAD` KV cache, multi-bank 7B-8B LLMs, `mxcc` `.mxqpack` LLMs (Llama, Qwen3/3.5, Gemma 4), VLM, and ASR |
+| [llm-vlm-asr.md](llm-vlm-asr.md) | MXQv8 prefill/decode `@IVG` dispatch, `@CAD` KV cache, multi-bank 7B-8B LLMs, `mxcc` `.mxqpack` LLMs (Llama, Qwen3/3.5, Gemma 4), per-projection card checks (`pack-probe`), VLM, and ASR |
 | [fast-runtime-and-multimodal.md](fast-runtime-and-multimodal.md) | Host SIMD kernels (`avx512f`/`avx2`/`neon`), BAR4 WC batching, `DoubleBufferedPipeline`, overlapped batched prefill, arena DMA registration, the second prefill I/O slot (`--prefill-slots 2`), and multimodal sidecars |
 | [profiler.md](profiler.md) | Perfetto / Chrome Trace profiler (`aries-prof`), telemetry poller, and roofline analyzer (`profile-report`) |
 

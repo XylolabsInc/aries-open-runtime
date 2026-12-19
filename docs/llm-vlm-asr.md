@@ -50,6 +50,12 @@ Batch-1 greedy generation on MLA100 (`aries-open-driver@a1bfa28`, `aries-open-ru
   - 1-core (`225` subgraphs): `3,483.25 MiB` W4A8 + W8 head (`--parallel-qkv`, `11.87` EN / `11.84` KO tokens/s, `2.61-2.74 ms` host per token); `6,546.94 MiB` W8A8 (`6.56` EN / `6.54` KO tokens/s, `2.95-3.51 ms` host per token).
   - Vertically fused multi-core (`--fuse-qkv-mlp --oc-shards N` + `--mmap-imem`, AVX-512 host ops): `258` subgraphs (2-core, `3,489.31 MiB`, `14.08` KO / `14.07` EN tokens/s), `516` (4-core, `3,497.31 MiB`, `14.70` KO / `14.69` EN tokens/s), `1,032` (8-core, `3,521.31 MiB`, `14.51` KO / `14.46` EN tokens/s; W8A8 8-core `6,593.31 MiB`, `8.37` EN / `8.36` KO tokens/s), with `1.12-1.74 ms` host per token.
 
+### Checking single projections on the card (`pack-probe`)
+
+`aries-rt pack-probe PACK --names <projection,...> --rows <M>` loads only the named projections of a `.mxqpack` and runs each as one batched dispatch, then compares the output with the CPU simulator bit for bit. It stops at the first mismatch or error. `--write-placement FILE` records where a `pack-llm` load puts every projection, using a mock device. With `--placement FILE`, each projection is then loaded at those addresses, and it is dispatched only if a digest of what the load wrote (uploads, I/O addresses, DDR spans, IMEM boots and host metadata) matches the record. That way a probed projection runs the same relocated streams a full run would.
+
+Modes are `seq` (input DMA, dispatch, output DMA) and `split` (submit, then wait). `split_dma` and `split_dma_read` also write to, or read back and check, a separate scratch DDR region while the dispatch runs. `--write-reference` with `--reference-dir` stores the CPU outputs once, so a card run only has to read them. Teardown frees nothing until the cores are confirmed idle, and keeps every DDR allocation and the core lock if they are not.
+
 ## Path 3: vision-language models (VLM)
 
 Two VLM pipelines share one `AriesRuntime` via `ImemTracker` so vision encoder and text decoder `.mxq` graphs coexist in DDR without clobbering IMEM:
