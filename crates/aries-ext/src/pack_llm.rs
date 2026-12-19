@@ -148,6 +148,9 @@ pub struct PackLlmOptions {
     /// `Mock` backend only: simulated execution time of every NPU dispatch in microseconds
     /// (`0` = dispatches complete instantly). Used to measure host/NPU overlap off-device.
     pub mock_exec_us: u32,
+    /// Keep an int8 copy of the host KV cache ([`FlatKvCache::new_int8`]) for decode attention.
+    /// Off by default; generated tokens' logits change slightly, prompt logits do not.
+    pub kv_int8: bool,
 }
 
 impl Default for PackLlmOptions {
@@ -164,6 +167,7 @@ impl Default for PackLlmOptions {
             prefill_overlap_lag: None,
             dispatch_stats: false,
             mock_exec_us: 0,
+            kv_int8: false,
         }
     }
 }
@@ -5705,9 +5709,131 @@ pub(crate) struct FlatKvCache {
     max_seq: usize,
     n_kv_heads: usize,
     head_dim: usize,
-    // Layout: [kv_h][pos][head_dim]
+    // Layout: [kv_h][pos][head_dim]; empty when `kv8` holds the cache.
     k: Vec<f32>,
     v: Vec<f32>,
+    kv8: Option<Kv8Cache>,
+}
+
+/// Keys per group of the int8 KV cache: each group of [`KV8_GROUP`] positions shares one scale
+/// per channel.
+const KV8_GROUP: usize = 64;
+
+/// Int8 KV cache (`--kv-int8`).
+///
+/// Keys are quantized per channel within groups of [`KV8_GROUP`] positions: when a group
+/// fills, each channel gets the absmax scale of its 64 values, so outlier channels keep their own
+/// range. Until then the open group stays in `f32`. Values are quantized per position with the
+/// absmax scale of the row. Attention dequantizes the window it reads (one head's keys and values)
+/// and runs the `f32` kernels on it, so every path (decode, per-row and blocked prefill) sees the
+/// same values and the batched paths stay bit-identical to the per-row one.
+struct Kv8Cache {
+    // Keys of closed groups: [kv_h][pos][head_dim].
+    kq: Vec<i8>,
+    // Channel scales of closed groups: [kv_h][group][head_dim].
+    kgs: Vec<f32>,
+    // Keys of the open group: [kv_h][KV8_GROUP][head_dim].
+    kopen: Vec<f32>,
+    // Index of the open group; every group below it is closed.
+    open: usize,
+    // Values: [kv_h][pos][head_dim] with row scales [kv_h][pos].
+    vq: Vec<i8>,
+    vs: Vec<f32>,
+}
+
+/// Quantizes `src` to int8 with its absmax scale and returns the scale.
+#[inline]
+fn kv8_quantize_row(src: &[f32], dst: &mut [i8]) -> f32 {
+    let amax = src.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+    let scale = if amax > 0.0 && amax.is_finite() {
+        amax / 127.0
+    } else {
+        1.0
+    };
+    let inv = 1.0 / scale;
+    for (q, &x) in dst.iter_mut().zip(src) {
+        *q = (x * inv).round().clamp(-127.0, 127.0) as i8;
+    }
+    scale
+}
+
+impl Kv8Cache {
+    /// Closes the open group: per head and channel, the absmax scale of its rows, then the rows
+    /// quantized with those scales. Rows never written are zero.
+    fn close_open_group(&mut self, n_kv_heads: usize, max_seq: usize, hd: usize) {
+        let g = self.open;
+        let n_groups = max_seq.div_ceil(KV8_GROUP);
+        if g >= n_groups {
+            return;
+        }
+        for kv_h in 0..n_kv_heads {
+            let open = &self.kopen[kv_h * KV8_GROUP * hd..(kv_h + 1) * KV8_GROUP * hd];
+            let scales = &mut self.kgs[(kv_h * n_groups + g) * hd..(kv_h * n_groups + g + 1) * hd];
+            for d in 0..hd {
+                let amax = (0..KV8_GROUP).fold(0.0f32, |m, r| m.max(open[r * hd + d].abs()));
+                scales[d] = if amax > 0.0 && amax.is_finite() {
+                    amax / 127.0
+                } else {
+                    1.0
+                };
+            }
+            let rows = (max_seq - g * KV8_GROUP).min(KV8_GROUP);
+            for r in 0..rows {
+                let pos = g * KV8_GROUP + r;
+                let dst =
+                    &mut self.kq[(kv_h * max_seq + pos) * hd..(kv_h * max_seq + pos + 1) * hd];
+                for d in 0..hd {
+                    dst[d] = (open[r * hd + d] / scales[d]).round().clamp(-127.0, 127.0) as i8;
+                }
+            }
+        }
+        self.kopen.fill(0.0);
+        self.open += 1;
+    }
+
+    /// Dequantized keys and values of positions `t0..t0 + n` of one KV head, appended to `k`
+    /// and `v` after the rows they already hold for the same `t0` (callers clear them first).
+    #[allow(clippy::too_many_arguments)]
+    fn dequantize_into(
+        &self,
+        kv_h: usize,
+        t0: usize,
+        n: usize,
+        max_seq: usize,
+        hd: usize,
+        k: &mut Vec<f32>,
+        v: &mut Vec<f32>,
+    ) {
+        let n_groups = max_seq.div_ceil(KV8_GROUP);
+        let have = (k.len() / hd).min(n);
+        k.resize(n * hd, 0.0);
+        v.resize(n * hd, 0.0);
+        for i in have..n {
+            let t = t0 + i;
+            let g = t / KV8_GROUP;
+            let kd = &mut k[i * hd..(i + 1) * hd];
+            if g < self.open {
+                let sc = &self.kgs[(kv_h * n_groups + g) * hd..(kv_h * n_groups + g + 1) * hd];
+                let q = &self.kq[(kv_h * max_seq + t) * hd..(kv_h * max_seq + t + 1) * hd];
+                for d in 0..hd {
+                    kd[d] = f32::from(q[d]) * sc[d];
+                }
+            } else {
+                let r = t - g * KV8_GROUP;
+                kd.copy_from_slice(
+                    &self.kopen[(kv_h * KV8_GROUP + r) * hd..(kv_h * KV8_GROUP + r + 1) * hd],
+                );
+            }
+            let row = kv_h * max_seq + t;
+            let s = self.vs[row];
+            for (dst, &q) in v[i * hd..(i + 1) * hd]
+                .iter_mut()
+                .zip(&self.vq[row * hd..(row + 1) * hd])
+            {
+                *dst = f32::from(q) * s;
+            }
+        }
+    }
 }
 
 impl FlatKvCache {
@@ -5724,12 +5850,78 @@ impl FlatKvCache {
             head_dim,
             k: zeroed_f32(len, "key cache")?,
             v: zeroed_f32(len, "value cache")?,
+            kv8: None,
+        })
+    }
+
+    /// A cache that also keeps an int8 copy ([`Kv8Cache`]) for decode attention, which then reads
+    /// about a quarter of the bytes per position. Batched prefill keeps reading the `f32` copy.
+    pub(crate) fn new_int8(max_seq: usize, n_kv_heads: usize, head_dim: usize) -> Result<Self> {
+        let len = checked_dimension(
+            max_seq
+                .checked_mul(n_kv_heads)
+                .and_then(|n| n.checked_mul(head_dim)),
+            "KV cache",
+        )?;
+        let groups = checked_dimension(
+            max_seq
+                .div_ceil(KV8_GROUP)
+                .checked_mul(n_kv_heads)
+                .and_then(|n| n.checked_mul(head_dim)),
+            "KV cache key scales",
+        )?;
+        Ok(Self {
+            max_seq,
+            n_kv_heads,
+            head_dim,
+            k: zeroed_f32(len, "key cache")?,
+            v: zeroed_f32(len, "value cache")?,
+            kv8: Some(Kv8Cache {
+                kq: vec![0i8; len],
+                kgs: zeroed_f32(groups, "key scales")?,
+                kopen: zeroed_f32(n_kv_heads * KV8_GROUP * head_dim, "open key group")?,
+                open: 0,
+                vq: vec![0i8; len],
+                vs: zeroed_f32(max_seq * n_kv_heads, "value scales")?,
+            }),
         })
     }
 
     #[inline]
     pub(crate) fn write_pos(&mut self, pos: usize, k_vec: &[f32], v_vec: &[f32]) {
         let hd = self.head_dim;
+        if let Some(c) = self.kv8.as_mut() {
+            let (n_kv, max_seq) = (self.n_kv_heads, self.max_seq);
+            let g = pos / KV8_GROUP;
+            while c.open < g {
+                c.close_open_group(n_kv, max_seq, hd);
+            }
+            let n_groups = max_seq.div_ceil(KV8_GROUP);
+            for kv_h in 0..n_kv {
+                let src = &k_vec[kv_h * hd..(kv_h + 1) * hd];
+                if g < c.open {
+                    // A rewrite inside a closed group keeps that group's channel scales.
+                    let sc = &c.kgs[(kv_h * n_groups + g) * hd..(kv_h * n_groups + g + 1) * hd];
+                    let dst =
+                        &mut c.kq[(kv_h * max_seq + pos) * hd..(kv_h * max_seq + pos + 1) * hd];
+                    for d in 0..hd {
+                        dst[d] = (src[d] / sc[d]).round().clamp(-127.0, 127.0) as i8;
+                    }
+                } else {
+                    let r = pos - g * KV8_GROUP;
+                    let off = (kv_h * KV8_GROUP + r) * hd;
+                    c.kopen[off..off + hd].copy_from_slice(src);
+                }
+                let row = kv_h * max_seq + pos;
+                c.vs[row] = kv8_quantize_row(
+                    &v_vec[kv_h * hd..(kv_h + 1) * hd],
+                    &mut c.vq[row * hd..(row + 1) * hd],
+                );
+            }
+            if g == c.open && pos % KV8_GROUP == KV8_GROUP - 1 {
+                c.close_open_group(n_kv, max_seq, hd);
+            }
+        }
         for kv_h in 0..self.n_kv_heads {
             let dst_off = (kv_h * self.max_seq + pos) * hd;
             let src_off = kv_h * hd;
@@ -5750,21 +5942,55 @@ impl FlatKvCache {
         qh: &[f32],
         scores_buf: &mut [f32],
         dst: &mut [f32],
+        int8: bool,
     ) {
         let hd = self.head_dim;
-        let win_len = seq_len - t_start;
         let kv_h = h / gqa;
-        let k_head_base = kv_h * self.max_seq * hd;
-        let v_head_base = kv_h * self.max_seq * hd;
+        if let Some(c) = self.kv8.as_ref().filter(|_| int8) {
+            thread_local! {
+                static KV8_WINDOW: std::cell::RefCell<(Vec<f32>, Vec<f32>)> =
+                    const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+            }
+            KV8_WINDOW.with(|w| {
+                let (k, v) = &mut *w.borrow_mut();
+                k.clear();
+                v.clear();
+                c.dequantize_into(kv_h, t_start, seq_len - t_start, self.max_seq, hd, k, v);
+                Self::attend_window_into(hd, k, v, scale, qh, scores_buf, dst);
+            });
+            return;
+        }
+        let base = kv_h * self.max_seq * hd;
+        Self::attend_window_into(
+            hd,
+            &self.k[base + t_start * hd..base + seq_len * hd],
+            &self.v[base + t_start * hd..base + seq_len * hd],
+            scale,
+            qh,
+            scores_buf,
+            dst,
+        );
+    }
 
+    /// One head's attention over a window of keys `k` and values `v` (`head_dim` per row).
+    #[inline]
+    fn attend_window_into(
+        hd: usize,
+        k: &[f32],
+        v: &[f32],
+        scale: f32,
+        qh: &[f32],
+        scores_buf: &mut [f32],
+        dst: &mut [f32],
+    ) {
+        let win_len = k.len() / hd;
         let mut max_s = f32::NEG_INFINITY;
         let mut wi = 0usize;
         while wi + 4 <= win_len {
-            let t0 = t_start + wi;
-            let k0 = &self.k[k_head_base + t0 * hd..k_head_base + (t0 + 1) * hd];
-            let k1 = &self.k[k_head_base + (t0 + 1) * hd..k_head_base + (t0 + 2) * hd];
-            let k2 = &self.k[k_head_base + (t0 + 2) * hd..k_head_base + (t0 + 3) * hd];
-            let k3 = &self.k[k_head_base + (t0 + 3) * hd..k_head_base + (t0 + 4) * hd];
+            let k0 = &k[wi * hd..(wi + 1) * hd];
+            let k1 = &k[(wi + 1) * hd..(wi + 2) * hd];
+            let k2 = &k[(wi + 2) * hd..(wi + 3) * hd];
+            let k3 = &k[(wi + 3) * hd..(wi + 4) * hd];
             let dots = crate::host_simd::dot4_f32(qh, k0, k1, k2, k3);
             for j in 0..4 {
                 let s = dots[j] * scale;
@@ -5776,8 +6002,7 @@ impl FlatKvCache {
             wi += 4;
         }
         while wi < win_len {
-            let t = t_start + wi;
-            let kh = &self.k[k_head_base + t * hd..k_head_base + (t + 1) * hd];
+            let kh = &k[wi * hd..(wi + 1) * hd];
             let s = crate::host_simd::dot_f32(qh, kh) * scale;
             scores_buf[wi] = s;
             if s > max_s {
@@ -5789,8 +6014,7 @@ impl FlatKvCache {
         let sum = crate::host_simd::softmax_exp_sum_inplace(scores, max_s);
         let inv = (1.0f64 / sum.max(1e-30)) as f32;
         crate::host_simd::scale_inplace(scores, inv);
-        let v_slice = &self.v[v_head_base + t_start * hd..v_head_base + seq_len * hd];
-        crate::host_simd::axpy_pv_into(scores, v_slice, hd, dst);
+        crate::host_simd::axpy_pv_into(scores, v, hd, dst);
     }
 
     #[inline]
@@ -5804,6 +6028,7 @@ impl FlatKvCache {
         sliding_window: Option<usize>,
         scores_buf: &mut [f32],
         out: &mut [f32],
+        int8: bool,
     ) {
         let hd = self.head_dim;
         let gqa = (n_heads / self.n_kv_heads.max(1)).max(1);
@@ -5821,6 +6046,7 @@ impl FlatKvCache {
                 &q[h * hd..(h + 1) * hd],
                 scores_buf,
                 &mut out[h * hd..(h + 1) * hd],
+                int8,
             );
         }
     }
@@ -5877,13 +6103,23 @@ impl FlatKvCache {
                             &q[head_idx * hd..(head_idx + 1) * hd],
                             &mut local_scores,
                             &mut out_chunk[lh * hd..(lh + 1) * hd],
+                            self.kv8.is_some(),
                         );
                     }
                 },
             );
             return;
         }
-        self.attend_row_inline(q, seq_len, n_heads, scale, sliding_window, scores_buf, out);
+        self.attend_row_inline(
+            q,
+            seq_len,
+            n_heads,
+            scale,
+            sliding_window,
+            scores_buf,
+            out,
+            self.kv8.is_some(),
+        );
     }
 
     /// Causal attention for query rows `r_lo..r_hi` of a prompt chunk starting at `chunk_start`,
@@ -6114,6 +6350,7 @@ impl FlatKvCache {
                 sliding_window,
                 &mut scores_buf,
                 out_r,
+                false,
             );
         }
     }
@@ -6822,10 +7059,12 @@ impl Gemma4PackRunner {
 
             let layer_scalar = read_host_f32(&reader, &format!("layer_{l:02}_layer_scalar"))?[0];
             if !is_shared {
-                kv_caches.insert(
-                    l,
-                    FlatKvCache::new(opts.max_seq_len, cfg.kv_heads(l), head_dim)?,
-                );
+                let cache = if opts.kv_int8 {
+                    FlatKvCache::new_int8(opts.max_seq_len, cfg.kv_heads(l), head_dim)?
+                } else {
+                    FlatKvCache::new(opts.max_seq_len, cfg.kv_heads(l), head_dim)?
+                };
+                kv_caches.insert(l, cache);
             }
 
             layers.push(Gemma4Layer {
@@ -10189,6 +10428,103 @@ mod tests {
         }
     }
 
+    /// With an int8 copy, decode attention stays close to the `f32` cache (cosine >= 0.999 per
+    /// head) with outlier key channels and keys in both closed and open groups, while batched
+    /// prefill attention still reads the `f32` copy and gives the same bits as a plain cache, at
+    /// every SIMD level.
+    #[test]
+    fn int8_kv_cache_tracks_f32_and_leaves_prefill_unchanged() {
+        let mut seed = 0x51ed_2701_9e37_79b9u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            ((seed >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 4.0
+        };
+        for (n_heads, n_kv, hd) in [(16, 8, 128), (8, 1, 256), (9, 3, 81)] {
+            // A few large key channels, as real models have.
+            let big: Vec<f32> = (0..hd)
+                .map(|d| if d % 37 == 5 { 12.0 } else { 1.0 })
+                .collect();
+            let seq = 150usize;
+            let mut f = FlatKvCache::new(seq, n_kv, hd).unwrap();
+            let mut q8 = FlatKvCache::new_int8(seq, n_kv, hd).unwrap();
+            for pos in 0..seq {
+                let k: Vec<f32> = (0..n_kv * hd).map(|i| rnd() * big[i % hd]).collect();
+                let v: Vec<f32> = (0..n_kv * hd).map(|_| rnd()).collect();
+                f.write_pos(pos, &k, &v);
+                q8.write_pos(pos, &k, &v);
+            }
+            let q_dim = n_heads * hd;
+            let q: Vec<f32> = (0..q_dim).map(|_| rnd() * 0.05).collect();
+            let mut scores = vec![0.0f32; seq];
+            for window in [None, Some(40)] {
+                let mut a = vec![0.0f32; q_dim];
+                let mut b = vec![0.0f32; q_dim];
+                f.attend_into(&q, seq, n_heads, 0.0883, window, &mut scores, &mut a);
+                q8.attend_into(&q, seq, n_heads, 0.0883, window, &mut scores, &mut b);
+                assert_ne!(a, b, "decode must read the int8 copy");
+                for h in 0..n_heads {
+                    let (x, y) = (&a[h * hd..(h + 1) * hd], &b[h * hd..(h + 1) * hd]);
+                    let dot: f64 = x
+                        .iter()
+                        .zip(y)
+                        .map(|(p, q)| f64::from(*p) * f64::from(*q))
+                        .sum();
+                    let nx: f64 = x.iter().map(|p| f64::from(*p).powi(2)).sum::<f64>().sqrt();
+                    let ny: f64 = y.iter().map(|p| f64::from(*p).powi(2)).sum::<f64>().sqrt();
+                    assert!(
+                        dot / (nx * ny) >= 0.999,
+                        "heads {n_heads}/{n_kv} hd {hd} head {h}"
+                    );
+                }
+            }
+        }
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+        for level in crate::host_simd::supported_simd_levels() {
+            crate::host_simd::with_simd_level(level, || {
+                let (n_heads, n_kv, hd) = (8usize, 2usize, 80usize);
+                let (chunk_start, rows) = (37usize, 70usize);
+                let seq = chunk_start + rows;
+                let mut f = FlatKvCache::new(seq + 3, n_kv, hd).unwrap();
+                let mut q8 = FlatKvCache::new_int8(seq + 3, n_kv, hd).unwrap();
+                for pos in 0..seq {
+                    let k: Vec<f32> = (0..n_kv * hd).map(|_| rnd()).collect();
+                    let v: Vec<f32> = (0..n_kv * hd).map(|_| rnd()).collect();
+                    f.write_pos(pos, &k, &v);
+                    q8.write_pos(pos, &k, &v);
+                }
+                let q_dim = n_heads * hd;
+                let q_rows: Vec<f32> = (0..rows * q_dim).map(|_| rnd()).collect();
+                for window in [None, Some(17)] {
+                    let mut got = vec![f32::NAN; rows * q_dim];
+                    q8.attend_batch_into(
+                        chunk_start,
+                        rows,
+                        &q_rows,
+                        q_dim,
+                        n_heads,
+                        0.0883,
+                        window,
+                        &mut got,
+                    );
+                    let mut want = vec![f32::NAN; rows * q_dim];
+                    f.attend_batch_into(
+                        chunk_start,
+                        rows,
+                        &q_rows,
+                        q_dim,
+                        n_heads,
+                        0.0883,
+                        window,
+                        &mut want,
+                    );
+                    assert_eq!(bits(&got), bits(&want), "{level:?} window {window:?}");
+                }
+            });
+        }
+    }
+
     /// The pair schedule runs every host phase of the later chunk after the same phase of the
     /// earlier chunk and runs each overlap exactly once, inside its NPU phase.
     #[test]
@@ -12069,6 +12405,7 @@ mod tests {
                         sliding,
                         &mut scores_buf,
                         &mut out_seq[r * q_dim..(r + 1) * q_dim],
+                        false,
                     );
                 }
                 for (i, (&a, &b)) in out_batch.iter().zip(out_seq.iter()).enumerate() {
@@ -12103,6 +12440,7 @@ mod tests {
                 sliding,
                 &mut scores_b,
                 &mut out_ref,
+                false,
             );
             for (i, (&a, &b)) in out_par.iter().zip(out_ref.iter()).enumerate() {
                 assert_eq!(
