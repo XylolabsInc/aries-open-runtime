@@ -158,6 +158,9 @@ pub struct PackLlmOptions {
     /// every single-shard prefill projection a second copy of its streams pointing at it, so
     /// the two overlapped prompt chunks each move their activations through their own slot.
     pub prefill_slots: usize,
+    /// With two slots: leave each phase's last output in its slot and read it while the other
+    /// chunk's dispatch runs (`false`: read every output right after its own dispatch).
+    pub prefill_slot_defer: bool,
 }
 
 impl Default for PackLlmOptions {
@@ -176,6 +179,7 @@ impl Default for PackLlmOptions {
             mock_exec_us: 0,
             kv_compact: false,
             prefill_slots: 1,
+            prefill_slot_defer: true,
         }
     }
 }
@@ -1626,6 +1630,8 @@ pub(crate) struct DispatchLedger {
     /// A dispatch is in flight whose I/O ranges were not recorded; no slot transfer may run.
     unknown: bool,
     ranges: Vec<(u64, u64)>,
+    /// Set by the first arena or slot-transfer fault; both then refuse all further device work.
+    poisoned: Option<String>,
 }
 
 impl SharedIoArena {
@@ -1747,14 +1753,22 @@ impl SharedIoArena {
     /// Record a dispatch on `core_mask` before submitting it; it stays unconfirmed until a wait
     /// on it succeeds.
     fn begin_dispatch(&mut self, core_mask: u32) {
+        let first = self.inflight == 0;
         self.inflight |= core_mask;
         let mut l = self.ledger.lock().expect("dispatch ledger");
         l.unknown = true;
-        l.ranges.clear();
+        if first {
+            l.ranges.clear();
+        }
     }
 
     /// Record the I/O ranges of the dispatch just begun, so slot transfers may run beside it.
-    fn note_dispatch_ranges(&mut self, ranges: &[(u64, u64)]) {
+    /// Only the sole dispatch in flight may be recorded; with another one still unconfirmed the
+    /// ledger stays unknown and refuses every slot transfer.
+    fn note_dispatch_ranges(&mut self, core_mask: u32, ranges: &[(u64, u64)]) {
+        if self.inflight != core_mask {
+            return;
+        }
         let mut l = self.ledger.lock().expect("dispatch ledger");
         l.unknown = false;
         l.ranges = ranges.to_vec();
@@ -1974,7 +1988,13 @@ impl SharedIoArena {
     }
 
     fn ensure_usable(&self) -> Result<()> {
-        if let Some(ref reason) = self.aborted_reason {
+        let poisoned = self
+            .ledger
+            .lock()
+            .expect("dispatch ledger")
+            .poisoned
+            .clone();
+        if let Some(ref reason) = self.aborted_reason.clone().or(poisoned) {
             return Err(ExtRuntimeError::Validation(format!(
                 "runner poisoned after prior device submission fault ({reason}); quiesce/reset device and recreate runner"
             )));
@@ -1983,6 +2003,11 @@ impl SharedIoArena {
     }
 
     pub(crate) fn mark_aborted(&mut self, reason: String) {
+        self.ledger
+            .lock()
+            .expect("dispatch ledger")
+            .poisoned
+            .get_or_insert_with(|| reason.clone());
         if self.aborted_reason.is_none() {
             self.aborted_reason = Some(reason);
         }
@@ -4060,8 +4085,9 @@ fn ensure_movi_only_diff(what: &str, orig: &[u8], copy: &[u8]) -> Result<()> {
 /// The copies live in fresh DDR in the same bank as the originals and every other address (the
 /// weights, descriptors and parameters) is relocated exactly as the load did, so each copied
 /// stream and boot differs from the one already loaded only in MOVI address words. That is
-/// checked word by word against the loaded image; a projection whose copy would differ in any
-/// other word gets no second slot. Run it after every projection is loaded, so the slot-0
+/// checked word by word against the loaded image (itself read back from the device), and a
+/// copy that would differ in another word, keep a reference to slot-0 code or I/O, or leave a
+/// boot unchanged fails the load. Run it after every projection is loaded, so the slot-0
 /// placement stays that of a plain load.
 fn attach_second_slot(
     sg: &mut ResidentSubgraph,
@@ -4080,6 +4106,47 @@ fn attach_second_slot(
         return Ok(());
     };
     let (in0, out0) = (sg.in_ddr_addr, sg.out_ddr_addr);
+    // Every instruction blob in DDR, any variant: a reference into one of them that the copy
+    // does not redirect would keep running slot-0 code.
+    let all_streams: Vec<(u64, u64)> = bundle
+        .instruction_blobs
+        .iter()
+        .filter(|b| b.kind == BlobKind::Instruction)
+        .flat_map(|b| {
+            b.addrs_for_mode(exec_mode)
+                .into_iter()
+                .filter(|&a| a >= ARIES_DRAM_BASE)
+                .map(move |a| (a, a + b.data_len as u64))
+        })
+        .collect();
+    let group_of = |blob: &aries_mxq::BlobDesc, a: u64| {
+        blob.inline_reloc.clone().or_else(|| {
+            bundle
+                .reloc_groups
+                .iter()
+                .find(|rg| rg.target_blobs.iter().any(|tb| tb.blob_addr == a))
+                .cloned()
+        })
+    };
+    // A stream shared by every variant that moved activations would need its own copy.
+    for blob in bundle
+        .instruction_blobs
+        .iter()
+        .chain(&bundle.static_blobs)
+        .filter(|b| b.variant_id.is_none() && b.kind == BlobKind::Instruction)
+    {
+        for a in blob.addrs_for_mode(exec_mode) {
+            if group_of(blob, a).is_some_and(|rg| {
+                rg.patches
+                    .iter()
+                    .any(|p| p.base_addr == sg.in_compiled || p.base_addr == sg.out_compiled)
+            }) {
+                return Err(ExtRuntimeError::Validation(format!(
+                    "{name}: shared stream 0x{a:010x} addresses the I/O; no second slot"
+                )));
+            }
+        }
+    }
     let mut new_ddr = Vec::new();
     let mut new_boots = Vec::new();
     for v in gv.variants.iter().filter(|v| v.rows > 1) {
@@ -4126,15 +4193,24 @@ fn attach_second_slot(
         // read slot 0 or run the slot-0 streams: the input and output must each be relocated
         // somewhere, and every stream that refers to a moved region must come out different.
         let (mut saw_in, mut saw_out) = (false, false);
+        let unredirected_stream_ref = |rg: &RelocGroup| {
+            rg.patches.iter().find_map(|p| {
+                let inside = all_streams
+                    .iter()
+                    .any(|&(s, e)| p.base_addr >= s && p.base_addr < e);
+                let redirected = slot1_map.iter().any(|(src, _)| *src == p.base_addr);
+                (inside && !redirected).then_some(p.base_addr)
+            })
+        };
         for &(a, blob) in &instr {
             let raw = archive.blob_bytes(blob);
-            let group = blob.inline_reloc.as_ref().or_else(|| {
-                bundle
-                    .reloc_groups
-                    .iter()
-                    .find(|rg| rg.target_blobs.iter().any(|tb| tb.blob_addr == a))
-            });
-            let moved = group.is_some_and(|rg| {
+            let group = group_of(blob, a);
+            if let Some(base) = group.as_ref().and_then(unredirected_stream_ref) {
+                return Err(ExtRuntimeError::Validation(format!(
+                    "{label} stream 0x{a:010x}: reference to stream code at 0x{base:010x} not moved"
+                )));
+            }
+            let moved = group.as_ref().is_some_and(|rg| {
                 let mut moved = false;
                 for p in &rg.patches {
                     saw_in |= p.base_addr == sg.in_compiled && !p.offset_lists[0].is_empty();
@@ -4144,6 +4220,17 @@ fn attach_second_slot(
                 moved
             });
             let orig = relocate_blob_redirected(bundle, blob, a, raw, &sg.bank_windows, &slot0)?;
+            // The recomputed slot-0 image must be what the load put on the device.
+            let mut on_device = vec![0u8; orig.len()];
+            let orig_at = translate_multibank_addr(a, &sg.bank_windows)?;
+            dev.dma_read(orig_at, &mut on_device).map_err(|e| {
+                ExtRuntimeError::Validation(format!("{label}: read back 0x{orig_at:010x}: {e}"))
+            })?;
+            if on_device != orig {
+                return Err(ExtRuntimeError::Validation(format!(
+                    "{label} stream 0x{a:010x}: recomputed slot-0 image differs from the loaded one"
+                )));
+            }
             let copy =
                 relocate_blob_redirected(bundle, blob, a, raw, &sg.bank_windows, &slot1_map)?;
             ensure_movi_only_diff(&format!("{label} stream 0x{a:010x}"), &orig, &copy)?;
@@ -4173,6 +4260,11 @@ fn attach_second_slot(
         {
             for a in blob.addrs_for_mode(exec_mode) {
                 let raw = archive.blob_bytes(blob);
+                if let Some(base) = group_of(blob, a).as_ref().and_then(unredirected_stream_ref) {
+                    return Err(ExtRuntimeError::Validation(format!(
+                        "{label} boot 0x{a:010x}: reference to stream code at 0x{base:010x} not moved"
+                    )));
+                }
                 let mut copy =
                     relocate_blob_redirected(bundle, blob, a, raw, &sg.bank_windows, &slot1_map)?;
                 if copy.len() == 128 && copy[72..].iter().all(|&b| b == 0) {
@@ -4997,6 +5089,11 @@ impl SlotDma {
 
     fn fail(&mut self, msg: String) -> ExtRuntimeError {
         self.failed.get_or_insert_with(|| msg.clone());
+        self.ledger
+            .lock()
+            .expect("dispatch ledger")
+            .poisoned
+            .get_or_insert_with(|| msg.clone());
         ExtRuntimeError::Validation(msg)
     }
 
@@ -5010,6 +5107,10 @@ impl SlotDma {
         let clash = {
             let l = self.ledger.lock().expect("dispatch ledger");
             match end {
+                _ if l.poisoned.is_some() => Some(format!(
+                    "the arena is poisoned ({})",
+                    l.poisoned.as_deref().unwrap_or_default()
+                )),
                 None => Some("wraps the address space".to_string()),
                 Some(_) if l.unknown => Some("a dispatch of unrecorded I/O is in flight".into()),
                 Some(end) => l
@@ -5057,11 +5158,26 @@ impl SlotDma {
         };
         self.counters.dma_in_since(t_io);
         res.map_err(|e| {
-            let msg = format!("slot input DMA write at 0x{addr:010x} failed: {e}");
-            self.failed.get_or_insert_with(|| msg.clone());
+            let err = self.fail(format!("slot input DMA write at 0x{addr:010x} failed: {e}"));
             e.resume_panic();
-            ExtRuntimeError::Validation(msg)
+            err
         })
+    }
+
+    /// Release every pinned buffer; any that cannot be released is kept and reported.
+    pub(crate) fn shutdown(&mut self) -> Result<()> {
+        let mut first_err = None;
+        for buf in self.pins.values_mut().chain(self.quarantined.iter_mut()) {
+            if let Err(e) = buf.try_unpin() {
+                first_err.get_or_insert(e);
+            }
+        }
+        match first_err {
+            Some(e) => Err(ExtRuntimeError::Validation(format!(
+                "slot DMA pins not released: {e}"
+            ))),
+            None => Ok(()),
+        }
     }
 
     /// Read `len` bytes at device address `addr`.
@@ -5074,10 +5190,9 @@ impl SlotDma {
         };
         self.counters.dma_out_since(t_io);
         res.map_err(|e| {
-            let msg = format!("slot output DMA read at 0x{addr:010x} failed: {e}");
-            self.failed.get_or_insert_with(|| msg.clone());
+            let err = self.fail(format!("slot output DMA read at 0x{addr:010x} failed: {e}"));
             e.resume_panic();
-            ExtRuntimeError::Validation(msg)
+            err
         })
     }
 }
@@ -5358,10 +5473,14 @@ impl PrefillNpu<'_> {
         };
         let t_submit = Instant::now();
         io.begin_dispatch(core_mask);
-        io.note_dispatch_ranges(&[
-            (in_addr, in_addr + var.in_bytes as u64),
-            (out_addr, out_addr + var.out_bytes as u64),
-        ]);
+        // The whole slot, not just this variant's bytes, so a device write past them is covered.
+        io.note_dispatch_ranges(
+            core_mask,
+            &[
+                (in_addr, in_addr + io.in_ddr_size as u64),
+                (out_addr, out_addr + io.out_ddr_size as u64),
+            ],
+        );
         match dev.submit_batch(&[op]) {
             Ok(1) => {}
             Ok(n) => {
@@ -5478,16 +5597,18 @@ pub(crate) fn prefill_stage<B: Copy, S: PrefillChunk<B>>(
     jobs: &[PrefillJob<'_, B>],
     st: &mut S,
 ) {
-    prefill_stage_slots(has_device, jobs, st, false);
+    prefill_stage_slots(has_device, jobs, st, false, false);
 }
 
 /// [`prefill_stage`]; with `two_slots`, every job is set to run on the chunk's own arena slot
-/// and the phase's last output to stay there until [`prefill_flush`] (see [`SlotDma`]).
+/// and, with `defer_outputs`, the phase's last output to stay there until [`prefill_flush`]
+/// (see [`SlotDma`]).
 pub(crate) fn prefill_stage_slots<B: Copy, S: PrefillChunk<B>>(
     has_device: bool,
     jobs: &[PrefillJob<'_, B>],
     st: &mut S,
     two_slots: bool,
+    defer_outputs: bool,
 ) {
     let rows = st.rows();
     let slot = st.slot();
@@ -5499,7 +5620,7 @@ pub(crate) fn prefill_stage_slots<B: Copy, S: PrefillChunk<B>>(
             let s = stage_single_dispatch(job.proj, rows, &x).map(|mut s| {
                 if two_slots {
                     s.slot = slot;
-                    s.defer_output = i == last;
+                    s.defer_output = defer_outputs && i == last;
                 }
                 s
             });
@@ -12547,20 +12668,34 @@ mod tests {
         assert_eq!(dma.download(in1, bytes.len()).unwrap(), bytes);
         // A dispatch on slot 0 with recorded ranges: slot 1 moves, slot 0 is refused.
         io.begin_dispatch(1);
-        io.note_dispatch_ranges(&[(in0, in0 + 8192), (out0, out0 + 8192)]);
+        io.note_dispatch_ranges(1, &[(in0, in0 + 8192), (out0, out0 + 8192)]);
         dma.upload(in1, &bytes).unwrap();
         dma.download(out1, 4096).unwrap();
         let err = dma.upload(in0 + 4096, &bytes).unwrap_err();
         assert!(err.to_string().contains("overlaps in-flight"), "{err}");
-        // The first refusal disables every later transfer.
+        // The first refusal disables every later transfer and poisons the arena itself.
         assert!(dma.failure().is_some());
         assert!(dma.upload(in1, &bytes).is_err());
-        // A dispatch whose ranges were not recorded blocks a fresh SlotDma entirely.
         io.end_dispatch();
+        assert!(io.ensure_usable().is_err());
+        assert!(SlotDma::new(&io).upload(in1, &bytes).is_err());
+        // A dispatch whose ranges were not recorded blocks every slot transfer.
+        let mut io = SharedIoArena::new(&dev, &mut alloc, 1 << 20, 1 << 20, false, true).unwrap();
+        let (_, out1) = io.add_second_slot(&dev, &mut alloc).unwrap();
         let mut dma = SlotDma::new(&io);
         io.begin_dispatch(1);
         let err = dma.download(out1, 4096).unwrap_err();
         assert!(err.to_string().contains("unrecorded"), "{err}");
+        io.end_dispatch();
+        // A second dispatch begun before the first is confirmed cannot be recorded.
+        let mut io = SharedIoArena::new(&dev, &mut alloc, 1 << 20, 1 << 20, false, true).unwrap();
+        let (_, out1) = io.add_second_slot(&dev, &mut alloc).unwrap();
+        let (in0, _) = io.phys();
+        let mut dma = SlotDma::new(&io);
+        io.begin_dispatch(1);
+        io.begin_dispatch(2);
+        io.note_dispatch_ranges(2, &[(in0, in0 + 4096)]);
+        assert!(dma.download(out1, 4096).is_err());
         io.end_dispatch();
     }
 
@@ -15566,7 +15701,13 @@ mod tests {
                         out.extend_from_slice(&kind.to_le_bytes());
                         out.extend_from_slice(&MXQ_SENTINEL);
                     }
-                    out.extend_from_slice(&0u32.to_le_bytes()); // 0 patches
+                    if SYNTH_FULL_RELOC.with(std::cell::Cell::get) {
+                        out.extend_from_slice(&2u32.to_le_bytes());
+                        push_patch(&mut out, in_addr, &[9]);
+                        push_patch(&mut out, out_addr, &[15]);
+                    } else {
+                        out.extend_from_slice(&0u32.to_le_bytes()); // 0 patches
+                    }
                     out.extend_from_slice(&vid.to_le_bytes());
                 }
 
@@ -15616,7 +15757,14 @@ mod tests {
                     out.extend_from_slice(&kind.to_le_bytes());
                     out.extend_from_slice(&MXQ_SENTINEL);
                 }
-                out.extend_from_slice(&0u32.to_le_bytes());
+                if SYNTH_FULL_RELOC.with(std::cell::Cell::get) {
+                    out.extend_from_slice(&4u32.to_le_bytes());
+                    for c in 0..4usize {
+                        push_patch(&mut out, local_addrs[cl * 4 + c], &[10 + 3 * c as u32]);
+                    }
+                } else {
+                    out.extend_from_slice(&0u32.to_le_bytes());
+                }
                 out.extend_from_slice(&vid.to_le_bytes());
 
                 // 128-byte Global IMEM bootstrap (seq 0 or seq 5) loading `gaddr`
@@ -15700,6 +15848,72 @@ mod tests {
     /// Compiled output offset of `synthetic_mxqv8_qwen3_pack` projections (half the I/O hole).
     const SYNTH_OUT_OFF: u64 = 0x8_0000;
 
+    thread_local! {
+        /// Make `build_synthetic_gemm_variants_global8_mxq` emit reloc patches for every address
+        /// a stream holds (input, output, local streams), as compiled packs do.
+        static SYNTH_FULL_RELOC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Write one reloc patch (`base`, list-0 words) in the MXQ layout.
+    fn push_patch(out: &mut Vec<u8>, base: u64, words: &[u32]) {
+        out.extend_from_slice(&base.to_le_bytes());
+        out.extend_from_slice(&(words.len() as u32).to_le_bytes());
+        for w in words {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&aries_mxq::MXQ_SENTINEL);
+    }
+
+    /// [`synthetic_gemm_hook`] for packs built with [`SYNTH_FULL_RELOC`]: every address comes
+    /// from the relocated MOVI words themselves (bootstrap -> controller -> local streams ->
+    /// input/output), so a stream copy that still pointed at slot 0 would read or write slot 0.
+    fn synthetic_gemm_hook_reloc(
+        inputs_seen: Arc<Mutex<BTreeSet<u64>>>,
+    ) -> aries_ioctl::MockComputeHook {
+        fn lo_word(mem: &aries_ioctl::MockMemorySpace, addr: u64, word: u64) -> u32 {
+            let mut b = [0u8; 4];
+            mem.read(addr + word * 8, &mut b);
+            u32::from_le_bytes(b)
+        }
+        Arc::new(move |sel, _cq, mem| {
+            for seq in [0usize, 5] {
+                if !sel.cores[seq] {
+                    continue;
+                }
+                let boot = core_seq_to_imem_addr(seq).unwrap();
+                let ctrl = ARIES_DRAM_BASE + u64::from(lo_word(mem, boot, 1));
+                for c in 0..4u64 {
+                    let local = ARIES_DRAM_BASE + u64::from(lo_word(mem, ctrl, 10 + 3 * c));
+                    let rows = lo_word(mem, local, 8);
+                    let in_at = ARIES_DRAM_BASE + u64::from(lo_word(mem, local, 9));
+                    let in_row = lo_word(mem, local, 10);
+                    let out_at = ARIES_DRAM_BASE + u64::from(lo_word(mem, local, 15));
+                    let out_tile = lo_word(mem, local, 16);
+                    let lines = lo_word(mem, local, 17);
+                    inputs_seen.lock().unwrap().insert(in_at);
+                    let mut input = vec![0u8; (in_row * rows) as usize];
+                    mem.read(in_at, &mut input);
+                    let mut h = 0xcbf2_9ce4_8422_2325u64;
+                    for &b in &input {
+                        h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+                    }
+                    let salt = (seq as u64 * 4 + c) << 56;
+                    let out: Vec<u8> = (0..(out_tile * lines) as u64)
+                        .map(|j| {
+                            let v = h.rotate_left((j % 61) as u32)
+                                ^ j.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                                ^ salt;
+                            (v >> 29) as u8
+                        })
+                        .collect();
+                    mem.write(out_at, &out);
+                }
+            }
+        })
+    }
+
     /// Global8 stand-in for the compute of `build_synthetic_gemm_variants_global8_mxq`
     /// projections: decodes each dispatched cluster's bootstrap, controller, and local streams from
     /// simulated memory and fills every local core's output range with bytes derived from the exact
@@ -15755,6 +15969,11 @@ mod tests {
     /// projection has two shards, so it takes the regular (unstaged) batched path; every other
     /// projection is a single shard.
     fn synthetic_mxqv8_qwen3_pack(prefill_rows: &[usize]) -> TempPack {
+        synthetic_mxqv8_qwen3_pack_with(prefill_rows, true)
+    }
+
+    /// [`synthetic_mxqv8_qwen3_pack`]; `shard_gate_up = false` makes every projection one shard.
+    fn synthetic_mxqv8_qwen3_pack_with(prefill_rows: &[usize], shard_gate_up: bool) -> TempPack {
         use crate::archive::{FLAG_HAS_A16_ACTIVATIONS, FLAG_HAS_BATCHED_PREFILL};
         use crate::pack_qwen::tests::write_synthetic_pack_full;
         let (h, inter, vocab, heads, kv_heads, hd) = (512usize, 512usize, 512usize, 4, 2, 128);
@@ -15814,7 +16033,7 @@ mod tests {
                 gemm(name("o_proj.mxq"), heads * hd, h),
                 gemm(name("down_proj.mxq"), inter, h),
             ]);
-            if l == 0 {
+            if l == 0 && shard_gate_up {
                 entries.push(gemm(name("gate_up_proj_s0.mxq"), h, inter));
                 entries.push(gemm(name("gate_up_proj_s1.mxq"), h, inter));
             } else {
@@ -16002,6 +16221,76 @@ mod tests {
             .unwrap();
             assert_eq!(runner.prefill_overlap_lag(), lag);
         }
+    }
+
+    /// Two prefill slots reproduce one slot bit for bit through the public path: full logits for
+    /// every prompt position and greedy tokens, for lags 0, 1 and 3, with and without deferred
+    /// outputs, on a MockDevice whose dispatches stay busy for a while and whose compute follows
+    /// the relocated MOVI words, so a copy still pointing at slot 0 would show up as a mismatch.
+    #[test]
+    fn two_prefill_slots_match_one_slot_bit_for_bit() {
+        SYNTH_FULL_RELOC.with(|f| f.set(true));
+        let pack = synthetic_mxqv8_qwen3_pack_with(&[4, 8], false);
+        SYNTH_FULL_RELOC.with(|f| f.set(false));
+        let prompt: Vec<u32> = (0..21).map(|i| ((i * 37 + 11) % 509) as u32).collect();
+        let run = |slots: usize, defer: bool, lag: usize| {
+            let mock = Arc::new(MockDevice::new());
+            mock.set_exec_model(std::time::Duration::from_micros(300), false);
+            let inputs_seen = Arc::new(Mutex::new(BTreeSet::new()));
+            mock.set_compute_hook(synthetic_gemm_hook_reloc(inputs_seen.clone()));
+            TEST_MOCK_DEVICE.with(|d| *d.borrow_mut() = Some(mock.clone()));
+            let runner = PackLlmRunner::load(
+                &pack.0,
+                PackLlmOptions {
+                    backend: PackBackend::Mock,
+                    max_seq_len: 32,
+                    prefill_overlap_lag: Some(lag),
+                    prefill_slots: slots,
+                    prefill_slot_defer: defer,
+                    timeout_ms: 1000,
+                    ..PackLlmOptions::default()
+                },
+            );
+            TEST_MOCK_DEVICE.with(|d| *d.borrow_mut() = None);
+            let mut runner = runner.unwrap();
+            let logits = runner.eval_prompt_logits(&prompt).unwrap();
+            let ids = runner
+                .generate_ids(&prompt, 3, false)
+                .unwrap()
+                .generated_ids;
+            // Every dispatch read one of the arena slots' inputs; two slots must use both.
+            assert_eq!(inputs_seen.lock().unwrap().len(), slots, "{slots} slot(s)");
+            (
+                logits.iter().map(|v| v.to_bits()).collect::<Vec<u32>>(),
+                ids,
+            )
+        };
+        for lag in [0usize, 1, 3] {
+            let one = run(1, true, lag);
+            for defer in [true, false] {
+                assert_eq!(run(2, defer, lag), one, "lag {lag} defer {defer}");
+            }
+        }
+    }
+
+    /// A copy whose input or output is not relocated by a MOVI patch is refused at load.
+    #[test]
+    fn second_slot_refuses_streams_without_io_relocation() {
+        let pack = synthetic_mxqv8_qwen3_pack_with(&[4, 8], false);
+        let mock = Arc::new(MockDevice::new());
+        TEST_MOCK_DEVICE.with(|d| *d.borrow_mut() = Some(mock.clone()));
+        let res = PackLlmRunner::load(
+            &pack.0,
+            PackLlmOptions {
+                backend: PackBackend::Mock,
+                max_seq_len: 32,
+                prefill_slots: 2,
+                ..PackLlmOptions::default()
+            },
+        );
+        TEST_MOCK_DEVICE.with(|d| *d.borrow_mut() = None);
+        let err = res.err().expect("load must refuse the copy").to_string();
+        assert!(err.contains("no MOVI relocation"), "{err}");
     }
 
     /// Without `dispatch_stats`, the report JSON keeps its previous fields.
@@ -16327,6 +16616,7 @@ mod tests {
             assert_eq!(io.inflight != 0, wait_fails, "staged={staged}");
             io.inflight = 0;
             io.aborted_reason = None;
+            io.ledger.lock().unwrap().poisoned = None;
         }
     }
 

@@ -2703,6 +2703,9 @@ fn cmd_pack_llm(
         prefill_overlap,
         prefill_overlap_lag,
         prefill_slots,
+        // ARIES_PREFILL_SLOT_DEFER=0 keeps the second slot for inputs only: every output is then
+        // read right after its own dispatch, never while another one runs.
+        prefill_slot_defer: std::env::var("ARIES_PREFILL_SLOT_DEFER").map_or(true, |v| v != "0"),
         dispatch_stats,
         mock_exec_us: mock_npu_us,
         kv_compact,
