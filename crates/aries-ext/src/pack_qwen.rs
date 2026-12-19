@@ -1468,6 +1468,9 @@ impl QwenLlamaPackRunner {
 
     /// Explicitly release all pinned DMA registrations and report any kernel unpin failure.
     pub fn shutdown(&mut self) -> Result<()> {
+        if let Some(ref mut dma) = self.slot_dma {
+            dma.shutdown()?;
+        }
         if let Some(ref mut io) = self.io {
             io.shutdown()?;
         }
@@ -2499,10 +2502,12 @@ impl QwenLlamaPackRunner {
         {
             *slot_dma = Some(SlotDma::new(arena));
         }
+        let defer_outputs = opts.prefill_slot_defer;
         if two_slots && opts.verbose {
             eprintln!(
-                "  [pack-llm] prefill on two I/O slots ({} chunks)",
-                bounds.len()
+                "  [pack-llm] prefill on two I/O slots ({} chunks, deferred outputs {})",
+                bounds.len(),
+                if defer_outputs { "on" } else { "off" }
             );
         }
         let slot_dma = std::cell::RefCell::new(if two_slots { slot_dma.as_mut() } else { None });
@@ -2537,7 +2542,7 @@ impl QwenLlamaPackRunner {
         };
         let mut stage = |st: &mut QwenPrefillChunk, k: usize| {
             let jobs = qwen_prefill_jobs(layers, k);
-            prefill_stage_slots(has_device, &jobs, st, two_slots);
+            prefill_stage_slots(has_device, &jobs, st, two_slots, defer_outputs);
             match slot_dma.borrow_mut().as_deref_mut() {
                 Some(dma) => prefill_upload(&jobs, st, dma),
                 None => Ok(()),
