@@ -211,6 +211,24 @@ impl RefDir {
         Ok(unsafe { std::fs::File::from_raw_fd(fd) })
     }
 
+    /// Whether `name` exists in the directory (without following a link at it).
+    fn exists(&self, name: &str) -> bool {
+        use std::os::fd::AsRawFd;
+        let Ok(c) = c_name(name) else {
+            return false;
+        };
+        // SAFETY: valid directory descriptor, NUL-terminated name and a zeroed stat buffer.
+        unsafe {
+            let mut st: libc::stat = std::mem::zeroed();
+            libc::fstatat(
+                self.fd.as_raw_fd(),
+                c.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            ) == 0
+        }
+    }
+
     fn unlink(&self, name: &str) {
         use std::os::fd::AsRawFd;
         if let Ok(c) = c_name(name) {
@@ -257,10 +275,23 @@ impl RefDir {
     fn write_f32(&self, name: &str, values: &[f32]) -> Result<()> {
         use std::io::Write;
         use std::os::fd::AsRawFd;
-        let tmp = format!(".{name}.tmp{}", std::process::id());
-        // A temporary left by an earlier crash with the same process id would block O_EXCL.
-        self.unlink(name_ok(&tmp)?);
-        let mut f = self.openat(&tmp, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL, 0o644)?;
+        // A temporary name of its own for every write (process id and a process-wide counter),
+        // created exclusively; only this write ever unlinks it.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let (tmp, mut f) = loop {
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let tmp = format!(".{name}.tmp{}.{n}", std::process::id());
+            match self.openat(
+                name_ok(&tmp)?,
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+                0o644,
+            ) {
+                Ok(f) => break (tmp, f),
+                // A name left by an earlier crash: take the next one.
+                Err(_) if n < 64 && self.exists(&tmp) => continue,
+                Err(e) => return Err(e),
+            }
+        };
         let res = (|| -> Result<()> {
             let mut chunk = Vec::with_capacity(1 << 16);
             for part in values.chunks((1 << 16) / 4) {
@@ -351,12 +382,13 @@ pub fn probe_pack_projections(
             }
         }
     }
+    // The allocator clamps the bank count to 1..=8; check against what it will use.
+    let banks = opts.num_banks.clamp(1, 8);
     if let Some(b) = opts.scratch_bank
-        && b >= opts.num_banks
+        && b >= banks
     {
         return Err(ExtRuntimeError::Validation(format!(
-            "scratch bank {b} is not one of the {} banks",
-            opts.num_banks
+            "scratch bank {b} is not one of the {banks} banks the allocator uses"
         )));
     }
     if opts.write_reference && opts.reference_dir.is_none() {
