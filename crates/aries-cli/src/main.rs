@@ -331,6 +331,9 @@ enum Command {
         /// logits are unchanged. Adds half the f32 KV cache's host memory. Off by default
         #[arg(long)]
         kv_compact: bool,
+        /// I/O slots for batched prefill: 2 gives the second overlapped prompt chunk its own arena slot and stream copies so its DMA can run during the other chunk's dispatch
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=2))]
+        prefill_slots: u8,
         /// Number of 4 GiB LPDDR4X banks to stripe across
         #[arg(long, default_value_t = 4)]
         banks: usize,
@@ -1630,6 +1633,7 @@ fn main() -> ExitCode {
             prefill_overlap: _,
             no_prefill_overlap,
             prefill_overlap_lag,
+            prefill_slots,
             dispatch_stats,
             kv_compact,
             banks,
@@ -1660,6 +1664,7 @@ fn main() -> ExitCode {
             cpu_sim,
             !no_prefill_overlap,
             prefill_overlap_lag,
+            usize::from(prefill_slots),
             dispatch_stats,
             kv_compact,
             banks,
@@ -2675,6 +2680,7 @@ fn cmd_pack_llm(
     cpu_sim: bool,
     prefill_overlap: bool,
     prefill_overlap_lag: Option<usize>,
+    prefill_slots: usize,
     dispatch_stats: bool,
     kv_compact: bool,
     banks: usize,
@@ -2696,6 +2702,7 @@ fn cmd_pack_llm(
         verbose,
         prefill_overlap,
         prefill_overlap_lag,
+        prefill_slots,
         dispatch_stats,
         mock_exec_us: mock_npu_us,
         kv_compact,

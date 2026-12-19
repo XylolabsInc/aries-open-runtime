@@ -20,13 +20,14 @@ use crate::error::{ExtRuntimeError, Result};
 use crate::pack_llm::{
     BankAllocator, DispatchCounters, DispatchReport, FlatKvCache, HostTable, MlpGateUp, OverlapFn,
     PackBackend, PackGenReport, PackLlmOptions, PrefillChunk, PrefillJob, PrefillNpu, RawRows,
-    ShardedProj, SharedIoArena, StagedRows, apply_prep_inplace, checked_arena_bytes,
+    ShardedProj, SharedIoArena, SlotDma, StagedRows, apply_prep_inplace, checked_arena_bytes,
     checked_dimension, extract_pack_compiler_info, fwht_blocks_inplace, has_proj_entry,
     load_sharded_proj, pack_batched_arena_requirements, parse_hadamard_max_block,
-    prefill_chunk_bounds, prefill_dispatch, prefill_finish, prefill_stage, prompt_logits_buffer,
-    read_host_f32, read_host_table, rms_norm_heads_inplace, rms_norm_into, run_prefill_pair,
-    run_sharded_argmax, run_sharded_proj, run_sharded_proj_batched, runtime_build_info, split_rows,
-    validate_length, zeroed_f32, zeroed_rows,
+    prefill_chunk_bounds, prefill_dispatch, prefill_finish, prefill_flush, prefill_stage_slots,
+    prefill_upload, prompt_logits_buffer, read_host_f32, read_host_table, rms_norm_heads_inplace,
+    rms_norm_into, run_prefill_pair, run_sharded_argmax, run_sharded_proj,
+    run_sharded_proj_batched, runtime_build_info, split_rows, validate_length, zeroed_f32,
+    zeroed_rows,
 };
 use crate::schema::{ArchFamily, XyloArch};
 
@@ -998,6 +999,45 @@ struct QwenLlamaLayer {
     down_smooth_inv: Option<Vec<f32>>,
 }
 
+impl QwenLlamaLayer {
+    /// Every projection a batched prefill phase of this layer dispatches.
+    fn prefill_projs_mut(&mut self) -> Vec<&mut ShardedProj> {
+        let mut v: Vec<&mut ShardedProj> = Vec::new();
+        match &mut self.mixer {
+            MixerBlock::Gdn(gdn) => {
+                match &mut gdn.in_proj {
+                    GdnInProj::Fused(p) => v.push(p),
+                    GdnInProj::Separate { qkv, z } => {
+                        v.push(qkv);
+                        v.push(z);
+                    }
+                }
+                v.push(&mut gdn.out_proj);
+            }
+            MixerBlock::FullAttn(attn) => {
+                match &mut attn.qkv {
+                    QkvProj::Fused(p) => v.push(p),
+                    QkvProj::Separate { q, k, v: vp } => {
+                        v.push(q);
+                        v.push(k);
+                        v.push(vp);
+                    }
+                }
+                v.push(&mut attn.o_proj);
+            }
+        }
+        match &mut self.gate_up {
+            MlpGateUp::Fused(p) => v.push(p),
+            MlpGateUp::Separate { gate, up } => {
+                v.push(gate);
+                v.push(up);
+            }
+        }
+        v.push(&mut self.down_proj);
+        v
+    }
+}
+
 struct QwenLlamaScratch {
     hidden: Vec<f32>,
     xn_raw: Vec<f32>,
@@ -1031,6 +1071,8 @@ pub struct QwenLlamaPackRunner {
     opts: PackLlmOptions,
     dev: Option<Arc<dyn AriesDevice>>,
     io: Option<SharedIoArena>,
+    /// Transfers of the second prefill slot (`prefill_slots = 2`), created on first use.
+    slot_dma: Option<SlotDma>,
     tokenizer: Option<SimpleTokenizer>,
     embed_tokens: HostTable,
     hadamard_blk: usize,
@@ -1295,6 +1337,25 @@ impl QwenLlamaPackRunner {
         }
 
         let lm_head = proj("lm_head", h, cfg.vocab_size)?;
+        let mut io = io;
+        if opts.prefill_slots >= 2
+            && let (Some(d), Some(arena)) = (dev.as_ref(), io.as_mut())
+            && opts.shared_io
+        {
+            let slot1 = arena.add_second_slot(d, &mut alloc)?;
+            let mut copied = 0usize;
+            for layer in layers.iter_mut() {
+                for p in layer.prefill_projs_mut() {
+                    copied += usize::from(p.attach_second_slot(&reader, d, &mut alloc, slot1)?);
+                }
+            }
+            if opts.verbose {
+                eprintln!(
+                    "  [pack-llm] second prefill slot: in=0x{:010x} out=0x{:010x}, {copied} projections",
+                    slot1.0, slot1.1
+                );
+            }
+        }
         let rope = PartialRopeTable::new(
             opts.max_seq_len,
             cfg.head_dim,
@@ -1344,6 +1405,7 @@ impl QwenLlamaPackRunner {
             opts,
             dev,
             io,
+            slot_dma: None,
             tokenizer,
             embed_tokens,
             hadamard_blk,
@@ -2409,6 +2471,7 @@ impl QwenLlamaPackRunner {
             opts,
             dev,
             io,
+            slot_dma,
             embed_tokens,
             hadamard_blk,
             layers,
@@ -2418,6 +2481,31 @@ impl QwenLlamaPackRunner {
             scratch,
             ..
         } = self;
+        // Two slots only when every chunk's every phase can run on either slot.
+        let two_slots = opts.prefill_slots >= 2
+            && !matches!(opts.backend, PackBackend::CpuSim)
+            && dev.is_some()
+            && io.as_ref().is_some_and(|io| io.slot1_phys().is_some())
+            && bounds.iter().all(|&(start, end)| {
+                (0..n_npu).all(|k| {
+                    qwen_prefill_jobs(layers, k)
+                        .iter()
+                        .all(|j| j.proj.has_second_slot_for(end - start))
+                })
+            });
+        if two_slots
+            && slot_dma.is_none()
+            && let Some(arena) = io.as_ref()
+        {
+            *slot_dma = Some(SlotDma::new(arena));
+        }
+        if two_slots && opts.verbose {
+            eprintln!(
+                "  [pack-llm] prefill on two I/O slots ({} chunks)",
+                bounds.len()
+            );
+        }
+        let slot_dma = std::cell::RefCell::new(if two_slots { slot_dma.as_mut() } else { None });
         let counters = io.as_ref().map(|io| io.counters());
         let host_ctx = QwenPrefillHost {
             cfg,
@@ -2442,19 +2530,32 @@ impl QwenLlamaPackRunner {
             .prefill_overlap_lag
             .unwrap_or(QWEN_LLAMA_DEFAULT_PREFILL_OVERLAP_LAG);
         let mut host = |st: &mut QwenPrefillChunk, k: usize| {
+            if let Some(dma) = slot_dma.borrow_mut().as_deref_mut() {
+                prefill_flush(st, dma)?;
+            }
             host_ctx.phase(st, k, prompt_ids, states, scratch, &mut all_xns)
         };
         let mut stage = |st: &mut QwenPrefillChunk, k: usize| {
-            prefill_stage(has_device, &qwen_prefill_jobs(layers, k), st);
+            let jobs = qwen_prefill_jobs(layers, k);
+            prefill_stage_slots(has_device, &jobs, st, two_slots);
+            match slot_dma.borrow_mut().as_deref_mut() {
+                Some(dma) => prefill_upload(&jobs, st, dma),
+                None => Ok(()),
+            }
         };
         let mut npu_phase =
             |st: &mut QwenPrefillChunk, k: usize, overlap: Option<OverlapFn<'_>>| {
                 prefill_dispatch(&mut npu, &qwen_prefill_jobs(layers, k), st, overlap)
             };
+        let mut res = Ok(());
         for pair in bounds.chunks(2) {
             let mut a = QwenPrefillChunk::new(pair[0]);
-            let mut b = pair.get(1).map(|&bounds| QwenPrefillChunk::new(bounds));
-            run_prefill_pair(
+            let mut b = pair.get(1).map(|&bounds| {
+                let mut b = QwenPrefillChunk::new(bounds);
+                b.slot = usize::from(two_slots);
+                b
+            });
+            res = run_prefill_pair(
                 &mut a,
                 b.as_mut(),
                 n_npu,
@@ -2462,8 +2563,20 @@ impl QwenLlamaPackRunner {
                 &mut host,
                 &mut stage,
                 &mut npu_phase,
-            )?;
+            );
+            if res.is_err() {
+                break;
+            }
         }
+        drop(npu_phase);
+        drop(host);
+        // A failed slot transfer leaves the device state unknown: no later dispatch may reuse it.
+        if let Some(reason) = slot_dma.borrow().as_deref().and_then(SlotDma::failure)
+            && let Some(arena) = npu.io.as_deref_mut()
+        {
+            arena.mark_aborted(format!("second prefill slot: {reason}"));
+        }
+        res?;
         Ok(all_xns)
     }
 
@@ -2706,6 +2819,8 @@ struct QwenPrefillChunk {
     down_rows: Vec<f32>,
     staged: Vec<Option<StagedRows>>,
     pending: Vec<(usize, RawRows)>,
+    /// Arena slot of this chunk's dispatches (`1` only for the later chunk with two slots).
+    slot: usize,
 }
 
 /// Chunk buffers read or written by overlapped-prefill projections.
@@ -2750,6 +2865,10 @@ impl PrefillChunk<QwenBuf> for QwenPrefillChunk {
     fn pending(&mut self) -> &mut Vec<(usize, RawRows)> {
         &mut self.pending
     }
+
+    fn slot(&self) -> usize {
+        self.slot
+    }
 }
 
 impl QwenPrefillChunk {
@@ -2773,6 +2892,7 @@ impl QwenPrefillChunk {
             down_rows: Vec::new(),
             staged: Vec::new(),
             pending: Vec::new(),
+            slot: 0,
         }
     }
 }
