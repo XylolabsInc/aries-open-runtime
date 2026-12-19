@@ -274,9 +274,9 @@ enum Command {
         /// NPU phases the earlier prompt chunk runs ahead of the later one with the overlap on (selects which host work overlaps which projection; default 1 for Qwen/Llama packs, 0 for Gemma 4)
         #[arg(long, value_name = "PHASES", conflicts_with = "no_prefill_overlap")]
         prefill_overlap_lag: Option<usize>,
-        /// Keep a bf16 copy of the host KV cache for decode attention: half of its memory traffic,
-        /// at a small logit change for generated tokens. Prompt processing is unchanged. Off by
-        /// default
+        /// Keep a bf16 copy of the host KV cache and read it when decoding generated tokens: half
+        /// the KV memory traffic per token, at a small logit change for generated tokens. Prompt
+        /// logits are unchanged. Adds half the f32 KV cache's host memory. Off by default
         #[arg(long)]
         kv_compact: bool,
         /// Number of 4 GiB LPDDR4X banks to stripe across
