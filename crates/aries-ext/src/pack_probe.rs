@@ -11,7 +11,7 @@
 //! dispatch runs. Under [`PackBackend::Mock`], which does not compute, the first dispatch of each
 //! projection is the reference instead, so a mock run checks the plumbing only.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -50,6 +50,12 @@ pub struct ProbeOptions {
     /// output DMA), `split` (submit, then wait) and `split_dma` (submit, host DMA into the scratch
     /// region, then wait; needs `dma_noise_bytes` and `dma_noise_reps`).
     pub modes: Vec<String>,
+    /// Directory of CPU reference outputs (`<name>.rows<R>.seed<S>.f32`, little-endian f32). When
+    /// set, references are read from it instead of being computed, so a card window skips the
+    /// CPU simulation.
+    pub reference_dir: Option<PathBuf>,
+    /// Only compute the CPU references and write them into `reference_dir`; no device is opened.
+    pub write_reference: bool,
 }
 
 /// Result of one probed dispatch.
@@ -97,6 +103,24 @@ fn input_rows(rows: usize, k: usize, seed: u64) -> Vec<f32> {
             ((s >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 4.0
         })
         .collect()
+}
+
+fn read_f32(path: &Path, len: usize) -> Result<Vec<f32>> {
+    let bytes = std::fs::read(path)?;
+    if bytes.len() != len * 4 {
+        return Err(ExtRuntimeError::Validation(format!(
+            "{}: {} bytes, expected {}",
+            path.display(),
+            bytes.len(),
+            len * 4
+        )));
+    }
+    Ok(bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
+        .collect())
 }
 
 fn compare(reference: &[f32], got: &[f32]) -> (usize, f32) {
@@ -147,6 +171,11 @@ pub fn probe_pack_projections(
             }
         }
     }
+    if opts.write_reference && opts.reference_dir.is_none() {
+        return Err(ExtRuntimeError::Validation(
+            "write_reference needs reference_dir".into(),
+        ));
+    }
     let reader = MxqPackArchive::open(pack)?;
 
     // CPU reference for every projection first, so no device work starts on a bad name.
@@ -166,21 +195,42 @@ pub fn probe_pack_projections(
             let k = proj.input_k()?;
             let n = proj.output_n();
             let x = input_rows(opts.rows, k, opts.seed);
-            let mut dst = vec![0.0f32; opts.rows * n];
-            let mut ns = 0u64;
-            run_sharded_proj_batched(
-                &proj,
-                opts.rows,
-                &x,
-                &PackBackend::CpuSim,
-                None,
-                None,
-                opts.timeout_ms,
-                &mut dst,
-                &mut ns,
-            )?;
+            let file = opts
+                .reference_dir
+                .as_ref()
+                .map(|d| d.join(format!("{name}.rows{}.seed{}.f32", opts.rows, opts.seed)));
+            let dst = match file.as_ref() {
+                Some(f) if !opts.write_reference => read_f32(f, opts.rows * n)?,
+                _ => {
+                    let mut dst = vec![0.0f32; opts.rows * n];
+                    let mut ns = 0u64;
+                    run_sharded_proj_batched(
+                        &proj,
+                        opts.rows,
+                        &x,
+                        &PackBackend::CpuSim,
+                        None,
+                        None,
+                        opts.timeout_ms,
+                        &mut dst,
+                        &mut ns,
+                    )?;
+                    if let Some(f) = file.as_ref().filter(|_| opts.write_reference) {
+                        let bytes: Vec<u8> = dst.iter().flat_map(|v| v.to_le_bytes()).collect();
+                        std::fs::write(f, bytes)?;
+                    }
+                    dst
+                }
+            };
             reference.push((k, n, x, dst));
         }
+    }
+    if opts.write_reference {
+        return Ok(ProbeReport {
+            pack: pack.display().to_string(),
+            records: Vec::new(),
+            stopped: None,
+        });
     }
 
     let dev: Arc<dyn AriesDevice> = match &opts.backend {
@@ -358,6 +408,8 @@ mod tests {
             dma_noise_bytes: 0,
             dma_noise_reps: 0,
             modes: vec!["split_dma".into()],
+            reference_dir: None,
+            write_reference: false,
         };
         let err = probe_pack_projections(Path::new("/nonexistent.mxqpack"), &[], &opts)
             .unwrap_err()

@@ -206,6 +206,12 @@ enum Command {
         /// Comma-separated modes per projection and repeat: seq, split, split_dma
         #[arg(long, default_value = "seq")]
         modes: String,
+        /// Directory of CPU reference outputs to read (or to write with --write-reference)
+        #[arg(long)]
+        reference_dir: Option<PathBuf>,
+        /// Only compute CPU references into --reference-dir; no device is opened
+        #[arg(long)]
+        write_reference: bool,
         /// Seed of the input rows
         #[arg(long, default_value_t = 20261219)]
         seed: u64,
@@ -1551,6 +1557,8 @@ fn main() -> ExitCode {
             dma_noise_bytes,
             dma_noise_reps,
             modes,
+            reference_dir,
+            write_reference,
             seed,
             device,
             mock,
@@ -1579,6 +1587,8 @@ fn main() -> ExitCode {
                     .filter(|m| !m.is_empty())
                     .map(String::from)
                     .collect(),
+                reference_dir,
+                write_reference,
             },
             json,
         ),
