@@ -999,6 +999,21 @@ struct QwenLlamaLayer {
     down_smooth_inv: Option<Vec<f32>>,
 }
 
+impl QwenLlamaPackRunner {
+    /// Slot-0 placement and boots of every projection (see `ShardedProj::slot0_fingerprint`).
+    #[cfg(test)]
+    pub(crate) fn slot0_fingerprint(&mut self) -> Vec<u64> {
+        let mut v = Vec::new();
+        for layer in &mut self.layers {
+            for p in layer.prefill_projs_mut() {
+                v.extend(p.slot0_fingerprint());
+            }
+        }
+        v.extend(self.lm_head.slot0_fingerprint());
+        v
+    }
+}
+
 impl QwenLlamaLayer {
     /// Every projection a batched prefill phase of this layer dispatches.
     fn prefill_projs_mut(&mut self) -> Vec<&mut ShardedProj> {
