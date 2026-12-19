@@ -1462,7 +1462,15 @@ impl QwenLlamaPackRunner {
         }
     }
 
-    fn forward_to_final_xn(&mut self, token_id: usize, pos: usize, npu_ns: &mut u64) -> Result<()> {
+    /// One token through the stack into the final hidden state. `kv_compact` lets attention read
+    /// the compact KV copy (`--kv-compact`); only the decode step of generated tokens sets it.
+    fn forward_to_final_xn(
+        &mut self,
+        token_id: usize,
+        pos: usize,
+        npu_ns: &mut u64,
+        kv_compact: bool,
+    ) -> Result<()> {
         if pos >= self.opts.max_seq_len {
             return Err(ExtRuntimeError::Validation(format!(
                 "position {pos} exceeds max_seq_len {}",
@@ -1657,6 +1665,7 @@ impl QwenLlamaPackRunner {
                         None,
                         &mut sc.scores_buf,
                         &mut sc.attn_buf[..q_dim],
+                        kv_compact,
                     );
                     if attn_output_gate {
                         for i in 0..q_dim {
@@ -1763,7 +1772,7 @@ impl QwenLlamaPackRunner {
         compute_logits: bool,
         npu_ns: &mut u64,
     ) -> Result<Option<Vec<f32>>> {
-        self.forward_to_final_xn(token_id, pos, npu_ns)?;
+        self.forward_to_final_xn(token_id, pos, npu_ns, false)?;
         if !compute_logits {
             return Ok(None);
         }
@@ -2474,7 +2483,7 @@ impl QwenLlamaPackRunner {
             return Ok(logits);
         }
         for (pos, &id) in prompt_ids.iter().enumerate() {
-            self.forward_to_final_xn(id as usize, pos, &mut npu_ns)?;
+            self.forward_to_final_xn(id as usize, pos, &mut npu_ns, false)?;
             self.compute_logits(&mut npu_ns)?;
             logits.extend_from_slice(&self.scratch.logits);
         }
@@ -2501,7 +2510,7 @@ impl QwenLlamaPackRunner {
             self.forward_prompt_batched(prompt_ids, false, &mut npu_ns)?;
         } else {
             for (pos, &id) in prompt_ids.iter().enumerate() {
-                self.forward_to_final_xn(id as usize, pos, &mut npu_ns)?;
+                self.forward_to_final_xn(id as usize, pos, &mut npu_ns, false)?;
             }
         }
         self.compute_logits(&mut npu_ns)?;
@@ -2517,7 +2526,7 @@ impl QwenLlamaPackRunner {
         pos: usize,
         npu_ns: &mut u64,
     ) -> Result<u32> {
-        self.forward_to_final_xn(token_id, pos, npu_ns)?;
+        self.forward_to_final_xn(token_id, pos, npu_ns, true)?;
         run_sharded_argmax(
             &self.lm_head,
             &self.scratch.xn_rot,
