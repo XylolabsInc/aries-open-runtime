@@ -17976,7 +17976,7 @@ pub(crate) mod tests {
                 .unwrap();
             assert_eq!(report.generated_tokens, 2);
             let context = runner.io.as_ref().unwrap().trace.as_ref().unwrap().context;
-            assert!(matches!(context.phase, DispatchPhase::Eval));
+            assert_eq!(context.phase, DispatchPhase::Eval);
             assert_eq!(context.token, 99);
 
             runner.shutdown().unwrap();

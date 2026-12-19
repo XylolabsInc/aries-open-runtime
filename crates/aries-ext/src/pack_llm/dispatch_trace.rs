@@ -16,7 +16,7 @@ use serde::Serialize;
 use super::{ResidentSubgraph, runtime_build_info};
 
 /// The phase recorded for a token step in the dispatch trace.
-#[derive(Clone, Copy, Default, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DispatchPhase {
     /// Processing prompt tokens for generation.
@@ -45,6 +45,7 @@ impl TraceContext {
 
 const QUEUE_CAPACITY: usize = 1024;
 const SHUTDOWN_WAIT: Duration = Duration::from_millis(100);
+const WARNING_WAIT: Duration = Duration::from_millis(10);
 
 #[derive(Default)]
 struct WriterState {
@@ -112,6 +113,9 @@ impl DispatchTraceFile {
                     // Discard the buffered data so drop cannot retry the failed write.
                     drop(writer.into_parts());
                     warn(&writer_path, format_args!("disabled: {err}"));
+                } else {
+                    drop(pending);
+                    drop(writer);
                 }
                 let _ = finished.send(());
             })
@@ -168,9 +172,12 @@ impl Drop for DispatchTraceFile {
         let Ok(completion) = completion.into_inner() else {
             return;
         };
-        if completion.recv_timeout(SHUTDOWN_WAIT) == Err(mpsc::RecvTimeoutError::Timeout) {
-            // Even stderr can block. Schedule the warning without holding up the caller.
+        let deadline = Instant::now() + SHUTDOWN_WAIT;
+        let writer_wait = SHUTDOWN_WAIT - WARNING_WAIT;
+        if completion.recv_timeout(writer_wait) == Err(mpsc::RecvTimeoutError::Timeout) {
+            // Give short-lived callers time to emit the warning even though stderr can block.
             let path = std::mem::take(&mut self.path);
+            let (warned, warning) = mpsc::channel();
             let _ = thread::Builder::new()
                 .name("aries-dispatch-trace-warning".into())
                 .spawn(move || {
@@ -178,10 +185,12 @@ impl Drop for DispatchTraceFile {
                         &path,
                         format_args!(
                             "writer did not finish within {} ms",
-                            SHUTDOWN_WAIT.as_millis()
+                            writer_wait.as_millis()
                         ),
                     );
+                    let _ = warned.send(());
                 });
+            let _ = warning.recv_timeout(deadline.saturating_duration_since(Instant::now()));
         }
     }
 }
@@ -617,6 +626,90 @@ pub(super) mod tests {
         assert_eq!(
             lines[1],
             serde_json::json!({ "kind": "summary", "dropped_records": 0 })
+        );
+    }
+
+    #[test]
+    fn trace_writer_closes_sink_before_signalling_completion() {
+        struct BlockingClose {
+            closing: mpsc::Sender<()>,
+            release: Receiver<()>,
+        }
+
+        impl Write for BlockingClose {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl Drop for BlockingClose {
+            fn drop(&mut self) {
+                let _ = self.closing.send(());
+                let _ = self.release.recv();
+            }
+        }
+
+        let (closing, started) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let mut file = DispatchTraceFile::with_writer(
+            "blocked-close.jsonl".into(),
+            BlockingClose {
+                closing,
+                release: resume,
+            },
+        );
+        file.enqueue(&serde_json::json!({ "kind": "header" }));
+        let Writer {
+            records,
+            completion,
+        } = file.writer.take().unwrap();
+        let completion = completion.into_inner().unwrap();
+        drop(records);
+
+        let timeout = Duration::from_secs(5);
+        started.recv_timeout(timeout).unwrap();
+        assert_eq!(completion.try_recv(), Err(mpsc::TryRecvError::Empty));
+        release.send(()).unwrap();
+        completion.recv_timeout(timeout).unwrap();
+    }
+
+    #[test]
+    fn trace_shutdown_warns_before_process_exit() {
+        const CHILD: &str = "ARIES_TEST_TRACE_TIMEOUT_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let (blocked, writing) = mpsc::channel();
+            let (_release, resume) = mpsc::channel();
+            let file = DispatchTraceFile::with_writer(
+                "blocked-exit.jsonl".into(),
+                MemoryWriter {
+                    block: Some((blocked, resume)),
+                    bytes: Arc::default(),
+                },
+            );
+            file.enqueue(&serde_json::json!({ "kind": "header" }));
+            writing.recv_timeout(Duration::from_secs(5)).unwrap();
+            drop(file);
+            std::process::exit(0);
+        }
+
+        let module = module_path!().split_once("::").unwrap().1;
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .env(CHILD, "1")
+            .args(["--exact", "--nocapture"])
+            .arg(format!(
+                "{module}::trace_shutdown_warns_before_process_exit"
+            ))
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert!(
+            stderr.contains("warning: dispatch trace blocked-exit.jsonl writer did not finish"),
+            "{stderr}"
         );
     }
 
