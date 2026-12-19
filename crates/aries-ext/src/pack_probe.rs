@@ -48,8 +48,10 @@ pub struct ProbeOptions {
     /// DMA writes issued while each such dispatch runs.
     pub dma_noise_reps: usize,
     /// Modes to run, in order, per projection and repeat: `seq` (input DMA, submit with wait,
-    /// output DMA), `split` (submit, then wait) and `split_dma` (submit, host DMA into the scratch
-    /// region, then wait; needs `dma_noise_bytes` and `dma_noise_reps`).
+    /// output DMA), `split` (submit, then wait), `split_dma` (submit, host DMA into the scratch
+    /// region, then wait) and `split_dma_read` (submit, DMA reads of the scratch region checked
+    /// against what was written there before the dispatch, then wait). The last two need
+    /// `dma_noise_bytes` and `dma_noise_reps`.
     pub modes: Vec<String>,
     /// Directory of CPU reference outputs (`<name>.rows<R>.seed<S>.f32`, little-endian f32). When
     /// set, references are read from it instead of being computed, so a card window skips the
@@ -68,8 +70,7 @@ pub struct ProbeOptions {
 #[derive(Debug, Clone, Serialize)]
 pub struct ProbeRecord {
     pub name: String,
-    /// `seq` (input DMA, submit with wait, output DMA), `split` (submit, then wait) or
-    /// `split_dma` (submit, host DMA into the scratch region, then wait).
+    /// `seq`, `split`, `split_dma` or `split_dma_read` (see [`ProbeOptions::modes`]).
     pub mode: String,
     pub repeat: usize,
     pub rows: usize,
@@ -166,11 +167,12 @@ pub fn probe_pack_projections(
     for m in &opts.modes {
         match m.as_str() {
             "seq" | "split" => {}
-            "split_dma" if opts.dma_noise_bytes > 0 && opts.dma_noise_reps > 0 => {}
-            "split_dma" => {
-                return Err(ExtRuntimeError::Validation(
-                    "split_dma needs dma_noise_bytes > 0 and dma_noise_reps > 0".into(),
-                ));
+            "split_dma" | "split_dma_read"
+                if opts.dma_noise_bytes > 0 && opts.dma_noise_reps > 0 => {}
+            "split_dma" | "split_dma_read" => {
+                return Err(ExtRuntimeError::Validation(format!(
+                    "{m} needs dma_noise_bytes > 0 and dma_noise_reps > 0"
+                )));
             }
             other => {
                 return Err(ExtRuntimeError::Validation(format!(
@@ -352,14 +354,18 @@ pub fn probe_pack_projections(
             break;
         }
     }
-    if report.stopped.is_none() && opts.modes.iter().any(|m| m == "split_dma") {
+    if report.stopped.is_none() && opts.modes.iter().any(|m| m.starts_with("split_dma")) {
         let mut ddr = DdrAllocation::alloc(dev.clone(), opts.dma_noise_bytes as u64, 12, None)?;
         ddr.attach_keep_switch(td.keep.clone());
         let mut buf =
             PinnedHostBuffer::new(dev.clone(), opts.dma_noise_bytes, DmaDirection::ToDevice)?;
         buf.as_mut_slice().fill(0x5A);
+        // Known contents before any dispatch, for split_dma_read to check against.
+        buf.write_to_npu(ddr.phy_addr(), buf.len())?;
+        let rx =
+            PinnedHostBuffer::new(dev.clone(), opts.dma_noise_bytes, DmaDirection::FromDevice)?;
         report.scratch = Some((ddr.phy_addr(), opts.dma_noise_bytes));
-        td.noise = Some((ddr, buf));
+        td.noise = Some((ddr, buf, rx));
     }
     let to_run = if report.stopped.is_none() {
         td.loaded.len()
@@ -397,11 +403,25 @@ pub fn probe_pack_projections(
                     _ => {
                         let mut work = || -> Result<()> {
                             let t_work = Instant::now();
-                            if mode == "split_dma"
-                                && let Some((ddr, buf)) = td.noise.as_ref()
-                            {
+                            if let Some((ddr, buf, rx)) = td.noise.as_mut() {
                                 for _ in 0..opts.dma_noise_reps {
-                                    buf.write_to_npu(ddr.phy_addr(), buf.len())?;
+                                    match mode {
+                                        "split_dma" => {
+                                            buf.write_to_npu(ddr.phy_addr(), buf.len())?;
+                                        }
+                                        "split_dma_read" => {
+                                            rx.as_mut_slice().fill(0);
+                                            rx.read_from_npu(ddr.phy_addr(), rx.len())?;
+                                            if rx.as_slice() != buf.as_slice() {
+                                                return Err(ExtRuntimeError::Validation(
+                                                    "scratch read during the dispatch differs \
+                                                     from what was written before it"
+                                                        .into(),
+                                                ));
+                                            }
+                                        }
+                                        _ => break,
+                                    }
                                     noise_written += buf.len();
                                 }
                             }
@@ -475,7 +495,7 @@ struct ProbeTeardown {
     io: SharedIoArena,
     keep: DdrKeepSwitch,
     loaded: Vec<ShardedProj>,
-    noise: Option<(DdrAllocation, PinnedHostBuffer)>,
+    noise: Option<(DdrAllocation, PinnedHostBuffer, PinnedHostBuffer)>,
     timeout_ms: u32,
     finished: Option<bool>,
 }
