@@ -164,6 +164,27 @@ pub(crate) fn host_thread_cap() -> usize {
     })
 }
 
+/// Thread cap for batched prefill attention, the one compute-bound host kernel: optional
+/// `ARIES_ATTN_THREADS` (clamped `1..=32`), otherwise every hardware thread. The short,
+/// memory-bound host steps (quantize, dequantize, activation) keep [`host_thread_cap`]: with every
+/// hardware thread busy they lose more to descheduling than they gain. Splitting attention rows
+/// over more threads does not change any row's arithmetic.
+#[inline]
+pub(crate) fn attn_thread_cap() -> usize {
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        if let Ok(raw) = std::env::var("ARIES_ATTN_THREADS")
+            && let Ok(n) = raw.trim().parse::<usize>()
+        {
+            return n.clamp(1, 32);
+        }
+        std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .clamp(1, 32)
+    })
+}
+
 thread_local! {
     static IN_HOST_POOL: Cell<bool> = const { Cell::new(false) };
 }
@@ -259,6 +280,7 @@ fn global_host_pool() -> &'static HostPool {
             .map(usize::from)
             .unwrap_or(1);
         let target_workers = host_thread_cap()
+            .max(attn_thread_cap())
             .max(avail.clamp(1, 8))
             .clamp(1, 32)
             .saturating_sub(1);
