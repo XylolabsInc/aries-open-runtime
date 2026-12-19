@@ -4429,6 +4429,26 @@ impl ShardedProj {
         self.shards.iter().map(|s| s.n).sum()
     }
 
+    /// Output width summed over shards (the row length of a projection's output).
+    pub(crate) fn output_n(&self) -> usize {
+        self.total_n()
+    }
+
+    /// Input width shared by every shard (the row length of a projection's input).
+    pub(crate) fn input_k(&self) -> Result<usize> {
+        let k = self
+            .shards
+            .first()
+            .map(|s| s.k)
+            .ok_or_else(|| ExtRuntimeError::Validation("projection has no shards".into()))?;
+        if self.shards.iter().any(|s| s.k != k) {
+            return Err(ExtRuntimeError::Validation(
+                "projection shards disagree on input width".into(),
+            ));
+        }
+        Ok(k)
+    }
+
     /// Batched variant rows when `rows` inputs run as exactly one dispatch of one shard, matching
     /// the variant [`run_sharded_proj_batched`] picks for the same rows.
     fn single_dispatch_rows(&self, rows: usize) -> Option<usize> {
