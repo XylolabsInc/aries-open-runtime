@@ -35,6 +35,8 @@ cargo run --release -p aries-rt --example simd_bench
 
 On an MLA100 with Global8 `M=64` packs, overlap reduced mean TTFT@512 across two runs by 16-20% on Qwen3-1.7B and 7-12% on Gemma-4-E2B-it (higher run-to-run variance), with logits matching the sequential path and `--cpu-sim` bit-for-bit.
 
+Prefill attention, the one compute-bound host step, splits its rows over every hardware thread (`ARIES_ATTN_THREADS` overrides it). The short memory-bound steps keep the host pool's cap of 8 threads (`ARIES_HOST_THREADS`), because with every hardware thread busy they lose more to descheduling than they gain. Splitting the rows does not change any row's arithmetic. On an MLA100 host with 6 cores and 12 threads, this cut TTFT@512 by about 16 ms on Qwen3-1.7B.
+
 `--prefill-overlap-lag K` starts the earlier chunk `K` NPU phases ahead of the later one (default `1` for Qwen/Llama packs, `0` for Gemma 4; logits match for every `K`).
 
 If a dispatch fails, times out, or host code panics while a dispatch is in flight, the runner stops issuing new work. On drop, if a dispatch remains unconfirmed, it waits once more and releases cores and DDR only if that wait succeeds; otherwise it skips direct core release and DDR free and drops its device handles so the kernel driver reclaims both on close or reset.
@@ -68,11 +70,11 @@ On an MLA100 with Global8 `M=64` packs, 64 generated tokens per prompt and media
 
 Decode gains grow with context because the f32 cache stops fitting in the host's cache. Time to first token rises by 2-5%: the copy is written during prompt processing, though no prompt reads it. On Gemma-4-E2B-it the flag did not help: its one KV head and 512-token sliding window keep the f32 cache small, and decode was 0.3-2.2% slower. Use the flag for Qwen- or Llama-style packs with long contexts.
 
-## Second prefill I/O slot (`--prefill-slots 2`)
+## Second prefill I/O slot (`--prefill-slots 2`, held back)
 
-Overlapped batched prefill runs two prompt chunks at once: one chunk's dispatch executes while the host works on the other. With `--prefill-slots 2` the arena gets a second input/output slot, and each single-shard prefill projection gets a copy of its batched streams that points at it. The later chunk of each pair runs on that slot. Each chunk then writes its next input as soon as it is quantized, while the other chunk's dispatch still runs. The copies are made after every projection is loaded, in the bank of the originals. At load each copy is compared word by word with the loaded streams, read back from the device, and may differ from them only in MOVI address words. A shared dispatch ledger refuses any transfer that would touch the I/O of the dispatch in flight. Decode always uses the one-slot path.
+Overlapped batched prefill runs two prompt chunks at once: one chunk's dispatch executes while the host works on the other. `--prefill-slots 2` gives the arena a second input/output slot and gives each eligible single-shard prefill projection a copy of its batched streams that points at it, so each chunk can write its next input while the other chunk's dispatch runs. Decode always uses one slot.
 
-On an MLA100 with the Qwen3-1.7B Global8 `M=64` pack, logits were byte-identical to one slot. Alternating four runs each, TTFT@128 went from 134.2 to 124.8 ms (-7.0%) and TTFT@512 from 544.5 to 513.3 ms (-5.7%). Decode stayed within run-to-run noise. `ARIES_PREFILL_SLOT_DEFER=1` also leaves each output in its slot until the other chunk's dispatch, but reads beside a dispatch run at half speed there, so it gains nothing. Only Qwen and Llama packs take the second slot so far.
+A projection takes the second slot only if the runtime can show that a slot-1 dispatch never touches slot-0 memory. It traces every DMA of each copied stream against its slot-0 original. It refuses opcodes and DMA forms it does not model, stores into code, and any variant that starts through an IMEM bootstrap handoff, because the trace does not yet prove which bytes that handoff leaves in IMEM. Every Global8 pack starts that way, so for now every projection keeps one slot and `--prefill-slots 2` logs why. With the handoff accepted, an earlier build measured TTFT@128 -7.3% and TTFT@512 -5.9% on the Qwen3-1.7B Global8 `M=64` pack on an MLA100, with byte-identical logits.
 
 ## Generalized multimodal sidecars (`--vision-pack`, `--audio-pack`)
 
