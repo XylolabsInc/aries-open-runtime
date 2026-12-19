@@ -59,7 +59,7 @@ pub struct ProbeOptions {
     /// against what was written there before the dispatch, then wait). The last two need
     /// `dma_noise_bytes` and `dma_noise_reps`.
     pub modes: Vec<String>,
-    /// Directory of CPU reference outputs (`<name>.rows<R>.seed<S>.v2.ref`: a 40-byte header,
+    /// Directory of CPU reference outputs (`<name>.rows<R>.seed<S>.v3.ref`: a 72-byte header,
     /// then little-endian f32). When set, references are read from it instead of
     /// being computed, so a card window skips the CPU simulation. Files of an older format,
     /// including the unversioned `<name>.rows<R>.seed<S>.f32`, are refused.
@@ -117,16 +117,19 @@ pub struct ProbeReport {
 
 /// Tag at the start of every reference file.
 const REF_MAGIC: [u8; 8] = *b"XPRBREF\0";
-/// Reference format version. Version 2 is the first with a header; version 1 files were bare f32
-/// named `<name>.rows<R>.seed<S>.f32`.
-const REF_VERSION: u32 = 2;
+/// Reference format version. Version 1 files were bare f32 named `<name>.rows<R>.seed<S>.f32`;
+/// version 2 added a header without the pack digest; version 3 adds it.
+const REF_VERSION: u32 = 3;
+/// File names of the earlier versions' references, `<name>.rows<R>.seed<S>` plus these.
+const REF_OLD_SUFFIXES: [&str; 2] = [".f32", ".v2.ref"];
 /// Header flag: the A8/O8 values round like the device path, `q * (out_scale * inv_ratio)`.
 const REF_DEVICE_ORDER: u32 = 1;
-/// Header length: tag, version, flags, rows, output width and seed.
-const REF_HEADER_LEN: usize = 40;
+/// Header length: tag, version, flags, rows, output width, seed and the pack digest.
+const REF_HEADER_LEN: usize = 72;
 
-/// The header a reference of `rows x n` values for input seed `seed` must start with.
-fn reference_header(rows: usize, n: usize, seed: u64) -> [u8; REF_HEADER_LEN] {
+/// The header a reference of `rows x n` values for input seed `seed` of the pack with digest
+/// `pack` ([`pack_digest`]) must start with.
+fn reference_header(rows: usize, n: usize, seed: u64, pack: &[u8; 32]) -> [u8; REF_HEADER_LEN] {
     let mut h = [0u8; REF_HEADER_LEN];
     h[..8].copy_from_slice(&REF_MAGIC);
     h[8..12].copy_from_slice(&REF_VERSION.to_le_bytes());
@@ -134,7 +137,22 @@ fn reference_header(rows: usize, n: usize, seed: u64) -> [u8; REF_HEADER_LEN] {
     h[16..24].copy_from_slice(&(rows as u64).to_le_bytes());
     h[24..32].copy_from_slice(&(n as u64).to_le_bytes());
     h[32..40].copy_from_slice(&seed.to_le_bytes());
+    h[40..72].copy_from_slice(pack);
     h
+}
+
+/// SHA-256 over the name, content SHA-256 and length of every pack entry in manifest order: it
+/// changes with any entry's bytes, and costs no read of the payload.
+fn pack_digest(reader: &MxqPackArchive) -> [u8; 32] {
+    let mut buf = Vec::new();
+    for e in &reader.manifest().entries {
+        for part in [e.name.as_bytes(), e.sha256.as_bytes()] {
+            buf.extend_from_slice(&(part.len() as u64).to_le_bytes());
+            buf.extend_from_slice(part);
+        }
+        buf.extend_from_slice(&e.raw_len.to_le_bytes());
+    }
+    crate::archive::sha256_bytes(&buf)
 }
 
 /// A zeroed `Vec<f32>` of `len`, or an error instead of an abort when it cannot be allocated.
@@ -289,8 +307,8 @@ impl RefDir {
         let meta = f.metadata()?;
         if !meta.is_file() || meta.len() != want as u64 {
             return Err(ExtRuntimeError::Validation(format!(
-                "{}/{name}: {} bytes, expected a regular file of {want}; regenerate it with \
-                 --write-reference",
+                "{}/{name}: {} bytes, expected a regular file of {want}; delete it, then \
+                 regenerate it with --write-reference",
                 self.path.display(),
                 meta.len()
             )));
@@ -300,7 +318,8 @@ impl RefDir {
         if got != header {
             return Err(ExtRuntimeError::Validation(format!(
                 "{}/{name}: header {} is not {} (format, version {REF_VERSION}, device multiply \
-                 order, rows, width, seed); regenerate it with --write-reference",
+                 order, rows, width, seed, pack digest); delete it, then regenerate it with \
+                 --write-reference",
                 self.path.display(),
                 hex(&got),
                 hex(header)
@@ -477,9 +496,10 @@ pub fn probe_pack_projections(
         .iter()
         .map(|n| {
             if ref_dir.is_some() {
+                let stem = legacy_reference_stem(n, opts.rows, opts.seed)?;
                 Ok(Some((
                     reference_file_name(n, opts.rows, opts.seed)?,
-                    format!("{}.f32", legacy_reference_stem(n, opts.rows, opts.seed)?),
+                    REF_OLD_SUFFIXES.map(|s| format!("{stem}{s}")),
                 )))
             } else {
                 Ok(None)
@@ -487,6 +507,7 @@ pub fn probe_pack_projections(
         })
         .collect::<Result<Vec<_>>>()?;
     let reader = MxqPackArchive::open(pack)?;
+    let digest = pack_digest(&reader);
     // References use the same input-sharing policy as the device run, which sets the A16 guard
     // of shards that share an input.
     let shared_io = opts
@@ -553,14 +574,16 @@ pub fn probe_pack_projections(
                     ExtRuntimeError::Validation(format!("{name}: rows x width overflows"))
                 })?;
             let x = input_rows(opts.rows, k, opts.seed)?;
-            let header = reference_header(opts.rows, n, opts.seed);
+            let header = reference_header(opts.rows, n, opts.seed, &digest);
             let file = ref_dir.as_ref().zip(files.as_ref());
             let dst = match file {
-                Some((d, (f, legacy))) if !opts.write_reference => {
-                    if !d.exists(f) && d.exists(legacy) {
+                Some((d, (f, old))) if !opts.write_reference => {
+                    if !d.exists(f)
+                        && let Some(old) = old.iter().find(|o| d.exists(o))
+                    {
                         return Err(ExtRuntimeError::Validation(format!(
-                            "{}/{legacy}: an unversioned reference, which rounds A8/O8 outputs \
-                             unlike the device; regenerate the directory with --write-reference",
+                            "{}/{old}: a reference of an earlier format (no header, or no pack \
+                             digest); regenerate the directory with --write-reference",
                             d.path.display()
                         )));
                     }
@@ -966,7 +989,7 @@ mod tests {
     fn reference_names_must_be_plain_files() {
         assert_eq!(
             reference_file_name("layer_00_qkv_proj", 64, 1).unwrap(),
-            "layer_00_qkv_proj.rows64.seed1.v2.ref"
+            "layer_00_qkv_proj.rows64.seed1.v3.ref"
         );
         for bad in ["", "../x", "/etc/passwd", ".hidden", "a/b", "a\\b", "a b"] {
             assert!(reference_file_name(bad, 64, 1).is_err(), "{bad:?}");
@@ -980,8 +1003,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let d = RefDir::open(&dir).unwrap();
-        let f = "p.rows2.seed1.v2.ref";
-        let h = reference_header(2, 1, 1);
+        let f = "p.rows2.seed1.v3.ref";
+        let h = reference_header(2, 1, 1, &[7; 32]);
         d.write_f32(f, &h, &[1.0, -2.0]).unwrap();
         assert_eq!(d.read_f32(f, &h, 2).unwrap(), vec![1.0, -2.0]);
         // No overwrite, no temporary file left behind, and a wrong size or header is refused.
@@ -990,14 +1013,18 @@ mod tests {
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         assert!(d.read_f32(f, &h, 3).is_err());
         assert!(d.read_f32(f, &h, 1).is_err());
-        for other in [reference_header(2, 1, 2), reference_header(1, 2, 1)] {
+        for other in [
+            reference_header(2, 1, 2, &[7; 32]),
+            reference_header(1, 2, 1, &[7; 32]),
+            reference_header(2, 1, 1, &[8; 32]),
+        ] {
             let err = d.read_f32(f, &other, 2).unwrap_err().to_string();
             assert!(err.contains("regenerate"), "{err}");
         }
         // A link at the name is refused for reading, and is not followed for writing.
         let target = dir.join("target.f32");
         std::fs::write(&target, [0u8; REF_HEADER_LEN + 8]).unwrap();
-        let link = "link.rows2.seed1.v2.ref";
+        let link = "link.rows2.seed1.v3.ref";
         std::os::unix::fs::symlink(&target, dir.join(link)).unwrap();
         assert!(d.read_f32(link, &h, 2).is_err());
         assert!(d.write_f32(link, &h, &[5.0, 6.0]).is_err());
@@ -1006,7 +1033,7 @@ mod tests {
             vec![0u8; REF_HEADER_LEN + 8]
         );
         // A FIFO at the name is refused without blocking.
-        let fifo = "fifo.rows2.seed1.v2.ref";
+        let fifo = "fifo.rows2.seed1.v3.ref";
         let c = std::ffi::CString::new(dir.join(fifo).to_str().unwrap()).unwrap();
         // SAFETY: valid NUL-terminated path.
         assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0);
@@ -1032,9 +1059,9 @@ mod tests {
         }
     }
 
-    /// An unversioned reference (the bare f32 files before version 2) and a version-2 file with
-    /// a changed header are refused with a regenerate error; a regenerated directory runs, and
-    /// every record checks its raw bytes.
+    /// References of earlier formats (bare f32, version 2 without the pack digest) and a current
+    /// file with a changed header, or made from another pack, are refused with a regenerate
+    /// error; a regenerated directory runs, and every record checks its raw bytes.
     #[test]
     fn probe_refuses_old_references_and_runs_regenerated_ones() {
         let pack = crate::pack_llm::tests::synthetic_mxqv8_qwen3_pack(&[4, 8]);
@@ -1043,19 +1070,19 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let names = vec!["layer_00_o_proj".to_string()];
         let opts = mock_options(Some(dir.clone()), false);
-        // 8 rows x 512 outputs of f32, as version 1 wrote them.
-        std::fs::write(
-            dir.join("layer_00_o_proj.rows8.seed1.f32"),
-            vec![0u8; 8 * 512 * 4],
-        )
-        .unwrap();
-        let err = probe_pack_projections(&pack.0, &names, &opts)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("unversioned") && err.contains("regenerate"),
-            "{err}"
-        );
+        // 8 rows x 512 outputs of f32, as version 1 wrote them; then a version-2 file.
+        for (old, len) in [(".f32", 8 * 512 * 4), (".v2.ref", 40 + 8 * 512 * 4)] {
+            let path = dir.join(format!("layer_00_o_proj.rows8.seed1{old}"));
+            std::fs::write(&path, vec![0u8; len]).unwrap();
+            let err = probe_pack_projections(&pack.0, &names, &opts)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("earlier format") && err.contains(old) && err.contains("regenerate"),
+                "{err}"
+            );
+            std::fs::remove_file(&path).unwrap();
+        }
 
         let written =
             probe_pack_projections(&pack.0, &names, &mock_options(Some(dir.clone()), true))
@@ -1071,7 +1098,20 @@ mod tests {
                 .all(|r| r.exact && r.raw_mismatches == 0)
         );
 
-        let file = dir.join("layer_00_o_proj.rows8.seed1.v2.ref");
+        // References made from another pack (other batched variants) are refused.
+        let other = crate::pack_llm::tests::synthetic_mxqv8_qwen3_pack(&[8]);
+        let digest = |p: &Path| pack_digest(&MxqPackArchive::open(p).unwrap());
+        assert_eq!(digest(&pack.0), digest(&pack.0));
+        assert_ne!(digest(&pack.0), digest(&other.0));
+        let err = probe_pack_projections(&other.0, &names, &opts)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("pack digest") && err.contains("delete it"),
+            "{err}"
+        );
+
+        let file = dir.join("layer_00_o_proj.rows8.seed1.v3.ref");
         let mut bytes = std::fs::read(&file).unwrap();
         bytes[12] ^= REF_DEVICE_ORDER as u8;
         std::fs::remove_file(&file).unwrap();
