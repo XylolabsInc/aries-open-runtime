@@ -159,7 +159,8 @@ pub struct PackLlmOptions {
     /// the two overlapped prompt chunks each move their activations through their own slot.
     pub prefill_slots: usize,
     /// With two slots: leave each phase's last output in its slot and read it while the other
-    /// chunk's dispatch runs (`false`: read every output right after its own dispatch).
+    /// chunk's dispatch runs. Off by default: on an MLA100 such reads run at half speed and
+    /// cancel the gain, so every output is read right after its own dispatch.
     pub prefill_slot_defer: bool,
 }
 
@@ -179,7 +180,7 @@ impl Default for PackLlmOptions {
             mock_exec_us: 0,
             kv_compact: false,
             prefill_slots: 1,
-            prefill_slot_defer: true,
+            prefill_slot_defer: false,
         }
     }
 }
