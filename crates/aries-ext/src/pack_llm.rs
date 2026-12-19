@@ -1778,6 +1778,11 @@ impl SharedIoArena {
         Ok((in1, out1))
     }
 
+    /// `(input, output)` bytes of each slot.
+    pub(crate) fn slot_sizes(&self) -> (u64, u64) {
+        (self.in_ddr_size as u64, self.out_ddr_size as u64)
+    }
+
     /// `(input, output)` bases of the second slot, when there is one.
     pub(crate) fn slot1_phys(&self) -> Option<(u64, u64)> {
         self.slot1
@@ -2871,6 +2876,356 @@ fn decode_dma_2d_word(hi: u32, lo: u32) -> Option<Dma2dWord> {
         bank_src,
         bank_dst,
     })
+}
+
+/// One `DMA_2D` an instruction stream executes, with the register values it executes with
+/// (`None`: not known from the stream itself).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TracedDma {
+    word: usize,
+    /// A DMA word of the form with bit 16 of the low word set, whose operand layout is not
+    /// decoded: `regs` holds every register its 6-bit fields could name, with its value and
+    /// whether that value came from a word the second-slot relocation changed.
+    opaque: Option<[(u8, Option<u32>, bool); 6]>,
+    unit: u8,
+    bank_src: u8,
+    bank_dst: u8,
+    src: Option<u32>,
+    dst: Option<u32>,
+    src_stride: Option<u32>,
+    dst_stride: Option<u32>,
+    chunk_len: Option<u32>,
+    num_lines: Option<u32>,
+}
+
+/// Execute the register and control-flow instructions of `data` and list every `DMA_2D` with
+/// its operands. Local GEMM streams (`local`) run from word 8, follow branches (a conditional
+/// one on a register the stream did not set fails the trace) and must halt, as the load's
+/// geometry check runs them. Bootstraps and controllers are read in word order like the load's
+/// chain check: their branches sit in the 8-word prologue or are the final word, anywhere
+/// else the trace fails. Running out of steps fails the trace.
+/// Registers other than `r0 = 0` and `r1 = 1` start unknown. A DMA form the decoder does not
+/// know fails the trace, so a caller that needs the trace refuses what it cannot see.
+fn trace_stream_dmas(
+    data: &[u8],
+    local: bool,
+    relocated: &BTreeSet<usize>,
+) -> std::result::Result<Vec<TracedDma>, String> {
+    if !data.len().is_multiple_of(8) {
+        return Err(format!("{} B is not whole words", data.len()));
+    }
+    let words = data.as_chunks::<8>().0;
+    let n = words.len();
+    let mut r: [Option<u32>; 64] = [None; 64];
+    r[0] = Some(0);
+    r[1] = Some(1);
+    // Registers whose value came from a relocated word.
+    let mut moved = [false; 64];
+    let mut out = Vec::new();
+    let mut pc = if local { 8 } else { 0 };
+    let mut halted = false;
+    let mut steps = 0usize;
+    let jump = |lo: u32| -> std::result::Result<usize, String> {
+        let t = lo as usize / 8;
+        if lo & 7 != 0 || t >= n {
+            Err(format!("branch target 0x{lo:x} outside the stream"))
+        } else {
+            Ok(t)
+        }
+    };
+    loop {
+        if pc >= n {
+            break;
+        }
+        steps += 1;
+        if steps > 200_000 {
+            return Err("trace exceeds 200000 steps".into());
+        }
+        let w = &words[pc];
+        let lo = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+        let hi = u32::from_le_bytes([w[4], w[5], w[6], w[7]]);
+        if (hi >> 26) == 0b00_0100 {
+            pc += 1;
+            continue;
+        }
+        let rd = (hi & 0x3f) as usize;
+        match hi >> 24 {
+            0x20 => {
+                if rd > 1 {
+                    r[rd] = Some(lo);
+                    moved[rd] = relocated.contains(&pc);
+                }
+                pc += 1;
+            }
+            0x24 => {
+                let r_hi = ((hi >> 6) & 0x3f) as usize;
+                if r_hi > 1 {
+                    r[r_hi] = Some(lo >> 16);
+                    moved[r_hi] = relocated.contains(&pc);
+                }
+                if rd > 1 {
+                    r[rd] = Some(lo & 0xffff);
+                    moved[rd] = relocated.contains(&pc);
+                }
+                pc += 1;
+            }
+            0x2e => {
+                let rs = ((lo >> 26) & 0x3f) as usize;
+                if rd > 1 {
+                    r[rd] = r[rs];
+                    moved[rd] = moved[rs];
+                }
+                pc += 1;
+            }
+            0x48 => {
+                let rs_i = ((hi >> 6) & 0x3f) as usize;
+                let rs = r[rs_i];
+                if rd > 1 {
+                    moved[rd] = moved[rs_i];
+                    r[rd] = match ((hi >> 16) & 0xff, rs) {
+                        (0x00, Some(x)) => Some(x.wrapping_add(lo)),
+                        (0x20, Some(x)) => Some(x.wrapping_shl(lo & 31)),
+                        (0x40, Some(x)) => Some(x.wrapping_shr(lo & 31)),
+                        _ => None,
+                    };
+                }
+                pc += 1;
+            }
+            0x68 | 0x6a | 0x6b if !local => {
+                if pc >= 8 && pc + 1 != n {
+                    return Err(format!("branch at word {pc} after the prologue"));
+                }
+                pc += 1;
+            }
+            0x68 => pc = jump(lo)?,
+            op @ (0x6a | 0x6b) => {
+                let (a, b) = (r[((hi >> 6) & 0x3f) as usize], r[rd]);
+                let (Some(a), Some(b)) = (a, b) else {
+                    return Err(format!("branch at word {pc} on an unknown register"));
+                };
+                let taken = if op == 0x6a { a == b } else { a < b };
+                pc = if taken { jump(lo)? } else { pc + 1 };
+            }
+            0x7c => {
+                halted = true;
+                break;
+            }
+            0x0c => {
+                // The bit-16 form's operand layout is not decoded. Operand-free words
+                // (`lo == 0x0001_0000`, no register fields) are per-unit waits; any other one is
+                // kept with every register its fields could name, for the caller to compare.
+                if lo & 0x0001_0000 != 0 {
+                    if lo != 0x0001_0000 || hi & 0x001f_ffff != 0 {
+                        let idx = [
+                            (hi >> 15) & 0x3f,
+                            (hi >> 9) & 0x3f,
+                            (hi >> 3) & 0x3f,
+                            ((hi & 0x7) << 3) | (lo >> 29),
+                            (lo >> 23) & 0x3f,
+                            (lo >> 17) & 0x3f,
+                        ];
+                        out.push(TracedDma {
+                            word: pc,
+                            opaque: Some(idx.map(|i| (i as u8, r[i as usize], moved[i as usize]))),
+                            unit: ((hi >> 21) & 0x7) as u8,
+                            bank_src: ((lo >> 8) & 0xf) as u8,
+                            bank_dst: (lo & 0xf) as u8,
+                            src: None,
+                            dst: None,
+                            src_stride: None,
+                            dst_stride: None,
+                            chunk_len: None,
+                            num_lines: None,
+                        });
+                    }
+                    pc += 1;
+                    continue;
+                }
+                if let Some(d) = decode_dma_2d_word(hi, lo) {
+                    out.push(TracedDma {
+                        word: pc,
+                        opaque: None,
+                        unit: d.unit,
+                        bank_src: d.bank_src,
+                        bank_dst: d.bank_dst,
+                        src: r[d.src_reg as usize],
+                        dst: r[d.dst_reg as usize],
+                        src_stride: r[d.src_stride_reg as usize],
+                        dst_stride: r[d.dst_stride_reg as usize],
+                        chunk_len: r[d.chunk_len_reg as usize],
+                        num_lines: r[d.num_lines_reg as usize],
+                    });
+                }
+                pc += 1;
+            }
+            _ => pc += 1,
+        }
+    }
+    if local && !halted {
+        return Err("local stream does not halt within the step limit".into());
+    }
+    Ok(out)
+}
+
+/// Indices of the 8-byte words in which `a` and `b` differ.
+fn differing_words(a: &[u8], b: &[u8]) -> BTreeSet<usize> {
+    a.as_chunks::<8>()
+        .0
+        .iter()
+        .zip(b.as_chunks::<8>().0)
+        .enumerate()
+        .filter(|(_, (x, y))| x != y)
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// DDR extent `[start, end)` one side of a DMA touches, or `None` for an on-chip side (bank
+/// nibble below 8). DDR bank `b` is nibble `8 + b`; the address is the offset in that bank.
+fn traced_ddr_extent(
+    bank: u8,
+    base: Option<u32>,
+    stride: Option<u32>,
+    chunk_len: Option<u32>,
+    num_lines: Option<u32>,
+) -> std::result::Result<Option<(u64, u64)>, String> {
+    if bank < 8 {
+        return Ok(None);
+    }
+    let b = usize::from(bank - 8);
+    if b >= ARIES_MAX_DDR_BANKS {
+        return Err(format!(
+            "DDR bank nibble {bank} beyond the {ARIES_MAX_DDR_BANKS} banks"
+        ));
+    }
+    let (Some(base), Some(stride), Some(len), Some(lines)) = (base, stride, chunk_len, num_lines)
+    else {
+        return Err(format!(
+            "DDR bank {b} operand comes from an unknown register"
+        ));
+    };
+    let bank_base = ARIES_DRAM_BASE + b as u64 * BANK_STRIDE;
+    let start = bank_base + u64::from(base);
+    if len == 0 || lines == 0 {
+        return Ok(Some((start, start)));
+    }
+    let end = u64::from(lines - 1)
+        .checked_mul(u64::from(stride))
+        .and_then(|x| x.checked_add(u64::from(base)))
+        .and_then(|x| x.checked_add(u64::from(len)))
+        .filter(|&x| x <= BANK_STRIDE)
+        .ok_or_else(|| format!("DDR bank {b} extent leaves the bank"))?;
+    Ok(Some((start, bank_base + end)))
+}
+
+/// Compare the DMAs a slot-0 stream and its second-slot copy execute. They must be the same
+/// transfers in the same order; a DDR extent inside a moved slot-0 region (`(start, end,
+/// slot-1 start)`) must move to the same offset of its slot-1 counterpart, one that straddles a
+/// region is refused, and any other DDR extent must stay the same and may not reach an
+/// instruction stream in `streams` (code that was not moved still runs with the slot-0 I/O).
+fn check_slot1_trace(
+    label: &str,
+    orig: &[TracedDma],
+    copy: &[TracedDma],
+    moved: &[(u64, u64, u64)],
+    streams: &[(u64, u64)],
+) -> Result<()> {
+    let fail = |m: String| Err(ExtRuntimeError::Validation(format!("{label}: {m}")));
+    if orig.len() != copy.len() {
+        return fail(format!(
+            "{} DMAs against {} in slot 0",
+            copy.len(),
+            orig.len()
+        ));
+    }
+    for (o, c) in orig.iter().zip(copy) {
+        let w = o.word;
+        if let (Some(ro), Some(rc)) = (o.opaque, c.opaque) {
+            // Not decoded, so it may only use registers that hold the same known value in both
+            // streams, none of them from a relocated word and none inside a moved slot-0 region
+            // (compared as bank offsets, since its bank is not known). Such a value is a
+            // compiled constant, the same in slot 0 and slot 1.
+            // r0 and r1 are the constants 0 and 1, never an address the load placed.
+            for ((i, vo, mo), (_, vc, mc)) in ro.into_iter().zip(rc).filter(|(x, _)| x.0 > 1) {
+                let Some(v) = vo.filter(|_| vo == vc && !mo && !mc) else {
+                    return fail(format!(
+                        "undecoded DMA at word {w} uses r{i}, which the copy changes or the stream does not set"
+                    ));
+                };
+                let off = u64::from(v);
+                if moved.iter().any(|&(s, e, _)| {
+                    let s_off = (s - ARIES_DRAM_BASE) % BANK_STRIDE;
+                    off >= s_off && off < s_off + (e - s)
+                }) {
+                    return fail(format!(
+                        "undecoded DMA at word {w} uses r{i} = 0x{v:x}, inside a moved slot-0 region"
+                    ));
+                }
+            }
+            continue;
+        }
+        if o.opaque.is_some() || c.opaque.is_some() {
+            return fail(format!("DMA at word {w} changes form in the copy"));
+        }
+        if (
+            o.word,
+            o.unit,
+            o.chunk_len,
+            o.num_lines,
+            o.src_stride,
+            o.dst_stride,
+        ) != (
+            c.word,
+            c.unit,
+            c.chunk_len,
+            c.num_lines,
+            c.src_stride,
+            c.dst_stride,
+        ) {
+            return fail(format!("DMA at word {w} changes shape in the copy"));
+        }
+        for (bo, ao, so, bc, ac) in [
+            (o.bank_src, o.src, o.src_stride, c.bank_src, c.src),
+            (o.bank_dst, o.dst, o.dst_stride, c.bank_dst, c.dst),
+        ] {
+            let ext = |bank, base| {
+                traced_ddr_extent(bank, base, so, o.chunk_len, o.num_lines)
+                    .map_err(|m| ExtRuntimeError::Validation(format!("{label} word {w}: {m}")))
+            };
+            match (ext(bo, ao)?, ext(bc, ac)?) {
+                (None, None) if (bo, ao) == (bc, ac) => {}
+                (Some(eo), Some(ec)) => {
+                    if let Some(&(s, _, n)) =
+                        moved.iter().find(|&&(s, e, _)| eo.0 >= s && eo.1 <= e)
+                    {
+                        let want = (n + (eo.0 - s), n + (eo.1 - s));
+                        if ec != want {
+                            return fail(format!(
+                                "DMA at word {w} reaches 0x{:010x}, expected the slot-1 0x{:010x}",
+                                ec.0, want.0
+                            ));
+                        }
+                    } else if moved.iter().any(|&(s, e, _)| eo.0 < e && s < eo.1) {
+                        return fail(format!(
+                            "DMA at word {w} straddles a moved region at 0x{:010x}",
+                            eo.0
+                        ));
+                    } else if ec != eo {
+                        return fail(format!(
+                            "DMA at word {w} moves 0x{:010x} outside the moved regions",
+                            eo.0
+                        ));
+                    } else if streams.iter().any(|&(s, e)| ec.0 < e && s < ec.1) {
+                        return fail(format!(
+                            "DMA at word {w} reaches instruction stream 0x{:010x} that was not moved",
+                            ec.0
+                        ));
+                    }
+                }
+                _ => return fail(format!("DMA at word {w} changes its memory in the copy")),
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_strided_ddr_bounds(
@@ -4161,6 +4516,7 @@ fn attach_second_slot(
     dev: &Arc<dyn AriesDevice>,
     alloc: &mut BankAllocator,
     slot1: (u64, u64),
+    slot_sizes: (u64, u64),
 ) -> Result<()> {
     let name = sg.name.clone();
     let exec_mode = sg.exec_mode;
@@ -4193,6 +4549,11 @@ fn attach_second_slot(
             }
         }
     }
+    // The same streams where the load placed them, for the DMA traces below.
+    let streams_resident: Vec<(u64, u64)> = all_streams
+        .iter()
+        .map(|&(s, e)| translate_multibank_addr(s, &sg.bank_windows).map(|r| (r, r + (e - s))))
+        .collect::<Result<_>>()?;
     let group_of = |blob: &aries_mxq::BlobDesc, a: u64| {
         blob.inline_reloc.clone().or_else(|| {
             bundle
@@ -4248,7 +4609,46 @@ fn attach_second_slot(
             .ok_or_else(|| {
                 ExtRuntimeError::Validation(format!("{label}: stream extent overflows"))
             })?;
-        if (lo - ARIES_DRAM_BASE) / BANK_STRIDE != (hi - 1 - ARIES_DRAM_BASE) / BANK_STRIDE {
+        // Which streams are local GEMM streams (traced with control flow) rather than
+        // controllers: the boots' targets in Local mode, the controllers' loads otherwise.
+        // A boot loads a whole block from its controller's start, which may run past the last
+        // stream; the copy's region covers that block too, so the copy's loads stay inside it.
+        let mut locals: BTreeSet<u64> = BTreeSet::new();
+        let mut span_end = hi;
+        for blob in bundle
+            .instruction_blobs
+            .iter()
+            .filter(|b| b.variant_id == Some(v.id) && b.kind == BlobKind::ImemBootstrap)
+        {
+            let (target, load) = extract_bootstrap_target_isa(archive.blob_bytes(blob))
+                .ok_or_else(|| {
+                    ExtRuntimeError::Validation(format!("{label}: a boot has no stream load"))
+                })?;
+            span_end = target
+                .checked_add(load)
+                .filter(|&e| e <= lo.saturating_add(BANK_STRIDE))
+                .ok_or_else(|| {
+                    ExtRuntimeError::Validation(format!("{label}: boot load extent overflows"))
+                })?
+                .max(span_end);
+            if matches!(exec_mode, CoreMode::Global4 | CoreMode::Global8) {
+                let ctrl = instr.iter().find(|(a, _)| *a == target).ok_or_else(|| {
+                    ExtRuntimeError::Validation(format!(
+                        "{label}: boot loads 0x{target:010x}, not a stream of the variant"
+                    ))
+                })?;
+                let loads = extract_controller_local_loads_isa(archive.blob_bytes(ctrl.1))
+                    .ok_or_else(|| {
+                        ExtRuntimeError::Validation(format!(
+                            "{label}: controller 0x{target:010x} does not load four local streams"
+                        ))
+                    })?;
+                locals.extend(loads.iter().map(|&(a, _)| a));
+            } else {
+                locals.insert(target);
+            }
+        }
+        if (lo - ARIES_DRAM_BASE) / BANK_STRIDE != (span_end - 1 - ARIES_DRAM_BASE) / BANK_STRIDE {
             return Err(ExtRuntimeError::Validation(format!(
                 "{label}: instruction streams span two compiled banks"
             )));
@@ -4262,15 +4662,22 @@ fn attach_second_slot(
         let slot0_runtime = [
             (in0, in0.saturating_add(sg.max_in_bytes() as u64)),
             (out0, out0.saturating_add(sg.max_out_bytes() as u64)),
-            (orig_lo, orig_lo.saturating_add(hi - lo)),
+            (orig_lo, orig_lo.saturating_add(span_end - lo)),
         ];
-        let ddr = alloc.alloc_in_bank(dev, bank, hi - lo)?;
+        let ddr = alloc.alloc_in_bank(dev, bank, span_end - lo)?;
         let new_lo = ddr.phy_addr();
         if (new_lo - ARIES_DRAM_BASE) / BANK_STRIDE != bank as u64 {
             return Err(ExtRuntimeError::Validation(format!(
                 "{label}: no room for the second-slot streams in bank {bank}"
             )));
         }
+        // Slot-0 regions the copy moves, as `(start, end, slot-1 start)`: the whole arena slot
+        // for the input and the output, and this variant's resident streams.
+        let moved_slot0 = [
+            (in0, in0.saturating_add(slot_sizes.0), slot1.0),
+            (out0, out0.saturating_add(slot_sizes.1), slot1.1),
+            (orig_lo, orig_lo.saturating_add(span_end - lo), new_lo),
+        ];
         // Slot 0 redirects exactly as the load did; slot 1 also moves the I/O and the streams.
         let slot0: Vec<(u64, u64)> = vec![(sg.in_compiled, in0), (sg.out_compiled, out0)];
         let mut slot1_map = vec![(sg.in_compiled, slot1.0), (sg.out_compiled, slot1.1)];
@@ -4378,6 +4785,20 @@ fn attach_second_slot(
             let copy =
                 relocate_blob_redirected(bundle, blob, a, raw, &sg.bank_windows, &slot1_map)?;
             ensure_movi_only_diff(&format!("{label} stream 0x{a:010x}"), &orig, &copy)?;
+            let what = format!("{label} stream 0x{a:010x}");
+            let flow = locals.contains(&a);
+            let relocated = differing_words(&orig, &copy);
+            let trace = |bytes: &[u8]| {
+                trace_stream_dmas(bytes, flow, &relocated)
+                    .map_err(|m| ExtRuntimeError::Validation(format!("{what}: {m}")))
+            };
+            check_slot1_trace(
+                &what,
+                &trace(&orig)?,
+                &trace(&copy)?,
+                &moved_slot0,
+                &streams_resident,
+            )?;
             if let Some((w, at)) = group
                 .as_ref()
                 .and_then(|rg| patched_word_into_ranges(&copy, rg, placed, &slot0_runtime))
@@ -4398,10 +4819,18 @@ fn attach_second_slot(
                 ExtRuntimeError::Validation(format!("{label}: read back copy 0x{at:010x}: {e}"))
             })?;
             if back != copy {
-                return Err(ExtRuntimeError::Validation(format!(
+                return Err(ExtRuntimeError::Io(std::io::Error::other(format!(
                     "{label}: second-slot copy at 0x{at:010x} reads back different"
-                )));
+                ))));
             }
+        }
+        // The block past the last stream that the boots also load: zeros, never executed.
+        if span_end > hi {
+            upload_ddr_init(
+                dev.as_ref(),
+                new_lo + (hi - lo),
+                &vec![0u8; (span_end - hi) as usize],
+            )?;
         }
         if !saw_in || !saw_out {
             return Err(ExtRuntimeError::Validation(format!(
@@ -4455,6 +4884,19 @@ fn attach_second_slot(
                         ))
                     })?;
                 ensure_movi_only_diff(&format!("{label} boot core {seq}"), orig, &copy)?;
+                let what = format!("{label} boot core {seq}");
+                let relocated = differing_words(orig, &copy);
+                let trace = |bytes: &[u8]| {
+                    trace_stream_dmas(bytes, false, &relocated)
+                        .map_err(|m| ExtRuntimeError::Validation(format!("{what}: {m}")))
+                };
+                check_slot1_trace(
+                    &what,
+                    &trace(orig)?,
+                    &trace(&copy)?,
+                    &moved_slot0,
+                    &streams_resident,
+                )?;
                 if let Some((w, at)) = group
                     .as_ref()
                     .and_then(|rg| patched_word_into_ranges(&copy, rg, placed, &slot0_runtime))
@@ -5485,14 +5927,25 @@ impl ShardedProj {
         dev: &Arc<dyn AriesDevice>,
         alloc: &mut BankAllocator,
         slot1: (u64, u64),
+        slot_sizes: (u64, u64),
     ) -> Result<bool> {
         if self.shards.len() != 1 || !self.shared_io || self.shards[0].prefill_variants.is_empty() {
             return Ok(false);
         }
         let raw = reader.read_entry(&self.shards[0].name)?;
         let archive = MxqArchive::parse(&raw)?;
-        attach_second_slot(&mut self.shards[0], &archive, dev, alloc, slot1)?;
-        Ok(true)
+        // A copy whose isolation from slot 0 cannot be shown keeps this projection on one slot;
+        // device errors still fail the load.
+        match attach_second_slot(&mut self.shards[0], &archive, dev, alloc, slot1, slot_sizes) {
+            Ok(()) => Ok(true),
+            Err(ExtRuntimeError::Validation(m)) => {
+                eprintln!("  [pack-llm] no second slot: {m}");
+                #[cfg(test)]
+                tests::LAST_SLOT_REFUSAL.with(|r| *r.borrow_mut() = Some(m));
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// `(input, output)` device addresses of slot `slot` for the `m_rows` batched variant, with
@@ -16083,6 +16536,9 @@ mod tests {
         /// Make `build_synthetic_gemm_variants_global8_mxq` emit reloc patches for every address
         /// a stream holds (input, output, local streams), as compiled packs do.
         static SYNTH_FULL_RELOC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// The last reason a projection kept one slot (tests only).
+        pub(crate) static LAST_SLOT_REFUSAL: std::cell::RefCell<Option<String>> =
+            const { std::cell::RefCell::new(None) };
         /// With [`SYNTH_FULL_RELOC`]: patch each local stream's input word against the output
         /// base, a reference a second-slot copy would move by the wrong delta.
         static SYNTH_MISBASED_IN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -16537,6 +16993,116 @@ mod tests {
         assert_eq!(fingerprint(2), one);
     }
 
+    fn movi(rd: u32, v: u32) -> [u8; 8] {
+        let mut w = [0u8; 8];
+        w[..4].copy_from_slice(&v.to_le_bytes());
+        w[4..].copy_from_slice(&((0x20 << 24) | rd).to_le_bytes());
+        w
+    }
+
+    /// `DMA_2D` word: unit 0, src r2, chunk r4, lines r5, dst r3, strides r0.
+    fn dma2d(bank_src: u32, bank_dst: u32) -> [u8; 8] {
+        let hi: u32 = (0x0c << 24) | (2 << 15) | (4 << 3);
+        let lo: u32 = ((5 & 7) << 29) | (3 << 23) | (bank_src << 8) | bank_dst;
+        let mut w = [0u8; 8];
+        w[..4].copy_from_slice(&lo.to_le_bytes());
+        w[4..].copy_from_slice(&hi.to_le_bytes());
+        w
+    }
+
+    fn stream(words: &[[u8; 8]]) -> Vec<u8> {
+        words.concat()
+    }
+
+    #[test]
+    fn slot1_trace_follows_the_dma_bank_and_registers() {
+        // Load 0x100 B from DDR bank 1 offset `src` into on-chip 0x0080_0000.
+        let s = |src: u32| {
+            stream(&[
+                movi(2, src),
+                movi(3, 0x0080_0000),
+                movi(4, 0x100),
+                movi(5, 1),
+                dma2d(9, 0),
+            ])
+        };
+        let base = ARIES_DRAM_BASE + BANK_STRIDE;
+        // Slot-0 input [base + 0x1000, +0x200) moves to base + 0x5000.
+        let moved = [(base + 0x1000, base + 0x1200, base + 0x5000)];
+        let streams = [(base + 0x9000, base + 0xa000)];
+        let check = |o: &[u8], c: &[u8]| {
+            let rel = differing_words(o, c);
+            let to = trace_stream_dmas(o, false, &rel).unwrap();
+            let tc = trace_stream_dmas(c, false, &rel).unwrap();
+            assert_eq!(to.len(), 1);
+            check_slot1_trace("t", &to, &tc, &moved, &streams)
+        };
+        assert!(check(&s(0x1000), &s(0x5000)).is_ok());
+        assert!(check(&s(0x1100), &s(0x5100)).is_ok());
+        // Unpatched: still slot 0. Wrong offset. Straddling the region. Unmoved code.
+        let e = |r: Result<()>| r.unwrap_err().to_string();
+        assert!(e(check(&s(0x1000), &s(0x1000))).contains("expected the slot-1"));
+        assert!(e(check(&s(0x1000), &s(0x5100))).contains("expected the slot-1"));
+        assert!(e(check(&s(0x1180), &s(0x5180))).contains("straddles"));
+        assert!(e(check(&s(0x9000), &s(0x9000))).contains("not moved"));
+        // The same offset in bank 0 is another address: unmoved, and left alone.
+        let b0 = |src: u32| {
+            stream(&[
+                movi(2, src),
+                movi(3, 0x0080_0000),
+                movi(4, 0x100),
+                movi(5, 1),
+                dma2d(8, 0),
+            ])
+        };
+        assert!(check(&b0(0x1000), &b0(0x1000)).is_ok());
+        // An operand from a register the stream never set fails the trace.
+        let unknown = stream(&[
+            movi(3, 0x0080_0000),
+            movi(4, 0x100),
+            movi(5, 1),
+            dma2d(9, 0),
+        ]);
+        let t = trace_stream_dmas(&unknown, false, &BTreeSet::new()).unwrap();
+        assert!(check_slot1_trace("t", &t, &t, &moved, &streams).is_err());
+    }
+
+    #[test]
+    fn slot1_trace_refuses_undecoded_dmas_on_moved_values() {
+        // Bit-16 form naming r3 in its destination field.
+        let opaque = {
+            let lo: u32 = 0x0001_0000 | (3 << 23) | (8 << 8);
+            let mut w = [0u8; 8];
+            w[..4].copy_from_slice(&lo.to_le_bytes());
+            w[4..].copy_from_slice(&(0x0c20_0000u32).to_le_bytes());
+            w
+        };
+        let wait = {
+            let mut w = [0u8; 8];
+            w[..4].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+            w[4..].copy_from_slice(&0x0ca0_0000u32.to_le_bytes());
+            w
+        };
+        let s = |v: u32| stream(&[movi(3, v), wait, opaque]);
+        let moved = [(
+            ARIES_DRAM_BASE + 0x1000,
+            ARIES_DRAM_BASE + 0x2000,
+            ARIES_DRAM_BASE + 0x8000,
+        )];
+        let check = |o: &[u8], c: &[u8]| {
+            let rel = differing_words(o, c);
+            let to = trace_stream_dmas(o, false, &rel).unwrap();
+            let tc = trace_stream_dmas(c, false, &rel).unwrap();
+            assert_eq!(to.len(), 1, "the operand-free wait is not recorded");
+            check_slot1_trace("t", &to, &tc, &moved, &[])
+        };
+        // A compiled constant outside the moved regions: allowed.
+        assert!(check(&s(0x0081_ffc0), &s(0x0081_ffc0)).is_ok());
+        // A value the relocation changed, or one inside a moved slot-0 region: refused.
+        assert!(check(&s(0x1000), &s(0x8000)).is_err());
+        assert!(check(&s(0x1800), &s(0x1800)).is_err());
+    }
+
     #[test]
     fn patched_word_scan_uses_the_placed_bank() {
         let mut copy = vec![0u8; 32];
@@ -16562,7 +17128,7 @@ mod tests {
     }
 
     /// A relocated word whose address lies in a moved region but is patched against another
-    /// region's base would keep a slot-0 reference in the copy; the load refuses it.
+    /// region's base would keep a slot-0 reference in the copy; that projection keeps one slot.
     #[test]
     fn second_slot_refuses_misbased_references() {
         SYNTH_FULL_RELOC.with(|f| f.set(true));
@@ -16582,11 +17148,18 @@ mod tests {
             },
         );
         TEST_MOCK_DEVICE.with(|d| *d.borrow_mut() = None);
-        let err = res.err().expect("load must refuse the copy").to_string();
-        assert!(err.contains("patched against"), "{err}");
+        assert!(
+            res.is_ok(),
+            "the projection keeps one slot; the load goes on"
+        );
+        let why = LAST_SLOT_REFUSAL
+            .with(|r| r.borrow_mut().take())
+            .expect("a refusal");
+        assert!(why.contains("patched against"), "{why}");
     }
 
-    /// A copy whose input or output is not relocated by a MOVI patch is refused at load.
+    /// A copy whose input or output is not relocated by a MOVI patch is refused; that projection
+    /// keeps one slot.
     #[test]
     fn second_slot_refuses_streams_without_io_relocation() {
         let pack = synthetic_mxqv8_qwen3_pack_with(&[4, 8], false);
@@ -16602,8 +17175,15 @@ mod tests {
             },
         );
         TEST_MOCK_DEVICE.with(|d| *d.borrow_mut() = None);
-        let err = res.err().expect("load must refuse the copy").to_string();
-        assert!(err.contains("no MOVI relocation"), "{err}");
+        assert!(
+            res.is_ok(),
+            "the projection keeps one slot; the load goes on"
+        );
+        let why = LAST_SLOT_REFUSAL
+            .with(|r| r.borrow_mut().take())
+            .expect("a refusal");
+        // The DMA trace sees the copy still reaching the slot-0 I/O.
+        assert!(why.contains("expected the slot-1"), "{why}");
     }
 
     /// Without `dispatch_stats`, the report JSON keeps its previous fields.
