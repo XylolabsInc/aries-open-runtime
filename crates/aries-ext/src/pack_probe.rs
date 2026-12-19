@@ -258,11 +258,9 @@ impl RefDir {
         use std::io::Write;
         use std::os::fd::AsRawFd;
         let tmp = format!(".{name}.tmp{}", std::process::id());
-        let mut f = self.openat(
-            name_ok(&tmp)?,
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
-            0o644,
-        )?;
+        // A temporary left by an earlier crash with the same process id would block O_EXCL.
+        self.unlink(name_ok(&tmp)?);
+        let mut f = self.openat(&tmp, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL, 0o644)?;
         let res = (|| -> Result<()> {
             let mut chunk = Vec::with_capacity(1 << 16);
             for part in values.chunks((1 << 16) / 4) {
@@ -280,6 +278,11 @@ impl RefDir {
                     "{}/{name}: {e}",
                     self.path.display()
                 )));
+            }
+            // Make the published name durable.
+            // SAFETY: valid directory descriptor.
+            if unsafe { libc::fsync(d) } != 0 {
+                return Err(std::io::Error::last_os_error().into());
             }
             Ok(())
         })();
@@ -347,6 +350,14 @@ pub fn probe_pack_projections(
                 )));
             }
         }
+    }
+    if let Some(b) = opts.scratch_bank
+        && b >= opts.num_banks
+    {
+        return Err(ExtRuntimeError::Validation(format!(
+            "scratch bank {b} is not one of the {} banks",
+            opts.num_banks
+        )));
     }
     if opts.write_reference && opts.reference_dir.is_none() {
         return Err(ExtRuntimeError::Validation(
@@ -571,7 +582,8 @@ pub fn probe_pack_projections(
             None => DdrAllocation::alloc(dev.clone(), opts.dma_noise_bytes as u64, 12, None)?,
             Some(b) => alloc.alloc_in_bank(&dev, b, opts.dma_noise_bytes as u64)?,
         };
-        let bank = ddr.phy_addr().saturating_sub(aries_mxq::ARIES_DRAM_BASE) >> 32;
+        let bank = ddr.phy_addr().saturating_sub(aries_mxq::ARIES_DRAM_BASE)
+            / crate::pack_llm::BANK_STRIDE;
         if opts.scratch_bank.is_some_and(|b| b as u64 != bank) {
             return Err(ExtRuntimeError::Validation(format!(
                 "scratch region landed in bank {bank}, not bank {}",
@@ -740,8 +752,9 @@ struct ProbeTeardown {
 
 impl ProbeTeardown {
     /// Run teardown once and return whether the cores were confirmed idle. After idle is
-    /// confirmed the scratch buffers are unpinned, the scratch region freed, the arena shut down
-    /// and the cores unlocked, each attempted; the first of their errors is returned.
+    /// confirmed the scratch buffers are unpinned, every DDR region (scratch, projections,
+    /// arena) freed, the arena shut down and the cores unlocked, each attempted; the first of
+    /// their errors is returned.
     fn finish(&mut self) -> Result<bool> {
         if let Some(idle) = self.finished {
             return Ok(idle);
@@ -762,11 +775,16 @@ impl ProbeTeardown {
                 }
             }
             let arena = self.io.shutdown();
+            let mut freed: Result<()> = Ok(());
+            for p in &mut self.loaded {
+                freed = freed.and(p.try_free_ddr());
+            }
+            let arena_ddr = self.io.try_free_ddr();
             let unlock = self
                 .dev
                 .unlock_cores(CoreSelection::all())
                 .map_err(ExtRuntimeError::from);
-            scratch.and(arena).and(unlock)?;
+            scratch.and(arena).and(freed).and(arena_ddr).and(unlock)?;
         } else {
             // A dispatch may still run: keep its DDR and the cores locked until the device closes.
             self.keep.keep_allocated();
