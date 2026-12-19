@@ -552,7 +552,8 @@ fn requant_fixed(acc: i64, p: PostMacParam) -> i8 {
     if bits > 0 {
         rounded_i8(n, 1i128 << bits)
     } else {
-        (n << (-bits)).clamp(-128, 127) as i8
+        // The hardware shifts right only: a lane exponent below 0 applies no scale.
+        n.clamp(-128, 127) as i8
     }
 }
 
@@ -573,8 +574,8 @@ fn requant_fixed_o16(acc: i64, p: PostMacParam) -> i32 {
         // O16 adds half before the arithmetic shift, so ties round toward positive infinity.
         (n + (1i128 << (bits - 1))) >> bits
     } else {
-        // A 15-bit left shift already reaches an O16 bound for any nonzero product.
-        n << (-bits).min(15)
+        // The hardware shifts right only: a lane exponent below 0 applies no scale.
+        n
     };
     q.clamp(i128::from(ARIES_A16_MIN), i128::from(ARIES_A16_MAX)) as i32
 }
@@ -14733,6 +14734,25 @@ pub(crate) mod tests {
         assert!((best_v - 31_000.0 * 0.02).abs() < 1e-3);
     }
 
+    /// A lane exponent below 0 applies no scale in CpuSim, as on the card (it shifts right only).
+    #[test]
+    fn negative_post_mac_exponents_apply_no_scale() {
+        let p = |base: u8| PostMacParam {
+            bias_i24: 0,
+            mult_pos: 3,
+            mult_neg: 3,
+            shift_lo: 0,
+            shift_hi: 0,
+            base_shift_hw: base,
+        };
+        // O8: 16 + (4 - 23) = -3; O16: 12 - 15 = -3.
+        assert_eq!(requant_fixed(5, p(4)), 15);
+        assert_eq!(requant_fixed(-5, p(4)), -15);
+        assert_eq!(requant_fixed(100, p(4)), 127);
+        assert_eq!(requant_fixed_o16(5, p(12)), 15);
+        assert_eq!(requant_fixed_o16(20_000, p(12)), ARIES_A16_MAX);
+    }
+
     #[test]
     fn requant_fixed_o16_rounds_half_up_and_clamps() {
         let quarter = PostMacParam {
@@ -14757,7 +14777,8 @@ pub(crate) mod tests {
 
         for (base_shift_hw, acc, expected) in [
             (15, -123, -123),
-            (14, 123, 246),
+            // Exponent -1: the card shifts right only, so no scale.
+            (14, 123, 123),
             (0, i64::MIN, -32_768),
             (0, i64::MAX, 32_639),
             (0, 0, 0),
