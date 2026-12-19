@@ -1088,6 +1088,8 @@ pub struct QwenLlamaPackRunner {
     io: Option<SharedIoArena>,
     /// Transfers of the second prefill slot (`prefill_slots = 2`), created on first use.
     slot_dma: Option<SlotDma>,
+    /// Why the last prefill ran on one slot although two were requested (logged on change).
+    slot_note: Option<String>,
     tokenizer: Option<SimpleTokenizer>,
     embed_tokens: HostTable,
     hadamard_blk: usize,
@@ -1364,10 +1366,17 @@ impl QwenLlamaPackRunner {
                     copied += usize::from(p.attach_second_slot(&reader, d, &mut alloc, slot1)?);
                 }
             }
-            if opts.verbose {
+            let total: usize = layers.iter_mut().map(|l| l.prefill_projs_mut().len()).sum();
+            if opts.verbose || copied < total {
                 eprintln!(
-                    "  [pack-llm] second prefill slot: in=0x{:010x} out=0x{:010x}, {copied} projections",
-                    slot1.0, slot1.1
+                    "  [pack-llm] second prefill slot: in=0x{:010x} out=0x{:010x}, {copied} projections{}",
+                    slot1.0,
+                    slot1.1,
+                    if copied < total {
+                        format!(" of {total}; the others are sharded and keep pairs on one slot")
+                    } else {
+                        String::new()
+                    }
                 );
             }
         }
@@ -1421,6 +1430,7 @@ impl QwenLlamaPackRunner {
             dev,
             io,
             slot_dma: None,
+            slot_note: None,
             tokenizer,
             embed_tokens,
             hadamard_blk,
@@ -1483,13 +1493,10 @@ impl QwenLlamaPackRunner {
 
     /// Explicitly release all pinned DMA registrations and report any kernel unpin failure.
     pub fn shutdown(&mut self) -> Result<()> {
-        if let Some(ref mut dma) = self.slot_dma {
-            dma.shutdown()?;
-        }
-        if let Some(ref mut io) = self.io {
-            io.shutdown()?;
-        }
-        Ok(())
+        // Both cleanups always run; a slot failure poisons the arena through the shared ledger.
+        let slot = self.slot_dma.as_mut().map_or(Ok(()), SlotDma::shutdown);
+        let arena = self.io.as_mut().map_or(Ok(()), |io| io.shutdown());
+        slot.and(arena)
     }
 
     /// Use the model's chat template. Qwen3 and Qwen3.5 include an empty thought block by default.
@@ -2490,6 +2497,7 @@ impl QwenLlamaPackRunner {
             dev,
             io,
             slot_dma,
+            slot_note,
             embed_tokens,
             hadamard_blk,
             layers,
@@ -2499,33 +2507,77 @@ impl QwenLlamaPackRunner {
             scratch,
             ..
         } = self;
-        // Two slots only when every chunk's every phase can run on either slot.
-        let two_slots = opts.prefill_slots >= 2
-            && !matches!(opts.backend, PackBackend::CpuSim)
-            && dev.is_some()
-            && io.as_ref().is_some_and(|io| io.slot1_phys().is_some())
-            && bounds.iter().all(|&(start, end)| {
-                (0..n_npu).all(|k| {
-                    qwen_prefill_jobs(layers, k)
-                        .iter()
-                        .all(|j| j.proj.has_second_slot_for(end - start))
+        // Each overlapped pair runs on two slots only when both chunks run every phase as one
+        // staged dispatch and the later chunk's projections all have second-slot copies;
+        // otherwise that pair keeps one slot, and the reason is logged.
+        let pair_blocker = |a_rows: usize, b_rows: usize| -> Option<String> {
+            (0..n_npu).find_map(|k| {
+                qwen_prefill_jobs(layers, k).iter().find_map(|j| {
+                    if !j.proj.has_second_slot_for(b_rows) {
+                        Some(format!(
+                            "{} has no second-slot copy for {b_rows} rows",
+                            j.proj.label()
+                        ))
+                    } else if !j.proj.stages_rows(a_rows) {
+                        Some(format!("{} runs {a_rows} rows unstaged", j.proj.label()))
+                    } else {
+                        None
+                    }
                 })
-            });
-        if two_slots
+            })
+        };
+        let requested = opts.prefill_slots >= 2;
+        let setup_blocker = if !requested {
+            None
+        } else if matches!(opts.backend, PackBackend::CpuSim) || dev.is_none() {
+            Some("the CPU simulator has no I/O arena".to_string())
+        } else if !io.as_ref().is_some_and(|io| io.slot1_phys().is_some()) {
+            Some("the arena has no second slot (shared I/O off or no copies)".to_string())
+        } else {
+            None
+        };
+        let pair_two: Vec<bool> = bounds
+            .chunks(2)
+            .map(|pair| {
+                requested
+                    && setup_blocker.is_none()
+                    && pair.len() == 2
+                    && pair_blocker(pair[0].1 - pair[0].0, pair[1].1 - pair[1].0).is_none()
+            })
+            .collect();
+        let any_two = pair_two.iter().any(|&t| t);
+        if any_two
             && slot_dma.is_none()
             && let Some(arena) = io.as_ref()
         {
-            *slot_dma = Some(SlotDma::new(arena));
+            *slot_dma = SlotDma::new(arena);
+        }
+        if requested {
+            let note = setup_blocker.or_else(|| {
+                bounds.chunks(2).zip(&pair_two).find_map(|(pair, &two)| {
+                    (!two && pair.len() == 2)
+                        .then(|| pair_blocker(pair[0].1 - pair[0].0, pair[1].1 - pair[1].0))
+                        .flatten()
+                })
+            });
+            if note.is_some() && note != *slot_note {
+                eprintln!(
+                    "  [pack-llm] prefill pair on one I/O slot although two were requested: {}",
+                    note.as_deref().unwrap_or_default()
+                );
+            }
+            *slot_note = note;
         }
         let defer_outputs = opts.prefill_slot_defer;
-        if two_slots && opts.verbose {
+        if any_two && opts.verbose {
             eprintln!(
                 "  [pack-llm] prefill on two I/O slots ({} chunks, deferred outputs {})",
                 bounds.len(),
                 if defer_outputs { "on" } else { "off" }
             );
         }
-        let slot_dma = std::cell::RefCell::new(if two_slots { slot_dma.as_mut() } else { None });
+        let two_now = std::cell::Cell::new(false);
+        let slot_dma = std::cell::RefCell::new(if any_two { slot_dma.as_mut() } else { None });
         let counters = io.as_ref().map(|io| io.counters());
         let host_ctx = QwenPrefillHost {
             cfg,
@@ -2550,17 +2602,20 @@ impl QwenLlamaPackRunner {
             .prefill_overlap_lag
             .unwrap_or(QWEN_LLAMA_DEFAULT_PREFILL_OVERLAP_LAG);
         let mut host = |st: &mut QwenPrefillChunk, k: usize| {
-            if let Some(dma) = slot_dma.borrow_mut().as_deref_mut() {
+            if two_now.get()
+                && let Some(dma) = slot_dma.borrow_mut().as_deref_mut()
+            {
                 prefill_flush(st, dma)?;
             }
             host_ctx.phase(st, k, prompt_ids, states, scratch, &mut all_xns)
         };
         let mut stage = |st: &mut QwenPrefillChunk, k: usize| {
             let jobs = qwen_prefill_jobs(layers, k);
-            prefill_stage_slots(has_device, &jobs, st, two_slots, defer_outputs);
+            let two = two_now.get();
+            prefill_stage_slots(has_device, &jobs, st, two, defer_outputs);
             match slot_dma.borrow_mut().as_deref_mut() {
-                Some(dma) => prefill_upload(&jobs, st, dma),
-                None => Ok(()),
+                Some(dma) if two => prefill_upload(&jobs, st, dma),
+                _ => Ok(()),
             }
         };
         let mut npu_phase =
@@ -2568,11 +2623,12 @@ impl QwenLlamaPackRunner {
                 prefill_dispatch(&mut npu, &qwen_prefill_jobs(layers, k), st, overlap)
             };
         let mut res = Ok(());
-        for pair in bounds.chunks(2) {
+        for (pair, &two) in bounds.chunks(2).zip(&pair_two) {
+            two_now.set(two);
             let mut a = QwenPrefillChunk::new(pair[0]);
             let mut b = pair.get(1).map(|&bounds| {
                 let mut b = QwenPrefillChunk::new(bounds);
-                b.slot = usize::from(two_slots);
+                b.slot = usize::from(two);
                 b
             });
             res = run_prefill_pair(
