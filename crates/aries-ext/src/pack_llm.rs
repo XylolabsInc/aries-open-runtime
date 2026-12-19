@@ -2578,9 +2578,9 @@ fn batched_wave_imem_writes<'a>(
 ) -> Result<u32> {
     let mut core_mask = 0u32;
     for (idx, shard) in wave.iter().enumerate() {
-        let var = shard
-            .variant_for_rows(m_rows)
-            .expect("validated batched variant");
+        let var = shard.variant_for_rows(m_rows).ok_or_else(|| {
+            ExtRuntimeError::Validation("no batched variant for these rows".into())
+        })?;
         let boots = match slot {
             0 => &var.imem_boots,
             _ => var.slot1_boots.as_ref().ok_or_else(|| {
@@ -4223,7 +4223,9 @@ fn load_subgraph_archive(
         });
     }
 
-    let dev = dev.expect("device required for Device/Mock");
+    let dev = dev.ok_or_else(|| {
+        ExtRuntimeError::Validation("a Device or Mock backend needs a device".into())
+    })?;
     let in_redirect = shared_io.map(|(in_phy, _)| (in_compiled, in_phy));
     let out_redirect = shared_io.map(|(_, out_phy)| (out_compiled, out_phy));
     let skip_io = if shared_io.is_some() {
@@ -5418,8 +5420,8 @@ pub(crate) fn run_sharded_proj(
         return Ok(());
     }
 
-    let dev = dev.expect("device required");
-    let io = io.expect("SharedIoArena required");
+    let dev = dev.ok_or_else(|| ExtRuntimeError::Validation("no device".into()))?;
+    let io = io.ok_or_else(|| ExtRuntimeError::Validation("no shared I/O arena".into()))?;
     io.ensure_usable()?;
     io.validate_pin_capacity(&proj.shards)?;
     let counters = io.counters();
@@ -6235,8 +6237,13 @@ impl PrefillNpu<'_> {
 
     /// Upload a staged input and submit its dispatch without waiting; returns the core mask.
     fn launch(&mut self, proj: &ShardedProj, staged: &StagedRows) -> Result<u32> {
-        let dev = self.dev.expect("device required");
-        let io = self.io.as_deref_mut().expect("SharedIoArena required");
+        let dev = self
+            .dev
+            .ok_or_else(|| ExtRuntimeError::Validation("no device".into()))?;
+        let io = self
+            .io
+            .as_deref_mut()
+            .ok_or_else(|| ExtRuntimeError::Validation("no shared I/O arena".into()))?;
         io.ensure_usable()?;
         proj.validate_input_dimensions()?;
         validate_shared_inputs(&proj.shards)?;
@@ -6244,9 +6251,9 @@ impl PrefillNpu<'_> {
         io.validate_pin_capacity_batched(&proj.shards, staged.m_rows)?;
         let shard = &proj.shards[0];
         let m_rows = staged.m_rows;
-        let var = shard
-            .variant_for_rows(m_rows)
-            .expect("validated batched variant");
+        let var = shard.variant_for_rows(m_rows).ok_or_else(|| {
+            ExtRuntimeError::Validation("no batched variant for these rows".into())
+        })?;
         let (in_addr, out_addr) = proj.slot_io(staged.slot, m_rows)?;
         let counters = io.counters();
         counters.quant(staged.quant_ns);
@@ -6326,8 +6333,13 @@ impl PrefillNpu<'_> {
         core_mask: u32,
         host_work: Option<OverlapFn<'_>>,
     ) -> Result<RawRows> {
-        let dev = self.dev.expect("device required");
-        let io = self.io.as_deref_mut().expect("SharedIoArena required");
+        let dev = self
+            .dev
+            .ok_or_else(|| ExtRuntimeError::Validation("no device".into()))?;
+        let io = self
+            .io
+            .as_deref_mut()
+            .ok_or_else(|| ExtRuntimeError::Validation("no shared I/O arena".into()))?;
         let shard = &proj.shards[0];
         let m_rows = staged.m_rows;
         let label = format!("{}: batched(M={m_rows})", shard.name);
@@ -6341,9 +6353,9 @@ impl PrefillNpu<'_> {
             self.npu_ns,
             host_work.unwrap_or(&mut no_work),
         )?;
-        let var = shard
-            .variant_for_rows(m_rows)
-            .expect("validated batched variant");
+        let var = shard.variant_for_rows(m_rows).ok_or_else(|| {
+            ExtRuntimeError::Validation("no batched variant for these rows".into())
+        })?;
         let (_, out_addr) = proj.slot_io(staged.slot, m_rows)?;
         if staged.defer_output {
             // Left in the slot; `prefill_flush` reads it, by then under another dispatch.
@@ -6896,8 +6908,8 @@ fn run_sharded_proj_batched_impl(
         return Ok(());
     }
 
-    let dev_ref = dev.expect("device required");
-    let io_ref = io.expect("SharedIoArena required");
+    let dev_ref = dev.ok_or_else(|| ExtRuntimeError::Validation("no device".into()))?;
+    let io_ref = io.ok_or_else(|| ExtRuntimeError::Validation("no shared I/O arena".into()))?;
     io_ref.ensure_usable()?;
     let counters = io_ref.counters();
 
@@ -6981,9 +6993,9 @@ fn run_sharded_proj_batched_impl(
 
             let wave_start = io_ref.read_wave_output_batched(chunk, m_var)?;
             for (idx, p) in chunk.iter().enumerate() {
-                let var = p
-                    .variant_for_rows(m_var)
-                    .expect("validated batched variant");
+                let var = p.variant_for_rows(m_var).ok_or_else(|| {
+                    ExtRuntimeError::Validation("no batched variant for these rows".into())
+                })?;
                 let end = checked_dimension(global_off.checked_add(p.n), &p.name)?;
                 let raw = io_ref.read_shard_output_batched(p, var, wave_start)?;
                 let t_dequant = Instant::now();
@@ -7116,8 +7128,8 @@ pub(crate) fn run_sharded_argmax(
         return Ok(best);
     }
 
-    let dev = dev.expect("device required");
-    let io = io.expect("SharedIoArena required");
+    let dev = dev.ok_or_else(|| ExtRuntimeError::Validation("no device".into()))?;
+    let io = io.ok_or_else(|| ExtRuntimeError::Validation("no shared I/O arena".into()))?;
     io.ensure_usable()?;
     io.validate_pin_capacity(&proj.shards)?;
     let counters = io.counters();
