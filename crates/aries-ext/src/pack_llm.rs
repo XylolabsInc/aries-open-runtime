@@ -14,7 +14,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use aries_ioctl::{
@@ -154,6 +154,10 @@ pub struct PackLlmOptions {
     /// generated tokens change slightly. The copy adds half the `f32` cache's host memory. Off by
     /// default.
     pub kv_compact: bool,
+    /// I/O slots for batched prefill (`1` or `2`). With `2` the arena gets a second slot and
+    /// every single-shard prefill projection a second copy of its streams pointing at it, so
+    /// the two overlapped prompt chunks each move their activations through their own slot.
+    pub prefill_slots: usize,
 }
 
 impl Default for PackLlmOptions {
@@ -171,6 +175,7 @@ impl Default for PackLlmOptions {
             dispatch_stats: false,
             mock_exec_us: 0,
             kv_compact: false,
+            prefill_slots: 1,
         }
     }
 }
@@ -1123,30 +1128,34 @@ fn apply_reloc_regions_multibank(
     in_redirect: Option<(u64, u64)>,
     out_redirect: Option<(u64, u64)>,
 ) -> Result<()> {
+    let redirects: Vec<(u64, u64)> = [in_redirect, out_redirect].into_iter().flatten().collect();
+    apply_reloc_redirected(blob, rg, bank_windows, &redirects)
+}
+
+/// Relocate `blob` like [`apply_reloc_regions_multibank`], with `redirects` as exact
+/// `(compiled base, new base)` overrides checked in order before the bank translation.
+fn apply_reloc_redirected(
+    blob: &mut [u8],
+    rg: &RelocGroup,
+    bank_windows: &[Option<BankWindow>; ARIES_MAX_DDR_BANKS],
+    redirects: &[(u64, u64)],
+) -> Result<()> {
     for patch in &rg.patches {
-        let (delta_lo, bank_delta) = if let Some((src, dst)) = in_redirect
-            && patch.base_addr == src
-        {
-            (
-                (dst & 0xFFFF_FFFF).wrapping_sub(src & 0xFFFF_FFFF) as u32,
-                ((dst >> 32).wrapping_sub(src >> 32) & 0xF) as u32,
-            )
-        } else if let Some((src, dst)) = out_redirect
-            && patch.base_addr == src
-        {
-            (
-                (dst & 0xFFFF_FFFF).wrapping_sub(src & 0xFFFF_FFFF) as u32,
-                ((dst >> 32).wrapping_sub(src >> 32) & 0xF) as u32,
-            )
-        } else if patch.base_addr >= ARIES_DRAM_BASE {
-            let dst = translate_multibank_addr(patch.base_addr, bank_windows)?;
-            (
-                (dst & 0xFFFF_FFFF).wrapping_sub(patch.base_addr & 0xFFFF_FFFF) as u32,
-                ((dst >> 32).wrapping_sub(patch.base_addr >> 32) & 0xF) as u32,
-            )
-        } else {
-            continue;
-        };
+        let (delta_lo, bank_delta) =
+            if let Some(&(src, dst)) = redirects.iter().find(|(src, _)| *src == patch.base_addr) {
+                (
+                    (dst & 0xFFFF_FFFF).wrapping_sub(src & 0xFFFF_FFFF) as u32,
+                    ((dst >> 32).wrapping_sub(src >> 32) & 0xF) as u32,
+                )
+            } else if patch.base_addr >= ARIES_DRAM_BASE {
+                let dst = translate_multibank_addr(patch.base_addr, bank_windows)?;
+                (
+                    (dst & 0xFFFF_FFFF).wrapping_sub(patch.base_addr & 0xFFFF_FFFF) as u32,
+                    ((dst >> 32).wrapping_sub(patch.base_addr >> 32) & 0xF) as u32,
+                )
+            } else {
+                continue;
+            };
         if delta_lo != 0 {
             for &word_idx in &patch.offset_lists[0] {
                 let off = (word_idx as usize).saturating_mul(8);
@@ -1603,6 +1612,20 @@ pub(crate) struct SharedIoArena {
     /// Threads that issue the DMA jobs of one multi-registration transfer
     /// (`ARIES_IO_DMA_THREADS`, `1` = one after another).
     dma_threads: usize,
+    /// Second `(input, output)` region pair of the same sizes, for a second prompt chunk in
+    /// flight (see [`SharedIoArena::add_second_slot`]).
+    slot1: Option<(DdrAllocation, DdrAllocation)>,
+    /// I/O ranges of the dispatch in flight, which [`SlotDma`] transfers must stay clear of.
+    ledger: Arc<Mutex<DispatchLedger>>,
+}
+
+/// Byte ranges the dispatch in flight reads or writes, shared by the arena and [`SlotDma`] so a
+/// transfer issued while it runs can never touch them.
+#[derive(Default)]
+pub(crate) struct DispatchLedger {
+    /// A dispatch is in flight whose I/O ranges were not recorded; no slot transfer may run.
+    unknown: bool,
+    ranges: Vec<(u64, u64)>,
 }
 
 impl SharedIoArena {
@@ -1676,6 +1699,8 @@ impl SharedIoArena {
                 .flatten()
                 .map_or(65_536, |fi| fi.poll_dma_threshold as usize),
             dma_threads: io_dma_threads_from(std::env::var("ARIES_IO_DMA_THREADS").ok().as_deref()),
+            slot1: None,
+            ledger: Arc::default(),
         })
     }
 
@@ -1684,15 +1709,87 @@ impl SharedIoArena {
         self.shared_io_enabled
     }
 
+    /// Allocate a second input/output region pair of the same sizes in bank 0 and return its
+    /// `(input, output)` bases. Call it after every projection is loaded so slot 0 and the
+    /// projections keep the placement of a plain load.
+    pub(crate) fn add_second_slot(
+        &mut self,
+        dev: &Arc<dyn AriesDevice>,
+        alloc: &mut BankAllocator,
+    ) -> Result<(u64, u64)> {
+        if let Some(io) = self.slot1_phys() {
+            return Ok(io);
+        }
+        let in_ddr = alloc.alloc_bank0(dev, self.in_ddr_size as u64)?;
+        let out_ddr = alloc.alloc_bank0(dev, self.out_ddr_size as u64)?;
+        let (in1, out1) = (in_ddr.phy_addr(), out_ddr.phy_addr());
+        let bank0 = |a: u64| (a - ARIES_DRAM_BASE) / BANK_STRIDE == 0;
+        if !bank0(in1)
+            || !bank0(out1)
+            || !in1.is_multiple_of(SHARED_IO_PAGE_ALIGN as u64)
+            || !out1.is_multiple_of(SHARED_IO_PAGE_ALIGN as u64)
+        {
+            return Err(ExtRuntimeError::Validation(format!(
+                "second I/O slot not 4 KiB-aligned in bank 0 (in=0x{in1:x}, out=0x{out1:x})"
+            )));
+        }
+        self.slot1 = Some((in_ddr, out_ddr));
+        Ok((in1, out1))
+    }
+
+    /// `(input, output)` bases of the second slot, when there is one.
+    pub(crate) fn slot1_phys(&self) -> Option<(u64, u64)> {
+        self.slot1
+            .as_ref()
+            .map(|(i, o)| (i.phy_addr(), o.phy_addr()))
+    }
+
     /// Record a dispatch on `core_mask` before submitting it; it stays unconfirmed until a wait
     /// on it succeeds.
     fn begin_dispatch(&mut self, core_mask: u32) {
         self.inflight |= core_mask;
+        let mut l = self.ledger.lock().expect("dispatch ledger");
+        l.unknown = true;
+        l.ranges.clear();
+    }
+
+    /// Record the I/O ranges of the dispatch just begun, so slot transfers may run beside it.
+    fn note_dispatch_ranges(&mut self, ranges: &[(u64, u64)]) {
+        let mut l = self.ledger.lock().expect("dispatch ledger");
+        l.unknown = false;
+        l.ranges = ranges.to_vec();
+    }
+
+    fn clear_ledger(&self) {
+        let mut l = self.ledger.lock().expect("dispatch ledger");
+        l.unknown = false;
+        l.ranges.clear();
+    }
+
+    /// Read `len` bytes at device address `addr` through the arena's output pins.
+    fn read_at(&mut self, addr: u64, len: usize) -> Result<Vec<u8>> {
+        let t_io = Instant::now();
+        let threads = self.dma_threads;
+        let res = {
+            let (buf, _) = self.out_buf_for_len(len)?;
+            arena_read(buf, addr, len, threads).map(|()| buf.as_slice()[..len].to_vec())
+        };
+        self.counters.dma_out_since(t_io);
+        match res {
+            Ok(bytes) => Ok(bytes),
+            Err(e) => {
+                let msg = format!("output DMA read at 0x{addr:010x} failed: {e}");
+                self.mark_aborted(msg.clone());
+                e.resume_panic();
+                Err(ExtRuntimeError::Validation(msg))
+            }
+        }
     }
 
     /// Confirm that every recorded dispatch completed.
     fn end_dispatch(&mut self) {
         self.inflight = 0;
+        self.clear_ledger();
     }
 
     /// Wait for any dispatch whose completion is still unconfirmed and report whether the cores
@@ -1709,6 +1806,7 @@ impl SharedIoArena {
             .is_ok()
         {
             self.inflight = 0;
+            self.clear_ledger();
             true
         } else {
             false
@@ -1884,7 +1982,7 @@ impl SharedIoArena {
         Ok(())
     }
 
-    fn mark_aborted(&mut self, reason: String) {
+    pub(crate) fn mark_aborted(&mut self, reason: String) {
         if self.aborted_reason.is_none() {
             self.aborted_reason = Some(reason);
         }
@@ -2249,7 +2347,7 @@ impl SharedIoArena {
             };
             inv_ratios.push(ratios);
         }
-        let core_mask = batched_wave_imem_writes(wave, m_rows, &mut imem_writes);
+        let core_mask = batched_wave_imem_writes(wave, m_rows, 0, &mut imem_writes);
         let t_io = Instant::now();
         self.upload_imem_batch(dev, &imem_writes)?;
         counters.imem_since(t_io);
@@ -2370,6 +2468,7 @@ impl SharedIoArena {
 fn batched_wave_imem_writes<'a>(
     wave: &'a [ResidentSubgraph],
     m_rows: usize,
+    slot: usize,
     imem_writes: &mut Vec<(u64, &'a [u8])>,
 ) -> u32 {
     let mut core_mask = 0u32;
@@ -2377,8 +2476,15 @@ fn batched_wave_imem_writes<'a>(
         let var = shard
             .variant_for_rows(m_rows)
             .expect("validated batched variant");
+        let boots = match slot {
+            0 => &var.imem_boots,
+            _ => var
+                .slot1_boots
+                .as_ref()
+                .expect("second-slot boots checked before launch"),
+        };
         if matches!(shard.exec_mode, CoreMode::Global4 | CoreMode::Global8) {
-            for &(seq, ref boot) in &var.imem_boots {
+            for &(seq, ref boot) in boots {
                 let imem_addr = core_seq_to_imem_addr(seq).expect("global core IMEM");
                 imem_writes.push((imem_addr, boot.as_slice()));
                 if seq == 0 || seq == 5 {
@@ -2388,7 +2494,7 @@ fn batched_wave_imem_writes<'a>(
         } else {
             let seq = LOCAL_CORES[idx];
             let imem_addr = core_seq_to_imem_addr(seq).expect("local core IMEM");
-            imem_writes.push((imem_addr, var.imem_boots[0].1.as_slice()));
+            imem_writes.push((imem_addr, boots[0].1.as_slice()));
             core_mask |= 1u32 << seq;
         }
     }
@@ -2405,6 +2511,9 @@ struct BatchedVariant {
     in_bytes: usize,
     out_bytes: usize,
     imem_boots: Vec<(usize, Vec<u8>)>,
+    /// IMEM boots of this variant's second-slot copy (see [`attach_second_slot`]): the same
+    /// streams with the input and output pointed at the arena's second slot.
+    slot1_boots: Option<Vec<(usize, Vec<u8>)>>,
 }
 
 struct ResidentSubgraph {
@@ -2426,6 +2535,13 @@ struct ResidentSubgraph {
     prefill_variants: Vec<BatchedVariant>,
     cpu_sim: Option<CpuSimLinear>,
     mxq_header: aries_mxq::MxqHeader,
+    /// Where each compiled bank landed, kept so a second-slot copy relocates exactly as the load.
+    bank_windows: [Option<BankWindow>; ARIES_MAX_DDR_BANKS],
+    in_compiled: u64,
+    out_compiled: u64,
+    /// The arena's second `(input, output)` slot, once [`attach_second_slot`] has run.
+    slot1_io: Option<(u64, u64)>,
+    _slot1_ddr: Vec<DdrAllocation>,
 }
 
 impl ResidentSubgraph {
@@ -3569,6 +3685,7 @@ fn load_subgraph_archive(
             in_bytes: var_in_bytes,
             out_bytes: var_out_bytes,
             imem_boots,
+            slot1_boots: None,
         })
     };
 
@@ -3636,6 +3753,11 @@ fn load_subgraph_archive(
             prefill_variants,
             cpu_sim: Some(sim),
             mxq_header: archive.header.clone(),
+            bank_windows: [None; ARIES_MAX_DDR_BANKS],
+            in_compiled,
+            out_compiled,
+            slot1_io: None,
+            _slot1_ddr: Vec::new(),
         });
     }
 
@@ -3873,7 +3995,231 @@ fn load_subgraph_archive(
         prefill_variants,
         cpu_sim: None,
         mxq_header: archive.header.clone(),
+        bank_windows,
+        in_compiled,
+        out_compiled,
+        slot1_io: None,
+        _slot1_ddr: Vec::new(),
     })
+}
+
+/// Relocate one blob of `bundle` loaded at compiled `target_addr`, using its inline reloc group
+/// or the bundle group that targets that address (as the load does).
+fn relocate_blob_redirected(
+    bundle: &aries_mxq::SubgraphBundle,
+    blob: &aries_mxq::BlobDesc,
+    target_addr: u64,
+    raw: &[u8],
+    bank_windows: &[Option<BankWindow>; ARIES_MAX_DDR_BANKS],
+    redirects: &[(u64, u64)],
+) -> Result<Vec<u8>> {
+    let mut patched = raw.to_vec();
+    if let Some(ref rg) = blob.inline_reloc {
+        apply_reloc_redirected(&mut patched, rg, bank_windows, redirects)?;
+    } else if let Some(rg) = bundle
+        .reloc_groups
+        .iter()
+        .find(|rg| rg.target_blobs.iter().any(|tb| tb.blob_addr == target_addr))
+    {
+        apply_reloc_redirected(&mut patched, rg, bank_windows, redirects)?;
+    }
+    Ok(patched)
+}
+
+/// Check that `copy` differs from `orig` only in the low word of MOVI instructions (opcode `0x20`
+/// or `0x24` in the high word), the words a runtime relocation of an address may change. Any
+/// other difference makes the copy a new stream, so the second slot is refused.
+fn ensure_movi_only_diff(what: &str, orig: &[u8], copy: &[u8]) -> Result<()> {
+    if orig.len() != copy.len() || !orig.len().is_multiple_of(8) {
+        return Err(ExtRuntimeError::Validation(format!(
+            "{what}: second-slot copy is {} B against {} B",
+            copy.len(),
+            orig.len()
+        )));
+    }
+    let (orig_words, _) = orig.as_chunks::<8>();
+    let (copy_words, _) = copy.as_chunks::<8>();
+    for (i, (a, b)) in orig_words.iter().zip(copy_words).enumerate() {
+        if a == b {
+            continue;
+        }
+        let op = a[7];
+        if a[4..] != b[4..] || !matches!(op, 0x20 | 0x24) {
+            return Err(ExtRuntimeError::Validation(format!(
+                "{what}: second-slot copy changes word {i} (opcode 0x{op:02x}) beyond a MOVI address"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Give every batched prefill variant of `sg` a second copy of its instruction streams whose
+/// input and output point at the arena's second slot `slot1`, so one prompt chunk can move its
+/// activations through slot 1 while another chunk's dispatch runs on slot 0.
+///
+/// The copies live in fresh DDR in the same bank as the originals and every other address (the
+/// weights, descriptors and parameters) is relocated exactly as the load did, so each copied
+/// stream and boot differs from the one already loaded only in MOVI address words. That is
+/// checked word by word against the loaded image; a projection whose copy would differ in any
+/// other word gets no second slot. Run it after every projection is loaded, so the slot-0
+/// placement stays that of a plain load.
+fn attach_second_slot(
+    sg: &mut ResidentSubgraph,
+    archive: &MxqArchive,
+    dev: &Arc<dyn AriesDevice>,
+    alloc: &mut BankAllocator,
+    slot1: (u64, u64),
+) -> Result<()> {
+    let name = sg.name.clone();
+    let exec_mode = sg.exec_mode;
+    let bundle = archive
+        .bundles
+        .first()
+        .ok_or_else(|| ExtRuntimeError::Validation(format!("{name}: empty bundle")))?;
+    let Some(ref gv) = archive.graph.gemm_variants else {
+        return Ok(());
+    };
+    let (in0, out0) = (sg.in_ddr_addr, sg.out_ddr_addr);
+    let mut new_ddr = Vec::new();
+    let mut new_boots = Vec::new();
+    for v in gv.variants.iter().filter(|v| v.rows > 1) {
+        let label = format!("{name}[prefill_m{}]", v.rows);
+        let mut instr: Vec<(u64, &aries_mxq::BlobDesc)> = Vec::new();
+        for blob in bundle
+            .instruction_blobs
+            .iter()
+            .filter(|b| b.variant_id == Some(v.id) && b.kind == BlobKind::Instruction)
+        {
+            for a in blob.addrs_for_mode(exec_mode) {
+                if a >= ARIES_DRAM_BASE {
+                    instr.push((a, blob));
+                }
+            }
+        }
+        let lo = instr.iter().map(|(a, _)| *a).min().ok_or_else(|| {
+            ExtRuntimeError::Validation(format!("{label}: no instruction streams in DDR"))
+        })?;
+        let hi = instr
+            .iter()
+            .map(|(a, b)| a + b.data_len as u64)
+            .max()
+            .unwrap_or(lo);
+        if (lo - ARIES_DRAM_BASE) / BANK_STRIDE != (hi - 1 - ARIES_DRAM_BASE) / BANK_STRIDE {
+            return Err(ExtRuntimeError::Validation(format!(
+                "{label}: instruction streams span two compiled banks"
+            )));
+        }
+        let orig_lo = translate_multibank_addr(lo, &sg.bank_windows)?;
+        let bank = ((orig_lo - ARIES_DRAM_BASE) / BANK_STRIDE) as usize;
+        let ddr = alloc.alloc_in_bank(dev, bank, hi - lo)?;
+        let new_lo = ddr.phy_addr();
+        if (new_lo - ARIES_DRAM_BASE) / BANK_STRIDE != bank as u64 {
+            return Err(ExtRuntimeError::Validation(format!(
+                "{label}: no room for the second-slot streams in bank {bank}"
+            )));
+        }
+        // Slot 0 redirects exactly as the load did; slot 1 also moves the I/O and the streams.
+        let slot0: Vec<(u64, u64)> = vec![(sg.in_compiled, in0), (sg.out_compiled, out0)];
+        let mut slot1_map = vec![(sg.in_compiled, slot1.0), (sg.out_compiled, slot1.1)];
+        slot1_map.extend(instr.iter().map(|&(a, _)| (a, new_lo + (a - lo))));
+        // Every reference to a moved region must change in the copy, or the copy would still
+        // read slot 0 or run the slot-0 streams: the input and output must each be relocated
+        // somewhere, and every stream that refers to a moved region must come out different.
+        let (mut saw_in, mut saw_out) = (false, false);
+        for &(a, blob) in &instr {
+            let raw = archive.blob_bytes(blob);
+            let group = blob.inline_reloc.as_ref().or_else(|| {
+                bundle
+                    .reloc_groups
+                    .iter()
+                    .find(|rg| rg.target_blobs.iter().any(|tb| tb.blob_addr == a))
+            });
+            let moved = group.is_some_and(|rg| {
+                let mut moved = false;
+                for p in &rg.patches {
+                    saw_in |= p.base_addr == sg.in_compiled && !p.offset_lists[0].is_empty();
+                    saw_out |= p.base_addr == sg.out_compiled && !p.offset_lists[0].is_empty();
+                    moved |= slot1_map.iter().any(|(src, _)| *src == p.base_addr);
+                }
+                moved
+            });
+            let orig = relocate_blob_redirected(bundle, blob, a, raw, &sg.bank_windows, &slot0)?;
+            let copy =
+                relocate_blob_redirected(bundle, blob, a, raw, &sg.bank_windows, &slot1_map)?;
+            ensure_movi_only_diff(&format!("{label} stream 0x{a:010x}"), &orig, &copy)?;
+            if moved && orig == copy {
+                return Err(ExtRuntimeError::Validation(format!(
+                    "{label} stream 0x{a:010x}: second-slot relocation left it unchanged"
+                )));
+            }
+            upload_ddr_init(dev.as_ref(), new_lo + (a - lo), &copy)?;
+        }
+        if !saw_in || !saw_out {
+            return Err(ExtRuntimeError::Validation(format!(
+                "{label}: no MOVI relocation of the {} address, so a second slot cannot move it",
+                if saw_in { "output" } else { "input" }
+            )));
+        }
+        let loaded = sg
+            .prefill_variants
+            .iter()
+            .find(|pv| pv.rows == v.rows)
+            .ok_or_else(|| ExtRuntimeError::Validation(format!("{label}: variant not loaded")))?;
+        let mut boots: Vec<(usize, Vec<u8>)> = Vec::new();
+        for blob in bundle
+            .instruction_blobs
+            .iter()
+            .filter(|b| b.variant_id == Some(v.id) && b.kind == BlobKind::ImemBootstrap)
+        {
+            for a in blob.addrs_for_mode(exec_mode) {
+                let raw = archive.blob_bytes(blob);
+                let mut copy =
+                    relocate_blob_redirected(bundle, blob, a, raw, &sg.bank_windows, &slot1_map)?;
+                if copy.len() == 128 && copy[72..].iter().all(|&b| b == 0) {
+                    copy.truncate(72);
+                }
+                let seq = imem_addr_to_core_seq(a).ok_or_else(|| {
+                    ExtRuntimeError::Validation(format!(
+                        "{label}: unrecognized IMEM bootstrap address 0x{a:010x}"
+                    ))
+                })?;
+                let (_, orig) = loaded
+                    .imem_boots
+                    .iter()
+                    .find(|(s, _)| *s == seq)
+                    .ok_or_else(|| {
+                        ExtRuntimeError::Validation(format!(
+                            "{label}: no loaded boot for core {seq}"
+                        ))
+                    })?;
+                ensure_movi_only_diff(&format!("{label} boot core {seq}"), orig, &copy)?;
+                if *orig == copy {
+                    return Err(ExtRuntimeError::Validation(format!(
+                        "{label} boot core {seq}: second-slot copy still starts the slot-0 streams"
+                    )));
+                }
+                boots.push((seq, copy));
+            }
+        }
+        boots.sort_by_key(|(seq, _)| *seq);
+        if boots.len() != loaded.imem_boots.len() {
+            return Err(ExtRuntimeError::Validation(format!(
+                "{label}: {} second-slot boots against {} loaded",
+                boots.len(),
+                loaded.imem_boots.len()
+            )));
+        }
+        new_ddr.push(ddr);
+        new_boots.push((v.rows, boots));
+    }
+    for (rows, boots) in new_boots {
+        if let Some(pv) = sg.prefill_variants.iter_mut().find(|pv| pv.rows == rows) {
+            pv.slot1_boots = Some(boots);
+        }
+    }
+    sg._slot1_ddr.extend(new_ddr);
+    sg.slot1_io = Some(slot1);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -4615,6 +4961,127 @@ fn stage_batched_rows_into(
 }
 
 /// Projection dispatch context shared by the phases of an overlapped batched prefill.
+/// Moves one prompt chunk's activations to and from its arena slot outside the dispatch calls,
+/// so with two slots that DMA runs while the other chunk's dispatch executes
+/// (`prefill_slots = 2`). Every transfer first checks the shared [`DispatchLedger`] and refuses
+/// to touch a range the dispatch in flight uses; the first failure is kept and refuses all later
+/// transfers, and the runner then marks its arena aborted.
+pub(crate) struct SlotDma {
+    dev: Arc<dyn AriesDevice>,
+    ledger: Arc<Mutex<DispatchLedger>>,
+    counters: Arc<DispatchCounters>,
+    pin_parts: Option<usize>,
+    poll_threshold: usize,
+    pins: BTreeMap<(bool, usize), PinnedHostBuffer>,
+    quarantined: Vec<PinnedHostBuffer>,
+    failed: Option<String>,
+}
+
+impl SlotDma {
+    pub(crate) fn new(io: &SharedIoArena) -> Self {
+        Self {
+            dev: io.dev.clone(),
+            ledger: io.ledger.clone(),
+            counters: io.counters(),
+            pin_parts: io.pin_parts,
+            poll_threshold: io.poll_threshold,
+            pins: BTreeMap::new(),
+            quarantined: Vec::new(),
+            failed: None,
+        }
+    }
+
+    pub(crate) fn failure(&self) -> Option<&str> {
+        self.failed.as_deref()
+    }
+
+    fn fail(&mut self, msg: String) -> ExtRuntimeError {
+        self.failed.get_or_insert_with(|| msg.clone());
+        ExtRuntimeError::Validation(msg)
+    }
+
+    fn check(&mut self, addr: u64, len: usize) -> Result<()> {
+        if let Some(reason) = &self.failed {
+            return Err(ExtRuntimeError::Validation(format!(
+                "slot DMA disabled after an earlier failure: {reason}"
+            )));
+        }
+        let end = addr.checked_add(len as u64);
+        let clash = {
+            let l = self.ledger.lock().expect("dispatch ledger");
+            match end {
+                None => Some("wraps the address space".to_string()),
+                Some(_) if l.unknown => Some("a dispatch of unrecorded I/O is in flight".into()),
+                Some(end) => l
+                    .ranges
+                    .iter()
+                    .find(|&&(s, e)| addr < e && s < end)
+                    .map(|&(s, e)| format!("overlaps in-flight range 0x{s:010x}..0x{e:010x}")),
+            }
+        };
+        match clash {
+            Some(why) => Err(self.fail(format!("slot DMA 0x{addr:010x} + {len} B refused: {why}"))),
+            None => Ok(()),
+        }
+    }
+
+    fn buf(&mut self, to_device: bool, len: usize) -> Result<&mut PinnedHostBuffer> {
+        if !self.pins.contains_key(&(to_device, len)) {
+            let dir = if to_device {
+                DmaDirection::ToDevice
+            } else {
+                DmaDirection::FromDevice
+            };
+            match pin_exact(&self.dev, len, dir, self.pin_parts, self.poll_threshold) {
+                Ok(buf) => {
+                    self.pins.insert((to_device, len), buf);
+                }
+                Err(boxed) => {
+                    let (quarantined, err) = *boxed;
+                    self.quarantined.push(quarantined);
+                    return Err(self.fail(format!("slot DMA pin of {len} B failed: {err}")));
+                }
+            }
+        }
+        Ok(self.pins.get_mut(&(to_device, len)).expect("pinned above"))
+    }
+
+    /// Write `bytes` to device address `addr`.
+    pub(crate) fn upload(&mut self, addr: u64, bytes: &[u8]) -> Result<()> {
+        self.check(addr, bytes.len())?;
+        let t_io = Instant::now();
+        let res = {
+            let buf = self.buf(true, bytes.len())?;
+            buf.as_mut_slice()[..bytes.len()].copy_from_slice(bytes);
+            arena_write(buf, addr, bytes.len(), 1)
+        };
+        self.counters.dma_in_since(t_io);
+        res.map_err(|e| {
+            let msg = format!("slot input DMA write at 0x{addr:010x} failed: {e}");
+            self.failed.get_or_insert_with(|| msg.clone());
+            e.resume_panic();
+            ExtRuntimeError::Validation(msg)
+        })
+    }
+
+    /// Read `len` bytes at device address `addr`.
+    pub(crate) fn download(&mut self, addr: u64, len: usize) -> Result<Vec<u8>> {
+        self.check(addr, len)?;
+        let t_io = Instant::now();
+        let res = {
+            let buf = self.buf(false, len)?;
+            arena_read(buf, addr, len, 1).map(|()| buf.as_slice()[..len].to_vec())
+        };
+        self.counters.dma_out_since(t_io);
+        res.map_err(|e| {
+            let msg = format!("slot output DMA read at 0x{addr:010x} failed: {e}");
+            self.failed.get_or_insert_with(|| msg.clone());
+            e.resume_panic();
+            ExtRuntimeError::Validation(msg)
+        })
+    }
+}
+
 pub(crate) struct PrefillNpu<'a> {
     pub(crate) backend: &'a PackBackend,
     pub(crate) dev: Option<&'a Arc<dyn AriesDevice>>,
@@ -4638,6 +5105,12 @@ pub(crate) struct StagedRows {
     bytes: Vec<u8>,
     inv_ratios: Vec<f32>,
     quant_ns: u64,
+    /// Arena slot the dispatch uses (`1` only with a second slot, see [`SlotDma`]).
+    slot: usize,
+    /// The input is already in the slot (written by [`prefill_upload`]).
+    uploaded: bool,
+    /// The output may stay in the slot until [`prefill_flush`] reads it.
+    defer_output: bool,
 }
 
 /// Raw output of a completed single-dispatch batched projection awaiting dequantization.
@@ -4646,6 +5119,8 @@ pub(crate) struct RawRows {
     rows: usize,
     bytes: Vec<u8>,
     inv_ratios: Vec<f32>,
+    /// `(address, length)` of an output still in its arena slot; [`prefill_flush`] reads it.
+    in_slot: Option<(u64, usize)>,
 }
 
 /// Chunk activation buffers addressed by a model-specific buffer id, plus the staged inputs of
@@ -4655,6 +5130,10 @@ pub(crate) trait PrefillChunk<B: Copy> {
     fn buf(&mut self, id: B) -> &mut Vec<f32>;
     fn staged(&mut self) -> &mut Vec<Option<StagedRows>>;
     fn pending(&mut self) -> &mut Vec<(usize, RawRows)>;
+    /// Arena slot of this chunk's dispatches when the runner uses two (`0` otherwise).
+    fn slot(&self) -> usize {
+        0
+    }
 }
 
 impl ShardedProj {
@@ -4685,6 +5164,56 @@ impl ShardedProj {
             ));
         }
         Ok(k)
+    }
+
+    /// Give this projection a second-slot copy of its batched prefill streams (see
+    /// [`attach_second_slot`]). Only single-shard projections on the shared arena take one;
+    /// others are left as they are and return `Ok(false)`.
+    pub(crate) fn attach_second_slot(
+        &mut self,
+        reader: &MxqPackArchive,
+        dev: &Arc<dyn AriesDevice>,
+        alloc: &mut BankAllocator,
+        slot1: (u64, u64),
+    ) -> Result<bool> {
+        if self.shards.len() != 1 || !self.shared_io || self.shards[0].prefill_variants.is_empty() {
+            return Ok(false);
+        }
+        let raw = reader.read_entry(&self.shards[0].name)?;
+        let archive = MxqArchive::parse(&raw)?;
+        attach_second_slot(&mut self.shards[0], &archive, dev, alloc, slot1)?;
+        Ok(true)
+    }
+
+    /// `(input, output)` device addresses of slot `slot` for the `m_rows` batched variant, with
+    /// the second slot available only when that variant has its copy.
+    pub(crate) fn slot_io(&self, slot: usize, m_rows: usize) -> Result<(u64, u64)> {
+        let shard = &self.shards[0];
+        match slot {
+            0 => Ok((shard.in_ddr_addr, shard.out_ddr_addr)),
+            _ => shard
+                .slot1_io
+                .filter(|_| {
+                    shard
+                        .variant_for_rows(m_rows)
+                        .is_some_and(|v| v.slot1_boots.is_some())
+                })
+                .ok_or_else(|| {
+                    ExtRuntimeError::Validation(format!(
+                        "{}: no second-slot copy for M={m_rows}",
+                        shard.name
+                    ))
+                }),
+        }
+    }
+
+    /// Whether `rows` input rows run as one dispatch that also has a second-slot copy.
+    pub(crate) fn has_second_slot_for(&self, rows: usize) -> bool {
+        self.single_dispatch_rows(rows).is_some_and(|m| {
+            self.shards[0]
+                .variant_for_rows(m)
+                .is_some_and(|v| v.slot1_boots.is_some())
+        })
     }
 
     /// Batched variant rows when `rows` inputs run as exactly one dispatch of one shard, matching
@@ -4729,6 +5258,9 @@ fn stage_single_dispatch(proj: &ShardedProj, rows: usize, x_rows: &[f32]) -> Opt
         bytes,
         inv_ratios,
         quant_ns: u64::try_from(t_quant.elapsed().as_nanos()).unwrap_or(u64::MAX),
+        slot: 0,
+        uploaded: false,
+        defer_output: false,
     })
 }
 
@@ -4788,14 +5320,17 @@ impl PrefillNpu<'_> {
         let var = shard
             .variant_for_rows(m_rows)
             .expect("validated batched variant");
+        let (in_addr, out_addr) = proj.slot_io(staged.slot, m_rows)?;
         let counters = io.counters();
         counters.quant(staged.quant_ns);
         let t_io = Instant::now();
-        let dma = {
+        let dma = if staged.uploaded {
+            Ok(())
+        } else {
             let threads = io.dma_threads;
             let in_buf = io.in_buf_for_len(var.in_bytes)?;
             in_buf.as_mut_slice()[..var.in_bytes].copy_from_slice(&staged.bytes);
-            arena_write(in_buf, shard.in_ddr_addr, var.in_bytes, threads)
+            arena_write(in_buf, in_addr, var.in_bytes, threads)
         };
         if let Err(e) = dma {
             let msg = format!(
@@ -4809,7 +5344,8 @@ impl PrefillNpu<'_> {
         // The IMEM part starts where the input part ends, so the whole interval stays counted.
         let t_imem = counters.dma_in_since(t_io);
         let mut imem_writes = Vec::with_capacity(2);
-        let core_mask = batched_wave_imem_writes(&proj.shards, m_rows, &mut imem_writes);
+        let core_mask =
+            batched_wave_imem_writes(&proj.shards, m_rows, staged.slot, &mut imem_writes);
         #[cfg(test)]
         std::thread::sleep(TEST_IMEM_PREP_PAUSE.with(std::cell::Cell::get));
         io.upload_imem_batch(dev.as_ref(), &imem_writes)?;
@@ -4822,6 +5358,10 @@ impl PrefillNpu<'_> {
         };
         let t_submit = Instant::now();
         io.begin_dispatch(core_mask);
+        io.note_dispatch_ranges(&[
+            (in_addr, in_addr + var.in_bytes as u64),
+            (out_addr, out_addr + var.out_bytes as u64),
+        ]);
         match dev.submit_batch(&[op]) {
             Ok(1) => {}
             Ok(n) => {
@@ -4870,6 +5410,27 @@ impl PrefillNpu<'_> {
         let var = shard
             .variant_for_rows(m_rows)
             .expect("validated batched variant");
+        let (_, out_addr) = proj.slot_io(staged.slot, m_rows)?;
+        if staged.defer_output {
+            // Left in the slot; `prefill_flush` reads it, by then under another dispatch.
+            return Ok(RawRows {
+                m_rows,
+                rows: staged.rows,
+                bytes: Vec::new(),
+                inv_ratios: staged.inv_ratios,
+                in_slot: Some((out_addr, var.out_bytes)),
+            });
+        }
+        if staged.slot != 0 {
+            let bytes = io.read_at(out_addr, var.out_bytes)?;
+            return Ok(RawRows {
+                m_rows,
+                rows: staged.rows,
+                bytes,
+                inv_ratios: staged.inv_ratios,
+                in_slot: None,
+            });
+        }
         let counters = io.counters();
         let wave_start = io.read_wave_output_batched(&proj.shards, m_rows)?;
         // `read_shard_output_batched` charges any DMA it performs itself; only the copy out of
@@ -4883,12 +5444,17 @@ impl PrefillNpu<'_> {
             rows: staged.rows,
             bytes,
             inv_ratios: staged.inv_ratios,
+            in_slot: None,
         })
     }
 }
 
 /// Dequantize a deferred single-dispatch output into row-major `[rows, n]`.
 fn finish_raw_rows(proj: &ShardedProj, raw: &RawRows, dst_rows: &mut [f32]) {
+    assert!(
+        raw.in_slot.is_none(),
+        "prefill output still in its arena slot: prefill_flush must read it first"
+    );
     let shard = &proj.shards[0];
     let var = shard
         .variant_for_rows(raw.m_rows)
@@ -4912,12 +5478,31 @@ pub(crate) fn prefill_stage<B: Copy, S: PrefillChunk<B>>(
     jobs: &[PrefillJob<'_, B>],
     st: &mut S,
 ) {
+    prefill_stage_slots(has_device, jobs, st, false);
+}
+
+/// [`prefill_stage`]; with `two_slots`, every job is set to run on the chunk's own arena slot
+/// and the phase's last output to stay there until [`prefill_flush`] (see [`SlotDma`]).
+pub(crate) fn prefill_stage_slots<B: Copy, S: PrefillChunk<B>>(
+    has_device: bool,
+    jobs: &[PrefillJob<'_, B>],
+    st: &mut S,
+    two_slots: bool,
+) {
     let rows = st.rows();
+    let slot = st.slot();
+    let last = jobs.len().saturating_sub(1);
     let mut staged = Vec::with_capacity(jobs.len());
-    for job in jobs {
+    for (i, job) in jobs.iter().enumerate() {
         staged.push(if has_device {
             let x = std::mem::take(st.buf(job.input));
-            let s = stage_single_dispatch(job.proj, rows, &x);
+            let s = stage_single_dispatch(job.proj, rows, &x).map(|mut s| {
+                if two_slots {
+                    s.slot = slot;
+                    s.defer_output = i == last;
+                }
+                s
+            });
             *st.buf(job.input) = x;
             s
         } else {
@@ -4925,6 +5510,41 @@ pub(crate) fn prefill_stage<B: Copy, S: PrefillChunk<B>>(
         });
     }
     *st.staged() = staged;
+}
+
+/// Write the staged input of the phase's first job into the chunk's slot now. Only the first:
+/// every later job of the phase reuses the slot after the one before it, so its input goes in
+/// at its own launch. Safe whenever the chunk's previous phase has completed, which holds at
+/// every stage call; the other chunk never uses this slot.
+pub(crate) fn prefill_upload<B: Copy, S: PrefillChunk<B>>(
+    jobs: &[PrefillJob<'_, B>],
+    st: &mut S,
+    dma: &mut SlotDma,
+) -> Result<()> {
+    let (Some(job), Some(Some(staged))) = (jobs.first(), st.staged().first_mut()) else {
+        return Ok(());
+    };
+    if staged.uploaded {
+        return Ok(());
+    }
+    let (in_addr, _) = job.proj.slot_io(staged.slot, staged.m_rows)?;
+    dma.upload(in_addr, &staged.bytes)?;
+    staged.uploaded = true;
+    Ok(())
+}
+
+/// Read every output the chunk left in its slot, before its next host phase dequantizes them.
+pub(crate) fn prefill_flush<B: Copy, S: PrefillChunk<B>>(
+    st: &mut S,
+    dma: &mut SlotDma,
+) -> Result<()> {
+    for (_, raw) in st.pending().iter_mut() {
+        if let Some((addr, len)) = raw.in_slot {
+            raw.bytes = dma.download(addr, len)?;
+            raw.in_slot = None;
+        }
+    }
+    Ok(())
 }
 
 /// Dispatch NPU phase `jobs`. Staged jobs are launched, overlapped, waited for, and leave their
@@ -4941,6 +5561,15 @@ pub(crate) fn prefill_dispatch<B: Copy, S: PrefillChunk<B>>(
     staged.resize_with(jobs.len(), || None);
     if !npu.has_device() {
         staged.iter_mut().for_each(|s| *s = None);
+    }
+    let slotted = staged
+        .iter()
+        .flatten()
+        .any(|s| s.slot != 0 || s.defer_output);
+    if slotted && staged.iter().any(Option::is_none) {
+        return Err(ExtRuntimeError::Validation(
+            "prefill with two arena slots needs every job of a phase staged".into(),
+        ));
     }
     let mut pending = Vec::new();
     for (i, (job, staged)) in jobs.iter().zip(staged).enumerate() {
@@ -5030,19 +5659,19 @@ pub(crate) fn run_prefill_pair<S>(
     n_npu: usize,
     lag: usize,
     host: &mut dyn FnMut(&mut S, usize) -> Result<()>,
-    stage: &mut dyn FnMut(&mut S, usize),
+    stage: &mut dyn FnMut(&mut S, usize) -> Result<()>,
     npu: PrefillNpuFn<'_, S>,
 ) -> Result<()> {
     host(a, 0)?;
     if n_npu > 0 {
-        stage(a, 0);
+        stage(a, 0)?;
     }
     let Some(b) = b else {
         for k in 0..n_npu {
             npu(a, k, None)?;
             host(a, k + 1)?;
             if k + 1 < n_npu {
-                stage(a, k + 1);
+                stage(a, k + 1)?;
             }
         }
         return Ok(());
@@ -5052,7 +5681,7 @@ pub(crate) fn run_prefill_pair<S>(
         npu(a, k, None)?;
         host(a, k + 1)?;
         if k + 1 < n_npu {
-            stage(a, k + 1);
+            stage(a, k + 1)?;
         }
     }
     for k in lead..n_npu + lead {
@@ -5063,13 +5692,12 @@ pub(crate) fn run_prefill_pair<S>(
                 k,
                 Some(&mut || {
                     host(b, kb)?;
-                    stage(b, kb);
-                    Ok(())
+                    stage(b, kb)
                 }),
             )?;
         } else {
             host(b, kb)?;
-            stage(b, kb);
+            stage(b, kb)?;
         }
         if k < n_npu {
             npu(
@@ -5078,7 +5706,7 @@ pub(crate) fn run_prefill_pair<S>(
                 Some(&mut || {
                     host(a, k + 1)?;
                     if k + 1 < n_npu {
-                        stage(a, k + 1);
+                        stage(a, k + 1)?;
                     }
                     Ok(())
                 }),
@@ -8787,6 +9415,7 @@ impl Gemma4PackRunner {
         };
         let mut stage = |st: &mut Gemma4PrefillChunk, k: usize| {
             prefill_stage(has_device, &plan.jobs(k), st);
+            Ok(())
         };
         let mut npu_phase =
             |st: &mut Gemma4PrefillChunk, k: usize, overlap: Option<OverlapFn<'_>>| {
@@ -11031,7 +11660,10 @@ mod tests {
             log.borrow_mut().push(('h', *s, k));
             Ok(())
         };
-        let mut stage = |s: &mut u8, k: usize| log.borrow_mut().push(('s', *s, k));
+        let mut stage = |s: &mut u8, k: usize| {
+            log.borrow_mut().push(('s', *s, k));
+            Ok(())
+        };
         let mut npu = |s: &mut u8, k: usize, overlap: Option<OverlapFn<'_>>| {
             log.borrow_mut().push(('n', *s, k));
             if let Some(f) = overlap {
@@ -11835,6 +12467,120 @@ mod tests {
         let err = guard_arena_dma(|| buf.write_to_npu(u64::MAX - 100, len)).unwrap_err();
         assert!(matches!(err, ArenaDmaError::Dma(_)));
         err.resume_panic();
+    }
+
+    fn word(hi: u32, lo: u32) -> [u8; 8] {
+        let mut w = [0u8; 8];
+        w[..4].copy_from_slice(&lo.to_le_bytes());
+        w[4..].copy_from_slice(&hi.to_le_bytes());
+        w
+    }
+
+    #[test]
+    fn second_slot_copies_may_differ_only_in_movi_addresses() {
+        let stream = |a: u32, b: u32, c: u32| {
+            [
+                word(0x2000_0015, a),
+                word(0x2400_0042, b),
+                word(0x0c00_0000, c),
+            ]
+            .concat()
+        };
+        let orig = stream(0x100, 0x200, 0x300);
+        ensure_movi_only_diff("same", &orig, &orig).unwrap();
+        ensure_movi_only_diff("movi", &orig, &stream(0x900, 0x200, 0x300)).unwrap();
+        ensure_movi_only_diff("movi pair", &orig, &stream(0x100, 0x777, 0x300)).unwrap();
+        let err = ensure_movi_only_diff("dma", &orig, &stream(0x100, 0x200, 0x301)).unwrap_err();
+        assert!(err.to_string().contains("opcode 0x0c"), "{err}");
+        let mut hi = orig.clone();
+        hi[4] ^= 1;
+        assert!(ensure_movi_only_diff("hi", &orig, &hi).is_err());
+        assert!(ensure_movi_only_diff("len", &orig, &orig[..16]).is_err());
+    }
+
+    #[test]
+    fn redirected_relocation_matches_the_in_out_redirect_form() {
+        use aries_mxq::RelocPatch;
+        let base = ARIES_DRAM_BASE;
+        let rg = RelocGroup {
+            regions: Vec::new(),
+            patches: vec![
+                RelocPatch {
+                    base_addr: base,
+                    offset_lists: [vec![0], vec![2], vec![]],
+                },
+                RelocPatch {
+                    base_addr: base + 0x4_0000,
+                    offset_lists: [vec![1], vec![], vec![2]],
+                },
+                RelocPatch {
+                    base_addr: base + 0x10_0000,
+                    offset_lists: [vec![3], vec![], vec![]],
+                },
+            ],
+            target_blobs: Vec::new(),
+        };
+        let blob: Vec<u8> = [
+            word(0x2000_0001, 0x0000_0000),
+            word(0x2000_0002, 0x0004_0000),
+            word(0x0c00_0000, 0x0000_0101),
+            word(0x2000_0003, 0x0010_0000),
+        ]
+        .concat();
+        let mut windows = [None; ARIES_MAX_DDR_BANKS];
+        windows[0] = Some((base + 0x80_0000, 0, 0x100_0000));
+        let (inr, outr) = (
+            (base, base + 0x20_0000),
+            (base + 0x4_0000, base + 0x30_0000),
+        );
+        let mut a = blob.clone();
+        apply_reloc_regions_multibank(&mut a, &rg, &windows, Some(inr), Some(outr)).unwrap();
+        let mut b = blob.clone();
+        apply_reloc_redirected(&mut b, &rg, &windows, &[inr, outr]).unwrap();
+        assert_eq!(a, b);
+        // An extra redirect moves only the patch with that base.
+        let mut c = blob;
+        apply_reloc_redirected(
+            &mut c,
+            &rg,
+            &windows,
+            &[inr, outr, (base + 0x10_0000, base + 0x50_0000)],
+        )
+        .unwrap();
+        assert_eq!(a[..24], c[..24]);
+        assert_ne!(a[24..], c[24..]);
+        ensure_movi_only_diff("extra", &a, &c).unwrap();
+    }
+
+    #[test]
+    fn slot_dma_refuses_ranges_of_the_dispatch_in_flight() {
+        let dev: Arc<dyn AriesDevice> = Arc::new(MockDevice::new());
+        let mut alloc = BankAllocator::new(4);
+        let mut io = SharedIoArena::new(&dev, &mut alloc, 1 << 20, 1 << 20, false, true).unwrap();
+        let (in1, out1) = io.add_second_slot(&dev, &mut alloc).unwrap();
+        let (in0, out0) = io.phys();
+        let mut dma = SlotDma::new(&io);
+        let bytes = vec![7u8; 8192];
+        // Idle: any slot may move.
+        dma.upload(in1, &bytes).unwrap();
+        assert_eq!(dma.download(in1, bytes.len()).unwrap(), bytes);
+        // A dispatch on slot 0 with recorded ranges: slot 1 moves, slot 0 is refused.
+        io.begin_dispatch(1);
+        io.note_dispatch_ranges(&[(in0, in0 + 8192), (out0, out0 + 8192)]);
+        dma.upload(in1, &bytes).unwrap();
+        dma.download(out1, 4096).unwrap();
+        let err = dma.upload(in0 + 4096, &bytes).unwrap_err();
+        assert!(err.to_string().contains("overlaps in-flight"), "{err}");
+        // The first refusal disables every later transfer.
+        assert!(dma.failure().is_some());
+        assert!(dma.upload(in1, &bytes).is_err());
+        // A dispatch whose ranges were not recorded blocks a fresh SlotDma entirely.
+        io.end_dispatch();
+        let mut dma = SlotDma::new(&io);
+        io.begin_dispatch(1);
+        let err = dma.download(out1, 4096).unwrap_err();
+        assert!(err.to_string().contains("unrecorded"), "{err}");
+        io.end_dispatch();
     }
 
     #[test]
