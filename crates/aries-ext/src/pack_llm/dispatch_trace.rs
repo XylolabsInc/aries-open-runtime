@@ -4,10 +4,10 @@
 use std::fs::OpenOptions;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
-use std::thread::{self, JoinHandle};
+use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use aries_mxq::CoreMode;
@@ -15,12 +15,16 @@ use serde::Serialize;
 
 use super::{ResidentSubgraph, runtime_build_info};
 
+/// The phase recorded for a token step in the dispatch trace.
 #[derive(Clone, Copy, Default, Serialize)]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum DispatchPhase {
+pub enum DispatchPhase {
+    /// Processing prompt tokens for generation.
     #[default]
     Prefill,
+    /// Advancing autoregressive generation.
     Decode,
+    /// Evaluating prompt logits.
     Eval,
 }
 
@@ -41,7 +45,6 @@ impl TraceContext {
 
 const QUEUE_CAPACITY: usize = 1024;
 const SHUTDOWN_WAIT: Duration = Duration::from_millis(100);
-const WARNING_WAIT: Duration = Duration::from_millis(10);
 
 #[derive(Default)]
 struct WriterState {
@@ -51,7 +54,8 @@ struct WriterState {
 
 struct Writer {
     records: SyncSender<Vec<u8>>,
-    thread: JoinHandle<()>,
+    // Drop takes the receiver by value. The mutex keeps the producer Sync.
+    completion: Mutex<Receiver<()>>,
 }
 
 /// The producer for an exclusively created trace file, ready for the runner to send its header.
@@ -94,6 +98,7 @@ impl DispatchTraceFile {
 
     fn start(path: PathBuf, sink: impl Write + Send + 'static) -> io::Result<Self> {
         let (records, pending) = mpsc::sync_channel(QUEUE_CAPACITY);
+        let (finished, completion) = mpsc::channel();
         let state = Arc::new(WriterState::default());
         let writer_state = state.clone();
         let writer_path = path.clone();
@@ -108,6 +113,7 @@ impl DispatchTraceFile {
                     drop(writer.into_parts());
                     warn(&writer_path, format_args!("disabled: {err}"));
                 }
+                let _ = finished.send(());
             })
             .map_err(|err| {
                 io::Error::new(
@@ -118,22 +124,28 @@ impl DispatchTraceFile {
                     ),
                 )
             })?;
+        // Writer I/O completion is sufficient. Joining the thread would also wait for its
+        // thread-local destructors, which can block after the last flush has returned.
+        drop(thread);
         Ok(Self {
             path,
-            writer: Some(Writer { records, thread }),
+            writer: Some(Writer {
+                records,
+                completion: Mutex::new(completion),
+            }),
             state,
         })
     }
 
     fn enqueue(&self, record: &impl Serialize) {
+        let Some(writer) = &self.writer else {
+            return;
+        };
         let dropped = match serde_json::to_vec(record) {
             Ok(mut line) => {
                 line.push(b'\n');
                 // Keep queued records in order and drop the incoming record if the queue is full.
-                matches!(
-                    self.writer.as_ref().unwrap().records.try_send(line),
-                    Err(TrySendError::Full(_))
-                )
+                matches!(writer.records.try_send(line), Err(TrySendError::Full(_)))
             }
             Err(_) => true,
         };
@@ -145,35 +157,32 @@ impl DispatchTraceFile {
 
 impl Drop for DispatchTraceFile {
     fn drop(&mut self) {
-        let Writer { records, thread } = self.writer.take().unwrap();
+        let Some(Writer {
+            records,
+            completion,
+        }) = self.writer.take()
+        else {
+            return;
+        };
         drop(records);
-        let deadline = Instant::now() + SHUTDOWN_WAIT;
-        while !thread.is_finished() {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                // The writer may be stuck in the kernel. Even stderr can block, so report
-                // the timeout on a separate thread and let the writer finish if it can.
-                let path = std::mem::take(&mut self.path);
-                let (reported, warning) = mpsc::channel();
-                let _ = thread::Builder::new()
-                    .name("aries-dispatch-trace-warning".into())
-                    .spawn(move || {
-                        warn(
-                            &path,
-                            format_args!(
-                                "writer did not finish within {} ms",
-                                SHUTDOWN_WAIT.as_millis()
-                            ),
-                        );
-                        let _ = reported.send(());
-                    });
-                // Give the warning time to reach stderr before a CLI exits.
-                let _ = warning.recv_timeout(WARNING_WAIT);
-                return;
-            }
-            thread::sleep(remaining.min(Duration::from_millis(1)));
+        let Ok(completion) = completion.into_inner() else {
+            return;
+        };
+        if completion.recv_timeout(SHUTDOWN_WAIT) == Err(mpsc::RecvTimeoutError::Timeout) {
+            // Even stderr can block. Schedule the warning without holding up the caller.
+            let path = std::mem::take(&mut self.path);
+            let _ = thread::Builder::new()
+                .name("aries-dispatch-trace-warning".into())
+                .spawn(move || {
+                    warn(
+                        &path,
+                        format_args!(
+                            "writer did not finish within {} ms",
+                            SHUTDOWN_WAIT.as_millis()
+                        ),
+                    );
+                });
         }
-        let _ = thread.join();
     }
 }
 
@@ -261,12 +270,19 @@ impl DispatchTrace {
 
 /// The disabled implementation compiles out timing bookkeeping at every I/O hook.
 pub(super) trait DispatchRecorder {
+    #[inline(always)]
     fn dma_in(&mut self, _start: Instant, _end: Instant, _bytes: usize) {}
+    #[inline(always)]
     fn imem(&mut self, _start: Instant, _end: Instant) {}
+    #[inline(always)]
     fn dma_out(&mut self, _start: Instant, _end: Instant, _bytes: usize) {}
+    #[inline(always)]
     fn host_copy(&mut self, _start: Instant, _end: Instant) {}
+    #[inline(always)]
     fn submitted(&mut self, _core_mask: u32, _start: Instant, _end: Instant, _done: bool) {}
+    #[inline(always)]
     fn submit_failed(&mut self, _core_mask: u32, _start: Instant) {}
+    #[inline(always)]
     fn waited(&mut self, _start: Instant, _end: Instant, _done: bool) {}
 }
 
@@ -521,6 +537,86 @@ pub(super) mod tests {
         assert_eq!(
             lines.last().unwrap(),
             &serde_json::json!({ "kind": "summary", "dropped_records": 3 })
+        );
+    }
+
+    #[test]
+    fn trace_shutdown_returns_while_writer_thread_local_cleanup_is_blocked() {
+        struct BlockedCleanup {
+            started: mpsc::Sender<()>,
+            release: Receiver<()>,
+        }
+
+        impl Drop for BlockedCleanup {
+            fn drop(&mut self) {
+                let _ = self.started.send(());
+                let _ = self.release.recv();
+            }
+        }
+
+        thread_local! {
+            static CLEANUP: std::cell::RefCell<Option<BlockedCleanup>> = const {
+                std::cell::RefCell::new(None)
+            };
+        }
+
+        struct WriterWithCleanup {
+            inner: MemoryWriter,
+            cleanup: Option<BlockedCleanup>,
+        }
+
+        impl Write for WriterWithCleanup {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if let Some(cleanup) = self.cleanup.take() {
+                    CLEANUP.with(|slot| slot.replace(Some(cleanup)));
+                }
+                self.inner.write(bytes)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.inner.flush()
+            }
+        }
+
+        let (started, cleanup) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let (returned, shutdown) = mpsc::channel();
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let trace = DispatchTrace::new(
+            DispatchTraceFile::with_writer(
+                "blocked-cleanup.jsonl".into(),
+                WriterWithCleanup {
+                    inner: MemoryWriter {
+                        block: None,
+                        bytes: bytes.clone(),
+                    },
+                    cleanup: Some(BlockedCleanup {
+                        started,
+                        release: resume,
+                    }),
+                },
+            ),
+            Instant::now(),
+        );
+        trace.write_header(Path::new("test.mxqpack"));
+        let closer = thread::spawn(move || {
+            drop(trace);
+            returned.send(()).unwrap();
+        });
+
+        let timeout = Duration::from_secs(5);
+        cleanup
+            .recv_timeout(timeout)
+            .expect("writer entered thread-local cleanup");
+        let finished = shutdown.recv_timeout(timeout);
+        release.send(()).unwrap();
+        closer.join().unwrap();
+        finished.expect("trace shutdown returned while thread-local cleanup was blocked");
+        let lines = lines(&bytes.lock().unwrap());
+        assert_eq!(lines.len(), 2);
+        assert_eq!(
+            lines[1],
+            serde_json::json!({ "kind": "summary", "dropped_records": 0 })
         );
     }
 

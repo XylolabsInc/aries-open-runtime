@@ -40,15 +40,40 @@ use crate::error::{ExtRuntimeError, Result};
 use crate::schema::ArchFamily;
 
 mod dispatch_trace;
-pub(crate) use dispatch_trace::{DispatchPhase, DispatchTraceFile};
+pub use dispatch_trace::DispatchPhase;
+pub(crate) use dispatch_trace::DispatchTraceFile;
 use dispatch_trace::{DispatchRecorder, DispatchTrace, TraceContext, TracedDispatch};
 
-// Specialize the dispatch body for either a trace recorder or a no-op recorder. This keeps a
-// single opt-in check per dispatch and no trace bookkeeping or extra clock reads when disabled.
+// Select a specialization at the public inference entry point, before any token or dispatch
+// loops. The false specialization compiles out the trace checks and context updates.
+macro_rules! run_with_dispatch_trace {
+    ($runner:ident, $method:ident($($arg:expr),* $(,)?)) => {
+        if $runner.io.as_ref().is_some_and(SharedIoArena::dispatch_trace_enabled) {
+            $runner.$method::<true>($($arg),*)
+        } else {
+            $runner.$method::<false>($($arg),*)
+        }
+    };
+}
+pub(crate) use run_with_dispatch_trace;
+
 macro_rules! trace_dispatch {
-    ($counters:expr, $context:expr, $site:literal, $shard:expr, $rows:expr, |$trace:ident| $body:block) => {{
-        if let Some(sink) = $counters.trace.as_ref().filter(|sink| sink.is_enabled()) {
-            let mut $trace = TracedDispatch::new(sink, $context, $site, $shard, $rows);
+    ($enabled:ident, $arena:ident, $offset:expr, $site:literal, $shard:expr, $rows:expr, |$trace:ident| $body:block) => {{
+        if $enabled
+            && let Some(trace) = $arena
+                .trace
+                .as_ref()
+                .filter(|trace| trace.sink.is_enabled())
+                .cloned()
+        {
+            // Keep the sink alive independently of the mutable arena borrow for this dispatch.
+            let mut $trace = TracedDispatch::new(
+                &trace.sink,
+                trace.context.at_offset($offset),
+                $site,
+                $shard,
+                $rows,
+            );
             $body
         } else {
             let mut $trace = ();
@@ -295,7 +320,6 @@ pub(crate) struct DispatchCounters {
     dma_out_ns: std::sync::atomic::AtomicU64,
     dequant_ns: std::sync::atomic::AtomicU64,
     host_phase_ns: [std::sync::atomic::AtomicU64; 4],
-    trace: Option<DispatchTrace>,
 }
 
 /// Snapshot of [`DispatchCounters`].
@@ -1652,6 +1676,12 @@ fn arena_read(
     })
 }
 
+#[derive(Clone)]
+struct ArenaDispatchTrace {
+    sink: Arc<DispatchTrace>,
+    context: TraceContext,
+}
+
 pub(crate) struct SharedIoArena {
     dev: Arc<dyn AriesDevice>,
     _in_ddr: DdrAllocation,
@@ -1672,7 +1702,6 @@ pub(crate) struct SharedIoArena {
     shared_io_enabled: bool,
     aborted_reason: Option<String>,
     counters: Arc<DispatchCounters>,
-    trace_context: TraceContext,
     /// Core mask of dispatches whose completion has not been confirmed (`0` = none).
     inflight: u32,
     /// Exact-size pins above the polled-DMA threshold are registered as this many page-aligned
@@ -1690,6 +1719,7 @@ pub(crate) struct SharedIoArena {
     /// I/O ranges of the dispatch in flight, which [`SlotDma`] transfers must stay clear of.
     /// Only an arena with a second slot keeps one, so the one-slot path takes no lock.
     ledger: Option<Arc<Mutex<DispatchLedger>>>,
+    trace: Option<ArenaDispatchTrace>,
 }
 
 /// Lock `ledger`, recovering it if a panic poisoned the mutex: the fields stay meaningful, and
@@ -1782,7 +1812,6 @@ impl SharedIoArena {
             shared_io_enabled,
             aborted_reason: None,
             counters: Arc::default(),
-            trace_context: TraceContext::default(),
             inflight: 0,
             pin_parts: io_pin_parts_from(std::env::var("ARIES_IO_PIN_PARTS").ok().as_deref()),
             poll_threshold: dev
@@ -1793,6 +1822,7 @@ impl SharedIoArena {
             dma_threads: io_dma_threads_from(std::env::var("ARIES_IO_DMA_THREADS").ok().as_deref()),
             slot1: None,
             ledger: None,
+            trace: None,
         })
     }
 
@@ -2008,27 +2038,35 @@ impl SharedIoArena {
         file: Option<DispatchTraceFile>,
         load_start: Instant,
     ) -> Self {
-        if let Some(file) = file {
-            self.counters = Arc::new(DispatchCounters {
-                trace: Some(DispatchTrace::new(file, load_start)),
-                ..DispatchCounters::default()
-            });
-        }
+        self.trace = file.map(|file| ArenaDispatchTrace {
+            sink: Arc::new(DispatchTrace::new(file, load_start)),
+            context: TraceContext::default(),
+        });
         self
     }
 
     pub(crate) fn write_dispatch_trace_header(&self, pack: &Path) {
-        if let Some(trace) = &self.counters.trace {
-            trace.write_header(pack);
+        if let Some(trace) = &self.trace {
+            trace.sink.write_header(pack);
         }
     }
 
+    pub(crate) fn dispatch_trace_enabled(&self) -> bool {
+        self.trace
+            .as_ref()
+            .is_some_and(|trace| trace.sink.is_enabled())
+    }
+
     pub(crate) fn set_dispatch_context(&mut self, phase: DispatchPhase, token: usize) {
-        self.trace_context = TraceContext { phase, token };
+        if let Some(trace) = &mut self.trace {
+            trace.context = TraceContext { phase, token };
+        }
     }
 
     pub(crate) fn set_dispatch_token(&mut self, token: usize) {
-        self.trace_context.token = token;
+        if let Some(trace) = &mut self.trace {
+            trace.context.token = token;
+        }
     }
 
     fn in_buf_for_len(&mut self, len: usize) -> Result<&mut PinnedHostBuffer> {
@@ -2122,6 +2160,8 @@ impl SharedIoArena {
     /// whose `dma_unpin` still fails remains retained in the arena so its backing storage is never
     /// freed while registered on the device.
     pub(crate) fn shutdown(&mut self) -> Result<()> {
+        // Taking the sink closes the producer once, even if DMA cleanup needs a retry.
+        drop(self.trace.take());
         let mut first_err: Option<String> = None;
         let mut record_err = |label: &str, err: aries_rt::RuntimeError| {
             if first_err.is_none() {
@@ -5369,7 +5409,7 @@ fn load_sharded_proj_inner(
     let active_arena = io.filter(|a| a.shared_io_enabled);
     let effective_shared_io = io.map_or(shared_io, |a| a.shared_io_enabled);
     let shared_base = active_arena.map(|a| (a.in_phy, a.out_phy));
-    let trace = io.and_then(|arena| arena.counters.trace.as_ref());
+    let trace = io.and_then(|arena| arena.trace.as_ref());
     let single = format!("{base_name}.mxq");
     if reader.manifest().find_entry(&single).is_some() {
         let raw = reader.read_entry(&single)?;
@@ -5386,7 +5426,7 @@ fn load_sharded_proj_inner(
             trace.is_some(),
         )?;
         if let Some(trace) = trace {
-            trace.note_mode(sg.exec_mode);
+            trace.sink.note_mode(sg.exec_mode);
         }
         if let Some(arena) = active_arena {
             let max_in = sg.max_in_bytes();
@@ -5449,7 +5489,7 @@ fn load_sharded_proj_inner(
             trace.is_some(),
         )?;
         if let Some(trace) = trace {
-            trace.note_mode(sg.exec_mode);
+            trace.sink.note_mode(sg.exec_mode);
         }
         let stride = align_up_4k(sg.max_out_bytes())?;
         let next_off = wave_out_off.checked_add(stride).ok_or_else(|| {
@@ -5620,7 +5660,7 @@ fn dequant_o16_into(raw: &[u8], n: usize, out_scales: &[f32], inv_ratio: f32, ds
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn run_sharded_proj(
+pub(crate) fn run_sharded_proj<const TRACE: bool>(
     proj: &ShardedProj,
     x_f32: &[f32],
     backend: &PackBackend,
@@ -5630,11 +5670,11 @@ pub(crate) fn run_sharded_proj(
     dst: &mut [f32],
     npu_ns: &mut u64,
 ) -> Result<()> {
-    run_sharded_proj_at_offset(proj, x_f32, backend, dev, io, timeout_ms, dst, npu_ns, 0)
+    run_sharded_proj_at_offset::<TRACE>(proj, x_f32, backend, dev, io, timeout_ms, dst, npu_ns, 0)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_sharded_proj_at_offset(
+fn run_sharded_proj_at_offset<const TRACE: bool>(
     proj: &ShardedProj,
     x_f32: &[f32],
     backend: &PackBackend,
@@ -5706,51 +5746,43 @@ fn run_sharded_proj_at_offset(
     let mut global_off = 0usize;
 
     for chunk in proj.shards.chunks(proj.wave_size()) {
-        trace_dispatch!(
-            counters,
-            io.trace_context.at_offset(token_offset),
-            "m1",
-            &chunk[0],
-            1,
-            |trace| {
-                let (core_mask, inv_ratios) =
-                    io.stage_wave(dev.as_ref(), chunk, x_f32, &mut trace)?;
-                let op = CqBatchOp {
-                    core_mask,
-                    cq_value: 0,
-                    flags: ARIES_OPEN_OP_WAIT_DONE,
-                    timeout_ms,
-                };
-                io.submit_dispatch(
-                    dev.as_ref(),
-                    op,
-                    None,
-                    || format!("{}: submit_batch", chunk[0].name),
-                    npu_ns,
-                    &mut trace,
-                )?;
+        trace_dispatch!(TRACE, io, token_offset, "m1", &chunk[0], 1, |trace| {
+            let (core_mask, inv_ratios) = io.stage_wave(dev.as_ref(), chunk, x_f32, &mut trace)?;
+            let op = CqBatchOp {
+                core_mask,
+                cq_value: 0,
+                flags: ARIES_OPEN_OP_WAIT_DONE,
+                timeout_ms,
+            };
+            io.submit_dispatch(
+                dev.as_ref(),
+                op,
+                None,
+                || format!("{}: submit_batch", chunk[0].name),
+                npu_ns,
+                &mut trace,
+            )?;
 
-                let wave_start = io.read_wave_output(chunk, &mut trace)?;
-                for (idx, p) in chunk.iter().enumerate() {
-                    let end = checked_dimension(global_off.checked_add(p.n), &p.name)?;
-                    let output = dst.get_mut(global_off..end).ok_or_else(|| {
-                        ExtRuntimeError::Validation(format!(
-                            "{}: output range {global_off}..{end} exceeds projection output capacity",
-                            p.name
-                        ))
-                    })?;
-                    let raw = io.read_shard_output(p, wave_start, &mut trace)?;
-                    let t_dequant = Instant::now();
-                    if p.out_is_16 {
-                        dequant_o16_into(raw, p.n, &p.out_scales, inv_ratios[idx], output);
-                    } else {
-                        dequant_into(raw, &p.out_scales, inv_ratios[idx], output);
-                    }
-                    counters.dequant_since(t_dequant);
-                    global_off = end;
+            let wave_start = io.read_wave_output(chunk, &mut trace)?;
+            for (idx, p) in chunk.iter().enumerate() {
+                let end = checked_dimension(global_off.checked_add(p.n), &p.name)?;
+                let output = dst.get_mut(global_off..end).ok_or_else(|| {
+                    ExtRuntimeError::Validation(format!(
+                        "{}: output range {global_off}..{end} exceeds projection output capacity",
+                        p.name
+                    ))
+                })?;
+                let raw = io.read_shard_output(p, wave_start, &mut trace)?;
+                let t_dequant = Instant::now();
+                if p.out_is_16 {
+                    dequant_o16_into(raw, p.n, &p.out_scales, inv_ratios[idx], output);
+                } else {
+                    dequant_into(raw, &p.out_scales, inv_ratios[idx], output);
                 }
+                counters.dequant_since(t_dequant);
+                global_off = end;
             }
-        );
+        });
     }
     Ok(())
 }
@@ -6232,7 +6264,7 @@ impl SlotDma {
     }
 }
 
-pub(crate) struct PrefillNpu<'a> {
+pub(crate) struct PrefillNpu<'a, const TRACE: bool> {
     pub(crate) backend: &'a PackBackend,
     pub(crate) dev: Option<&'a Arc<dyn AriesDevice>>,
     pub(crate) io: Option<&'a mut SharedIoArena>,
@@ -6704,7 +6736,7 @@ fn stage_single_dispatch(proj: &ShardedProj, rows: usize, x_rows: &[f32]) -> Opt
     })
 }
 
-impl PrefillNpu<'_> {
+impl<const TRACE: bool> PrefillNpu<'_, TRACE> {
     pub(crate) fn has_device(&self) -> bool {
         !matches!(self.backend, PackBackend::CpuSim) && self.dev.is_some() && self.io.is_some()
     }
@@ -6720,7 +6752,7 @@ impl PrefillNpu<'_> {
         overlap: &mut Option<OverlapFn<'_>>,
     ) -> Result<()> {
         match overlap.take() {
-            Some(f) => run_sharded_proj_batched_overlap(
+            Some(f) => run_sharded_proj_batched_overlap::<TRACE>(
                 proj,
                 rows,
                 x_rows,
@@ -6732,7 +6764,7 @@ impl PrefillNpu<'_> {
                 self.npu_ns,
                 f,
             ),
-            None => run_sharded_proj_batched(
+            None => run_sharded_proj_batched::<TRACE>(
                 proj,
                 rows,
                 x_rows,
@@ -6755,8 +6787,9 @@ impl PrefillNpu<'_> {
         let io = self.io.as_deref().expect("SharedIoArena required");
         let counters = io.counters();
         trace_dispatch!(
-            counters,
-            io.trace_context,
+            TRACE,
+            io,
+            0,
             "staged",
             &proj.shards[0],
             staged.m_rows,
@@ -7029,8 +7062,8 @@ pub(crate) fn prefill_flush<B: Copy, S: PrefillChunk<B>>(
 
 /// Dispatch NPU phase `jobs`. Staged jobs are launched, overlapped, waited for, and leave their
 /// raw output pending for [`prefill_finish`]; other jobs run on the regular batched path.
-pub(crate) fn prefill_dispatch<B: Copy, S: PrefillChunk<B>>(
-    npu: &mut PrefillNpu<'_>,
+pub(crate) fn prefill_dispatch<B: Copy, S: PrefillChunk<B>, const TRACE: bool>(
+    npu: &mut PrefillNpu<'_, TRACE>,
     jobs: &[PrefillJob<'_, B>],
     st: &mut S,
     overlap: Option<OverlapFn<'_>>,
@@ -7238,13 +7271,14 @@ fn wait_dispatch(
     });
     let t_done = Instant::now();
     *npu_ns += t_done.duration_since(t_wait).as_nanos() as u64;
-    trace.waited(t_wait, t_done, waited.is_ok());
     match waited {
         Ok(()) => {
+            trace.waited(t_wait, t_done, true);
             io.end_dispatch();
             Ok(())
         }
         Err(e) => {
+            trace.waited(t_wait, t_done, false);
             let msg = format!("{label} wait_done: {e}");
             io.mark_aborted(msg.clone());
             Err(ExtRuntimeError::Validation(msg))
@@ -7320,7 +7354,7 @@ pub(crate) type PrefillNpuFn<'a, S> =
 /// `[rows_valid, total_n]` into `dst_rows`. Uses resident multi-variant MXQv8 prefill variants
 /// (`M > 1`) when present and falls back seamlessly to `M = 1` per row otherwise.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn run_sharded_proj_batched(
+pub(crate) fn run_sharded_proj_batched<const TRACE: bool>(
     proj: &ShardedProj,
     rows_valid: usize,
     x_rows: &[f32],
@@ -7332,7 +7366,7 @@ pub(crate) fn run_sharded_proj_batched(
     npu_ns: &mut u64,
 ) -> Result<()> {
     let mut overlap = None;
-    run_sharded_proj_batched_impl(
+    run_sharded_proj_batched_impl::<TRACE>(
         proj,
         rows_valid,
         x_rows,
@@ -7355,7 +7389,7 @@ pub(crate) fn run_sharded_proj_batched(
 /// paths it runs after the projection completes. `npu_ns` charges only the blocking submit and
 /// wait time, so NPU time hidden behind `overlap` is not counted.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn run_sharded_proj_batched_overlap(
+pub(crate) fn run_sharded_proj_batched_overlap<const TRACE: bool>(
     proj: &ShardedProj,
     rows_valid: usize,
     x_rows: &[f32],
@@ -7368,7 +7402,7 @@ pub(crate) fn run_sharded_proj_batched_overlap(
     overlap: OverlapFn<'_>,
 ) -> Result<()> {
     let mut pending = Some(overlap);
-    run_sharded_proj_batched_impl(
+    run_sharded_proj_batched_impl::<TRACE>(
         proj,
         rows_valid,
         x_rows,
@@ -7387,7 +7421,7 @@ pub(crate) fn run_sharded_proj_batched_overlap(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_sharded_proj_batched_impl(
+fn run_sharded_proj_batched_impl<const TRACE: bool>(
     proj: &ShardedProj,
     rows_valid: usize,
     x_rows: &[f32],
@@ -7434,7 +7468,7 @@ fn run_sharded_proj_batched_impl(
     let batched = proj.common_prefill_rows_iter().next().is_some();
     if rows_valid == 1 || !batched || matches!(backend, PackBackend::CpuSim) {
         for r in 0..rows_valid {
-            run_sharded_proj_at_offset(
+            run_sharded_proj_at_offset::<TRACE>(
                 proj,
                 &x_rows[r * k..(r + 1) * k],
                 backend,
@@ -7458,7 +7492,7 @@ fn run_sharded_proj_batched_impl(
     while row_off < rows_valid {
         let rem = rows_valid - row_off;
         if rem == 1 {
-            run_sharded_proj_at_offset(
+            run_sharded_proj_at_offset::<TRACE>(
                 proj,
                 &x_rows[row_off * k..(row_off + 1) * k],
                 backend,
@@ -7489,8 +7523,9 @@ fn run_sharded_proj_batched_impl(
         let mut global_off = 0usize;
         for chunk in proj.shards.chunks(proj.wave_size()) {
             trace_dispatch!(
-                counters,
-                io_ref.trace_context.at_offset(row_off),
+                TRACE,
+                io_ref,
+                row_off,
                 "batched",
                 &chunk[0],
                 m_var,
@@ -7667,7 +7702,7 @@ fn argmax_raw_o16_bytes(raw: &[u8], n: usize, out_scales: &[f32], inv_ratio: f32
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn run_sharded_argmax(
+pub(crate) fn run_sharded_argmax<const TRACE: bool>(
     proj: &ShardedProj,
     x_f32: &[f32],
     backend: &PackBackend,
@@ -7680,7 +7715,7 @@ pub(crate) fn run_sharded_argmax(
     let total_n = proj.validate_buffers(x_f32.len(), scratch_logits.len())?;
     if matches!(backend, PackBackend::CpuSim) {
         let scratch_logits = &mut scratch_logits[..total_n];
-        run_sharded_proj(
+        run_sharded_proj::<TRACE>(
             proj,
             x_f32,
             backend,
@@ -7708,47 +7743,39 @@ pub(crate) fn run_sharded_argmax(
     let mut best = (0usize, f32::NEG_INFINITY);
 
     for chunk in proj.shards.chunks(proj.wave_size()) {
-        trace_dispatch!(
-            counters,
-            io.trace_context,
-            "argmax",
-            &chunk[0],
-            1,
-            |trace| {
-                let (core_mask, inv_ratios) =
-                    io.stage_wave(dev.as_ref(), chunk, x_f32, &mut trace)?;
-                let op = CqBatchOp {
-                    core_mask,
-                    cq_value: 0,
-                    flags: ARIES_OPEN_OP_WAIT_DONE,
-                    timeout_ms,
-                };
-                io.submit_dispatch(
-                    dev.as_ref(),
-                    op,
-                    None,
-                    || format!("{}: submit_batch", chunk[0].name),
-                    npu_ns,
-                    &mut trace,
-                )?;
+        trace_dispatch!(TRACE, io, 0, "argmax", &chunk[0], 1, |trace| {
+            let (core_mask, inv_ratios) = io.stage_wave(dev.as_ref(), chunk, x_f32, &mut trace)?;
+            let op = CqBatchOp {
+                core_mask,
+                cq_value: 0,
+                flags: ARIES_OPEN_OP_WAIT_DONE,
+                timeout_ms,
+            };
+            io.submit_dispatch(
+                dev.as_ref(),
+                op,
+                None,
+                || format!("{}: submit_batch", chunk[0].name),
+                npu_ns,
+                &mut trace,
+            )?;
 
-                let wave_start = io.read_wave_output(chunk, &mut trace)?;
-                for (idx, p) in chunk.iter().enumerate() {
-                    let raw = io.read_shard_output(p, wave_start, &mut trace)?;
-                    let t_dequant = Instant::now();
-                    let (li, lv) = if p.out_is_16 {
-                        argmax_raw_o16_bytes(raw, p.n, &p.out_scales, inv_ratios[idx])
-                    } else {
-                        argmax_raw_bytes(raw, &p.out_scales, inv_ratios[idx])
-                    };
-                    counters.dequant_since(t_dequant);
-                    if lv > best.1 {
-                        best = (global_off + li, lv);
-                    }
-                    global_off += p.n;
+            let wave_start = io.read_wave_output(chunk, &mut trace)?;
+            for (idx, p) in chunk.iter().enumerate() {
+                let raw = io.read_shard_output(p, wave_start, &mut trace)?;
+                let t_dequant = Instant::now();
+                let (li, lv) = if p.out_is_16 {
+                    argmax_raw_o16_bytes(raw, p.n, &p.out_scales, inv_ratios[idx])
+                } else {
+                    argmax_raw_bytes(raw, &p.out_scales, inv_ratios[idx])
+                };
+                counters.dequant_since(t_dequant);
+                if lv > best.1 {
+                    best = (global_off + li, lv);
                 }
+                global_off += p.n;
             }
-        );
+        });
     }
     Ok(best.0 as u32)
 }
@@ -9677,7 +9704,9 @@ impl Gemma4PackRunner {
         self.ddr_allocated_bytes
     }
 
-    /// Explicitly release all pinned DMA registrations and report any kernel unpin failure.
+    /// Finish any active dispatch trace and release all pinned DMA registrations.
+    ///
+    /// Waits up to 100 ms for the trace writer to drain and flush. Reports kernel unpin failures.
     pub fn shutdown(&mut self) -> Result<()> {
         if let Some(ref mut io) = self.io {
             io.shutdown()?;
@@ -9751,17 +9780,17 @@ impl Gemma4PackRunner {
     /// into `self.scratch.xn` (final-normed + Hadamard-rotated input ready for `lm_head`).
     /// `kv_compact` lets attention read the compact KV copy (`--kv-compact`); only the decode step
     /// of generated tokens sets it.
-    fn forward_to_final_xn(
+    fn forward_to_final_xn<const TRACE: bool>(
         &mut self,
         token_id: usize,
         pos: usize,
         npu_ns: &mut u64,
         kv_compact: bool,
     ) -> Result<()> {
-        self.forward_to_final_xn_embed(None, token_id, pos, npu_ns, kv_compact)
+        self.forward_to_final_xn_embed::<TRACE>(None, token_id, pos, npu_ns, kv_compact)
     }
 
-    fn forward_to_final_xn_embed(
+    fn forward_to_final_xn_embed<const TRACE: bool>(
         &mut self,
         embed: Option<&[f32]>,
         token_id: usize,
@@ -9816,7 +9845,7 @@ impl Gemma4PackRunner {
 
             sc.xn.copy_from_slice(&sc.hidden);
             apply_prep_inplace(&mut sc.xn, hblk, self.ple_model_proj_smooth_inv.as_deref());
-            run_sharded_proj(
+            run_sharded_proj::<TRACE>(
                 self.ple_model_proj.as_ref().expect("ple_model_proj"),
                 &sc.xn,
                 &self.opts.backend,
@@ -9869,7 +9898,7 @@ impl Gemma4PackRunner {
 
             match &layer.attn_proj {
                 AttnProj::QOnly(qp) => {
-                    run_sharded_proj(
+                    run_sharded_proj::<TRACE>(
                         qp,
                         &sc.xn,
                         &self.opts.backend,
@@ -9894,7 +9923,7 @@ impl Gemma4PackRunner {
                     );
                 }
                 AttnProj::FusedQk(qkp) => {
-                    run_sharded_proj(
+                    run_sharded_proj::<TRACE>(
                         qkp,
                         &sc.xn,
                         &self.opts.backend,
@@ -9926,7 +9955,7 @@ impl Gemma4PackRunner {
                     );
                 }
                 AttnProj::FusedQkv(qkvp) => {
-                    run_sharded_proj(
+                    run_sharded_proj::<TRACE>(
                         qkvp,
                         &sc.xn,
                         &self.opts.backend,
@@ -9957,7 +9986,7 @@ impl Gemma4PackRunner {
                     );
                 }
                 AttnProj::SeparateQk { q, k } => {
-                    run_sharded_proj(
+                    run_sharded_proj::<TRACE>(
                         q,
                         &sc.xn,
                         &self.opts.backend,
@@ -9967,7 +9996,7 @@ impl Gemma4PackRunner {
                         &mut sc.qkv_buf[..q_dim],
                         npu_ns,
                     )?;
-                    run_sharded_proj(
+                    run_sharded_proj::<TRACE>(
                         k,
                         &sc.xn,
                         &self.opts.backend,
@@ -9999,7 +10028,7 @@ impl Gemma4PackRunner {
                     );
                 }
                 AttnProj::SeparateQkv { q, k, v } => {
-                    run_sharded_proj(
+                    run_sharded_proj::<TRACE>(
                         q,
                         &sc.xn,
                         &self.opts.backend,
@@ -10009,7 +10038,7 @@ impl Gemma4PackRunner {
                         &mut sc.qkv_buf[..q_dim],
                         npu_ns,
                     )?;
-                    run_sharded_proj(
+                    run_sharded_proj::<TRACE>(
                         k,
                         &sc.xn,
                         &self.opts.backend,
@@ -10019,7 +10048,7 @@ impl Gemma4PackRunner {
                         &mut sc.qkv_buf[q_dim..q_dim + kv_dim],
                         npu_ns,
                     )?;
-                    run_sharded_proj(
+                    run_sharded_proj::<TRACE>(
                         v,
                         &sc.xn,
                         &self.opts.backend,
@@ -10057,7 +10086,7 @@ impl Gemma4PackRunner {
                 hblk,
                 layer.o_smooth_inv.as_deref(),
             );
-            run_sharded_proj(
+            run_sharded_proj::<TRACE>(
                 &layer.o_proj,
                 &sc.attn_buf[..q_dim],
                 &self.opts.backend,
@@ -10075,7 +10104,7 @@ impl Gemma4PackRunner {
             }
             match &layer.gate_up {
                 MlpGateUp::Fused(gu) => {
-                    run_sharded_proj(
+                    run_sharded_proj::<TRACE>(
                         gu,
                         &sc.xn,
                         &self.opts.backend,
@@ -10087,7 +10116,7 @@ impl Gemma4PackRunner {
                     )?;
                 }
                 MlpGateUp::Separate { gate, up } => {
-                    run_sharded_proj(
+                    run_sharded_proj::<TRACE>(
                         gate,
                         &sc.xn,
                         &self.opts.backend,
@@ -10097,7 +10126,7 @@ impl Gemma4PackRunner {
                         &mut sc.gu_buf[..inter],
                         npu_ns,
                     )?;
-                    run_sharded_proj(
+                    run_sharded_proj::<TRACE>(
                         up,
                         &sc.xn,
                         &self.opts.backend,
@@ -10119,7 +10148,7 @@ impl Gemma4PackRunner {
                 hblk,
                 layer.down_smooth_inv.as_deref(),
             );
-            run_sharded_proj(
+            run_sharded_proj::<TRACE>(
                 &layer.down_proj,
                 &sc.act_buf[..inter],
                 &self.opts.backend,
@@ -10134,7 +10163,7 @@ impl Gemma4PackRunner {
             if has_ple {
                 sc.xn.copy_from_slice(&sc.hidden);
                 apply_prep_inplace(&mut sc.xn, hblk, layer.ple_gate_smooth_inv.as_deref());
-                run_sharded_proj(
+                run_sharded_proj::<TRACE>(
                     layer.ple_gate.as_ref().expect("ple_gate"),
                     &sc.xn,
                     &self.opts.backend,
@@ -10151,7 +10180,7 @@ impl Gemma4PackRunner {
                     hblk,
                     layer.ple_proj_smooth_inv.as_deref(),
                 );
-                run_sharded_proj(
+                run_sharded_proj::<TRACE>(
                     layer.ple_proj.as_ref().expect("ple_proj"),
                     &sc.pg_buf[..ple_dim],
                     &self.opts.backend,
@@ -10180,8 +10209,9 @@ impl Gemma4PackRunner {
         Ok(())
     }
 
-    /// Run a single autoregressive token step at position `pos`, returning full softcapped logits
-    /// if `compute_logits` is true (or `None` during intermediate prefill tokens to skip `lm_head`).
+    /// Run an autoregressive decode step at position `pos`, returning full softcapped logits when requested.
+    /// Use [`Self::step_token_with_phase`] to label prompt processing or evaluation in the trace.
+    #[inline]
     pub fn step_token(
         &mut self,
         token_id: usize,
@@ -10189,19 +10219,44 @@ impl Gemma4PackRunner {
         compute_logits: bool,
         npu_ns: &mut u64,
     ) -> Result<Option<Vec<f32>>> {
-        if let Some(io) = &mut self.io {
-            io.set_dispatch_context(DispatchPhase::Prefill, pos);
+        self.step_token_with_phase(token_id, pos, compute_logits, npu_ns, DispatchPhase::Decode)
+    }
+
+    /// Run a token step with an explicit trace phase. When `compute_logits` is false, skip the
+    /// LM head and return `None`.
+    pub fn step_token_with_phase(
+        &mut self,
+        token_id: usize,
+        pos: usize,
+        compute_logits: bool,
+        npu_ns: &mut u64,
+        phase: DispatchPhase,
+    ) -> Result<Option<Vec<f32>>> {
+        if let Some(io) = self.io.as_mut().filter(|io| io.dispatch_trace_enabled()) {
+            io.set_dispatch_context(phase, pos);
+            self.step_token_impl::<true>(token_id, pos, compute_logits, npu_ns)
+        } else {
+            self.step_token_impl::<false>(token_id, pos, compute_logits, npu_ns)
         }
-        self.forward_to_final_xn(token_id, pos, npu_ns, false)?;
+    }
+
+    fn step_token_impl<const TRACE: bool>(
+        &mut self,
+        token_id: usize,
+        pos: usize,
+        compute_logits: bool,
+        npu_ns: &mut u64,
+    ) -> Result<Option<Vec<f32>>> {
+        self.forward_to_final_xn::<TRACE>(token_id, pos, npu_ns, false)?;
         if !compute_logits {
             return Ok(None);
         }
-        self.compute_logits(npu_ns)?;
+        self.compute_logits::<TRACE>(npu_ns)?;
         Ok(Some(self.scratch.logits.clone()))
     }
 
-    fn compute_logits(&mut self, npu_ns: &mut u64) -> Result<()> {
-        run_sharded_proj(
+    fn compute_logits<const TRACE: bool>(&mut self, npu_ns: &mut u64) -> Result<()> {
+        run_sharded_proj::<TRACE>(
             &self.lm_head,
             &self.scratch.xn,
             &self.opts.backend,
@@ -10250,7 +10305,7 @@ impl Gemma4PackRunner {
     /// Layer-major batched causal prefill over `prompt_ids` (`0..prompt_ids.len()`), populating
     /// every layer's KV cache and writing the last token's normalized+rotated final hidden state
     /// into `self.scratch.xn`. When `collect_all_xn` is true, returns one final `xn` per prompt token.
-    fn forward_prompt_batched(
+    fn forward_prompt_batched<const TRACE: bool>(
         &mut self,
         prompt_ids: &[u32],
         collect_all_xn: bool,
@@ -10258,14 +10313,24 @@ impl Gemma4PackRunner {
     ) -> Result<Vec<Vec<f32>>> {
         let chunk_cap = self.batched_prefill_chunk_size().max(1);
         if self.opts.prefill_overlap && prompt_ids.len() > chunk_cap {
-            self.forward_prompt_batched_overlap(prompt_ids, collect_all_xn, npu_ns, chunk_cap)
+            self.forward_prompt_batched_overlap::<TRACE>(
+                prompt_ids,
+                collect_all_xn,
+                npu_ns,
+                chunk_cap,
+            )
         } else {
-            self.forward_prompt_batched_chunked(prompt_ids, collect_all_xn, npu_ns, chunk_cap)
+            self.forward_prompt_batched_chunked::<TRACE>(
+                prompt_ids,
+                collect_all_xn,
+                npu_ns,
+                chunk_cap,
+            )
         }
     }
 
     /// Sequential batched prefill over chunks of at most `chunk_cap` prompt tokens.
-    fn forward_prompt_batched_chunked(
+    fn forward_prompt_batched_chunked<const TRACE: bool>(
         &mut self,
         prompt_ids: &[u32],
         collect_all_xn: bool,
@@ -10308,7 +10373,7 @@ impl Gemma4PackRunner {
 
         let mut chunk_start = 0usize;
         while chunk_start < prompt_ids.len() {
-            if let Some(io) = &mut self.io {
+            if TRACE && let Some(io) = &mut self.io {
                 io.set_dispatch_token(chunk_start);
             }
             let chunk_end = (chunk_start + chunk_cap).min(prompt_ids.len());
@@ -10342,7 +10407,7 @@ impl Gemma4PackRunner {
                     apply_prep_inplace(xn_r, hblk, self.ple_model_proj_smooth_inv.as_deref());
                 }
                 let mut ctx_all_rows = vec![0.0f32; c * total_ple];
-                run_sharded_proj_batched(
+                run_sharded_proj_batched::<TRACE>(
                     self.ple_model_proj.as_ref().expect("ple_model_proj"),
                     c,
                     &xn_rows,
@@ -10416,7 +10481,7 @@ impl Gemma4PackRunner {
                 match &layer.attn_proj {
                     AttnProj::QOnly(qp) => {
                         let mut q_rows = vec![0.0f32; c * q_dim];
-                        run_sharded_proj_batched(
+                        run_sharded_proj_batched::<TRACE>(
                             qp,
                             c,
                             &xn_rows,
@@ -10448,7 +10513,7 @@ impl Gemma4PackRunner {
                     AttnProj::FusedQk(qkp) => {
                         let stride = q_dim + kv_dim;
                         let mut qk_rows = vec![0.0f32; c * stride];
-                        run_sharded_proj_batched(
+                        run_sharded_proj_batched::<TRACE>(
                             qkp,
                             c,
                             &xn_rows,
@@ -10487,7 +10552,7 @@ impl Gemma4PackRunner {
                     AttnProj::FusedQkv(qkvp) => {
                         let stride = q_dim + 2 * kv_dim;
                         let mut qkv_rows = vec![0.0f32; c * stride];
-                        run_sharded_proj_batched(
+                        run_sharded_proj_batched::<TRACE>(
                             qkvp,
                             c,
                             &xn_rows,
@@ -10525,7 +10590,7 @@ impl Gemma4PackRunner {
                     AttnProj::SeparateQk { q, k } => {
                         let mut q_rows = vec![0.0f32; c * q_dim];
                         let mut k_rows = vec![0.0f32; c * kv_dim];
-                        run_sharded_proj_batched(
+                        run_sharded_proj_batched::<TRACE>(
                             q,
                             c,
                             &xn_rows,
@@ -10536,7 +10601,7 @@ impl Gemma4PackRunner {
                             &mut q_rows,
                             npu_ns,
                         )?;
-                        run_sharded_proj_batched(
+                        run_sharded_proj_batched::<TRACE>(
                             k,
                             c,
                             &xn_rows,
@@ -10576,7 +10641,7 @@ impl Gemma4PackRunner {
                         let mut q_rows = vec![0.0f32; c * q_dim];
                         let mut k_rows = vec![0.0f32; c * kv_dim];
                         let mut v_rows = vec![0.0f32; c * kv_dim];
-                        run_sharded_proj_batched(
+                        run_sharded_proj_batched::<TRACE>(
                             q,
                             c,
                             &xn_rows,
@@ -10587,7 +10652,7 @@ impl Gemma4PackRunner {
                             &mut q_rows,
                             npu_ns,
                         )?;
-                        run_sharded_proj_batched(
+                        run_sharded_proj_batched::<TRACE>(
                             k,
                             c,
                             &xn_rows,
@@ -10598,7 +10663,7 @@ impl Gemma4PackRunner {
                             &mut k_rows,
                             npu_ns,
                         )?;
-                        run_sharded_proj_batched(
+                        run_sharded_proj_batched::<TRACE>(
                             v,
                             c,
                             &xn_rows,
@@ -10642,7 +10707,7 @@ impl Gemma4PackRunner {
                         layer.o_smooth_inv.as_deref(),
                     );
                 }
-                run_sharded_proj_batched(
+                run_sharded_proj_batched::<TRACE>(
                     &layer.o_proj,
                     c,
                     &attn_rows,
@@ -10671,7 +10736,7 @@ impl Gemma4PackRunner {
                 match &layer.gate_up {
                     MlpGateUp::Fused(gu) => {
                         let mut gu_rows = vec![0.0f32; c * 2 * inter];
-                        run_sharded_proj_batched(
+                        run_sharded_proj_batched::<TRACE>(
                             gu,
                             c,
                             &xn_rows,
@@ -10729,7 +10794,7 @@ impl Gemma4PackRunner {
                     MlpGateUp::Separate { gate, up } => {
                         let mut g_rows = vec![0.0f32; c * inter];
                         let mut u_rows = vec![0.0f32; c * inter];
-                        run_sharded_proj_batched(
+                        run_sharded_proj_batched::<TRACE>(
                             gate,
                             c,
                             &xn_rows,
@@ -10740,7 +10805,7 @@ impl Gemma4PackRunner {
                             &mut g_rows,
                             npu_ns,
                         )?;
-                        run_sharded_proj_batched(
+                        run_sharded_proj_batched::<TRACE>(
                             up,
                             c,
                             &xn_rows,
@@ -10789,7 +10854,7 @@ impl Gemma4PackRunner {
                         layer.down_smooth_inv.as_deref(),
                     );
                 }
-                run_sharded_proj_batched(
+                run_sharded_proj_batched::<TRACE>(
                     &layer.down_proj,
                     c,
                     &act_rows,
@@ -10815,7 +10880,7 @@ impl Gemma4PackRunner {
                         xn_r.copy_from_slice(&h_rows[r * h..(r + 1) * h]);
                         apply_prep_inplace(xn_r, hblk, layer.ple_gate_smooth_inv.as_deref());
                     }
-                    run_sharded_proj_batched(
+                    run_sharded_proj_batched::<TRACE>(
                         layer.ple_gate.as_ref().expect("ple_gate"),
                         c,
                         &xn_rows,
@@ -10833,7 +10898,7 @@ impl Gemma4PackRunner {
                         crate::host_simd::gelu_mul_inplace(pg_r, ple_slice);
                         apply_prep_inplace(pg_r, hblk, layer.ple_proj_smooth_inv.as_deref());
                     }
-                    run_sharded_proj_batched(
+                    run_sharded_proj_batched::<TRACE>(
                         layer.ple_proj.as_ref().expect("ple_proj"),
                         c,
                         &pg_rows,
@@ -10895,7 +10960,7 @@ impl Gemma4PackRunner {
     /// Same per-chunk operations as [`Self::forward_prompt_batched`], reordered by
     /// [`run_prefill_pair`] so one chunk's host phase runs while the other chunk's projection
     /// executes on the NPU. Results are bit-identical to the sequential path.
-    fn forward_prompt_batched_overlap(
+    fn forward_prompt_batched_overlap<const TRACE: bool>(
         &mut self,
         prompt_ids: &[u32],
         collect_all_xn: bool,
@@ -10967,7 +11032,7 @@ impl Gemma4PackRunner {
             prompt_len: prompt_ids.len(),
             collect_all_xn,
         };
-        let mut npu = PrefillNpu {
+        let mut npu = PrefillNpu::<TRACE> {
             backend: &opts.backend,
             dev: dev.as_ref(),
             io: io.as_mut(),
@@ -11004,7 +11069,7 @@ impl Gemma4PackRunner {
         };
         let mut npu_phase =
             |st: &mut Gemma4PrefillChunk, k: usize, overlap: Option<OverlapFn<'_>>| {
-                if let Some(io) = npu.io.as_deref_mut() {
+                if TRACE && let Some(io) = npu.io.as_deref_mut() {
                     io.set_dispatch_token(st.start);
                 }
                 prefill_dispatch(&mut npu, &plan.jobs(k), st, overlap)
@@ -11027,29 +11092,38 @@ impl Gemma4PackRunner {
 
     /// Evaluate one logit row per prompt token in sequence order.
     pub fn eval_prompt_logits(&mut self, prompt_ids: &[u32]) -> Result<Vec<f32>> {
+        run_with_dispatch_trace!(self, eval_prompt_logits_impl(prompt_ids))
+    }
+
+    fn eval_prompt_logits_impl<const TRACE: bool>(
+        &mut self,
+        prompt_ids: &[u32],
+    ) -> Result<Vec<f32>> {
         let mut logits =
             prompt_logits_buffer(prompt_ids.len(), self.cfg.vocab_size, self.opts.max_seq_len)?;
-        if let Some(io) = &mut self.io {
+        if TRACE && let Some(io) = &mut self.io {
             io.set_dispatch_context(DispatchPhase::Eval, 0);
         }
         let mut npu_ns = 0;
         if prompt_ids.len() > 1 && self.batched_prefill_chunk_size() > 1 {
-            let xns = self.forward_prompt_batched(prompt_ids, true, &mut npu_ns)?;
-            for (pos, xn) in xns.into_iter().enumerate() {
-                if let Some(io) = &mut self.io {
+            let xns = self.forward_prompt_batched::<TRACE>(prompt_ids, true, &mut npu_ns)?;
+            let mut pos = 0;
+            for xn in xns {
+                if TRACE && let Some(io) = &mut self.io {
                     io.set_dispatch_token(pos);
+                    pos += 1;
                 }
                 self.scratch.xn.copy_from_slice(&xn);
-                self.compute_logits(&mut npu_ns)?;
+                self.compute_logits::<TRACE>(&mut npu_ns)?;
                 logits.extend_from_slice(&self.scratch.logits);
             }
         } else {
             for (pos, &id) in prompt_ids.iter().enumerate() {
-                if let Some(io) = &mut self.io {
+                if TRACE && let Some(io) = &mut self.io {
                     io.set_dispatch_token(pos);
                 }
-                self.forward_to_final_xn(id as usize, pos, &mut npu_ns, false)?;
-                self.compute_logits(&mut npu_ns)?;
+                self.forward_to_final_xn::<TRACE>(id as usize, pos, &mut npu_ns, false)?;
+                self.compute_logits::<TRACE>(&mut npu_ns)?;
                 logits.extend_from_slice(&self.scratch.logits);
             }
         }
@@ -11059,6 +11133,13 @@ impl Gemma4PackRunner {
     /// Prefill `prompt_ids` and compute logits only at the final token position, returning
     /// `(last_logits, prefill_ms, prefill_npu_ms)`.
     pub fn eval_last_logits(&mut self, prompt_ids: &[u32]) -> Result<(Vec<f32>, f64, f64)> {
+        run_with_dispatch_trace!(self, eval_last_logits_impl(prompt_ids))
+    }
+
+    fn eval_last_logits_impl<const TRACE: bool>(
+        &mut self,
+        prompt_ids: &[u32],
+    ) -> Result<(Vec<f32>, f64, f64)> {
         if prompt_ids.is_empty() {
             return Err(ExtRuntimeError::Validation("empty prompt_ids".into()));
         }
@@ -11069,25 +11150,25 @@ impl Gemma4PackRunner {
                 self.opts.max_seq_len
             )));
         }
-        if let Some(io) = &mut self.io {
+        if TRACE && let Some(io) = &mut self.io {
             io.set_dispatch_context(DispatchPhase::Eval, 0);
         }
         let mut npu_ns = 0u64;
         let t0 = Instant::now();
         if prompt_ids.len() > 1 && self.batched_prefill_chunk_size() > 1 {
-            self.forward_prompt_batched(prompt_ids, false, &mut npu_ns)?;
+            self.forward_prompt_batched::<TRACE>(prompt_ids, false, &mut npu_ns)?;
         } else {
             for (pos, &id) in prompt_ids.iter().enumerate() {
-                if let Some(io) = &mut self.io {
+                if TRACE && let Some(io) = &mut self.io {
                     io.set_dispatch_token(pos);
                 }
-                self.forward_to_final_xn(id as usize, pos, &mut npu_ns, false)?;
+                self.forward_to_final_xn::<TRACE>(id as usize, pos, &mut npu_ns, false)?;
             }
         }
-        if let Some(io) = &mut self.io {
+        if TRACE && let Some(io) = &mut self.io {
             io.set_dispatch_token(prompt_ids.len() - 1);
         }
-        self.compute_logits(&mut npu_ns)?;
+        self.compute_logits::<TRACE>(&mut npu_ns)?;
         let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let prefill_npu_ms = npu_ns as f64 / 1e6;
         Ok((self.scratch.logits.clone(), prefill_ms, prefill_npu_ms))
@@ -11100,11 +11181,20 @@ impl Gemma4PackRunner {
         pos: usize,
         npu_ns: &mut u64,
     ) -> Result<u32> {
-        if let Some(io) = &mut self.io {
+        run_with_dispatch_trace!(self, step_token_argmax_impl(token_id, pos, npu_ns))
+    }
+
+    fn step_token_argmax_impl<const TRACE: bool>(
+        &mut self,
+        token_id: usize,
+        pos: usize,
+        npu_ns: &mut u64,
+    ) -> Result<u32> {
+        if TRACE && let Some(io) = &mut self.io {
             io.set_dispatch_context(DispatchPhase::Decode, pos);
         }
-        self.forward_to_final_xn(token_id, pos, npu_ns, true)?;
-        run_sharded_argmax(
+        self.forward_to_final_xn::<TRACE>(token_id, pos, npu_ns, true)?;
+        run_sharded_argmax::<TRACE>(
             &self.lm_head,
             &self.scratch.xn,
             &self.opts.backend,
@@ -11119,7 +11209,7 @@ impl Gemma4PackRunner {
     /// Prefill a contiguous bidirectional image soft-token span `[start_pos..start_pos + embeds.len())`
     /// for 12B (`use_bidirectional_attention == "vision"`): writes all span K/V entries into each
     /// layer's cache BEFORE attending over `[0..start_pos + span_len)` so image tokens attend bidirectionally.
-    fn prefill_bidirectional_span(
+    fn prefill_bidirectional_span<const TRACE: bool>(
         &mut self,
         embeds: &[Vec<f32>],
         start_pos: usize,
@@ -11163,7 +11253,7 @@ impl Gemma4PackRunner {
             // Pass A: Q/K/V projections for all tokens in the image span + populate KV cache
             let mut qs_span = Vec::with_capacity(span);
             for (i, hs) in h_states.iter().enumerate() {
-                if let Some(io) = &mut self.io {
+                if TRACE && let Some(io) = &mut self.io {
                     io.set_dispatch_token(start_pos + i);
                 }
                 let pos = start_pos + i;
@@ -11173,7 +11263,7 @@ impl Gemma4PackRunner {
                 }
                 match &layer.attn_proj {
                     AttnProj::QOnly(qp) => {
-                        run_sharded_proj(
+                        run_sharded_proj::<TRACE>(
                             qp,
                             &sc.xn,
                             &self.opts.backend,
@@ -11188,7 +11278,7 @@ impl Gemma4PackRunner {
                         qs_span.push(sc.qkv_buf[..q_dim].to_vec());
                     }
                     AttnProj::FusedQk(qkp) => {
-                        run_sharded_proj(
+                        run_sharded_proj::<TRACE>(
                             qkp,
                             &sc.xn,
                             &self.opts.backend,
@@ -11210,7 +11300,7 @@ impl Gemma4PackRunner {
                         qs_span.push(q_s.to_vec());
                     }
                     AttnProj::FusedQkv(qkvp) => {
-                        run_sharded_proj(
+                        run_sharded_proj::<TRACE>(
                             qkvp,
                             &sc.xn,
                             &self.opts.backend,
@@ -11232,7 +11322,7 @@ impl Gemma4PackRunner {
                         qs_span.push(q_s.to_vec());
                     }
                     AttnProj::SeparateQk { q, k } => {
-                        run_sharded_proj(
+                        run_sharded_proj::<TRACE>(
                             q,
                             &sc.xn,
                             &self.opts.backend,
@@ -11242,7 +11332,7 @@ impl Gemma4PackRunner {
                             &mut sc.qkv_buf[..q_dim],
                             npu_ns,
                         )?;
-                        run_sharded_proj(
+                        run_sharded_proj::<TRACE>(
                             k,
                             &sc.xn,
                             &self.opts.backend,
@@ -11264,7 +11354,7 @@ impl Gemma4PackRunner {
                         qs_span.push(q_s.to_vec());
                     }
                     AttnProj::SeparateQkv { q, k, v } => {
-                        run_sharded_proj(
+                        run_sharded_proj::<TRACE>(
                             q,
                             &sc.xn,
                             &self.opts.backend,
@@ -11274,7 +11364,7 @@ impl Gemma4PackRunner {
                             &mut sc.qkv_buf[..q_dim],
                             npu_ns,
                         )?;
-                        run_sharded_proj(
+                        run_sharded_proj::<TRACE>(
                             k,
                             &sc.xn,
                             &self.opts.backend,
@@ -11284,7 +11374,7 @@ impl Gemma4PackRunner {
                             &mut sc.qkv_buf[q_dim..q_dim + kv_dim],
                             npu_ns,
                         )?;
-                        run_sharded_proj(
+                        run_sharded_proj::<TRACE>(
                             v,
                             &sc.xn,
                             &self.opts.backend,
@@ -11316,7 +11406,7 @@ impl Gemma4PackRunner {
                 l_idx
             };
             for (i, hs) in h_states.iter_mut().enumerate() {
-                if let Some(io) = &mut self.io {
+                if TRACE && let Some(io) = &mut self.io {
                     io.set_dispatch_token(start_pos + i);
                 }
                 let kv = &self.kv_caches[&kv_src];
@@ -11335,7 +11425,7 @@ impl Gemma4PackRunner {
                     hblk,
                     layer.o_smooth_inv.as_deref(),
                 );
-                run_sharded_proj(
+                run_sharded_proj::<TRACE>(
                     &layer.o_proj,
                     &sc.attn_buf[..q_dim],
                     &self.opts.backend,
@@ -11353,7 +11443,7 @@ impl Gemma4PackRunner {
                 }
                 match &layer.gate_up {
                     MlpGateUp::Fused(gu) => {
-                        run_sharded_proj(
+                        run_sharded_proj::<TRACE>(
                             gu,
                             &sc.xn,
                             &self.opts.backend,
@@ -11365,7 +11455,7 @@ impl Gemma4PackRunner {
                         )?;
                     }
                     MlpGateUp::Separate { gate, up } => {
-                        run_sharded_proj(
+                        run_sharded_proj::<TRACE>(
                             gate,
                             &sc.xn,
                             &self.opts.backend,
@@ -11375,7 +11465,7 @@ impl Gemma4PackRunner {
                             &mut sc.gu_buf[..inter],
                             npu_ns,
                         )?;
-                        run_sharded_proj(
+                        run_sharded_proj::<TRACE>(
                             up,
                             &sc.xn,
                             &self.opts.backend,
@@ -11397,7 +11487,7 @@ impl Gemma4PackRunner {
                     hblk,
                     layer.down_smooth_inv.as_deref(),
                 );
-                run_sharded_proj(
+                run_sharded_proj::<TRACE>(
                     &layer.down_proj,
                     &sc.act_buf[..inter],
                     &self.opts.backend,
@@ -11436,10 +11526,30 @@ impl Gemma4PackRunner {
         max_new_tokens: usize,
         stop_on_eos: bool,
     ) -> Result<PackGenReport> {
+        run_with_dispatch_trace!(
+            self,
+            generate_multimodal_impl(
+                prompt_ids,
+                image_embeds,
+                audio_embeds,
+                max_new_tokens,
+                stop_on_eos
+            )
+        )
+    }
+
+    fn generate_multimodal_impl<const TRACE: bool>(
+        &mut self,
+        prompt_ids: &[u32],
+        image_embeds: Option<&[Vec<f32>]>,
+        audio_embeds: Option<&[Vec<f32>]>,
+        max_new_tokens: usize,
+        stop_on_eos: bool,
+    ) -> Result<PackGenReport> {
         if prompt_ids.is_empty() {
             return Err(ExtRuntimeError::Validation("empty prompt_ids".into()));
         }
-        if let Some(io) = &mut self.io {
+        if TRACE && let Some(io) = &mut self.io {
             io.set_dispatch_context(DispatchPhase::Prefill, 0);
         }
         let stats = self.opts.dispatch_stats;
@@ -11461,17 +11571,17 @@ impl Gemma4PackRunner {
             && prompt_ids.len() > 1
             && self.batched_prefill_chunk_size() > 1
         {
-            self.forward_prompt_batched(prompt_ids, false, &mut prefill_npu_ns)?;
-            if let Some(io) = &mut self.io {
+            self.forward_prompt_batched::<TRACE>(prompt_ids, false, &mut prefill_npu_ns)?;
+            if TRACE && let Some(io) = &mut self.io {
                 io.set_dispatch_token(prompt_ids.len() - 1);
             }
-            self.compute_logits(&mut prefill_npu_ns)?;
+            self.compute_logits::<TRACE>(&mut prefill_npu_ns)?;
             last_logits = self.scratch.logits.clone();
             pos = prompt_ids.len();
         }
 
         while pos < prompt_ids.len() {
-            if let Some(io) = &mut self.io {
+            if TRACE && let Some(io) = &mut self.io {
                 io.set_dispatch_token(pos);
             }
             let tid = prompt_ids[pos];
@@ -11492,7 +11602,7 @@ impl Gemma4PackRunner {
                         imgs.len()
                     )));
                 }
-                self.prefill_bidirectional_span(
+                self.prefill_bidirectional_span::<TRACE>(
                     &imgs[img_cursor..img_cursor + span_len],
                     span_start,
                     &mut prefill_npu_ns,
@@ -11510,7 +11620,13 @@ impl Gemma4PackRunner {
                 })?;
                 img_cursor += 1;
                 // Gemma 4 PLE uses pad_token_id=0 for multimodal placeholder slots
-                self.forward_to_final_xn_embed(Some(emb), 0, pos, &mut prefill_npu_ns, false)?;
+                self.forward_to_final_xn_embed::<TRACE>(
+                    Some(emb),
+                    0,
+                    pos,
+                    &mut prefill_npu_ns,
+                    false,
+                )?;
             } else if tid == 258_881
                 && let Some(auds) = audio_embeds
             {
@@ -11518,13 +11634,19 @@ impl Gemma4PackRunner {
                     ExtRuntimeError::Validation("audio_embeds exhausted during prefill".into())
                 })?;
                 aud_cursor += 1;
-                self.forward_to_final_xn_embed(Some(emb), 0, pos, &mut prefill_npu_ns, false)?;
+                self.forward_to_final_xn_embed::<TRACE>(
+                    Some(emb),
+                    0,
+                    pos,
+                    &mut prefill_npu_ns,
+                    false,
+                )?;
             } else {
-                self.forward_to_final_xn(tid as usize, pos, &mut prefill_npu_ns, false)?;
+                self.forward_to_final_xn::<TRACE>(tid as usize, pos, &mut prefill_npu_ns, false)?;
             }
 
             if need_logits {
-                self.compute_logits(&mut prefill_npu_ns)?;
+                self.compute_logits::<TRACE>(&mut prefill_npu_ns)?;
                 last_logits = self.scratch.logits.clone();
             }
             pos += 1;
@@ -11555,7 +11677,8 @@ impl Gemma4PackRunner {
             if step + 1 == max_new_tokens || pos >= self.opts.max_seq_len {
                 break;
             }
-            next_tok = self.step_token_argmax(next_tok as usize, pos, &mut decode_npu_ns)?;
+            next_tok =
+                self.step_token_argmax_impl::<TRACE>(next_tok as usize, pos, &mut decode_npu_ns)?;
         }
         let decode_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
         let decode_steps = gen_ids.len().saturating_sub(1);
@@ -12372,7 +12495,9 @@ impl PackLlmRunner {
         }
     }
 
-    /// Explicitly release all pinned DMA registrations and report any kernel unpin failure.
+    /// Finish any active dispatch trace and release all pinned DMA registrations.
+    ///
+    /// Waits up to 100 ms for the trace writer to drain and flush. Reports kernel unpin failures.
     pub fn shutdown(&mut self) -> Result<()> {
         match self {
             Self::Gemma4(r) => r.shutdown(),
@@ -12541,7 +12666,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         let mut output = [f32::NAN; 4];
-        run_sharded_proj(
+        run_sharded_proj::<false>(
             &proj,
             &input,
             &backend,
@@ -12838,10 +12963,10 @@ pub(crate) mod tests {
                 for cap in 1..=prompt.len() {
                     let mut ns = 0u64;
                     let seq_all = fresh()
-                        .forward_prompt_batched_chunked(&prompt, true, &mut ns, cap)
+                        .forward_prompt_batched_chunked::<false>(&prompt, true, &mut ns, cap)
                         .unwrap();
                     let ovl_all = fresh()
-                        .forward_prompt_batched_overlap(&prompt, true, &mut ns, cap)
+                        .forward_prompt_batched_overlap::<false>(&prompt, true, &mut ns, cap)
                         .unwrap();
                     assert_eq!(seq_all.len(), prompt.len());
                     assert_eq!(ovl_all.len(), prompt.len());
@@ -12849,10 +12974,10 @@ pub(crate) mod tests {
                         assert_eq!(bits(a), bits(b), "cap {cap} position {pos}");
                     }
                     let mut seq = fresh();
-                    seq.forward_prompt_batched_chunked(&prompt, false, &mut ns, cap)
+                    seq.forward_prompt_batched_chunked::<false>(&prompt, false, &mut ns, cap)
                         .unwrap();
                     let mut ovl = fresh();
-                    ovl.forward_prompt_batched_overlap(&prompt, false, &mut ns, cap)
+                    ovl.forward_prompt_batched_overlap::<false>(&prompt, false, &mut ns, cap)
                         .unwrap();
                     assert_eq!(
                         bits(&ovl.scratch.xn),
@@ -14429,7 +14554,7 @@ pub(crate) mod tests {
         let x = vec![127.0f32; 64]; // dyn_in = 1.0 -> inv_ratio = 1.0
         let mut dst = vec![0.0f32; 4 * 128];
         let mut npu_ns = 0u64;
-        run_sharded_proj(
+        run_sharded_proj::<false>(
             &proj,
             &x,
             &PackBackend::Mock,
@@ -14446,7 +14571,7 @@ pub(crate) mod tests {
         assert_eq!(dst[384], 13.0);
 
         let mut scratch = vec![0.0f32; 4 * 128];
-        let best = run_sharded_argmax(
+        let best = run_sharded_argmax::<false>(
             &proj,
             &x,
             &PackBackend::Mock,
@@ -14791,7 +14916,7 @@ pub(crate) mod tests {
         x_spike[1] = -0.025;
         let mut out_sim = vec![0.0f32; 128];
         let mut npu_ns = 0u64;
-        run_sharded_proj(
+        run_sharded_proj::<false>(
             &proj_sim,
             &x_spike,
             &PackBackend::CpuSim,
@@ -14831,7 +14956,7 @@ pub(crate) mod tests {
             }
         }));
         let mut out_mock = vec![0.0f32; 128];
-        run_sharded_proj(
+        run_sharded_proj::<false>(
             &proj_mock,
             &x_spike,
             &PackBackend::Mock,
@@ -14891,7 +15016,7 @@ pub(crate) mod tests {
         assert_eq!(expected[0].to_bits(), ratios[0].to_bits());
 
         let mut output = [0.0; 128];
-        run_sharded_proj(
+        run_sharded_proj::<false>(
             &sim,
             &input,
             &PackBackend::CpuSim,
@@ -14962,7 +15087,7 @@ pub(crate) mod tests {
         assert_ne!(expected[0].to_bits(), expected[64].to_bits());
 
         let mut output = [0.0; 128];
-        run_sharded_proj(
+        run_sharded_proj::<false>(
             &sim,
             &input,
             &PackBackend::CpuSim,
@@ -15144,7 +15269,7 @@ pub(crate) mod tests {
             shard.in_scale = in_scale;
             let mut output = [42.0; 192];
             let mut npu_ns = 0;
-            let result = run_sharded_proj(
+            let result = run_sharded_proj::<false>(
                 &proj,
                 &[1.0; 64],
                 &backend,
@@ -15158,7 +15283,7 @@ pub(crate) mod tests {
                 result,
                 Err(ExtRuntimeError::Validation(message)) if message.contains(expected)
             ));
-            let result = run_sharded_argmax(
+            let result = run_sharded_argmax::<false>(
                 &proj,
                 &[1.0; 64],
                 &backend,
@@ -15253,7 +15378,7 @@ pub(crate) mod tests {
             ] {
                 let input = [1.0; 64];
                 let mut output = [42.0; 128];
-                let result = run_sharded_proj(
+                let result = run_sharded_proj::<false>(
                     &proj,
                     &input[..input_len],
                     &backend,
@@ -15267,7 +15392,7 @@ pub(crate) mod tests {
                     result,
                     Err(ExtRuntimeError::Validation(message)) if message.contains(reason)
                 ));
-                let result = run_sharded_argmax(
+                let result = run_sharded_argmax::<false>(
                     &proj,
                     &input[..input_len],
                     &backend,
@@ -15312,7 +15437,7 @@ pub(crate) mod tests {
         proj.shards[0].out_bytes = io.out_pin.len() + 1;
         for (n, reason) in [(64, "out_pin capacity"), (usize::MAX, "dimension overflow")] {
             proj.shards[0].n = n;
-            let result = run_sharded_proj(
+            let result = run_sharded_proj::<false>(
                 &proj,
                 &[1.0; 64],
                 &PackBackend::Mock,
@@ -15326,7 +15451,7 @@ pub(crate) mod tests {
                 result,
                 Err(ExtRuntimeError::Validation(message)) if message.contains(reason)
             ));
-            let result = run_sharded_argmax(
+            let result = run_sharded_argmax::<false>(
                 &proj,
                 &[1.0; 64],
                 &PackBackend::Mock,
@@ -15817,7 +15942,7 @@ pub(crate) mod tests {
             let input: Vec<f32> = (0..k).map(|i| ((i as f32) - 32.0) * 0.05).collect();
             let mut out_g8 = vec![0.0f32; n];
             let mut ns = 0u64;
-            run_sharded_proj(
+            run_sharded_proj::<false>(
                 &proj_g8_sim,
                 &input,
                 &PackBackend::CpuSim,
@@ -15842,7 +15967,7 @@ pub(crate) mod tests {
                 )
                 .unwrap();
                 let mut out_s = vec![0.0f32; n];
-                run_sharded_proj(
+                run_sharded_proj::<false>(
                     &proj_s_sim,
                     &input,
                     &PackBackend::CpuSim,
@@ -15928,7 +16053,7 @@ pub(crate) mod tests {
                 seen_masks_cb.lock().unwrap().push(mask);
             }));
             let mut out_mock = vec![0.0f32; n];
-            run_sharded_proj(
+            run_sharded_proj::<false>(
                 &proj_mock,
                 &input,
                 &PackBackend::Mock,
@@ -16089,6 +16214,7 @@ pub(crate) mod tests {
         fail_bar4_regs_batch: std::sync::atomic::AtomicBool,
         fail_reg_write_at: Option<u64>,
         fail_submit_timeout: std::sync::atomic::AtomicBool,
+        fail_unpin: std::sync::atomic::AtomicBool,
         submit_count_override: Option<u32>,
         bar4_block_delay_ms: u64,
         submit_calls: std::sync::atomic::AtomicUsize,
@@ -16116,6 +16242,7 @@ pub(crate) mod tests {
                 fail_bar4_regs_batch: std::sync::atomic::AtomicBool::new(false),
                 fail_reg_write_at: None,
                 fail_submit_timeout: std::sync::atomic::AtomicBool::new(false),
+                fail_unpin: std::sync::atomic::AtomicBool::new(false),
                 submit_count_override: None,
                 bar4_block_delay_ms: 0,
                 submit_calls: std::sync::atomic::AtomicUsize::new(0),
@@ -16200,6 +16327,14 @@ pub(crate) mod tests {
             self.log(DeviceEvent::DmaRead(npu_phy_addr, dst.len()));
             self.ddr_transfer(&self.ddr_reads);
             self.inner.dma_read(npu_phy_addr, dst)
+        }
+        fn dma_unpin(&self, addr: u64, len: u64, dir: DmaDirection) -> aries_ioctl::Result<()> {
+            if self.fail_unpin.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(aries_ioctl::IoctlError::InvalidArgument(
+                    "injected shutdown unpin failure".into(),
+                ));
+            }
+            self.inner.dma_unpin(addr, len, dir)
         }
         fn lock_cores(
             &self,
@@ -16675,7 +16810,7 @@ pub(crate) mod tests {
                 }));
                 let mut out = vec![0.0f32; n];
                 let mut ns = 0u64;
-                run_sharded_proj(
+                run_sharded_proj::<false>(
                     &proj,
                     &input,
                     &PackBackend::Mock,
@@ -16795,7 +16930,7 @@ pub(crate) mod tests {
         let input = vec![0.5f32; k];
         let mut out = vec![0.0f32; n];
         let mut ns = 0u64;
-        let first_err = run_sharded_proj(
+        let first_err = run_sharded_proj::<false>(
             &proj,
             &input,
             &PackBackend::Mock,
@@ -16822,7 +16957,7 @@ pub(crate) mod tests {
         fault
             .fail_submit_timeout
             .store(false, std::sync::atomic::Ordering::SeqCst);
-        let second_err = run_sharded_proj(
+        let second_err = run_sharded_proj::<false>(
             &proj,
             &input,
             &PackBackend::Mock,
@@ -16922,7 +17057,7 @@ pub(crate) mod tests {
         let mut out = vec![0.0f32; n];
         let mut npu_ns = 0u64;
         let t0 = Instant::now();
-        run_sharded_proj(
+        run_sharded_proj::<false>(
             &proj,
             &input,
             &PackBackend::Mock,
@@ -17791,7 +17926,7 @@ pub(crate) mod tests {
         let (logits, ids, events) = capture_dispatch_run(&pack, defaults);
 
         // Captured with capture_dispatch_run on QuietBox at d9037c0009625f995c647cf092cc99e6c66a788a.
-        // Recaptured at a9df28aa09f5a01eaff6a6321034a8748625d2e1 with identical bytes.
+        // Recaptured at a9df28a and G4-1 head 4422e36 with identical bytes.
         let expected = include_str!("pack_llm/fixtures/dispatch-main-d9037c0.jsonl");
         assert_eq!(events.len(), expected.lines().count());
         for (i, (actual, expected)) in events.iter().zip(expected.lines()).enumerate() {
@@ -17814,6 +17949,139 @@ pub(crate) mod tests {
         assert_f32_bits(&traced_logits, &logits);
         assert_eq!(traced_ids, ids);
         assert_eq!(traced_events, events);
+    }
+
+    #[test]
+    fn untraced_inference_skips_context_and_recorders_with_a_live_sink() {
+        for overlap in [false, true] {
+            let pack = synthetic_mxqv8_llm_pack(ArchFamily::Gemma4, &[4], (0, "decode_m1"), true);
+            let trace = TempPack(pack.0.with_extension("trace.jsonl"));
+            let mut runner = Gemma4PackRunner::load(
+                &pack.0,
+                PackLlmOptions {
+                    backend: PackBackend::Mock,
+                    dispatch_trace: Some(trace.0.clone()),
+                    prefill_overlap: overlap,
+                    ..PackLlmOptions::default()
+                },
+            )
+            .unwrap();
+            let arena = runner.io.as_mut().unwrap();
+            assert!(arena.dispatch_trace_enabled());
+            arena.set_dispatch_context(DispatchPhase::Eval, 99);
+
+            let prompt = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+            let report = runner
+                .generate_multimodal_impl::<false>(&prompt, None, None, 2, false)
+                .unwrap();
+            assert_eq!(report.generated_tokens, 2);
+            let context = runner.io.as_ref().unwrap().trace.as_ref().unwrap().context;
+            assert!(matches!(context.phase, DispatchPhase::Eval));
+            assert_eq!(context.token, 99);
+
+            runner.shutdown().unwrap();
+            let lines = read_complete_dispatch_trace(&trace.0);
+            assert_eq!(lines.len(), 1);
+            assert_eq!(lines[0]["kind"], "header");
+        }
+    }
+
+    #[test]
+    fn runner_shutdown_flushes_dispatch_trace_even_on_unpin_error() {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        for family in [ArchFamily::Gemma4, ArchFamily::Qwen3] {
+            for unpin_fails in [false, true] {
+                let pack = synthetic_mxqv8_llm_pack(family, &[4], (0, "decode_m1"), true);
+                let trace = TempPack(pack.0.with_extension("trace.jsonl"));
+                let mock = Arc::new(MockDevice::new());
+                let fault = Arc::new(FaultDevice::new(mock.clone()));
+                let mut runner = load_on_device_with_options(
+                    &pack,
+                    &mock,
+                    fault.clone(),
+                    PackLlmOptions {
+                        dispatch_trace: Some(trace.0.clone()),
+                        ..PackLlmOptions::default()
+                    },
+                );
+                assert_eq!(
+                    runner
+                        .generate_ids(&[1, 2, 3, 4, 5], 2, false)
+                        .unwrap()
+                        .generated_tokens,
+                    2
+                );
+
+                fault.fail_unpin.store(unpin_fails, SeqCst);
+                let result = runner.shutdown();
+                if unpin_fails {
+                    assert!(
+                        result
+                            .unwrap_err()
+                            .to_string()
+                            .contains("injected shutdown unpin failure")
+                    );
+                    fault.fail_unpin.store(false, SeqCst);
+                } else {
+                    result.unwrap();
+                }
+
+                let lines = read_complete_dispatch_trace(&trace.0);
+                assert_eq!(lines[0]["kind"], "header");
+                assert!(lines.len() > 1);
+                let flushed = std::fs::read(&trace.0).unwrap();
+                runner.shutdown().unwrap();
+                drop(runner);
+                assert_eq!(std::fs::read(&trace.0).unwrap(), flushed);
+            }
+        }
+    }
+
+    #[test]
+    fn public_full_logit_steps_trace_prefill_and_decode() {
+        for family in [ArchFamily::Gemma4, ArchFamily::Qwen3] {
+            let pack = synthetic_mxqv8_llm_pack(family, &[4], (0, "decode_m1"), true);
+            let trace = TempPack(pack.0.with_extension("trace.jsonl"));
+            let mock = Arc::new(MockDevice::new());
+            let mut runner = load_on_device_with_options(
+                &pack,
+                &mock,
+                mock.clone(),
+                PackLlmOptions {
+                    dispatch_trace: Some(trace.0.clone()),
+                    ..PackLlmOptions::default()
+                },
+            );
+            let mut npu_ns = 0;
+            let (prefill, decode) = match &mut runner {
+                PackLlmRunner::Gemma4(r) => (
+                    r.step_token_with_phase(1, 0, true, &mut npu_ns, DispatchPhase::Prefill),
+                    r.step_token(2, 1, true, &mut npu_ns),
+                ),
+                PackLlmRunner::QwenLlama(r) => (
+                    r.step_token_with_phase(1, 0, true, &mut npu_ns, DispatchPhase::Prefill),
+                    r.step_token(2, 1, true, &mut npu_ns),
+                ),
+            };
+            assert_eq!(prefill.unwrap().unwrap().len(), 512);
+            assert_eq!(decode.unwrap().unwrap().len(), 512);
+            runner.shutdown().unwrap();
+
+            let lines = read_complete_dispatch_trace(&trace.0);
+            let (prefill, decode) = lines[1..].split_at(
+                lines[1..]
+                    .iter()
+                    .position(|line| line["token"] == 1)
+                    .unwrap(),
+            );
+            for (records, phase, token) in [(prefill, "prefill", 0), (decode, "decode", 1)] {
+                assert!(records.iter().any(|line| line["name"] == "lm_head.mxq"));
+                assert!(records.iter().all(|line| line["site"] == "m1"
+                    && line["phase"] == phase
+                    && line["token"] == token));
+            }
+        }
     }
 
     #[test]
@@ -18126,11 +18394,20 @@ pub(crate) mod tests {
             failures: usize,
         }
 
-        struct FailingWriter(Arc<std::sync::Mutex<SinkState>>);
+        struct FailingWriter {
+            state: Arc<std::sync::Mutex<SinkState>>,
+            closed: std::sync::mpsc::Sender<()>,
+        }
+
+        impl Drop for FailingWriter {
+            fn drop(&mut self) {
+                let _ = self.closed.send(());
+            }
+        }
 
         impl std::io::Write for FailingWriter {
             fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                let mut state = self.0.lock().unwrap();
+                let mut state = self.state.lock().unwrap();
                 let remaining = 2 - state.accepted.iter().filter(|&&byte| byte == b'\n').count();
                 if remaining == 0 {
                     state.failures += 1;
@@ -18155,9 +18432,13 @@ pub(crate) mod tests {
 
         let pack = synthetic_mxqv8_llm_pack(ArchFamily::Gemma4, &[4], (0, "decode_m1"), true);
         let state = Arc::new(std::sync::Mutex::new(SinkState::default()));
+        let (closed, failure) = std::sync::mpsc::channel();
         let writer = DispatchTraceFile::with_writer(
             pack.0.with_extension("trace.jsonl"),
-            FailingWriter(state.clone()),
+            FailingWriter {
+                state: state.clone(),
+                closed,
+            },
         );
         let mut runner = Gemma4PackRunner::load_with_trace_file(
             &pack.0,
@@ -18170,7 +18451,18 @@ pub(crate) mod tests {
         .unwrap();
         let report = runner.generate_ids(&[1, 2, 3, 4, 5], 3, false).unwrap();
         assert_eq!(report.generated_tokens, 3);
-        drop(runner);
+        failure
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert!(!runner.io.as_ref().unwrap().dispatch_trace_enabled());
+        assert_eq!(
+            runner
+                .generate_ids(&[1, 2, 3, 4, 5], 3, false)
+                .unwrap()
+                .generated_ids,
+            report.generated_ids,
+        );
+        runner.shutdown().unwrap();
 
         let state = state.lock().unwrap();
         assert_eq!(state.failures, 1);
@@ -18183,6 +18475,7 @@ pub(crate) mod tests {
         assert_eq!(lines[0]["kind"], "header");
         assert_eq!(lines[1]["kind"], "dispatch");
         assert_eq!(lines[1]["seq"], 0);
+        assert!(lines.iter().all(|line| line["kind"] != "summary"));
     }
 
     #[test]
@@ -18904,7 +19197,7 @@ pub(crate) mod tests {
                 let t_call = Instant::now();
                 match path {
                     "staged" => {
-                        let mut npu = PrefillNpu {
+                        let mut npu = PrefillNpu::<false> {
                             backend: &PackBackend::Mock,
                             dev: Some(&dev),
                             io: Some(&mut io),
@@ -18914,7 +19207,7 @@ pub(crate) mod tests {
                         let staged = stage_single_dispatch(&proj, 8, &x).unwrap();
                         npu.run_staged(&proj, staged, None).unwrap();
                     }
-                    "batched" => run_sharded_proj_batched_overlap(
+                    "batched" => run_sharded_proj_batched_overlap::<false>(
                         &proj,
                         8,
                         &x,
@@ -18927,7 +19220,7 @@ pub(crate) mod tests {
                         &mut || Ok(()),
                     )
                     .unwrap(),
-                    _ => run_sharded_proj(
+                    _ => run_sharded_proj::<false>(
                         &proj,
                         &x[..512],
                         &PackBackend::Mock,
@@ -19223,7 +19516,7 @@ pub(crate) mod tests {
             let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut panicking = || -> Result<()> { panic!("host work") };
                 if staged {
-                    let mut npu = PrefillNpu {
+                    let mut npu = PrefillNpu::<false> {
                         backend: &PackBackend::Mock,
                         dev: Some(&dev),
                         io: Some(&mut io),
@@ -19233,7 +19526,7 @@ pub(crate) mod tests {
                     let staged = stage_single_dispatch(&proj, 8, &x).unwrap();
                     let _ = npu.run_staged(&proj, staged, Some(&mut panicking));
                 } else {
-                    let _ = run_sharded_proj_batched_overlap(
+                    let _ = run_sharded_proj_batched_overlap::<false>(
                         &proj,
                         8,
                         &x,
@@ -19454,7 +19747,7 @@ pub(crate) mod tests {
         let x_rows: Vec<f32> = (0..5 * k).map(|i| ((i % 17) as f32 - 8.0) * 0.1).collect();
         let mut out_rows = vec![0.0f32; 5 * n];
         let mut npu_ns = 0u64;
-        run_sharded_proj_batched(
+        run_sharded_proj_batched::<false>(
             &proj,
             5,
             &x_rows,
@@ -19487,7 +19780,7 @@ pub(crate) mod tests {
         let mut batched_sim = vec![0.0f32; 5 * n];
         let mut single_sim = vec![0.0f32; 5 * n];
         let mut ns_sim = 0u64;
-        run_sharded_proj_batched(
+        run_sharded_proj_batched::<false>(
             &proj_sim,
             5,
             &x_rows,
@@ -19500,7 +19793,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         for r in 0..5 {
-            run_sharded_proj(
+            run_sharded_proj::<false>(
                 &proj_sim,
                 &x_rows[r * k..(r + 1) * k],
                 &PackBackend::CpuSim,
@@ -19532,7 +19825,7 @@ pub(crate) mod tests {
         let x4 = &x_rows[..4 * k];
         let t_seq = Instant::now();
         let mut blocking = vec![0.0f32; 4 * n];
-        run_sharded_proj_batched(
+        run_sharded_proj_batched::<false>(
             &proj,
             4,
             x4,
@@ -19551,7 +19844,7 @@ pub(crate) mod tests {
         let mut overlapped = vec![0.0f32; 4 * n];
         let mut ns_overlap = 0u64;
         let t_ovl = Instant::now();
-        run_sharded_proj_batched_overlap(
+        run_sharded_proj_batched_overlap::<false>(
             &proj,
             4,
             x4,
@@ -19579,7 +19872,7 @@ pub(crate) mod tests {
         );
 
         // Host work failing mid-dispatch still waits for the cores before returning.
-        let err = run_sharded_proj_batched_overlap(
+        let err = run_sharded_proj_batched_overlap::<false>(
             &proj,
             4,
             x4,
@@ -19595,7 +19888,7 @@ pub(crate) mod tests {
         .to_string();
         assert!(err.contains("host work"), "{err}");
         io.ensure_usable().unwrap();
-        run_sharded_proj_batched(
+        run_sharded_proj_batched::<false>(
             &proj,
             4,
             x4,
@@ -19648,7 +19941,7 @@ pub(crate) mod tests {
             let mut calls = 0u32;
             {
                 let mut ns = 0u64;
-                let mut npu = PrefillNpu {
+                let mut npu = PrefillNpu::<false> {
                     backend: &PackBackend::Mock,
                     dev: Some(&dev),
                     io: Some(&mut io),
@@ -19677,7 +19970,7 @@ pub(crate) mod tests {
             assert_eq!(report.dispatches, 0);
             assert!(report.dequant_ms > 0.0);
             let mut expect = vec![0.0f32; rows * n];
-            run_sharded_proj_batched(
+            run_sharded_proj_batched::<false>(
                 &proj,
                 rows,
                 &x_rows[..rows * k],
@@ -20478,7 +20771,7 @@ pub(crate) mod tests {
         {
             let (fdev, dev, mut io, proj) = make_env();
             *fdev.bar4_batch_mode.lock().unwrap() = Bar4Mode::ReturnErr;
-            let err = run_sharded_proj_batched(
+            let err = run_sharded_proj_batched::<false>(
                 &proj,
                 4,
                 &x4,
@@ -20499,7 +20792,7 @@ pub(crate) mod tests {
         {
             let (fdev, dev, mut io, proj) = make_env();
             *fdev.bar4_single_mode.lock().unwrap() = Bar4Mode::ReturnErr;
-            let err = run_sharded_proj_batched(
+            let err = run_sharded_proj_batched::<false>(
                 &proj,
                 4,
                 &x4,
@@ -20520,7 +20813,7 @@ pub(crate) mod tests {
         {
             let (fdev, dev, mut io, proj) = make_env();
             fdev.submit_return.store(0, Ordering::SeqCst);
-            let err = run_sharded_proj_batched(
+            let err = run_sharded_proj_batched::<false>(
                 &proj,
                 4,
                 &x4,
@@ -20541,7 +20834,7 @@ pub(crate) mod tests {
         {
             let (fdev, dev, mut io, proj) = make_env();
             fdev.fail_dma_write.store(true, Ordering::SeqCst);
-            let err1 = run_sharded_proj_batched(
+            let err1 = run_sharded_proj_batched::<false>(
                 &proj,
                 4,
                 &x4,
@@ -20555,7 +20848,7 @@ pub(crate) mod tests {
             .unwrap_err();
             assert!(err1.to_string().contains("input DMA write failed"));
             fdev.fail_dma_write.store(false, Ordering::SeqCst);
-            let err2 = run_sharded_proj_batched(
+            let err2 = run_sharded_proj_batched::<false>(
                 &proj,
                 4,
                 &x4,
@@ -20574,7 +20867,7 @@ pub(crate) mod tests {
         {
             let (fdev, dev, mut io, proj) = make_env();
             fdev.fail_dma_read.store(true, Ordering::SeqCst);
-            let err1 = run_sharded_proj_batched(
+            let err1 = run_sharded_proj_batched::<false>(
                 &proj,
                 4,
                 &x4,
@@ -20588,7 +20881,7 @@ pub(crate) mod tests {
             .unwrap_err();
             assert!(err1.to_string().contains("output DMA read failed"));
             fdev.fail_dma_read.store(false, Ordering::SeqCst);
-            let err2 = run_sharded_proj_batched(
+            let err2 = run_sharded_proj_batched::<false>(
                 &proj,
                 4,
                 &x4,

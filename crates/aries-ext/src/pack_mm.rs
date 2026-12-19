@@ -2064,7 +2064,7 @@ impl MmExec<'_> {
             } else {
                 &src[..]
             };
-            run_sharded_proj(
+            run_sharded_proj::<false>(
                 proj,
                 inp,
                 self.backend,

@@ -592,7 +592,7 @@ pub fn probe_pack_projections(
                 _ => {
                     let mut dst = try_zeroed(rows_n, name)?;
                     let mut ns = 0u64;
-                    run_sharded_proj_batched(
+                    run_sharded_proj_batched::<false>(
                         &proj,
                         opts.rows,
                         &x,
@@ -795,7 +795,7 @@ pub fn probe_pack_projections(
                 let mut host_work_ns = 0u64;
                 let t_call = Instant::now();
                 let res = match mode {
-                    "seq" => run_sharded_proj_batched(
+                    "seq" => run_sharded_proj_batched::<false>(
                         proj,
                         opts.rows,
                         x,
@@ -835,7 +835,7 @@ pub fn probe_pack_projections(
                                 u64::try_from(t_work.elapsed().as_nanos()).unwrap_or(u64::MAX);
                             Ok(())
                         };
-                        run_sharded_proj_batched_overlap(
+                        run_sharded_proj_batched_overlap::<false>(
                             proj,
                             opts.rows,
                             x,
