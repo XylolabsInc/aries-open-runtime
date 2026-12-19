@@ -1212,14 +1212,42 @@ struct WaveRead {
     exact_len: Option<usize>,
 }
 
-/// `name` parsed as an integer in `lo..=hi`; `None` when unset, malformed or out of range.
-fn io_env_usize(name: &str, lo: usize, hi: usize) -> Option<usize> {
-    std::env::var(name)
-        .ok()?
-        .trim()
-        .parse::<usize>()
-        .ok()
-        .filter(|n| (lo..=hi).contains(n))
+/// Registrations per exact-size arena pin above the polled-DMA threshold, from
+/// `ARIES_IO_PIN_PARTS`. Unset means 1: one DMA job per transfer, which measured 9-13 GB/s
+/// host-to-device on the MLA100 against 5.7 GB/s for 64 KiB polled chunks. `0` restores the
+/// polled chunks of [`PinnedHostBuffer::new_or_retain`] (`None`); `2..=16` registers that many
+/// page-aligned pieces. Any other value warns and uses 1.
+fn io_pin_parts_from(raw: Option<&str>) -> Option<usize> {
+    match raw.map(str::trim) {
+        None | Some("") => Some(1),
+        Some("0") => None,
+        Some(v) => match v.parse::<usize>() {
+            Ok(n) if (1..=16).contains(&n) => Some(n),
+            _ => {
+                eprintln!(
+                    "aries-ext: ignoring ARIES_IO_PIN_PARTS={v:?} (expected 0..=16); using 1"
+                );
+                Some(1)
+            }
+        },
+    }
+}
+
+/// Threads that issue one transfer's DMA jobs, from `ARIES_IO_DMA_THREADS` (unset = 1,
+/// `1..=4`). Any other value warns and uses 1.
+fn io_dma_threads_from(raw: Option<&str>) -> usize {
+    match raw.map(str::trim) {
+        None | Some("") => 1,
+        Some(v) => match v.parse::<usize>() {
+            Ok(n) if (1..=4).contains(&n) => n,
+            _ => {
+                eprintln!(
+                    "aries-ext: ignoring ARIES_IO_DMA_THREADS={v:?} (expected 1..=4); using 1"
+                );
+                1
+            }
+        },
+    }
 }
 
 type PinResult =
@@ -1232,12 +1260,8 @@ fn pin_exact(
     len: usize,
     dir: DmaDirection,
     parts: Option<usize>,
+    poll_threshold: usize,
 ) -> PinResult {
-    let poll_threshold = dev
-        .fast_info()
-        .ok()
-        .flatten()
-        .map_or(65_536, |fi| fi.poll_dma_threshold as usize);
     match parts {
         Some(p) if len > poll_threshold => {
             PinnedHostBuffer::new_split_or_retain(dev.clone(), len, dir, p)
@@ -1300,8 +1324,11 @@ pub(crate) struct SharedIoArena {
     /// Core mask of dispatches whose completion has not been confirmed (`0` = none).
     inflight: u32,
     /// Exact-size pins above the polled-DMA threshold are registered as this many page-aligned
-    /// pieces (`ARIES_IO_PIN_PARTS`); `None` keeps [`PinnedHostBuffer::new_or_retain`]'s policy.
+    /// pieces (see [`io_pin_parts_from`]); `None` keeps [`PinnedHostBuffer::new_or_retain`]'s
+    /// 64 KiB polled chunks.
     pin_parts: Option<usize>,
+    /// The driver's polled-DMA threshold, read once (64 KiB when the driver does not report one).
+    poll_threshold: usize,
     /// Threads that issue the DMA jobs of one multi-registration transfer
     /// (`ARIES_IO_DMA_THREADS`, `1` = one after another).
     dma_threads: usize,
@@ -1365,8 +1392,13 @@ impl SharedIoArena {
             aborted_reason: None,
             counters: Arc::default(),
             inflight: 0,
-            pin_parts: io_env_usize("ARIES_IO_PIN_PARTS", 1, 16),
-            dma_threads: io_env_usize("ARIES_IO_DMA_THREADS", 1, 4).unwrap_or(1),
+            pin_parts: io_pin_parts_from(std::env::var("ARIES_IO_PIN_PARTS").ok().as_deref()),
+            poll_threshold: dev
+                .fast_info()
+                .ok()
+                .flatten()
+                .map_or(65_536, |fi| fi.poll_dma_threshold as usize),
+            dma_threads: io_dma_threads_from(std::env::var("ARIES_IO_DMA_THREADS").ok().as_deref()),
         })
     }
 
@@ -1415,7 +1447,13 @@ impl SharedIoArena {
             && self.in_exact_pins.len() + self.out_exact_pins.len() < MAX_EXACT_PIN_SLOTS
             && self.exact_pin_bytes.saturating_add(page_len) <= MAX_EXACT_PIN_TOTAL_BYTES
         {
-            match pin_exact(&self.dev, len, DmaDirection::ToDevice, self.pin_parts) {
+            match pin_exact(
+                &self.dev,
+                len,
+                DmaDirection::ToDevice,
+                self.pin_parts,
+                self.poll_threshold,
+            ) {
                 Ok(buf) if buf.is_pinned() => {
                     self.exact_pin_bytes += page_len;
                     self.in_exact_pins.insert(len, buf);
@@ -1450,7 +1488,13 @@ impl SharedIoArena {
             && self.in_exact_pins.len() + self.out_exact_pins.len() < MAX_EXACT_PIN_SLOTS
             && self.exact_pin_bytes.saturating_add(page_len) <= MAX_EXACT_PIN_TOTAL_BYTES
         {
-            match pin_exact(&self.dev, len, DmaDirection::FromDevice, self.pin_parts) {
+            match pin_exact(
+                &self.dev,
+                len,
+                DmaDirection::FromDevice,
+                self.pin_parts,
+                self.poll_threshold,
+            ) {
                 Ok(buf) if buf.is_pinned() => {
                     self.exact_pin_bytes += page_len;
                     self.out_exact_pins.insert(len, buf);
@@ -10747,6 +10791,39 @@ mod tests {
     }
 
     #[test]
+    fn io_env_parsers_default_to_one_registration_and_one_thread() {
+        assert_eq!(io_pin_parts_from(None), Some(1));
+        assert_eq!(io_pin_parts_from(Some("")), Some(1));
+        assert_eq!(io_pin_parts_from(Some("0")), None);
+        assert_eq!(io_pin_parts_from(Some(" 2 ")), Some(2));
+        assert_eq!(io_pin_parts_from(Some("16")), Some(16));
+        assert_eq!(io_pin_parts_from(Some("17")), Some(1));
+        assert_eq!(io_pin_parts_from(Some("x")), Some(1));
+        assert_eq!(io_dma_threads_from(None), 1);
+        assert_eq!(io_dma_threads_from(Some("2")), 2);
+        assert_eq!(io_dma_threads_from(Some("4")), 4);
+        assert_eq!(io_dma_threads_from(Some("8")), 1);
+        assert_eq!(io_dma_threads_from(Some("0")), 1);
+    }
+
+    #[test]
+    fn default_arena_pins_use_one_registration_above_the_poll_threshold() {
+        let mock = Arc::new(MockDevice::new());
+        let dev: Arc<dyn AriesDevice> = mock.clone();
+        let mut alloc = BankAllocator::new(4);
+        let mut io = SharedIoArena::new(&dev, &mut alloc, 4 << 20, 4 << 20, false, true).unwrap();
+        io.pin_parts = io_pin_parts_from(None);
+        assert_eq!(io.in_buf_for_len(786_432).unwrap().pinned_chunk_count(), 1);
+        assert_eq!(
+            io.out_buf_for_len(524_288).unwrap().0.pinned_chunk_count(),
+            1
+        );
+        assert_eq!(io.in_buf_for_len(4096).unwrap().pinned_chunk_count(), 1);
+        io.pin_parts = None;
+        assert_eq!(io.in_buf_for_len(262_144).unwrap().pinned_chunk_count(), 4);
+    }
+
+    #[test]
     fn split_arena_pins_with_dma_threads_round_trip_the_same_bytes() {
         let mock = Arc::new(MockDevice::new());
         let dev: Arc<dyn AriesDevice> = mock.clone();
@@ -15285,6 +15362,8 @@ mod tests {
             .unwrap();
         let mut alloc = BankAllocator::new(4);
         let mut io = SharedIoArena::new(&dev, &mut alloc, 4096, 524_288, true, true).unwrap();
+        // This test exercises the 64 KiB polled-chunk pins (`ARIES_IO_PIN_PARTS=0`).
+        io.pin_parts = None;
         let sg = load_subgraph_archive(
             "proj",
             &archive,
@@ -15473,6 +15552,8 @@ mod tests {
         let dev: Arc<dyn AriesDevice> = fault.clone();
         let mut alloc = BankAllocator::new(4);
         let mut io = SharedIoArena::new(&dev, &mut alloc, 4096, 524_288, false, true).unwrap();
+        // This test exercises the 64 KiB polled-chunk pins (`ARIES_IO_PIN_PARTS=0`).
+        io.pin_parts = None;
 
         let base_pins = fault.active_pins.lock().unwrap().len();
         let base_attempts = fault.pin_attempt.load(Ordering::SeqCst);

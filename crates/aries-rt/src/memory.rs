@@ -825,25 +825,20 @@ impl PinnedHostBuffer {
         }
         let slice = self.as_slice();
         let base_ptr = slice.as_ptr() as u64;
-        let first_err = Mutex::new(None);
+        let jobs = JobLedger::default();
         run(pieces.len(), &|i| {
+            if jobs.stopped() {
+                return;
+            }
             let (off, take) = pieces[i];
-            if let Err(e) = self.device.dma_write_pinned(
+            jobs.record(self.device.dma_write_pinned(
                 npu_phy_addr + off as u64,
                 base_ptr + off as u64,
                 0,
                 &slice[off..off + take],
-            ) {
-                first_err
-                    .lock()
-                    .expect("dma error slot")
-                    .get_or_insert(RuntimeError::Ioctl(e));
-            }
+            ));
         });
-        match first_err.into_inner().expect("dma error slot") {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+        jobs.finish(pieces.len())
     }
 
     /// Same transfer as [`Self::read_from_npu`], with the per-registration DMA jobs handed to
@@ -868,26 +863,65 @@ impl PinnedHostBuffer {
             dsts.push(Mutex::new(head));
             rest = tail;
         }
-        let first_err = Mutex::new(None);
+        let jobs = JobLedger::default();
         run(pieces.len(), &|i| {
+            if jobs.stopped() {
+                return;
+            }
             let off = pieces[i].0;
             let mut dst = dsts[i].lock().expect("dma piece");
-            if let Err(e) = device.dma_read_pinned(
+            jobs.record(device.dma_read_pinned(
                 npu_phy_addr + off as u64,
                 base_ptr + off as u64,
                 0,
                 &mut dst,
-            ) {
-                first_err
+            ));
+        });
+        jobs.finish(pieces.len())
+    }
+}
+
+/// Outcome of the DMA jobs of one [`ChunkRunner`] transfer: once a job fails, later jobs are
+/// skipped, and [`JobLedger::finish`] reports the first error, or an error when the runner did
+/// not run every job.
+#[derive(Default)]
+struct JobLedger {
+    failed: AtomicBool,
+    done: AtomicUsize,
+    first_err: Mutex<Option<RuntimeError>>,
+}
+
+impl JobLedger {
+    fn stopped(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+
+    fn record(&self, res: aries_ioctl::Result<()>) {
+        match res {
+            Ok(()) => {
+                self.done.fetch_add(1, Ordering::AcqRel);
+            }
+            Err(e) => {
+                self.failed.store(true, Ordering::Release);
+                self.first_err
                     .lock()
                     .expect("dma error slot")
                     .get_or_insert(RuntimeError::Ioctl(e));
             }
-        });
-        match first_err.into_inner().expect("dma error slot") {
-            Some(e) => Err(e),
-            None => Ok(()),
         }
+    }
+
+    fn finish(self, jobs: usize) -> Result<()> {
+        if let Some(e) = self.first_err.into_inner().expect("dma error slot") {
+            return Err(e);
+        }
+        let done = self.done.into_inner();
+        if done != jobs {
+            return Err(RuntimeError::InvalidConfig(format!(
+                "DMA runner completed {done} of {jobs} jobs"
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -3597,5 +3631,30 @@ mod split_pin_tests {
         assert_eq!(single.pinned_chunk_count(), 1);
         single.write_to_npu_with(addr, 1 << 20, run).unwrap();
         assert_eq!(*seen.lock().unwrap(), vec![4]);
+    }
+
+    #[test]
+    fn a_runner_that_skips_jobs_fails_the_transfer() {
+        let dev: Arc<dyn AriesDevice> = Arc::new(MockDevice::new());
+        let only_first: ChunkRunner<'_> = &|_n, job| job(0);
+        let addr = dev.alloc_ddr(1 << 20, 12, None).unwrap();
+        let tx =
+            PinnedHostBuffer::new_split_or_retain(dev.clone(), 1 << 20, DmaDirection::ToDevice, 2)
+                .map_err(|b| b.1)
+                .unwrap();
+        let err = tx.write_to_npu_with(addr, 1 << 20, only_first).unwrap_err();
+        assert!(err.to_string().contains("completed 1 of 2 jobs"), "{err}");
+        let mut rx = PinnedHostBuffer::new_split_or_retain(
+            dev.clone(),
+            1 << 20,
+            DmaDirection::FromDevice,
+            2,
+        )
+        .map_err(|b| b.1)
+        .unwrap();
+        let err = rx
+            .read_from_npu_with(addr, 1 << 20, only_first)
+            .unwrap_err();
+        assert!(err.to_string().contains("completed 1 of 2 jobs"), "{err}");
     }
 }
