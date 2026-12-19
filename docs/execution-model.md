@@ -63,6 +63,7 @@ Each of the 10 cores boots its `0xFF14` loader from its own IMEM window (`0x1_00
 ## Host simulation and timing details
 
 - Post-MAC O8 and O16 requantization in `CpuSim` rounds exact halves toward `+infinity` (`[-1, -3, 1, 3] / 2 -> [0, -1, 1, 2]`), matching live MLA100 silicon and `AriesVm`.
+- `CpuSim` dequantizes A8/O8 outputs as `(q * out_scale) * inv_ratio`, which can differ by one ULP from the device path's `q * (out_scale * inv_ratio)`.
 - `prefill_npu_ms` and per-token `npu_ms` measure blocking `submit_batch` + `WAIT_DONE` wall latency (including driver and scheduling overhead, excluding BAR4 staging and DMA transfers), not isolated NPU clock cycles.
 
 ## Trademarks

@@ -1372,8 +1372,18 @@ impl QwenLlamaPackRunner {
                     .any(|p| p.second_slot_candidate())
             });
         if opts.prefill_slots >= 2 && opts.prefill_overlap && !candidates {
+            let batched = layers.iter_mut().any(|l| {
+                l.prefill_projs_mut()
+                    .iter()
+                    .any(|p| p.max_prefill_rows() > 1)
+            });
             eprintln!(
-                "  [pack-llm] no second prefill slot: every prefill projection starts through an IMEM bootstrap handoff, not yet proven isolated"
+                "  [pack-llm] no second prefill slot: {}",
+                if batched {
+                    "no batched prefill projection qualifies (one shard on shared I/O, with no IMEM bootstrap handoff, which is not yet proven isolated)"
+                } else {
+                    "the pack has no batched prefill variants"
+                }
             );
         }
         if candidates
@@ -1529,14 +1539,19 @@ impl QwenLlamaPackRunner {
     }
 
     /// Log, once per distinct reason, that a prompt ran on one I/O slot although two were
-    /// requested.
-    fn note_one_slot(&mut self, why: String) {
-        if self.opts.prefill_slots >= 2 && self.slot_note.as_deref() != Some(why.as_str()) {
-            eprintln!(
-                "  [pack-llm] prefill pair on one I/O slot although two were requested: {why}"
-            );
-            self.slot_note = Some(why);
+    /// requested. A reason equal to the last one logged is compared in place, not formatted.
+    fn note_one_slot(&mut self, why: std::fmt::Arguments<'_>) {
+        if self.opts.prefill_slots < 2
+            || self
+                .slot_note
+                .as_deref()
+                .is_some_and(|last| formats_as(why, last))
+        {
+            return;
         }
+        let why = why.to_string();
+        eprintln!("  [pack-llm] prefill pair on one I/O slot although two were requested: {why}");
+        self.slot_note = Some(why);
     }
 
     /// Note a prompt that runs token by token (one token, or a pack without batched prefill),
@@ -1546,9 +1561,9 @@ impl QwenLlamaPackRunner {
             return;
         }
         if len <= 1 {
-            self.note_one_slot(format!("a {len}-token prompt runs token by token"));
+            self.note_one_slot(format_args!("a {len}-token prompt runs token by token"));
         } else if chunk_cap <= 1 {
-            self.note_one_slot("the pack has no batched prefill".to_string());
+            self.note_one_slot(format_args!("the pack has no batched prefill"));
         }
     }
 
@@ -1984,7 +1999,7 @@ impl QwenLlamaPackRunner {
             self.forward_prompt_batched_overlap(prompt_ids, collect_all_xn, npu_ns, chunk_cap)
         } else {
             if self.opts.prefill_overlap && self.opts.prefill_slots >= 2 {
-                self.note_one_slot(format!(
+                self.note_one_slot(format_args!(
                     "a {}-token prompt fits one {chunk_cap}-row chunk, so there is no pair",
                     prompt_ids.len()
                 ));
@@ -3482,6 +3497,24 @@ fn qwen_prefill_jobs(layers: &[QwenLlamaLayer], k: usize) -> Vec<PrefillJob<'_, 
 #[path = "pack_qwen/hf_tests.rs"]
 mod hf_tests;
 
+/// Whether `args` formats to exactly `s`, compared piece by piece without allocating.
+fn formats_as(args: std::fmt::Arguments<'_>, s: &str) -> bool {
+    struct Eq<'a>(&'a str);
+    impl std::fmt::Write for Eq<'_> {
+        fn write_str(&mut self, part: &str) -> std::fmt::Result {
+            match self.0.strip_prefix(part) {
+                Some(rest) => {
+                    self.0 = rest;
+                    Ok(())
+                }
+                None => Err(std::fmt::Error),
+            }
+        }
+    }
+    let mut eq = Eq(s);
+    std::fmt::write(&mut eq, args).is_ok() && eq.0.is_empty()
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -3498,6 +3531,26 @@ pub(crate) mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    /// The one-slot note compares a reason with the last one logged without formatting it.
+    #[test]
+    fn slot_note_reason_compares_in_place() {
+        let n = 1;
+        assert!(formats_as(
+            format_args!("a {n}-token prompt"),
+            "a 1-token prompt"
+        ));
+        assert!(!formats_as(
+            format_args!("a {n}-token prompt"),
+            "a 1-token prompt runs"
+        ));
+        assert!(!formats_as(
+            format_args!("a {n}-token prompt runs"),
+            "a 1-token prompt"
+        ));
+        assert!(!formats_as(format_args!("{}", 12), "1"));
+        assert!(formats_as(format_args!(""), ""));
+    }
 
     fn f32_to_le(vals: &[f32]) -> Vec<u8> {
         let mut out = Vec::with_capacity(vals.len() * 4);

@@ -215,18 +215,14 @@ struct HostPool {
     dispatch_lock: Mutex<()>,
     next_task: AtomicUsize,
     state: Mutex<JobState>,
-    /// Workers `0..host_thread_cap() - 1`, which every parallel job may use.
-    wake_workers: Condvar,
-    /// The extra workers only prefill attention uses (`attn_thread_cap() > host_thread_cap()`);
-    /// woken only by a job that needs them.
-    wake_extra: Condvar,
+    /// One condition variable per worker, so a job wakes exactly its `active_workers` workers
+    /// and the idle ones sleep on.
+    wake: [Condvar; MAX_POOL_WORKERS],
     wake_caller: Condvar,
 }
 
-/// Workers below this index wait on `wake_workers`, the rest on `wake_extra`.
-fn base_workers() -> usize {
-    host_thread_cap().saturating_sub(1)
-}
+/// Pool workers at most: the 32-thread cap less the calling thread.
+const MAX_POOL_WORKERS: usize = 31;
 
 fn pool_worker_loop(pool: &'static HostPool, worker_id: usize) {
     IN_HOST_POOL.with(|f| f.set(true));
@@ -234,11 +230,7 @@ fn pool_worker_loop(pool: &'static HostPool, worker_id: usize) {
     loop {
         let (n_tasks, fn_ctx, fn_call) = {
             let mut st = pool.state.lock().expect("host pool lock");
-            let cv = if worker_id < base_workers() {
-                &pool.wake_workers
-            } else {
-                &pool.wake_extra
-            };
+            let cv = &pool.wake[worker_id];
             while st.generation == seen_gen || worker_id >= st.active_workers {
                 st = cv.wait(st).expect("host pool wait");
             }
@@ -285,8 +277,7 @@ fn global_host_pool() -> &'static HostPool {
             done_workers: 0,
             panic: None,
         }),
-        wake_workers: Condvar::new(),
-        wake_extra: Condvar::new(),
+        wake: std::array::from_fn(|_| Condvar::new()),
         wake_caller: Condvar::new(),
     });
     static SPAWNED: OnceLock<()> = OnceLock::new();
@@ -298,7 +289,8 @@ fn global_host_pool() -> &'static HostPool {
             .max(attn_thread_cap())
             .max(avail.clamp(1, 8))
             .clamp(1, 32)
-            .saturating_sub(1);
+            .saturating_sub(1)
+            .min(MAX_POOL_WORKERS);
         let mut live = 0usize;
         for wid in 0..target_workers {
             if std::thread::Builder::new()
@@ -366,9 +358,9 @@ pub(crate) fn parallel_for<F: Fn(usize) + Sync>(n_tasks: usize, max_threads: usi
         st.done_workers = 0;
         st.panic = None;
         st.generation = st.generation.wrapping_add(1).max(1);
-        pool.wake_workers.notify_all();
-        if active_workers > base_workers() {
-            pool.wake_extra.notify_all();
+        // Each worker alone waits on its own variable, under the state lock.
+        for cv in &pool.wake[..active_workers] {
+            cv.notify_one();
         }
     }
 
