@@ -1363,8 +1363,20 @@ impl QwenLlamaPackRunner {
                 "  [pack-llm] no second prefill slot: overlapped prefill is off, and only it uses one"
             );
         }
-        if opts.prefill_slots >= 2
+        // Screened before anything is allocated: with no candidate, no second slot is made.
+        let candidates = opts.prefill_slots >= 2
             && opts.prefill_overlap
+            && layers.iter_mut().any(|l| {
+                l.prefill_projs_mut()
+                    .iter()
+                    .any(|p| p.second_slot_candidate())
+            });
+        if opts.prefill_slots >= 2 && opts.prefill_overlap && !candidates {
+            eprintln!(
+                "  [pack-llm] no second prefill slot: every prefill projection starts through an IMEM bootstrap handoff, not yet proven isolated"
+            );
+        }
+        if candidates
             && let (Some(d), Some(arena)) = (dev.as_ref(), io.as_mut())
             && opts.shared_io
         {
@@ -2574,12 +2586,12 @@ impl QwenLlamaPackRunner {
             })
         };
         let requested = opts.prefill_slots >= 2;
-        let setup_blocker = if !requested {
+        let setup_blocker: Option<&'static str> = if !requested {
             None
         } else if matches!(opts.backend, PackBackend::CpuSim) || dev.is_none() {
-            Some("the CPU simulator has no I/O arena".to_string())
+            Some("the CPU simulator has no I/O arena")
         } else if !io.as_ref().is_some_and(|io| io.slot1_phys().is_some()) {
-            Some("the arena has no second slot (shared I/O off or no copies)".to_string())
+            Some("the arena has no second slot (shared I/O off or no projection took a copy)")
         } else {
             None
         };
@@ -2602,14 +2614,17 @@ impl QwenLlamaPackRunner {
         {
             *slot_dma = SlotDma::new(arena);
         }
-        if requested {
-            let note = setup_blocker.or_else(|| {
-                bounds.chunks(2).enumerate().find_map(|(i, pair)| {
+        // The reason is built only when it differs from the one already logged.
+        let already_noted = matches!(setup_blocker, Some(b) if slot_note.as_deref() == Some(b));
+        if requested && !already_noted {
+            let note: Option<String> = match setup_blocker {
+                Some(b) => Some(b.to_string()),
+                None => bounds.chunks(2).enumerate().find_map(|(i, pair)| {
                     (!pair_two.get(i).copied().unwrap_or(false) && pair.len() == 2)
                         .then(|| pair_blocker(pair[0].1 - pair[0].0, pair[1].1 - pair[1].0))
                         .flatten()
-                })
-            });
+                }),
+            };
             if note.is_some() && note != *slot_note {
                 eprintln!(
                     "  [pack-llm] prefill pair on one I/O slot although two were requested: {}",
@@ -2717,7 +2732,12 @@ impl QwenLlamaPackRunner {
             prompt_logits_buffer(prompt_ids.len(), self.cfg.vocab_size, self.opts.max_seq_len)?;
         self.reset_state();
         let mut npu_ns = 0;
-        let chunk_cap = self.batched_prefill_chunk_size();
+        // Like main, a one-token prompt never asks for the batched chunk size.
+        let chunk_cap = if prompt_ids.len() > 1 {
+            self.batched_prefill_chunk_size()
+        } else {
+            1
+        };
         self.note_unbatched(prompt_ids.len(), chunk_cap);
         if prompt_ids.len() > 1 && chunk_cap > 1 {
             let xns = self.forward_prompt_batched(prompt_ids, true, &mut npu_ns)?;
@@ -2752,7 +2772,12 @@ impl QwenLlamaPackRunner {
         self.reset_state();
         let mut npu_ns = 0u64;
         let t0 = Instant::now();
-        let chunk_cap = self.batched_prefill_chunk_size();
+        // Like main, a one-token prompt never asks for the batched chunk size.
+        let chunk_cap = if prompt_ids.len() > 1 {
+            self.batched_prefill_chunk_size()
+        } else {
+            1
+        };
         self.note_unbatched(prompt_ids.len(), chunk_cap);
         if prompt_ids.len() > 1 && chunk_cap > 1 {
             self.forward_prompt_batched(prompt_ids, false, &mut npu_ns)?;
@@ -2808,7 +2833,12 @@ impl QwenLlamaPackRunner {
         let mut prefill_npu_ns = 0u64;
         let t_prefill = Instant::now();
         let mut last_logits = Vec::new();
-        let chunk_cap = self.batched_prefill_chunk_size();
+        // Like main, a one-token prompt never asks for the batched chunk size.
+        let chunk_cap = if prompt_ids.len() > 1 {
+            self.batched_prefill_chunk_size()
+        } else {
+            1
+        };
         self.note_unbatched(prompt_ids.len(), chunk_cap);
         if prompt_ids.len() > 1 && chunk_cap > 1 {
             self.forward_prompt_batched(prompt_ids, false, &mut prefill_npu_ns)?;

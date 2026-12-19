@@ -337,7 +337,7 @@ enum Command {
         /// logits are unchanged. Adds half the f32 KV cache's host memory. Off by default
         #[arg(long)]
         kv_compact: bool,
-        /// I/O slots for batched prefill: 2 gives the second overlapped prompt chunk its own arena slot and stream copies so its DMA can run during the other chunk's dispatch
+        /// I/O slots for batched prefill: 2 asks for a second arena slot for projections that can be shown isolated; current Global8 packs start through an IMEM bootstrap handoff and keep one slot (logged)
         #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=2))]
         prefill_slots: u8,
         /// Number of 4 GiB LPDDR4X banks to stripe across
@@ -3303,6 +3303,7 @@ fn cmd_pack_probe(
         .filter(|s| !s.is_empty())
         .map(String::from)
         .collect();
+    let references_only = opts.write_reference;
     if names.is_empty() {
         return Err("--names is empty".into());
     }
@@ -3340,7 +3341,12 @@ fn cmd_pack_probe(
         Some(why) => Err(format!("PROBE_STOPPED: {why}")),
         None => {
             if !json {
-                println!("PROBE_ALL_EXACT records={}", report.records.len());
+                if references_only {
+                    // Nothing ran on a device: no success marker.
+                    println!("PROBE_REFERENCES_WRITTEN projections={}", names.len());
+                } else {
+                    println!("PROBE_ALL_EXACT records={}", report.records.len());
+                }
             }
             Ok(())
         }

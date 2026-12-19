@@ -154,9 +154,11 @@ pub struct PackLlmOptions {
     /// generated tokens change slightly. The copy adds half the `f32` cache's host memory. Off by
     /// default.
     pub kv_compact: bool,
-    /// I/O slots for batched prefill (`1` or `2`). With `2` the arena gets a second slot and
-    /// every single-shard prefill projection a second copy of its streams pointing at it, so
-    /// the two overlapped prompt chunks each move their activations through their own slot.
+    /// I/O slots for batched prefill (`1` or `2`). `2` asks for a second arena slot and a second
+    /// copy of the streams of every eligible single-shard prefill projection, so the two
+    /// overlapped prompt chunks each move their activations through their own slot. A
+    /// projection is eligible only when none of its variants starts through an IMEM bootstrap
+    /// handoff; no current Global8 pack has one, so `2` runs as `1` and logs why.
     pub prefill_slots: usize,
     /// With two slots: leave each phase's last output in its slot and read it while the other
     /// chunk's dispatch runs. Off by default: on an MLA100 such reads run at half speed and
@@ -848,6 +850,8 @@ impl CpuSimLinear {
         } else {
             1
         };
+        // Read once here: the worker threads below do not see this thread's setting.
+        let device_order = CPU_SIM_DEVICE_ORDER.with(std::cell::Cell::get);
         if n_threads <= 1 {
             for o in 0..oc {
                 let w_row = &w_q[o * ic..(o + 1) * ic];
@@ -859,7 +863,7 @@ impl CpuSimLinear {
                 dst[o] = if out_is_16 {
                     (requant_fixed_o16(acc, params[o]) as f32) * (os * inv_ratio)
                 } else {
-                    (f32::from(requant_fixed(acc, params[o])) * os) * inv_ratio
+                    cpu_sim_o8(requant_fixed(acc, params[o]), os, inv_ratio, device_order)
                 };
             }
         } else {
@@ -879,7 +883,12 @@ impl CpuSimLinear {
                             *d_val = if out_is_16 {
                                 (requant_fixed_o16(acc, params[o]) as f32) * (os * inv_ratio)
                             } else {
-                                (f32::from(requant_fixed(acc, params[o])) * os) * inv_ratio
+                                cpu_sim_o8(
+                                    requant_fixed(acc, params[o]),
+                                    os,
+                                    inv_ratio,
+                                    device_order,
+                                )
                             };
                         }
                     });
@@ -1799,12 +1808,19 @@ impl SharedIoArena {
     }
 
     /// Release the second slot (no projection took a copy), so dispatches keep no ledger.
-    /// Returns the bytes released.
+    /// Returns the bytes actually freed (a region whose free fails is left to `Drop` and not
+    /// counted).
     pub(crate) fn drop_second_slot(&mut self) -> u64 {
         self.ledger = None;
-        self.slot1
-            .take()
-            .map_or(0, |(i, o)| i.byte_size().saturating_add(o.byte_size()))
+        let mut freed = 0u64;
+        if let Some((mut i, mut o)) = self.slot1.take() {
+            for d in [&mut i, &mut o] {
+                if d.try_free().is_ok() {
+                    freed = freed.saturating_add(d.byte_size());
+                }
+            }
+        }
+        freed
     }
 
     /// `(input, output)` bytes of each slot.
@@ -5360,11 +5376,53 @@ fn quantize_input_dynamic_a16(
     dyn_in / in_scale.max(1e-12)
 }
 
+thread_local! {
+    /// Make this thread's CPU-simulator A8/O8 projections round like the device path
+    /// ([`dequant_o8`]) instead of in the simulator's historical order `(q * scale) *
+    /// inv_ratio`, which its saved references were made with. Set through
+    /// [`CpuSimDeviceOrder`] by `pack-probe`, whose references are compared bit for bit with
+    /// device output.
+    static CPU_SIM_DEVICE_ORDER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While alive, this thread's CPU-simulator A8/O8 outputs use the device path's multiply
+/// order.
+pub(crate) struct CpuSimDeviceOrder(bool);
+
+impl CpuSimDeviceOrder {
+    pub(crate) fn enable() -> Self {
+        Self(CPU_SIM_DEVICE_ORDER.with(|c| c.replace(true)))
+    }
+}
+
+impl Drop for CpuSimDeviceOrder {
+    fn drop(&mut self) {
+        CPU_SIM_DEVICE_ORDER.with(|c| c.set(self.0));
+    }
+}
+
+/// A CPU-simulator O8 output: the device path's order when `device_order` is set, otherwise
+/// the simulator's historical one.
+#[inline]
+fn cpu_sim_o8(q: i8, scale: f32, inv_ratio: f32, device_order: bool) -> f32 {
+    if device_order {
+        dequant_o8(q, scale, inv_ratio)
+    } else {
+        (f32::from(q) * scale) * inv_ratio
+    }
+}
+
+/// One O8 output value as the host dequantizes a device result: `q * (scale * inv_ratio)`.
+#[inline]
+fn dequant_o8(q: i8, scale: f32, inv_ratio: f32) -> f32 {
+    f32::from(q) * (scale * inv_ratio)
+}
+
 #[inline]
 fn dequant_into(raw: &[u8], out_scales: &[f32], inv_ratio: f32, dst: &mut [f32]) {
     if out_scales.len() >= raw.len() {
         for ((&b, &sc), d) in raw.iter().zip(out_scales.iter()).zip(dst.iter_mut()) {
-            *d = f32::from(b as i8) * (sc * inv_ratio);
+            *d = dequant_o8(b as i8, sc, inv_ratio);
         }
     } else {
         let sc = out_scales.first().copied().unwrap_or(1.0) * inv_ratio;
@@ -6063,6 +6121,50 @@ impl ShardedProj {
         self.shards
             .first()
             .map_or("projection", |s| s.name.as_str())
+    }
+
+    /// Whether this projection could take a second slot at all: one shard on the shared arena
+    /// with batched variants, none of them started through an IMEM bootstrap (see
+    /// [`attach_second_slot`]). Checked before the second slot is allocated.
+    pub(crate) fn second_slot_candidate(&self) -> bool {
+        #[cfg(test)]
+        let handoff_ok = tests::ALLOW_IMEM_HANDOFF.with(std::cell::Cell::get);
+        #[cfg(not(test))]
+        let handoff_ok = false;
+        self.shards.len() == 1
+            && self.shared_io
+            && !self.shards[0].prefill_variants.is_empty()
+            && self.shards[0]
+                .prefill_variants
+                .iter()
+                .all(|pv| handoff_ok || pv.imem_boots.is_empty())
+    }
+
+    /// Fill the slot-0 output region of the dispatch that runs `rows` rows with `byte`, so a
+    /// dispatch that misses its output store leaves this pattern instead of an earlier result.
+    /// Only while no dispatch is in flight.
+    pub(crate) fn fill_output_region(
+        &self,
+        dev: &Arc<dyn AriesDevice>,
+        rows: usize,
+        byte: u8,
+    ) -> Result<()> {
+        let m_rows = self.single_dispatch_rows(rows).ok_or_else(|| {
+            ExtRuntimeError::Validation(format!(
+                "{}: {rows} rows are not one dispatch",
+                self.label()
+            ))
+        })?;
+        let var = self.shards[0].variant_for_rows(m_rows).ok_or_else(|| {
+            ExtRuntimeError::Validation(format!("{}: no variant for {m_rows} rows", self.label()))
+        })?;
+        let (_, out) = self.slot_io(0, m_rows)?;
+        let mut fill = Vec::new();
+        fill.try_reserve_exact(var.out_bytes).map_err(|e| {
+            ExtRuntimeError::Validation(format!("{}: output fill: {e}", self.label()))
+        })?;
+        fill.resize(var.out_bytes, byte);
+        dev.dma_write(out, &fill).map_err(ExtRuntimeError::from)
     }
 
     /// Whether `rows` input rows run as one staged batched dispatch of one shard.
@@ -6798,7 +6900,14 @@ fn overlap_then_wait(
     let waited = wait_dispatch(dev, io, core_mask, timeout_ms, label, npu_ns);
     match host {
         Ok(host_res) => {
-            waited?;
+            if let Err(w) = waited {
+                return Err(match host_res {
+                    Err(h) => ExtRuntimeError::Validation(format!(
+                        "{label}: wait failed ({w}) after host work beside the dispatch failed ({h})"
+                    )),
+                    Ok(()) => w,
+                });
+            }
             // A device failure in host work beside a dispatch (a slot or scratch transfer)
             // leaves the device state unknown: no later dispatch may use this arena. A host-side
             // validation error does not touch the device.
@@ -17428,13 +17537,32 @@ mod tests {
         );
     }
 
-    /// Narrowed scope: a variant started through an IMEM bootstrap keeps one slot.
+    /// Narrowed scope: a projection whose variants start through an IMEM bootstrap is no
+    /// second-slot candidate, so a two-slot load allocates no second slot for it and keeps one.
     #[test]
     fn second_slot_refuses_imem_bootstrap_handoff() {
         ALLOW_IMEM_HANDOFF.with(|f| f.set(false));
-        SYNTH_FULL_RELOC.with(|f| f.set(true));
-        let pack = synthetic_mxqv8_qwen3_pack_with(&[4, 8], false);
-        SYNTH_FULL_RELOC.with(|f| f.set(false));
+        let pack = synthetic_mxqv8_qwen3_pack(&[4, 8]);
+        let reader = MxqPackArchive::open(&pack.0).unwrap();
+        let dev: Arc<dyn AriesDevice> = Arc::new(MockDevice::new());
+        let mut alloc = BankAllocator::new(4);
+        let (req_in, req_out) = pack_batched_arena_requirements(&reader, 4096, 4096).unwrap();
+        let io = SharedIoArena::new(&dev, &mut alloc, req_in, req_out, false, true).unwrap();
+        let proj = load_sharded_proj(
+            &reader,
+            "layer_00_o_proj",
+            &PackBackend::Mock,
+            Some(&dev),
+            &mut alloc,
+            Some(&io),
+            true,
+        )
+        .unwrap();
+        assert!(!proj.second_slot_candidate());
+        ALLOW_IMEM_HANDOFF.with(|f| f.set(true));
+        assert!(proj.second_slot_candidate());
+        ALLOW_IMEM_HANDOFF.with(|f| f.set(false));
+        // The whole load still succeeds with two slots requested, on one slot.
         let mock = Arc::new(MockDevice::new());
         TEST_MOCK_DEVICE.with(|d| *d.borrow_mut() = Some(mock.clone()));
         let res = PackLlmRunner::load(
@@ -17448,14 +17576,9 @@ mod tests {
         );
         TEST_MOCK_DEVICE.with(|d| *d.borrow_mut() = None);
         assert!(res.is_ok());
-        let why = LAST_SLOT_REFUSAL
-            .with(|r| r.borrow_mut().take())
-            .expect("a refusal");
-        assert!(why.contains("IMEM bootstrap handoff"), "{why}");
+        assert!(LAST_SLOT_REFUSAL.with(|r| r.borrow_mut().take()).is_none());
     }
 
-    /// A relocated word whose address lies in a moved region but is patched against another
-    /// region's base would keep a slot-0 reference in the copy; that projection keeps one slot.
     #[test]
     fn second_slot_refuses_misbased_references() {
         ALLOW_IMEM_HANDOFF.with(|f| f.set(true));
@@ -17768,6 +17891,75 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&new).unwrap()).unwrap();
         assert_eq!(round, new);
         assert!(new.dma_in_ms.is_some() && new.imem_ms.is_some() && new.dma_out_ms.is_some());
+    }
+
+    /// With [`CpuSimDeviceOrder`] the simulator's O8 outputs round like the device path, on
+    /// both the single- and the multi-threaded path: the reviewer's case gives `0x410076c8`
+    /// there and `0x410076c9` in the simulator's historical order.
+    #[test]
+    fn cpu_sim_device_order_matches_the_device_dequant() {
+        let (q, scale, inv) = (37i8, 0.31f32, 0.7f32);
+        assert_eq!(dequant_o8(q, scale, inv).to_bits(), 0x4100_76c8);
+        let mut out = [0.0f32];
+        dequant_into(&[q as u8], &[scale], inv, &mut out);
+        assert_eq!(out[0].to_bits(), 0x4100_76c8);
+        let oc = ARIES_TILE_OC;
+        let params = PostMacParam {
+            bias_i24: i32::from(q),
+            mult_pos: 1,
+            mult_neg: 1,
+            shift_lo: 0,
+            shift_hi: 0,
+            base_shift_hw: 7,
+        };
+        for ic in [1, 8_192] {
+            let sim = CpuSimLinear {
+                w_q: vec![0; oc * ic],
+                params: vec![params; oc],
+                oc,
+                ic,
+                out_is_16: false,
+            };
+            let x_q = vec![0; ic];
+            let mut output = [f32::NAN; ARIES_TILE_OC];
+            {
+                let _order = CpuSimDeviceOrder::enable();
+                sim.run_i8_into(&x_q, &[scale], inv, &mut output);
+            }
+            assert!(output.iter().all(|v| v.to_bits() == 0x4100_76c8), "ic={ic}");
+            sim.run_i8_into(&x_q, &[scale], inv, &mut output);
+            assert!(output.iter().all(|v| v.to_bits() == 0x4100_76c9), "ic={ic}");
+        }
+    }
+
+    /// The probe's output fill reaches the slot-0 output region of the dispatch it checks.
+    #[test]
+    fn output_fill_covers_the_dispatch_output_region() {
+        let pack = synthetic_mxqv8_qwen3_pack(&[4, 8]);
+        let reader = MxqPackArchive::open(&pack.0).unwrap();
+        let dev: Arc<dyn AriesDevice> = Arc::new(MockDevice::new());
+        dev.lock_cores(CoreSelection::all(), LockCoreMode::All)
+            .unwrap();
+        let mut alloc = BankAllocator::new(4);
+        let (req_in, req_out) = pack_batched_arena_requirements(&reader, 4096, 4096).unwrap();
+        let io = SharedIoArena::new(&dev, &mut alloc, req_in, req_out, false, true).unwrap();
+        let proj = load_sharded_proj(
+            &reader,
+            "layer_00_o_proj",
+            &PackBackend::Mock,
+            Some(&dev),
+            &mut alloc,
+            Some(&io),
+            true,
+        )
+        .unwrap();
+        let m = proj.single_dispatch_rows(8).unwrap();
+        let len = proj.shards[0].variant_for_rows(m).unwrap().out_bytes;
+        let (_, out) = proj.slot_io(0, m).unwrap();
+        proj.fill_output_region(&dev, 8, 0xA5).unwrap();
+        let mut back = vec![0u8; len];
+        dev.dma_read(out, &mut back).unwrap();
+        assert!(back.iter().all(|&b| b == 0xA5));
     }
 
     /// Host work that panics while an overlapped dispatch runs still waits for the dispatch before

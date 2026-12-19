@@ -215,8 +215,17 @@ struct HostPool {
     dispatch_lock: Mutex<()>,
     next_task: AtomicUsize,
     state: Mutex<JobState>,
+    /// Workers `0..host_thread_cap() - 1`, which every parallel job may use.
     wake_workers: Condvar,
+    /// The extra workers only prefill attention uses (`attn_thread_cap() > host_thread_cap()`);
+    /// woken only by a job that needs them.
+    wake_extra: Condvar,
     wake_caller: Condvar,
+}
+
+/// Workers below this index wait on `wake_workers`, the rest on `wake_extra`.
+fn base_workers() -> usize {
+    host_thread_cap().saturating_sub(1)
 }
 
 fn pool_worker_loop(pool: &'static HostPool, worker_id: usize) {
@@ -225,8 +234,13 @@ fn pool_worker_loop(pool: &'static HostPool, worker_id: usize) {
     loop {
         let (n_tasks, fn_ctx, fn_call) = {
             let mut st = pool.state.lock().expect("host pool lock");
+            let cv = if worker_id < base_workers() {
+                &pool.wake_workers
+            } else {
+                &pool.wake_extra
+            };
             while st.generation == seen_gen || worker_id >= st.active_workers {
-                st = pool.wake_workers.wait(st).expect("host pool wait");
+                st = cv.wait(st).expect("host pool wait");
             }
             seen_gen = st.generation;
             (st.n_tasks, st.fn_ctx, st.fn_call)
@@ -272,6 +286,7 @@ fn global_host_pool() -> &'static HostPool {
             panic: None,
         }),
         wake_workers: Condvar::new(),
+        wake_extra: Condvar::new(),
         wake_caller: Condvar::new(),
     });
     static SPAWNED: OnceLock<()> = OnceLock::new();
@@ -352,6 +367,9 @@ pub(crate) fn parallel_for<F: Fn(usize) + Sync>(n_tasks: usize, max_threads: usi
         st.panic = None;
         st.generation = st.generation.wrapping_add(1).max(1);
         pool.wake_workers.notify_all();
+        if active_workers > base_workers() {
+            pool.wake_extra.notify_all();
+        }
     }
 
     // Caller participates in the exact same atomic work loop so zero thread sits idle.
