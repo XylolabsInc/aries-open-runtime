@@ -8254,7 +8254,7 @@ impl FlatKvCache {
         };
         let total_win: usize = (0..rows).map(win_for).sum();
         let total_macs = total_win.saturating_mul(q_dim);
-        let n_threads = crate::host_simd::host_thread_cap().min(rows);
+        let n_threads = crate::host_simd::attn_thread_cap().min(rows);
         // Rows whose windows all start at key 0 (no sliding window, or one that still covers the
         // whole chunk) share their key grouping and go in blocks; otherwise each row's window
         // starts at its own key and rows go one at a time (still sharing K/V across heads).
