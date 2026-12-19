@@ -2798,19 +2798,24 @@ impl ShardedProj {
     }
 
     pub(crate) fn common_prefill_rows(&self) -> Vec<usize> {
-        let Some((first, rest)) = self.shards.split_first() else {
-            return Vec::new();
-        };
+        self.common_prefill_rows_iter().collect()
+    }
+
+    /// Batched variant rows every shard has, in the first shard's order, without allocating.
+    fn common_prefill_rows_iter(&self) -> impl Iterator<Item = usize> + '_ {
+        let (first, rest) = self
+            .shards
+            .split_first()
+            .map_or((None, &[][..]), |(f, r)| (Some(f), r));
         first
-            .prefill_variants
-            .iter()
+            .into_iter()
+            .flat_map(|f| f.prefill_variants.iter())
             .map(|v| v.rows)
-            .filter(|&rows| rest.iter().all(|s| s.variant_for_rows(rows).is_some()))
-            .collect()
+            .filter(move |&rows| rest.iter().all(|s| s.variant_for_rows(rows).is_some()))
     }
 
     pub(crate) fn max_prefill_rows(&self) -> usize {
-        self.common_prefill_rows().into_iter().max().unwrap_or(1)
+        self.common_prefill_rows_iter().max().unwrap_or(1)
     }
 
     #[cfg(test)]
@@ -6173,7 +6178,7 @@ impl ShardedProj {
     }
 
     pub(crate) fn has_batched_variant_for(&self, rows: usize) -> bool {
-        rows > 1 && self.common_prefill_rows().iter().any(|&m| m >= rows)
+        rows > 1 && self.common_prefill_rows_iter().any(|m| m >= rows)
     }
 
     /// Output width summed over shards (the row length of a projection's output).
@@ -6297,7 +6302,7 @@ impl ShardedProj {
         if self.shards.len() != 1 || rows < 2 {
             return None;
         }
-        self.common_prefill_rows().into_iter().find(|&m| m >= rows)
+        self.common_prefill_rows_iter().find(|&m| m >= rows)
     }
 }
 
