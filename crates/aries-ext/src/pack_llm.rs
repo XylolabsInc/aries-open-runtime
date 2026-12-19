@@ -148,8 +148,11 @@ pub struct PackLlmOptions {
     /// `Mock` backend only: simulated execution time of every NPU dispatch in microseconds
     /// (`0` = dispatches complete instantly). Used to measure host/NPU overlap off-device.
     pub mock_exec_us: u32,
-    /// Keep a bf16 copy of the host KV cache ([`FlatKvCache::new_compact`]) for decode
-    /// attention. Off by default; generated tokens' logits change slightly, prompt logits do not.
+    /// Keep a bf16 copy of the host KV cache ([`FlatKvCache::new_compact`]) and read it in the
+    /// greedy decode step of generated tokens, which then moves half the KV bytes. Prompt
+    /// processing reads the `f32` cache on every path, so prompt logits do not change; logits of
+    /// generated tokens change slightly. The copy adds half the `f32` cache's host memory. Off by
+    /// default.
     pub kv_compact: bool,
 }
 
@@ -5715,13 +5718,28 @@ pub(crate) struct FlatKvCache {
     compact: Option<KvCompactCache>,
 }
 
-/// Compact KV cache for decode attention (`--kv-compact`): keys and values rounded to bf16, half
-/// the bytes of the `f32` cache. Attention converts the window it reads (one head's keys and
-/// values) back to `f32` and runs the `f32` kernels on it.
+/// Compact copy of a [`FlatKvCache`] for decode attention (`--kv-compact`): keys and values
+/// rounded to bf16, half the bytes of the `f32` cache.
 struct KvCompactCache {
     // bf16 bits: [kv_h][pos][head_dim].
     kb: Vec<u16>,
     vb: Vec<u16>,
+}
+
+/// Scratch for reading a [`KvCompactCache`]: four widened key rows and one widened value tile
+/// of [`ATTN_KEY_TILE`] rows.
+struct KvCompactTiles {
+    k: Vec<f32>,
+    v: Vec<f32>,
+}
+
+impl KvCompactTiles {
+    fn new(head_dim: usize) -> Self {
+        Self {
+            k: vec![0.0; 4 * head_dim],
+            v: vec![0.0; ATTN_KEY_TILE * head_dim],
+        }
+    }
 }
 
 /// `x` rounded to bf16 (nearest, ties to even; NaN stays NaN).
@@ -5734,37 +5752,29 @@ fn f32_to_bf16(x: f32) -> u16 {
     (b.wrapping_add(0x7fff + ((b >> 16) & 1)) >> 16) as u16
 }
 
-impl KvCompactCache {
-    /// Keys and values of positions `t0..t0 + n` of one KV head as `f32`, into `k` and `v`.
-    #[allow(clippy::too_many_arguments)]
-    fn widen_into(
-        &self,
-        kv_h: usize,
-        t0: usize,
-        n: usize,
-        max_seq: usize,
-        hd: usize,
-        k: &mut Vec<f32>,
-        v: &mut Vec<f32>,
-    ) {
-        let range = (kv_h * max_seq + t0) * hd..(kv_h * max_seq + t0 + n) * hd;
-        k.clear();
-        v.clear();
-        k.extend(
-            self.kb[range.clone()]
-                .iter()
-                .map(|&b| f32::from_bits(u32::from(b) << 16)),
-        );
-        v.extend(
-            self.vb[range]
-                .iter()
-                .map(|&b| f32::from_bits(u32::from(b) << 16)),
-        );
+/// bf16 values `src` widened to `f32` into `dst` (exact).
+#[inline]
+fn widen_bf16(src: &[u16], dst: &mut [f32]) {
+    for (d, &b) in dst.iter_mut().zip(src) {
+        *d = f32::from_bits(u32::from(b) << 16);
     }
+}
+
+fn zeroed_u16(len: usize, name: &str) -> Result<Vec<u16>> {
+    let mut data = Vec::new();
+    data.try_reserve_exact(len)
+        .map_err(|e| ExtRuntimeError::Validation(format!("{name}: {e}")))?;
+    data.resize(len, 0);
+    Ok(data)
 }
 
 impl FlatKvCache {
     pub(crate) fn new(max_seq: usize, n_kv_heads: usize, head_dim: usize) -> Result<Self> {
+        if head_dim == 0 {
+            return Err(ExtRuntimeError::Validation(
+                "KV cache: head_dim is 0".into(),
+            ));
+        }
         let len = checked_dimension(
             max_seq
                 .checked_mul(n_kv_heads)
@@ -5781,14 +5791,16 @@ impl FlatKvCache {
         })
     }
 
-    /// A cache that also keeps a compact copy ([`KvCompactCache`]) for decode attention, which then
-    /// reads half the bytes per position. Batched prefill keeps reading the `f32` copy.
+    /// A cache that also keeps a bf16 copy ([`KvCompactCache`], half the bytes of the `f32`
+    /// cache, so 1.5x the host memory in total) for decode attention, which then reads half the
+    /// bytes per position. Attention reads the copy only when asked to (`compact` in
+    /// [`Self::attend_into`]); batched prefill always reads the `f32` cache.
     pub(crate) fn new_compact(max_seq: usize, n_kv_heads: usize, head_dim: usize) -> Result<Self> {
         let mut cache = Self::new(max_seq, n_kv_heads, head_dim)?;
         let len = cache.k.len();
         cache.compact = Some(KvCompactCache {
-            kb: vec![0u16; len],
-            vb: vec![0u16; len],
+            kb: zeroed_u16(len, "compact key cache")?,
+            vb: zeroed_u16(len, "compact value cache")?,
         });
         Ok(cache)
     }
@@ -5796,21 +5808,22 @@ impl FlatKvCache {
     #[inline]
     pub(crate) fn write_pos(&mut self, pos: usize, k_vec: &[f32], v_vec: &[f32]) {
         let hd = self.head_dim;
-        if let Some(c) = self.compact.as_mut() {
-            for kv_h in 0..self.n_kv_heads {
-                let dst = (kv_h * self.max_seq + pos) * hd;
-                let src = kv_h * hd;
-                for d in 0..hd {
-                    c.kb[dst + d] = f32_to_bf16(k_vec[src + d]);
-                    c.vb[dst + d] = f32_to_bf16(v_vec[src + d]);
-                }
-            }
-        }
+        assert!(pos < self.max_seq, "KV position {pos} >= {}", self.max_seq);
         for kv_h in 0..self.n_kv_heads {
             let dst_off = (kv_h * self.max_seq + pos) * hd;
             let src_off = kv_h * hd;
             self.k[dst_off..dst_off + hd].copy_from_slice(&k_vec[src_off..src_off + hd]);
             self.v[dst_off..dst_off + hd].copy_from_slice(&v_vec[src_off..src_off + hd]);
+            if let Some(c) = self.compact.as_mut() {
+                let k_src = &k_vec[src_off..src_off + hd];
+                let v_src = &v_vec[src_off..src_off + hd];
+                for (d, &x) in c.kb[dst_off..dst_off + hd].iter_mut().zip(k_src) {
+                    *d = f32_to_bf16(x);
+                }
+                for (d, &x) in c.vb[dst_off..dst_off + hd].iter_mut().zip(v_src) {
+                    *d = f32_to_bf16(x);
+                }
+            }
         }
     }
 
@@ -5826,53 +5839,21 @@ impl FlatKvCache {
         qh: &[f32],
         scores_buf: &mut [f32],
         dst: &mut [f32],
-        compact: bool,
     ) {
         let hd = self.head_dim;
+        let win_len = seq_len - t_start;
         let kv_h = h / gqa;
-        if let Some(c) = self.compact.as_ref().filter(|_| compact) {
-            thread_local! {
-                static KV_COMPACT_WINDOW: std::cell::RefCell<(Vec<f32>, Vec<f32>)> =
-                    const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
-            }
-            KV_COMPACT_WINDOW.with(|w| {
-                let (k, v) = &mut *w.borrow_mut();
-                c.widen_into(kv_h, t_start, seq_len - t_start, self.max_seq, hd, k, v);
-                Self::attend_window_into(hd, k, v, scale, qh, scores_buf, dst);
-            });
-            return;
-        }
-        let base = kv_h * self.max_seq * hd;
-        Self::attend_window_into(
-            hd,
-            &self.k[base + t_start * hd..base + seq_len * hd],
-            &self.v[base + t_start * hd..base + seq_len * hd],
-            scale,
-            qh,
-            scores_buf,
-            dst,
-        );
-    }
+        let k_head_base = kv_h * self.max_seq * hd;
+        let v_head_base = kv_h * self.max_seq * hd;
 
-    /// One head's attention over a window of keys `k` and values `v` (`head_dim` per row).
-    #[inline]
-    fn attend_window_into(
-        hd: usize,
-        k: &[f32],
-        v: &[f32],
-        scale: f32,
-        qh: &[f32],
-        scores_buf: &mut [f32],
-        dst: &mut [f32],
-    ) {
-        let win_len = k.len() / hd;
         let mut max_s = f32::NEG_INFINITY;
         let mut wi = 0usize;
         while wi + 4 <= win_len {
-            let k0 = &k[wi * hd..(wi + 1) * hd];
-            let k1 = &k[(wi + 1) * hd..(wi + 2) * hd];
-            let k2 = &k[(wi + 2) * hd..(wi + 3) * hd];
-            let k3 = &k[(wi + 3) * hd..(wi + 4) * hd];
+            let t0 = t_start + wi;
+            let k0 = &self.k[k_head_base + t0 * hd..k_head_base + (t0 + 1) * hd];
+            let k1 = &self.k[k_head_base + (t0 + 1) * hd..k_head_base + (t0 + 2) * hd];
+            let k2 = &self.k[k_head_base + (t0 + 2) * hd..k_head_base + (t0 + 3) * hd];
+            let k3 = &self.k[k_head_base + (t0 + 3) * hd..k_head_base + (t0 + 4) * hd];
             let dots = crate::host_simd::dot4_f32(qh, k0, k1, k2, k3);
             for j in 0..4 {
                 let s = dots[j] * scale;
@@ -5884,7 +5865,8 @@ impl FlatKvCache {
             wi += 4;
         }
         while wi < win_len {
-            let kh = &k[wi * hd..(wi + 1) * hd];
+            let t = t_start + wi;
+            let kh = &self.k[k_head_base + t * hd..k_head_base + (t + 1) * hd];
             let s = crate::host_simd::dot_f32(qh, kh) * scale;
             scores_buf[wi] = s;
             if s > max_s {
@@ -5896,7 +5878,8 @@ impl FlatKvCache {
         let sum = crate::host_simd::softmax_exp_sum_inplace(scores, max_s);
         let inv = (1.0f64 / sum.max(1e-30)) as f32;
         crate::host_simd::scale_inplace(scores, inv);
-        crate::host_simd::axpy_pv_into(scores, v, hd, dst);
+        let v_slice = &self.v[v_head_base + t_start * hd..v_head_base + seq_len * hd];
+        crate::host_simd::axpy_pv_into(scores, v_slice, hd, dst);
     }
 
     #[inline]
@@ -5910,7 +5893,6 @@ impl FlatKvCache {
         sliding_window: Option<usize>,
         scores_buf: &mut [f32],
         out: &mut [f32],
-        compact: bool,
     ) {
         let hd = self.head_dim;
         let gqa = (n_heads / self.n_kv_heads.max(1)).max(1);
@@ -5928,11 +5910,84 @@ impl FlatKvCache {
                 &q[h * hd..(h + 1) * hd],
                 scores_buf,
                 &mut out[h * hd..(h + 1) * hd],
-                compact,
             );
         }
     }
 
+    /// [`Self::attend_head_into`] over the compact copy `c`. Keys are widened four rows at a time
+    /// and values [`ATTN_KEY_TILE`] rows at a time into `tiles`, and go through the same kernels
+    /// in the same key order (`dot4_f32` on the same groups of four keys, then `dot_f32`, and the
+    /// PV sum in key order through [`axpy_pv_accumulate`]), so every non-NaN output has the same
+    /// bits as [`Self::attend_head_into`] on an `f32` cache holding the widened values.
+    #[allow(clippy::too_many_arguments)]
+    fn attend_head_compact_into(
+        &self,
+        c: &KvCompactCache,
+        h: usize,
+        gqa: usize,
+        t_start: usize,
+        seq_len: usize,
+        scale: f32,
+        qh: &[f32],
+        scores_buf: &mut [f32],
+        tiles: &mut KvCompactTiles,
+        dst: &mut [f32],
+    ) {
+        let hd = self.head_dim;
+        let win_len = seq_len - t_start;
+        let base = (h / gqa) * self.max_seq * hd + t_start * hd;
+        let kt = &mut tiles.k[..4 * hd];
+
+        let mut max_s = f32::NEG_INFINITY;
+        let mut wi = 0usize;
+        while wi + 4 <= win_len {
+            let off = base + wi * hd;
+            widen_bf16(&c.kb[off..off + 4 * hd], kt);
+            let (k01, k23) = kt.split_at(2 * hd);
+            let (k0, k1) = k01.split_at(hd);
+            let (k2, k3) = k23.split_at(hd);
+            let dots = crate::host_simd::dot4_f32(qh, k0, k1, k2, k3);
+            for j in 0..4 {
+                let s = dots[j] * scale;
+                scores_buf[wi + j] = s;
+                if s > max_s {
+                    max_s = s;
+                }
+            }
+            wi += 4;
+        }
+        while wi < win_len {
+            let off = base + wi * hd;
+            widen_bf16(&c.kb[off..off + hd], &mut kt[..hd]);
+            let s = crate::host_simd::dot_f32(qh, &kt[..hd]) * scale;
+            scores_buf[wi] = s;
+            if s > max_s {
+                max_s = s;
+            }
+            wi += 1;
+        }
+        let scores = &mut scores_buf[..win_len];
+        let sum = crate::host_simd::softmax_exp_sum_inplace(scores, max_s);
+        let inv = (1.0f64 / sum.max(1e-30)) as f32;
+        crate::host_simd::scale_inplace(scores, inv);
+        let dst = &mut dst[..hd];
+        dst.fill(0.0);
+        let mut t0 = 0usize;
+        while t0 < win_len {
+            let t1 = (t0 + ATTN_KEY_TILE).min(win_len);
+            let n = (t1 - t0) * hd;
+            let off = base + t0 * hd;
+            widen_bf16(&c.vb[off..off + n], &mut tiles.v[..n]);
+            crate::host_simd::axpy_pv_accumulate(&scores[t0..t1], &tiles.v[..n], hd, dst);
+            t0 = t1;
+        }
+    }
+
+    /// Attention of one query row over positions `..seq_len` (the last `sliding_window` of them
+    /// when set). With `compact`, a cache made by [`Self::new_compact`] reads its bf16 copy
+    /// ([`Self::attend_head_compact_into`]); callers set it only for generated tokens, so prompt
+    /// processing reads the `f32` cache on every path. Without it, or without a copy, this is the
+    /// `f32` path.
     #[inline]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn attend_into(
@@ -5944,9 +5999,17 @@ impl FlatKvCache {
         sliding_window: Option<usize>,
         scores_buf: &mut [f32],
         out: &mut [f32],
+        compact: bool,
     ) {
         let hd = self.head_dim;
         let gqa = (n_heads / self.n_kv_heads.max(1)).max(1);
+        assert!(
+            seq_len <= self.max_seq && n_heads.saturating_sub(1) / gqa < self.n_kv_heads.max(1),
+            "attention over {seq_len} positions and {n_heads} heads on a cache of {} positions and {} KV heads",
+            self.max_seq,
+            self.n_kv_heads
+        );
+        let compact = if compact { self.compact.as_ref() } else { None };
         let t_start = match sliding_window {
             Some(w) if w > 0 => seq_len.saturating_sub(w),
             _ => 0,
@@ -5974,34 +6037,59 @@ impl FlatKvCache {
                     let h0 = h_starts[ci];
                     let count = out_chunk.len() / hd;
                     let mut local_scores = vec![0.0f32; win_len];
+                    let mut tiles = compact.map(|_| KvCompactTiles::new(hd));
                     for lh in 0..count {
                         let head_idx = h0 + lh;
-                        self.attend_head_into(
-                            head_idx,
-                            gqa,
-                            t_start,
-                            seq_len,
-                            scale,
-                            &q[head_idx * hd..(head_idx + 1) * hd],
-                            &mut local_scores,
-                            &mut out_chunk[lh * hd..(lh + 1) * hd],
-                            self.compact.is_some(),
-                        );
+                        let qh = &q[head_idx * hd..(head_idx + 1) * hd];
+                        let dst = &mut out_chunk[lh * hd..(lh + 1) * hd];
+                        match (compact, tiles.as_mut()) {
+                            (Some(c), Some(tiles)) => self.attend_head_compact_into(
+                                c,
+                                head_idx,
+                                gqa,
+                                t_start,
+                                seq_len,
+                                scale,
+                                qh,
+                                &mut local_scores,
+                                tiles,
+                                dst,
+                            ),
+                            _ => self.attend_head_into(
+                                head_idx,
+                                gqa,
+                                t_start,
+                                seq_len,
+                                scale,
+                                qh,
+                                &mut local_scores,
+                                dst,
+                            ),
+                        }
                     }
                 },
             );
             return;
         }
-        self.attend_row_inline(
-            q,
-            seq_len,
-            n_heads,
-            scale,
-            sliding_window,
-            scores_buf,
-            out,
-            self.compact.is_some(),
-        );
+        let Some(c) = compact else {
+            self.attend_row_inline(q, seq_len, n_heads, scale, sliding_window, scores_buf, out);
+            return;
+        };
+        let mut tiles = KvCompactTiles::new(hd);
+        for h in 0..n_heads {
+            self.attend_head_compact_into(
+                c,
+                h,
+                gqa,
+                t_start,
+                seq_len,
+                scale,
+                &q[h * hd..(h + 1) * hd],
+                scores_buf,
+                &mut tiles,
+                &mut out[h * hd..(h + 1) * hd],
+            );
+        }
     }
 
     /// Causal attention for query rows `r_lo..r_hi` of a prompt chunk starting at `chunk_start`,
@@ -6232,7 +6320,6 @@ impl FlatKvCache {
                 sliding_window,
                 &mut scores_buf,
                 out_r,
-                false,
             );
         }
     }
@@ -7170,8 +7257,16 @@ impl Gemma4PackRunner {
 
     /// Run the transformer stack for `token_id` (or injected multimodal embedding `embed`) at `pos`
     /// into `self.scratch.xn` (final-normed + Hadamard-rotated input ready for `lm_head`).
-    fn forward_to_final_xn(&mut self, token_id: usize, pos: usize, npu_ns: &mut u64) -> Result<()> {
-        self.forward_to_final_xn_embed(None, token_id, pos, npu_ns)
+    /// `kv_compact` lets attention read the compact KV copy (`--kv-compact`); only the decode step
+    /// of generated tokens sets it.
+    fn forward_to_final_xn(
+        &mut self,
+        token_id: usize,
+        pos: usize,
+        npu_ns: &mut u64,
+        kv_compact: bool,
+    ) -> Result<()> {
+        self.forward_to_final_xn_embed(None, token_id, pos, npu_ns, kv_compact)
     }
 
     fn forward_to_final_xn_embed(
@@ -7180,6 +7275,7 @@ impl Gemma4PackRunner {
         token_id: usize,
         pos: usize,
         npu_ns: &mut u64,
+        kv_compact: bool,
     ) -> Result<()> {
         if pos >= self.opts.max_seq_len {
             return Err(ExtRuntimeError::Validation(format!(
@@ -7302,6 +7398,7 @@ impl Gemma4PackRunner {
                         sw,
                         &mut sc.scores_buf,
                         &mut sc.attn_buf[..q_dim],
+                        kv_compact,
                     );
                 }
                 AttnProj::FusedQk(qkp) => {
@@ -7333,6 +7430,7 @@ impl Gemma4PackRunner {
                         sw,
                         &mut sc.scores_buf,
                         &mut sc.attn_buf[..q_dim],
+                        kv_compact,
                     );
                 }
                 AttnProj::FusedQkv(qkvp) => {
@@ -7363,6 +7461,7 @@ impl Gemma4PackRunner {
                         sw,
                         &mut sc.scores_buf,
                         &mut sc.attn_buf[..q_dim],
+                        kv_compact,
                     );
                 }
                 AttnProj::SeparateQk { q, k } => {
@@ -7404,6 +7503,7 @@ impl Gemma4PackRunner {
                         sw,
                         &mut sc.scores_buf,
                         &mut sc.attn_buf[..q_dim],
+                        kv_compact,
                     );
                 }
                 AttnProj::SeparateQkv { q, k, v } => {
@@ -7454,6 +7554,7 @@ impl Gemma4PackRunner {
                         sw,
                         &mut sc.scores_buf,
                         &mut sc.attn_buf[..q_dim],
+                        kv_compact,
                     );
                 }
             }
@@ -7596,7 +7697,7 @@ impl Gemma4PackRunner {
         compute_logits: bool,
         npu_ns: &mut u64,
     ) -> Result<Option<Vec<f32>>> {
-        self.forward_to_final_xn(token_id, pos, npu_ns)?;
+        self.forward_to_final_xn(token_id, pos, npu_ns, false)?;
         if !compute_logits {
             return Ok(None);
         }
@@ -8437,7 +8538,7 @@ impl Gemma4PackRunner {
             return Ok(logits);
         }
         for (pos, &id) in prompt_ids.iter().enumerate() {
-            self.forward_to_final_xn(id as usize, pos, &mut npu_ns)?;
+            self.forward_to_final_xn(id as usize, pos, &mut npu_ns, false)?;
             self.compute_logits(&mut npu_ns)?;
             logits.extend_from_slice(&self.scratch.logits);
         }
@@ -8463,7 +8564,7 @@ impl Gemma4PackRunner {
             self.forward_prompt_batched(prompt_ids, false, &mut npu_ns)?;
         } else {
             for (pos, &id) in prompt_ids.iter().enumerate() {
-                self.forward_to_final_xn(id as usize, pos, &mut npu_ns)?;
+                self.forward_to_final_xn(id as usize, pos, &mut npu_ns, false)?;
             }
         }
         self.compute_logits(&mut npu_ns)?;
@@ -8479,7 +8580,7 @@ impl Gemma4PackRunner {
         pos: usize,
         npu_ns: &mut u64,
     ) -> Result<u32> {
-        self.forward_to_final_xn(token_id, pos, npu_ns)?;
+        self.forward_to_final_xn(token_id, pos, npu_ns, true)?;
         run_sharded_argmax(
             &self.lm_head,
             &self.scratch.xn,
@@ -8698,6 +8799,7 @@ impl Gemma4PackRunner {
                     sw,
                     &mut sc.scores_buf,
                     &mut sc.attn_buf[..q_dim],
+                    false,
                 );
                 apply_prep_inplace(
                     &mut sc.attn_buf[..q_dim],
@@ -8865,7 +8967,7 @@ impl Gemma4PackRunner {
                 })?;
                 img_cursor += 1;
                 // Gemma 4 PLE uses pad_token_id=0 for multimodal placeholder slots
-                self.forward_to_final_xn_embed(Some(emb), 0, pos, &mut prefill_npu_ns)?;
+                self.forward_to_final_xn_embed(Some(emb), 0, pos, &mut prefill_npu_ns, false)?;
             } else if tid == 258_881
                 && let Some(auds) = audio_embeds
             {
@@ -8873,9 +8975,9 @@ impl Gemma4PackRunner {
                     ExtRuntimeError::Validation("audio_embeds exhausted during prefill".into())
                 })?;
                 aud_cursor += 1;
-                self.forward_to_final_xn_embed(Some(emb), 0, pos, &mut prefill_npu_ns)?;
+                self.forward_to_final_xn_embed(Some(emb), 0, pos, &mut prefill_npu_ns, false)?;
             } else {
-                self.forward_to_final_xn(tid as usize, pos, &mut prefill_npu_ns)?;
+                self.forward_to_final_xn(tid as usize, pos, &mut prefill_npu_ns, false)?;
             }
 
             if need_logits {
@@ -10242,6 +10344,7 @@ mod tests {
                                         window,
                                         &mut scores,
                                         &mut want[r * q_dim..(r + 1) * q_dim],
+                                        false,
                                     );
                                 }
                                 assert_eq!(
@@ -10298,6 +10401,7 @@ mod tests {
                             window,
                             &mut scores,
                             &mut want[r * q_dim..(r + 1) * q_dim],
+                            false,
                         );
                     }
                     assert_eq!(
@@ -10310,104 +10414,194 @@ mod tests {
         }
     }
 
-    /// With a compact copy, decode attention stays close to the `f32` cache (cosine >= 0.999 per
-    /// head, with outlier key channels), a reused cache decodes exactly as a fresh one, and batched
-    /// prefill attention still reads the `f32` copy and gives the same bits as a plain cache at
-    /// every SIMD level.
+    /// `f32_to_bf16` rounds to nearest with ties to even, keeps signs, infinities and NaNs (a NaN
+    /// whose payload sits only in the low bits stays a NaN), and every bf16 value survives a
+    /// widen and round trip.
     #[test]
-    fn compact_kv_cache_tracks_f32_and_leaves_prefill_unchanged() {
-        let mut seed = 0x51ed_2701_9e37_79b9u64;
-        let mut rnd = move || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            ((seed >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 4.0
-        };
-        for (n_heads, n_kv, hd) in [(16, 8, 128), (8, 1, 256), (9, 3, 81)] {
-            // A few large key channels, as real models have.
-            let big: Vec<f32> = (0..hd)
-                .map(|d| if d % 37 == 5 { 12.0 } else { 1.0 })
-                .collect();
-            let seq = 150usize;
-            let mut f = FlatKvCache::new(seq, n_kv, hd).unwrap();
-            let mut c = FlatKvCache::new_compact(seq, n_kv, hd).unwrap();
-            for pos in 0..seq {
-                let k: Vec<f32> = (0..n_kv * hd).map(|i| rnd() * big[i % hd]).collect();
-                let v: Vec<f32> = (0..n_kv * hd).map(|_| rnd()).collect();
-                f.write_pos(pos, &k, &v);
-                c.write_pos(pos, &k, &v);
+    fn f32_to_bf16_rounds_to_nearest_even() {
+        let r = |bits: u32| f32_to_bf16(f32::from_bits(bits));
+        assert_eq!(r(0x3f80_0000), 0x3f80); // 1.0
+        assert_eq!(r(0x3f80_7fff), 0x3f80); // just below the midpoint
+        assert_eq!(r(0x3f80_8000), 0x3f80); // tie, even stays
+        assert_eq!(r(0x3f81_8000), 0x3f82); // tie, odd rounds up
+        assert_eq!(r(0x3f80_8001), 0x3f81); // just above the midpoint
+        assert_eq!(r(0xbf81_8000), 0xbf82); // sign kept
+        assert_eq!(r(0x0000_0000), 0x0000);
+        assert_eq!(r(0x8000_0000), 0x8000);
+        assert_eq!(r(0x7f80_0000), 0x7f80);
+        assert_eq!(r(0xff80_0000), 0xff80);
+        assert_eq!(r(0x7f7f_8000), 0x7f80); // rounds up to +inf
+        assert_eq!(r(0xff7f_8000), 0xff80);
+        assert_eq!(r(0x0000_8000), 0x0000); // subnormal tie to even
+        assert_eq!(r(0x0000_8001), 0x0001);
+        assert_eq!(r(0x007f_8000), 0x0080); // into the smallest normal
+        for nan in [0x7f80_0001u32, 0x7fc0_0000, 0xff80_0001, 0x7fff_ffff] {
+            assert!(f32::from_bits(u32::from(r(nan)) << 16).is_nan(), "{nan:#x}");
+        }
+        let mut wide = [0.0f32; 1];
+        for b in 0..=u16::MAX {
+            widen_bf16(&[b], &mut wide);
+            if !wide[0].is_nan() {
+                assert_eq!(f32_to_bf16(wide[0]), b);
             }
-            let q_dim = n_heads * hd;
-            let q: Vec<f32> = (0..q_dim).map(|_| rnd() * 0.05).collect();
-            let mut scores = vec![0.0f32; seq];
-            for window in [None, Some(40)] {
-                let mut a = vec![0.0f32; q_dim];
-                let mut b = vec![0.0f32; q_dim];
-                f.attend_into(&q, seq, n_heads, 0.0883, window, &mut scores, &mut a);
-                c.attend_into(&q, seq, n_heads, 0.0883, window, &mut scores, &mut b);
-                assert_ne!(a, b, "decode must read the compact copy");
+        }
+    }
+
+    /// Random K/V rows with a few large key channels, as real models have.
+    fn compact_test_rows(
+        n: usize,
+        width: usize,
+        hd: usize,
+        seed: u64,
+    ) -> Vec<(Vec<f32>, Vec<f32>)> {
+        let mut x = seed;
+        let mut rnd = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            ((x >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 4.0
+        };
+        (0..n)
+            .map(|_| {
+                let k = (0..width)
+                    .map(|i| rnd() * if i % hd % 37 == 5 { 12.0 } else { 1.0 })
+                    .collect();
+                let v = (0..width).map(|_| rnd()).collect();
+                (k, v)
+            })
+            .collect()
+    }
+
+    /// Decode attention with `compact` reads the bf16 copy: at every SIMD level, inline and on the
+    /// head-parallel path, each output has the same bits as the `f32` path on a cache holding the
+    /// bf16-rounded values, and stays close to the `f32` path on the original values (cosine
+    /// >= 0.999 per head). Without `compact` the same cache gives the `f32` path's bits.
+    #[test]
+    fn compact_kv_decode_matches_f32_kernels_on_rounded_values() {
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+        let round = |v: &[f32]| -> Vec<f32> {
+            v.iter()
+                .map(|&x| f32::from_bits(u32::from(f32_to_bf16(x)) << 16))
+                .collect()
+        };
+        let check = |n_heads: usize, n_kv: usize, hd: usize, seq: usize, parallel: bool| {
+            let rows = compact_test_rows(seq, n_kv * hd, hd, 0x51ed_2701 ^ (hd * seq) as u64);
+            let mut plain = FlatKvCache::new(seq, n_kv, hd).unwrap();
+            let mut rounded = FlatKvCache::new(seq, n_kv, hd).unwrap();
+            let mut c = FlatKvCache::new_compact(seq, n_kv, hd).unwrap();
+            for (pos, (k, v)) in rows.iter().enumerate() {
+                plain.write_pos(pos, k, v);
+                rounded.write_pos(pos, &round(k), &round(v));
+                c.write_pos(pos, k, v);
+            }
+            let q: Vec<f32> = compact_test_rows(1, n_heads * hd, hd, 7)[0].1.clone();
+            for window in [None, Some(40), Some(seq + 1)] {
+                let run = |kv: &FlatKvCache, compact: bool| {
+                    let mut out = vec![f32::NAN; n_heads * hd];
+                    let mut sc = vec![0.0f32; seq];
+                    kv.attend_into(&q, seq, n_heads, 0.0883, window, &mut sc, &mut out, compact);
+                    out
+                };
+                let tag = format!("{n_heads}/{n_kv} hd {hd} seq {seq} {window:?} par {parallel}");
+                let got = run(&c, true);
+                assert_eq!(bits(&got), bits(&run(&rounded, false)), "{tag}");
+                assert_eq!(bits(&run(&c, false)), bits(&run(&plain, false)), "{tag}");
+                let want = run(&plain, false);
+                assert_ne!(bits(&got), bits(&want), "{tag}: decode must read the copy");
                 for h in 0..n_heads {
-                    let (x, y) = (&a[h * hd..(h + 1) * hd], &b[h * hd..(h + 1) * hd]);
+                    let (x, y) = (&want[h * hd..(h + 1) * hd], &got[h * hd..(h + 1) * hd]);
                     let dot: f64 = x
                         .iter()
                         .zip(y)
-                        .map(|(p, q)| f64::from(*p) * f64::from(*q))
+                        .map(|(a, b)| f64::from(*a) * f64::from(*b))
                         .sum();
-                    let nx: f64 = x.iter().map(|p| f64::from(*p).powi(2)).sum::<f64>().sqrt();
-                    let ny: f64 = y.iter().map(|p| f64::from(*p).powi(2)).sum::<f64>().sqrt();
-                    assert!(
-                        dot / (nx * ny) >= 0.999,
-                        "heads {n_heads}/{n_kv} hd {hd} head {h}"
-                    );
+                    let nx: f64 = x.iter().map(|a| f64::from(*a).powi(2)).sum::<f64>().sqrt();
+                    let ny: f64 = y.iter().map(|a| f64::from(*a).powi(2)).sum::<f64>().sqrt();
+                    assert!(dot / (nx * ny) >= 0.999, "{tag} head {h}");
+                }
+            }
+        };
+        // Window lengths that are and are not multiples of 4, shorter and longer than one value
+        // tile, GQA 2/8/3, an odd head_dim.
+        let shapes = [
+            (16, 8, 128, 150),
+            (8, 1, 256, 67),
+            (9, 3, 81, 70),
+            (4, 2, 64, 5),
+        ];
+        for level in crate::host_simd::supported_simd_levels() {
+            crate::host_simd::with_simd_level(level, || {
+                for (n_heads, n_kv, hd, seq) in shapes {
+                    check(n_heads, n_kv, hd, seq, false);
+                }
+            });
+        }
+        // The native level with the host pool on, for the head-parallel split.
+        for (n_heads, n_kv, hd, seq) in shapes {
+            check(n_heads, n_kv, hd, seq, true);
+        }
+    }
+
+    /// A compact cache that is reused (a new sequence from position 0 over an older, longer one)
+    /// or rewound (positions rewritten with different values) decodes with the same bits as a
+    /// fresh cache holding only the new values, on both copies.
+    #[test]
+    fn compact_kv_cache_restart_and_rewind_match_a_fresh_cache() {
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+        let (n_heads, n_kv, hd, max_seq) = (16usize, 8usize, 128usize, 256usize);
+        let width = n_kv * hd;
+        let old: Vec<_> = compact_test_rows(200, width, hd, 11)
+            .into_iter()
+            .map(|(k, v)| {
+                (
+                    k.iter().map(|x| x * 30.0).collect(),
+                    v.iter().map(|x| x * 30.0).collect(),
+                )
+            })
+            .collect::<Vec<(Vec<f32>, Vec<f32>)>>();
+        let new = compact_test_rows(150, width, hd, 23);
+        let q = compact_test_rows(1, n_heads * hd, hd, 5)[0].1.clone();
+        let mut fresh = FlatKvCache::new_compact(max_seq, n_kv, hd).unwrap();
+        let mut reused = FlatKvCache::new_compact(max_seq, n_kv, hd).unwrap();
+        let mut rewound = FlatKvCache::new_compact(max_seq, n_kv, hd).unwrap();
+        for (pos, (k, v)) in old.iter().enumerate() {
+            reused.write_pos(pos, k, v);
+            // Positions 0..100 are the new sequence's, 100..200 differ and get rewritten.
+            if pos < 100 {
+                rewound.write_pos(pos, &new[pos].0, &new[pos].1);
+            } else {
+                rewound.write_pos(pos, k, v);
+            }
+        }
+        for (pos, (k, v)) in new.iter().enumerate() {
+            fresh.write_pos(pos, k, v);
+            reused.write_pos(pos, k, v);
+            if pos >= 100 {
+                rewound.write_pos(pos, k, v);
+            }
+        }
+        let mut scores = vec![0.0f32; max_seq];
+        for seq in [10usize, 64, 101, 110, 150] {
+            for window in [None, Some(40)] {
+                for compact in [true, false] {
+                    let run = |kv: &FlatKvCache, sc: &mut Vec<f32>| {
+                        let mut out = vec![f32::NAN; n_heads * hd];
+                        kv.attend_into(&q, seq, n_heads, 0.0883, window, sc, &mut out, compact);
+                        bits(&out)
+                    };
+                    let want = run(&fresh, &mut scores);
+                    let tag = format!("seq {seq} {window:?} compact {compact}");
+                    assert_eq!(run(&reused, &mut scores), want, "restart {tag}");
+                    assert_eq!(run(&rewound, &mut scores), want, "rewind {tag}");
                 }
             }
         }
-        // A new sequence written over an older, longer one (positions restart at 0, or rewind)
-        // decodes exactly as on a fresh cache.
-        {
-            let (n_heads, n_kv, hd) = (4usize, 2usize, 64usize);
-            let mut reused = FlatKvCache::new_compact(300, n_kv, hd).unwrap();
-            for pos in 0..200 {
-                let k: Vec<f32> = (0..n_kv * hd).map(|_| rnd() * 30.0).collect();
-                let v: Vec<f32> = (0..n_kv * hd).map(|_| rnd() * 30.0).collect();
-                reused.write_pos(pos, &k, &v);
-            }
-            let mut fresh = FlatKvCache::new_compact(300, n_kv, hd).unwrap();
-            let rows: Vec<(Vec<f32>, Vec<f32>)> = (0..150)
-                .map(|_| {
-                    (
-                        (0..n_kv * hd).map(|_| rnd()).collect(),
-                        (0..n_kv * hd).map(|_| rnd()).collect(),
-                    )
-                })
-                .collect();
-            for (pos, (k, v)) in rows.iter().enumerate() {
-                reused.write_pos(pos, k, v);
-                fresh.write_pos(pos, k, v);
-            }
-            let q: Vec<f32> = (0..n_heads * hd).map(|_| rnd()).collect();
-            let mut scores = vec![0.0f32; 300];
-            for seq in [10usize, 64, 100, 150] {
-                let mut a = vec![0.0f32; n_heads * hd];
-                let mut b = vec![0.0f32; n_heads * hd];
-                reused.attend_into(&q, seq, n_heads, 0.125, None, &mut scores, &mut a);
-                fresh.attend_into(&q, seq, n_heads, 0.125, None, &mut scores, &mut b);
-                assert_eq!(a, b, "restart, seq {seq}");
-            }
-            // Rewind to the middle of the sequence and rewrite from there.
-            let mut rewound = FlatKvCache::new_compact(300, n_kv, hd).unwrap();
-            for (pos, (k, v)) in rows.iter().enumerate() {
-                rewound.write_pos(pos, k, v);
-            }
-            for (pos, (k, v)) in rows.iter().enumerate().skip(100) {
-                rewound.write_pos(pos, k, v);
-            }
-            let mut a = vec![0.0f32; n_heads * hd];
-            let mut b = vec![0.0f32; n_heads * hd];
-            rewound.attend_into(&q, 150, n_heads, 0.125, None, &mut scores, &mut a);
-            fresh.attend_into(&q, 150, n_heads, 0.125, None, &mut scores, &mut b);
-            assert_eq!(a, b, "rewind");
-        }
+    }
+
+    /// Batched prefill attention never reads the compact copy: a compact cache gives the same
+    /// bits as a plain one at every SIMD level.
+    #[test]
+    fn compact_kv_cache_leaves_batched_prefill_unchanged() {
         let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
         for level in crate::host_simd::supported_simd_levels() {
             crate::host_simd::with_simd_level(level, || {
@@ -10416,40 +10610,115 @@ mod tests {
                 let seq = chunk_start + rows;
                 let mut f = FlatKvCache::new(seq + 3, n_kv, hd).unwrap();
                 let mut c = FlatKvCache::new_compact(seq + 3, n_kv, hd).unwrap();
-                for pos in 0..seq {
-                    let k: Vec<f32> = (0..n_kv * hd).map(|_| rnd()).collect();
-                    let v: Vec<f32> = (0..n_kv * hd).map(|_| rnd()).collect();
-                    f.write_pos(pos, &k, &v);
-                    c.write_pos(pos, &k, &v);
+                for (pos, (k, v)) in compact_test_rows(seq, n_kv * hd, hd, 3).iter().enumerate() {
+                    f.write_pos(pos, k, v);
+                    c.write_pos(pos, k, v);
                 }
                 let q_dim = n_heads * hd;
-                let q_rows: Vec<f32> = (0..rows * q_dim).map(|_| rnd()).collect();
+                let q_rows = compact_test_rows(rows, q_dim, hd, 9)
+                    .into_iter()
+                    .flat_map(|(_, v)| v)
+                    .collect::<Vec<f32>>();
                 for window in [None, Some(17)] {
-                    let mut got = vec![f32::NAN; rows * q_dim];
-                    c.attend_batch_into(
-                        chunk_start,
-                        rows,
-                        &q_rows,
-                        q_dim,
-                        n_heads,
-                        0.0883,
-                        window,
-                        &mut got,
-                    );
-                    let mut want = vec![f32::NAN; rows * q_dim];
-                    f.attend_batch_into(
-                        chunk_start,
-                        rows,
-                        &q_rows,
-                        q_dim,
-                        n_heads,
-                        0.0883,
-                        window,
-                        &mut want,
-                    );
-                    assert_eq!(bits(&got), bits(&want), "{level:?} window {window:?}");
+                    let run = |kv: &FlatKvCache| {
+                        let mut out = vec![f32::NAN; rows * q_dim];
+                        kv.attend_batch_into(
+                            chunk_start,
+                            rows,
+                            &q_rows,
+                            q_dim,
+                            n_heads,
+                            0.0883,
+                            window,
+                            &mut out,
+                        );
+                        bits(&out)
+                    };
+                    assert_eq!(run(&c), run(&f), "{level:?} window {window:?}");
                 }
             });
+        }
+    }
+
+    /// A compact cache is only made on request; `head_dim` 0 is rejected.
+    #[test]
+    fn kv_compact_is_off_by_default_and_rejects_zero_head_dim() {
+        assert!(!PackLlmOptions::default().kv_compact);
+        assert!(FlatKvCache::new(16, 2, 4).unwrap().compact.is_none());
+        assert!(
+            FlatKvCache::new_compact(16, 2, 4)
+                .unwrap()
+                .compact
+                .is_some()
+        );
+        assert!(FlatKvCache::new(16, 2, 0).is_err());
+        assert!(FlatKvCache::new_compact(16, 2, 0).is_err());
+        assert!(FlatKvCache::new_compact(usize::MAX / 2, 4, 4).is_err());
+    }
+
+    /// `--kv-compact` keeps prompt processing on the `f32` cache on every path: full prompt
+    /// logits, last-position logits and the prefill's top 5 have the same bits with and without
+    /// it, for batched prompts, prompts run one token at a time (a decode-only pack) and
+    /// one-token prompts, on Qwen3 and on Gemma 4 (KV-shared layers, sliding window).
+    #[test]
+    fn kv_compact_leaves_prompt_logits_unchanged() {
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+        let probe = |runner: &mut PackLlmRunner, prompt: &[u32]| {
+            let logits = bits(&runner.eval_prompt_logits(prompt).unwrap());
+            let last = bits(&runner.eval_last_logits(prompt).unwrap().0);
+            let report = runner.generate_ids(prompt, 4, false).unwrap();
+            let top5: Vec<(usize, u32)> = report
+                .last_logits_top5
+                .iter()
+                .map(|&(i, v)| (i, v.to_bits()))
+                .collect();
+            assert_eq!(report.generated_ids.len(), 4);
+            (logits, last, top5)
+        };
+        for rows in [&[4usize, 8][..], &[][..]] {
+            let pack = synthetic_mxqv8_qwen3_pack(rows);
+            let run = |kv_compact: bool, prompt: &[u32]| {
+                let mock = Arc::new(MockDevice::new());
+                TEST_MOCK_DEVICE.with(|d| *d.borrow_mut() = Some(mock.clone()));
+                let runner = PackLlmRunner::load(
+                    &pack.0,
+                    PackLlmOptions {
+                        backend: PackBackend::Mock,
+                        max_seq_len: 32,
+                        kv_compact,
+                        ..PackLlmOptions::default()
+                    },
+                );
+                TEST_MOCK_DEVICE.with(|d| *d.borrow_mut() = None);
+                let mut runner = runner.unwrap();
+                mock.set_compute_hook(synthetic_gemm_hook(runner.io_phys().unwrap()));
+                probe(&mut runner, prompt)
+            };
+            for len in [1usize, 2, 21] {
+                let prompt: Vec<u32> = (0..len).map(|i| ((i * 37 + 11) % 509) as u32).collect();
+                assert_eq!(
+                    run(true, &prompt),
+                    run(false, &prompt),
+                    "rows {rows:?} len {len}"
+                );
+            }
+        }
+        let (gemma, ..) = gemma4_ple_test_pack();
+        let run = |kv_compact: bool, prompt: &[u32]| {
+            let mut runner = PackLlmRunner::load(
+                &gemma.0,
+                PackLlmOptions {
+                    backend: PackBackend::CpuSim,
+                    max_seq_len: 16,
+                    kv_compact,
+                    ..PackLlmOptions::default()
+                },
+            )
+            .unwrap();
+            probe(&mut runner, prompt)
+        };
+        for prompt in [&[2u32, 19, 5, 7, 41, 62, 3][..], &[2u32][..]] {
+            assert_eq!(run(true, prompt), run(false, prompt), "gemma {prompt:?}");
         }
     }
 
@@ -12250,7 +12519,7 @@ mod tests {
         q[0] = 1.0;
         let mut scores_buf = vec![0.0f32; 8];
         let mut out = vec![0.0f32; hd];
-        kv.attend_into(&q, 4, 1, 1.0, None, &mut scores_buf, &mut out);
+        kv.attend_into(&q, 4, 1, 1.0, None, &mut scores_buf, &mut out, false);
         assert_eq!(
             out[0].to_bits(),
             0x3f00_005c,
@@ -12314,7 +12583,6 @@ mod tests {
                         sliding,
                         &mut scores_buf,
                         &mut out_seq[r * q_dim..(r + 1) * q_dim],
-                        false,
                     );
                 }
                 for (i, (&a, &b)) in out_batch.iter().zip(out_seq.iter()).enumerate() {
@@ -12340,6 +12608,7 @@ mod tests {
                 sliding,
                 &mut scores_a,
                 &mut out_par,
+                false,
             );
             kv.attend_row_inline(
                 &q_one,
@@ -12349,7 +12618,6 @@ mod tests {
                 sliding,
                 &mut scores_b,
                 &mut out_ref,
-                false,
             );
             for (i, (&a, &b)) in out_par.iter().zip(out_ref.iter()).enumerate() {
                 assert_eq!(

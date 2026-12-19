@@ -49,6 +49,14 @@ If a dispatch fails, times out, or host code panics while a dispatch is in fligh
 
 `ARIES_IO_PIN_PARTS=0` restores the 64 KiB polled chunks. `ARIES_IO_PIN_PARTS=N` (2-16) splits each pin into `N` page-aligned registrations, and `ARIES_IO_DMA_THREADS=N` (1-4) issues one transfer's registrations from `N` threads; neither was faster on the MLA100. `cargo run --release -p aries-rt --example dma_bw -- /dev/aries0 200` measures the transfer rates on your card; set `ARIES_NO_CHUNKED_POLL=1` to compare one-registration buffers.
 
+## Compact KV cache for decode (`--kv-compact`)
+
+`--kv-compact` (`PackLlmOptions::kv_compact`, off by default) keeps a bf16 copy of each layer's host KV cache next to the f32 one. When decoding generated tokens, attention reads the copy: it widens four keys or 64 values at a time back to f32 and runs the same kernels, so it reads half the KV bytes per cached position. Prompt processing reads the f32 cache on every path (batched, one token at a time, and multimodal spans), so prompt logits are bit-identical with and without the flag.
+
+The copy adds half the f32 cache's host memory. For Qwen3-1.7B at `--max-seq-len 2048`, the f32 cache is 448 MiB and the copy adds 224 MiB.
+
+Logits of generated tokens change slightly. With every attention read going through the bf16 copy (`--cpu-sim`, three texts of about 1,150 tokens each), mean KL against the f32 cache was 0.00025 on Qwen3-1.7B and 0.00035 on Gemma-4-E2B-it, and top-1 agreement was 99.5% and 99.3%.
+
 ## Generalized multimodal sidecars (`--vision-pack`, `--audio-pack`)
 
 `aries_ext::multimodal_pack` loads family-aware `.mxqpack` sidecars and splices embeddings into prompts:
