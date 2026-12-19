@@ -182,6 +182,45 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Run named projections of a .mxqpack LLM bundle on the device, one batched dispatch at a
+    /// time, and compare each output with the CPU simulator bit for bit (stops at the first
+    /// mismatch or error)
+    PackProbe {
+        /// Path to the .mxqpack bundle
+        pack: PathBuf,
+        /// Comma-separated projection base names (e.g. layer_00_qkv_proj,layer_00_o_proj)
+        #[arg(long)]
+        names: String,
+        /// Input rows per dispatch (selects the batched variant)
+        #[arg(long, default_value_t = 128)]
+        rows: usize,
+        /// Sequential dispatches per projection and mode
+        #[arg(long, default_value_t = 1)]
+        repeats: usize,
+        /// Bytes of each host DMA into a scratch DDR region issued while a dispatch runs (0 = none)
+        #[arg(long, default_value_t = 0)]
+        dma_noise_bytes: usize,
+        /// Host DMA writes issued while each such dispatch runs
+        #[arg(long, default_value_t = 0)]
+        dma_noise_reps: usize,
+        /// Comma-separated modes per projection and repeat: seq, split, split_dma
+        #[arg(long, default_value = "seq")]
+        modes: String,
+        /// Seed of the input rows
+        #[arg(long, default_value_t = 20261219)]
+        seed: u64,
+        #[arg(long, default_value = "/dev/aries0")]
+        device: PathBuf,
+        /// Use MockDevice instead of hardware (plumbing check; outputs will not match)
+        #[arg(long)]
+        mock: bool,
+        #[arg(long, default_value_t = 4)]
+        banks: usize,
+        #[arg(long, default_value_t = 10_000)]
+        timeout_ms: u32,
+        #[arg(long)]
+        json: bool,
+    },
     /// Run a compiled .mxqpack LLM (Gemma 4, Qwen2.5, Qwen3, Qwen3.5, Llama 3) on MLA100 silicon, --mock, or --cpu-sim
     PackLlm {
         /// Path to the .mxqpack bundle
@@ -1504,6 +1543,45 @@ fn main() -> ExitCode {
             profile,
             json,
         } => cmd_bundle_run(&file, &device, mock, &mode, iters, &profile, json),
+        Command::PackProbe {
+            pack,
+            names,
+            rows,
+            repeats,
+            dma_noise_bytes,
+            dma_noise_reps,
+            modes,
+            seed,
+            device,
+            mock,
+            banks,
+            timeout_ms,
+            json,
+        } => cmd_pack_probe(
+            &pack,
+            &names,
+            aries_ext::ProbeOptions {
+                backend: if mock {
+                    aries_ext::PackBackend::Mock
+                } else {
+                    aries_ext::PackBackend::Device(device)
+                },
+                rows,
+                timeout_ms,
+                num_banks: banks,
+                seed,
+                repeats,
+                dma_noise_bytes,
+                dma_noise_reps,
+                modes: modes
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty())
+                    .map(String::from)
+                    .collect(),
+            },
+            json,
+        ),
         Command::PackLlm {
             pack,
             prompt,
@@ -3152,4 +3230,57 @@ fn cmd_pack_llm(
         println!("Output: {}", rep.generated_text);
     }
     Ok(())
+}
+
+fn cmd_pack_probe(
+    pack: &Path,
+    names: &str,
+    opts: aries_ext::ProbeOptions,
+    json: bool,
+) -> Result<(), String> {
+    let names: Vec<String> = names
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect();
+    if names.is_empty() {
+        return Err("--names is empty".into());
+    }
+    let report =
+        aries_ext::probe_pack_projections(pack, &names, &opts).map_err(|e| e.to_string())?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
+    } else {
+        for r in &report.records {
+            println!(
+                "PROBE {} mode={} r{} rows={} k={} n={} npu_us={:.1} host_work_us={:.1} wall_us={:.1} dma_noise_bytes={} exact={} mismatches={} max_abs={}",
+                r.name,
+                r.mode,
+                r.repeat,
+                r.rows,
+                r.k,
+                r.n,
+                r.npu_us,
+                r.host_work_us,
+                r.wall_us,
+                r.dma_noise_bytes,
+                r.exact,
+                r.mismatches,
+                r.max_abs
+            );
+        }
+    }
+    match &report.stopped {
+        Some(why) => Err(format!("PROBE_STOPPED: {why}")),
+        None => {
+            if !json {
+                println!("PROBE_ALL_EXACT records={}", report.records.len());
+            }
+            Ok(())
+        }
+    }
 }

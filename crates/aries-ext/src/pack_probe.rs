@@ -1,0 +1,376 @@
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+//! Per-projection silicon probe for `.mxqpack` LLM bundles.
+//!
+//! [`probe_pack_projections`] loads named projections with the same loader, shared I/O arena and
+//! batched dispatch path as `pack-llm`, runs each on fixed pseudo-random input rows, and compares
+//! the dequantized output with the CPU simulator bit for bit. It stops at the first mismatch or
+//! device error. Every dispatch is sequential (input DMA, submit, wait, output DMA) unless
+//! [`ProbeOptions::dma_noise_bytes`] asks for host DMA into a separate scratch region while the
+//! dispatch runs. Under [`PackBackend::Mock`], which does not compute, the first dispatch of each
+//! projection is the reference instead, so a mock run checks the plumbing only.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Instant;
+
+use aries_ioctl::{AriesDevice, CoreSelection, DmaDirection, LockCoreMode};
+use aries_rt::{AriesRuntime, DdrAllocation, PinnedHostBuffer};
+use serde::Serialize;
+
+use crate::archive::MxqPackArchive;
+use crate::error::{ExtRuntimeError, Result};
+use crate::pack_llm::{
+    BankAllocator, PackBackend, SharedIoArena, load_sharded_proj, pack_batched_arena_requirements,
+    run_sharded_proj_batched, run_sharded_proj_batched_overlap,
+};
+
+/// Options of [`probe_pack_projections`].
+#[derive(Debug, Clone)]
+pub struct ProbeOptions {
+    /// `Device(path)` or `Mock`; `CpuSim` is the reference and cannot be probed.
+    pub backend: PackBackend,
+    /// Input rows per dispatch; selects the smallest batched variant with at least this many rows.
+    pub rows: usize,
+    /// Dispatch timeout in milliseconds (`0` = driver default).
+    pub timeout_ms: u32,
+    /// DDR banks for weight placement (as `pack-llm --banks`).
+    pub num_banks: usize,
+    /// Seed of the input rows.
+    pub seed: u64,
+    /// Sequential dispatches per projection, each compared with the reference.
+    pub repeats: usize,
+    /// Bytes of each host-to-device DMA issued into a scratch DDR region while a dispatch runs
+    /// (`0` = none). Each such dispatch is also compared with the reference.
+    pub dma_noise_bytes: usize,
+    /// DMA writes issued while each such dispatch runs.
+    pub dma_noise_reps: usize,
+    /// Modes to run, in order, per projection and repeat: `seq` (input DMA, submit with wait,
+    /// output DMA), `split` (submit, then wait) and `split_dma` (submit, host DMA into the scratch
+    /// region, then wait; needs `dma_noise_bytes` and `dma_noise_reps`).
+    pub modes: Vec<String>,
+}
+
+/// Result of one probed dispatch.
+#[derive(Debug, Clone, Serialize)]
+pub struct ProbeRecord {
+    pub name: String,
+    /// `seq` (input DMA, submit with wait, output DMA), `split` (submit, then wait) or
+    /// `split_dma` (submit, host DMA into the scratch region, then wait).
+    pub mode: String,
+    pub repeat: usize,
+    pub rows: usize,
+    pub k: usize,
+    pub n: usize,
+    /// Dispatch submit plus completion wait, as the runtime counts NPU time, in microseconds. In
+    /// `split` modes the wait starts after the host work, so the dispatch's submit-to-completion
+    /// time is `npu_us + host_work_us` whenever the wait was not zero.
+    pub npu_us: f64,
+    /// Host work run between submit and wait (`split` modes), in microseconds.
+    pub host_work_us: f64,
+    /// Whole projection call (input staging, DMA, dispatch, output DMA, dequant), in microseconds.
+    pub wall_us: f64,
+    /// Host DMA bytes written into the scratch region during the dispatch.
+    pub dma_noise_bytes: usize,
+    pub exact: bool,
+    pub mismatches: usize,
+    pub max_abs: f32,
+}
+
+/// Report of [`probe_pack_projections`].
+#[derive(Debug, Clone, Serialize)]
+pub struct ProbeReport {
+    pub pack: String,
+    pub records: Vec<ProbeRecord>,
+    /// The first mismatch or error, after which no further dispatch was issued.
+    pub stopped: Option<String>,
+}
+
+fn input_rows(rows: usize, k: usize, seed: u64) -> Vec<f32> {
+    let mut s = seed ^ 0x9E37_79B9_7F4A_7C15;
+    (0..rows * k)
+        .map(|_| {
+            s = s
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((s >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 4.0
+        })
+        .collect()
+}
+
+fn compare(reference: &[f32], got: &[f32]) -> (usize, f32) {
+    let mut mismatches = 0usize;
+    let mut max_abs = 0.0f32;
+    for (a, b) in reference.iter().zip(got) {
+        if a.to_bits() != b.to_bits() {
+            mismatches += 1;
+            let d = (a - b).abs();
+            if d.is_nan() || d > max_abs {
+                max_abs = if d.is_nan() { f32::INFINITY } else { d };
+            }
+        }
+    }
+    (mismatches, max_abs)
+}
+
+/// Probe `names` (projection base names, e.g. `layer_00_qkv_proj`) of `pack`. See the module
+/// docs.
+pub fn probe_pack_projections(
+    pack: &Path,
+    names: &[String],
+    opts: &ProbeOptions,
+) -> Result<ProbeReport> {
+    if matches!(opts.backend, PackBackend::CpuSim) {
+        return Err(ExtRuntimeError::Validation(
+            "probe needs a device or mock backend; CpuSim is the reference".into(),
+        ));
+    }
+    if opts.rows == 0 || opts.repeats == 0 || opts.modes.is_empty() {
+        return Err(ExtRuntimeError::Validation(
+            "rows, repeats and modes must be non-empty".into(),
+        ));
+    }
+    for m in &opts.modes {
+        match m.as_str() {
+            "seq" | "split" => {}
+            "split_dma" if opts.dma_noise_bytes > 0 && opts.dma_noise_reps > 0 => {}
+            "split_dma" => {
+                return Err(ExtRuntimeError::Validation(
+                    "split_dma needs dma_noise_bytes > 0 and dma_noise_reps > 0".into(),
+                ));
+            }
+            other => {
+                return Err(ExtRuntimeError::Validation(format!(
+                    "unknown probe mode {other:?}"
+                )));
+            }
+        }
+    }
+    let reader = MxqPackArchive::open(pack)?;
+
+    // CPU reference for every projection first, so no device work starts on a bad name.
+    let mut reference = Vec::with_capacity(names.len());
+    {
+        let mut alloc = BankAllocator::new(opts.num_banks);
+        for name in names {
+            let proj = load_sharded_proj(
+                &reader,
+                name,
+                &PackBackend::CpuSim,
+                None,
+                &mut alloc,
+                None,
+                false,
+            )?;
+            let k = proj.input_k()?;
+            let n = proj.output_n();
+            let x = input_rows(opts.rows, k, opts.seed);
+            let mut dst = vec![0.0f32; opts.rows * n];
+            let mut ns = 0u64;
+            run_sharded_proj_batched(
+                &proj,
+                opts.rows,
+                &x,
+                &PackBackend::CpuSim,
+                None,
+                None,
+                opts.timeout_ms,
+                &mut dst,
+                &mut ns,
+            )?;
+            reference.push((k, n, x, dst));
+        }
+    }
+
+    let dev: Arc<dyn AriesDevice> = match &opts.backend {
+        PackBackend::Device(path) => AriesRuntime::open_device(path)?.device().clone(),
+        PackBackend::Mock => Arc::new(aries_ioctl::MockDevice::new()),
+        PackBackend::CpuSim => unreachable!("rejected above"),
+    };
+    dev.lock_cores(CoreSelection::all(), LockCoreMode::All)?;
+    let mut alloc = BankAllocator::new(opts.num_banks);
+    let (max_in, max_out) = pack_batched_arena_requirements(&reader, 65_536, 524_288)?;
+    let mut io = SharedIoArena::new(&dev, &mut alloc, max_in, max_out, false, true)?;
+    let noise = if opts.modes.iter().any(|m| m == "split_dma") {
+        let ddr = DdrAllocation::alloc(dev.clone(), opts.dma_noise_bytes as u64, 12, None)?;
+        let mut buf =
+            PinnedHostBuffer::new(dev.clone(), opts.dma_noise_bytes, DmaDirection::ToDevice)?;
+        buf.as_mut_slice().fill(0x5A);
+        Some((ddr, buf))
+    } else {
+        None
+    };
+
+    let backend = opts.backend.clone();
+    let mut report = ProbeReport {
+        pack: pack.display().to_string(),
+        records: Vec::new(),
+        stopped: None,
+    };
+    let mock = matches!(opts.backend, PackBackend::Mock);
+    'outer: for (name, (k, n, x, cpu_ref)) in names.iter().zip(&reference) {
+        // MockDevice does not compute GEMMs: under Mock the first dispatch's output is the
+        // reference, so the run checks that every mode moves the same bytes (plumbing only).
+        let mut mock_ref: Option<Vec<f32>> = None;
+        let proj = match load_sharded_proj(
+            &reader,
+            name,
+            &backend,
+            Some(&dev),
+            &mut alloc,
+            Some(&io),
+            true,
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                report.stopped = Some(format!("{name}: load failed: {e}"));
+                break;
+            }
+        };
+        for repeat in 0..opts.repeats {
+            for mode in opts.modes.iter().map(String::as_str) {
+                let mut got = vec![0.0f32; opts.rows * n];
+                let mut npu_ns = 0u64;
+                let mut noise_written = 0usize;
+                let mut host_work_ns = 0u64;
+                let t_call = Instant::now();
+                let res = match mode {
+                    "seq" => run_sharded_proj_batched(
+                        &proj,
+                        opts.rows,
+                        x,
+                        &backend,
+                        Some(&dev),
+                        Some(&mut io),
+                        opts.timeout_ms,
+                        &mut got,
+                        &mut npu_ns,
+                    ),
+                    _ => {
+                        let mut work = || -> Result<()> {
+                            let t_work = Instant::now();
+                            if mode == "split_dma"
+                                && let Some((ddr, buf)) = noise.as_ref()
+                            {
+                                for _ in 0..opts.dma_noise_reps {
+                                    buf.write_to_npu(ddr.phy_addr(), buf.len())?;
+                                    noise_written += buf.len();
+                                }
+                            }
+                            host_work_ns =
+                                u64::try_from(t_work.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                            Ok(())
+                        };
+                        run_sharded_proj_batched_overlap(
+                            &proj,
+                            opts.rows,
+                            x,
+                            &backend,
+                            Some(&dev),
+                            Some(&mut io),
+                            opts.timeout_ms,
+                            &mut got,
+                            &mut npu_ns,
+                            &mut work,
+                        )
+                    }
+                };
+                let wall_ns = u64::try_from(t_call.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                if let Err(e) = res {
+                    report.stopped = Some(format!("{name} {mode} r{repeat}: {e}"));
+                    break 'outer;
+                }
+                let want: &[f32] = if mock {
+                    mock_ref.get_or_insert_with(|| got.clone())
+                } else {
+                    cpu_ref
+                };
+                let (mismatches, max_abs) = compare(want, &got);
+                report.records.push(ProbeRecord {
+                    name: name.clone(),
+                    mode: mode.to_string(),
+                    repeat,
+                    rows: opts.rows,
+                    k: *k,
+                    n: *n,
+                    npu_us: npu_ns as f64 / 1e3,
+                    host_work_us: host_work_ns as f64 / 1e3,
+                    wall_us: wall_ns as f64 / 1e3,
+                    dma_noise_bytes: noise_written,
+                    exact: mismatches == 0,
+                    mismatches,
+                    max_abs,
+                });
+                if mismatches != 0 {
+                    report.stopped = Some(format!(
+                        "{name} {mode} r{repeat}: {mismatches} outputs differ from CpuSim (max abs {max_abs})"
+                    ));
+                    break 'outer;
+                }
+            }
+        }
+    }
+
+    let idle = io.confirm_idle(dev.as_ref(), opts.timeout_ms.max(5_000));
+    if idle {
+        let _ = io.shutdown();
+        let _ = dev.unlock_cores(CoreSelection::all());
+    } else if report.stopped.is_none() {
+        report.stopped = Some("a dispatch did not confirm completion at teardown".into());
+    }
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn input_rows_are_deterministic_and_bounded() {
+        let a = input_rows(4, 64, 7);
+        let b = input_rows(4, 64, 7);
+        let c = input_rows(4, 64, 8);
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert!(a.iter().all(|v| v.is_finite() && v.abs() <= 2.0));
+    }
+
+    #[test]
+    fn compare_counts_bit_differences() {
+        let want = [1.0f32, -0.0, 2.5, f32::NAN];
+        let got = [1.0f32, 0.0, 2.25, f32::NAN];
+        let (mismatches, max_abs) = compare(&want, &got);
+        // -0.0 vs 0.0 differ in bits; NaN bit patterns are equal here.
+        assert_eq!(mismatches, 2);
+        assert_eq!(max_abs, 0.25);
+    }
+
+    #[test]
+    fn options_are_validated_before_any_work() {
+        let opts = ProbeOptions {
+            backend: PackBackend::Mock,
+            rows: 128,
+            timeout_ms: 1000,
+            num_banks: 4,
+            seed: 1,
+            repeats: 1,
+            dma_noise_bytes: 0,
+            dma_noise_reps: 0,
+            modes: vec!["split_dma".into()],
+        };
+        let err = probe_pack_projections(Path::new("/nonexistent.mxqpack"), &[], &opts)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("split_dma needs"), "{err}");
+        let cpu = ProbeOptions {
+            backend: PackBackend::CpuSim,
+            modes: vec!["seq".into()],
+            ..opts
+        };
+        let err = probe_pack_projections(Path::new("/nonexistent.mxqpack"), &[], &cpu)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("CpuSim is the reference"), "{err}");
+    }
+}
