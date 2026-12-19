@@ -16,7 +16,9 @@
 //! - `wr`: one thread writes the buffer to `A` while another reads `B` (in plus out together).
 //!
 //! Every case ends with a read-back of `A` (and `B` for `wr`) compared byte for byte with what
-//! was written; any mismatch exits nonzero before the next size.
+//! was written, and the read buffer is poisoned before each read case. A final untimed check
+//! writes 8 different patterns through the whole and the half buffers, reading each back before
+//! the next, so a skipped transfer cannot pass. Any mismatch exits nonzero before the next size.
 
 use aries_ioctl::{AriesDevice, DmaDirection, LinuxDevice, MockDevice};
 use aries_rt::{DdrAllocation, PinnedHostBuffer};
@@ -130,6 +132,7 @@ fn run_size(dev: &Arc<dyn AriesDevice>, size: usize, iters: usize) -> BoxResult<
     rx.read_from_npu(a, size)?;
     check("warm", size, rx.as_slice(), tx.as_slice())?;
     let w1 = timed_writes(&[(&tx, a, size)], iters)?;
+    rx.as_mut_slice().fill(0xA5);
     let r1 = timed_reads(&mut [(&mut rx, a, size)], iters)?;
     check("w1/r1", size, rx.as_slice(), tx.as_slice())?;
 
@@ -137,6 +140,8 @@ fn run_size(dev: &Arc<dyn AriesDevice>, size: usize, iters: usize) -> BoxResult<
     fill(tx0.as_mut_slice(), 0x1000 + size as u32);
     fill(tx1.as_mut_slice(), 0x2000 + size as u32);
     let w2 = timed_writes(&[(&tx0, a, half), (&tx1, a + half as u64, rest)], iters)?;
+    rx0.as_mut_slice().fill(0xA5);
+    rx1.as_mut_slice().fill(0xA5);
     let r2 = timed_reads(
         &mut [(&mut rx0, a, half), (&mut rx1, a + half as u64, rest)],
         iters,
@@ -148,6 +153,7 @@ fn run_size(dev: &Arc<dyn AriesDevice>, size: usize, iters: usize) -> BoxResult<
     tx.write_to_npu(b, size)?;
     let want_b = tx.as_slice().to_vec();
     fill(tx.as_mut_slice(), 0x4000 + size as u32);
+    rx.as_mut_slice().fill(0xA5);
     let barrier = Barrier::new(2);
     let t0 = Instant::now();
     std::thread::scope(|s| -> BoxResult<()> {
@@ -172,12 +178,34 @@ fn run_size(dev: &Arc<dyn AriesDevice>, size: usize, iters: usize) -> BoxResult<
     })?;
     let wr = t0.elapsed().as_secs_f64();
     check("wr B", size, rx.as_slice(), &want_b)?;
+    rx.as_mut_slice().fill(0xA5);
     rx.read_from_npu(a, size)?;
     check("wr A", size, rx.as_slice(), tx.as_slice())?;
 
+    // Untimed: a new pattern every round, read back before the next one.
+    for round in 0..8u32 {
+        fill(tx.as_mut_slice(), 0x5000 + round * 7919 + size as u32);
+        tx.write_to_npu(a, size)?;
+        rx.as_mut_slice().fill(0xA5);
+        rx.read_from_npu(a, size)?;
+        check("seq whole", size, rx.as_slice(), tx.as_slice())?;
+        fill(tx0.as_mut_slice(), 0x6000 + round * 7919 + size as u32);
+        fill(tx1.as_mut_slice(), 0x7000 + round * 7919 + size as u32);
+        timed_writes(&[(&tx0, a, half), (&tx1, a + half as u64, rest)], 1)?;
+        rx0.as_mut_slice().fill(0xA5);
+        rx1.as_mut_slice().fill(0xA5);
+        timed_reads(
+            &mut [(&mut rx0, a, half), (&mut rx1, a + half as u64, rest)],
+            1,
+        )?;
+        check("seq lo", half, rx0.as_slice(), tx0.as_slice())?;
+        check("seq hi", rest, rx1.as_slice(), tx1.as_slice())?;
+    }
+
     println!(
-        "size={size} half={half} iters={iters} chunks={} w1={:.2} r1={:.2} w2={:.2} r2={:.2} wr_bidir={:.2} GB/s (per-op us: w1={:.1} r1={:.1}) VERIFY_OK",
+        "size={size} half={half} iters={iters} chunks={} half_chunks={} w1={:.2} r1={:.2} w2={:.2} r2={:.2} wr_bidir={:.2} GB/s (per-op us: w1={:.1} r1={:.1}) VERIFY_OK",
         tx.pinned_chunk_count(),
+        tx0.pinned_chunk_count(),
         gbps(size, iters, w1),
         gbps(size, iters, r1),
         gbps(size, iters, w2),
