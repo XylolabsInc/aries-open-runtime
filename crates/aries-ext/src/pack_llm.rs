@@ -6784,7 +6784,10 @@ impl<const TRACE: bool> PrefillNpu<'_, TRACE> {
         staged: StagedRows,
         host_work: Option<OverlapFn<'_>>,
     ) -> Result<RawRows> {
-        let io = self.io.as_deref().expect("SharedIoArena required");
+        let io = self
+            .io
+            .as_deref()
+            .ok_or_else(|| ExtRuntimeError::Validation("no shared I/O arena".into()))?;
         let counters = io.counters();
         trace_dispatch!(
             TRACE,
@@ -17925,9 +17928,10 @@ pub(crate) mod tests {
         assert!(defaults.dispatch_trace.is_none());
         let (logits, ids, events) = capture_dispatch_run(&pack, defaults);
 
-        // Captured with capture_dispatch_run on QuietBox at d9037c0009625f995c647cf092cc99e6c66a788a.
-        // Recaptured at a9df28a and G4-1 head 4422e36 with identical bytes.
-        let expected = include_str!("pack_llm/fixtures/dispatch-main-d9037c0.jsonl");
+        // Captured with capture_dispatch_run on QuietBox at fd4c1272abfd6a43e006ed08c5e2ae3c960d7604,
+        // main before --dispatch-trace, with this FaultDevice event log added to its tests.
+        // Earlier captures at d9037c0, a9df28a and 4422e36 have identical bytes.
+        let expected = include_str!("pack_llm/fixtures/dispatch-main-fd4c127.jsonl");
         assert_eq!(events.len(), expected.lines().count());
         for (i, (actual, expected)) in events.iter().zip(expected.lines()).enumerate() {
             assert_eq!(actual, expected, "device event {i}");
@@ -19043,17 +19047,21 @@ pub(crate) mod tests {
 
     /// A dispatch whose completion cannot be confirmed keeps its cores locked and its DDR
     /// allocated through runner teardown, which still drops every device reference so the device
-    /// can close; once a later wait confirms completion, teardown releases them as usual.
+    /// can close; once a later wait confirms completion, teardown releases them as usual. The
+    /// rule holds with and without a dispatch trace.
     #[test]
     fn unconfirmed_dispatch_quarantines_cores_and_ddr_at_teardown() {
         let pack = synthetic_mxqv8_qwen3_pack(&[4, 8]);
         let prompt: Vec<u32> = (0..12).map(|i| ((i * 37 + 11) % 509) as u32).collect();
-        for (overlap, extra_failed_waits, released) in [
+        for ((overlap, extra_failed_waits, released), traced) in [
             (true, 0usize, true),
             (true, 1, false),
             (false, 0, true),
             (false, 1, false),
-        ] {
+        ]
+        .into_iter()
+        .flat_map(|case| [(case, false), (case, true)])
+        {
             let mock = Arc::new(MockDevice::new());
             let fault = Arc::new(FaultDevice::new(mock.clone()));
             let trace = TempPack(pack.0.with_extension("trace.jsonl"));
@@ -19064,7 +19072,7 @@ pub(crate) mod tests {
                 PackLlmOptions {
                     prefill_overlap: overlap,
                     prefill_overlap_lag: Some(0),
-                    dispatch_trace: Some(trace.0.clone()),
+                    dispatch_trace: traced.then(|| trace.0.clone()),
                     ..PackLlmOptions::default()
                 },
             );
@@ -19090,17 +19098,21 @@ pub(crate) mod tests {
             assert!(runner.generate_ids(&prompt, 2, false).is_err());
             assert_eq!(fault.events.lock().unwrap().len(), events_before);
             drop(runner);
-            let lines = read_complete_dispatch_trace(&trace.0);
-            assert_eq!(lines.len() - 1, FaultDevice::count(&fault.submit_calls));
-            let failed = lines.last().unwrap();
-            assert!(failed["t_done"].is_null() && failed["t_dma_out_start"].is_null());
-            assert_eq!(failed["t_wait_start"].is_number(), overlap);
+            if traced {
+                let lines = read_complete_dispatch_trace(&trace.0);
+                assert_eq!(lines.len() - 1, FaultDevice::count(&fault.submit_calls));
+                let failed = lines.last().unwrap();
+                assert!(failed["t_done"].is_null() && failed["t_dma_out_start"].is_null());
+                assert_eq!(failed["t_wait_start"].is_number(), overlap);
+            } else {
+                assert!(!trace.0.exists());
+            }
             let unlocked = FaultDevice::count(&fault.unlock_calls) > 0;
             let freed = FaultDevice::count(&fault.free_calls) > frees_after_load;
             assert_eq!(
                 (unlocked, freed),
                 (released, released),
-                "overlap={overlap} extra_failed_waits={extra_failed_waits}"
+                "overlap={overlap} extra_failed_waits={extra_failed_waits} traced={traced}"
             );
             // Teardown always tried to confirm completion before deciding.
             assert!(matches!(
@@ -19986,6 +19998,21 @@ pub(crate) mod tests {
             assert_f32_bits(&st.y, &expect);
         }
         mock.set_exec_model(std::time::Duration::ZERO, false);
+
+        // A staged job without an I/O arena is an error, not a panic.
+        let staged = stage_single_dispatch(&proj, 4, &x_rows[..4 * k]).unwrap();
+        let mut ns = 0u64;
+        let mut npu = PrefillNpu::<false> {
+            backend: &PackBackend::Mock,
+            dev: Some(&dev),
+            io: None,
+            timeout_ms: 1000,
+            npu_ns: &mut ns,
+        };
+        let Err(err) = npu.run_staged(&proj, staged, None) else {
+            panic!("a staged job ran without an I/O arena");
+        };
+        assert_eq!(err.to_string(), "validation error: no shared I/O arena");
     }
 
     #[test]
