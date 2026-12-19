@@ -3320,7 +3320,7 @@ fn cmd_pack_probe(
         }
         for r in &report.records {
             println!(
-                "PROBE {} mode={} r{} rows={} k={} n={} npu_us={:.1} host_work_us={:.1} wall_us={:.1} dma_noise_bytes={} exact={} mismatches={} max_abs={}",
+                "PROBE {} mode={} r{} rows={} k={} n={} npu_us={:.1} host_work_us={:.1} wall_us={:.1} dma_noise_bytes={} exact={} mismatches={} max_abs={} raw_mismatches={}",
                 r.name,
                 r.mode,
                 r.repeat,
@@ -3333,7 +3333,8 @@ fn cmd_pack_probe(
                 r.dma_noise_bytes,
                 r.exact,
                 r.mismatches,
-                r.max_abs
+                r.max_abs,
+                r.raw_mismatches
             );
         }
     }

@@ -5,11 +5,13 @@
 //!
 //! [`probe_pack_projections`] loads named projections with the same loader, shared I/O arena and
 //! batched dispatch path as `pack-llm`, runs each on fixed pseudo-random input rows, and compares
-//! the dequantized output with the CPU simulator bit for bit. It stops at the first mismatch or
-//! device error. Every dispatch is sequential (input DMA, submit, wait, output DMA) unless
-//! [`ProbeOptions::dma_noise_bytes`] asks for host DMA into a separate scratch region while the
-//! dispatch runs. Under [`PackBackend::Mock`], which does not compute, the first dispatch of each
-//! projection is the reference instead, so a mock run checks the plumbing only.
+//! the dequantized output with the CPU simulator bit for bit, and the raw output bytes with the
+//! codes that give it. Before every dispatch the output region holds the bytewise complement of
+//! those codes, so a byte the dispatch does not store fails the check. It stops at the first
+//! mismatch or device error. Every dispatch is sequential (input DMA, submit, wait, output DMA)
+//! unless [`ProbeOptions::dma_noise_bytes`] asks for host DMA into a separate scratch region
+//! while the dispatch runs. Under [`PackBackend::Mock`], which does not compute, the first
+//! dispatch of each projection is the reference instead, so a mock run checks the plumbing only.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -24,7 +26,7 @@ use crate::error::{ExtRuntimeError, Result};
 use crate::pack_llm::{
     BankAllocator, PackBackend, PlacementTrace, ShardedProj, SharedIoArena, load_sharded_proj,
     pack_batched_arena_requirements, record_placement, run_sharded_proj_batched,
-    run_sharded_proj_batched_overlap,
+    run_sharded_proj_batched_overlap, with_cpu_sim_device_order,
 };
 
 /// Options of [`probe_pack_projections`].
@@ -57,9 +59,10 @@ pub struct ProbeOptions {
     /// against what was written there before the dispatch, then wait). The last two need
     /// `dma_noise_bytes` and `dma_noise_reps`.
     pub modes: Vec<String>,
-    /// Directory of CPU reference outputs (`<name>.rows<R>.seed<S>.f32`, little-endian f32). When
-    /// set, references are read from it instead of being computed, so a card window skips the
-    /// CPU simulation.
+    /// Directory of CPU reference outputs (`<name>.rows<R>.seed<S>.v2.ref`: a 40-byte header,
+    /// then little-endian f32). When set, references are read from it instead of
+    /// being computed, so a card window skips the CPU simulation. Files of an older format,
+    /// including the unversioned `<name>.rows<R>.seed<S>.f32`, are refused.
     pub reference_dir: Option<PathBuf>,
     /// Only compute the CPU references and write them into `reference_dir`; no device is opened.
     pub write_reference: bool,
@@ -91,9 +94,14 @@ pub struct ProbeRecord {
     /// Scratch-region bytes transferred during the dispatch (written in `split_dma`, read back
     /// in `split_dma_read`).
     pub dma_noise_bytes: usize,
+    /// Both checks passed: no float and no raw byte differs.
     pub exact: bool,
+    /// Dequantized outputs whose bits differ from the reference.
     pub mismatches: usize,
     pub max_abs: f32,
+    /// Raw output bytes, at the offsets the readback reads, that differ from the codes giving
+    /// the reference.
+    pub raw_mismatches: usize,
 }
 
 /// Report of [`probe_pack_projections`].
@@ -107,8 +115,27 @@ pub struct ProbeReport {
     pub scratch: Option<(u64, usize)>,
 }
 
-/// Byte the device output region is filled with before every record (int8 -91, int16 -23131).
-const OUTPUT_FILL: u8 = 0xA5;
+/// Tag at the start of every reference file.
+const REF_MAGIC: [u8; 8] = *b"XPRBREF\0";
+/// Reference format version. Version 2 is the first with a header; version 1 files were bare f32
+/// named `<name>.rows<R>.seed<S>.f32`.
+const REF_VERSION: u32 = 2;
+/// Header flag: the A8/O8 values round like the device path, `q * (out_scale * inv_ratio)`.
+const REF_DEVICE_ORDER: u32 = 1;
+/// Header length: tag, version, flags, rows, output width and seed.
+const REF_HEADER_LEN: usize = 40;
+
+/// The header a reference of `rows x n` values for input seed `seed` must start with.
+fn reference_header(rows: usize, n: usize, seed: u64) -> [u8; REF_HEADER_LEN] {
+    let mut h = [0u8; REF_HEADER_LEN];
+    h[..8].copy_from_slice(&REF_MAGIC);
+    h[8..12].copy_from_slice(&REF_VERSION.to_le_bytes());
+    h[12..16].copy_from_slice(&REF_DEVICE_ORDER.to_le_bytes());
+    h[16..24].copy_from_slice(&(rows as u64).to_le_bytes());
+    h[24..32].copy_from_slice(&(n as u64).to_le_bytes());
+    h[32..40].copy_from_slice(&seed.to_le_bytes());
+    h
+}
 
 /// A zeroed `Vec<f32>` of `len`, or an error instead of an abort when it cannot be allocated.
 fn try_zeroed(len: usize, what: &str) -> Result<Vec<f32>> {
@@ -138,6 +165,14 @@ fn input_rows(rows: usize, k: usize, seed: u64) -> Result<Vec<f32>> {
 /// names come from the command line, so only plain names are accepted there (no separators, no
 /// leading dot).
 fn reference_file_name(name: &str, rows: usize, seed: u64) -> Result<String> {
+    Ok(format!(
+        "{}.v{REF_VERSION}.ref",
+        legacy_reference_stem(name, rows, seed)?
+    ))
+}
+
+/// `<name>.rows<R>.seed<S>`, after checking the name; version 1 files added `.f32`.
+fn legacy_reference_stem(name: &str, rows: usize, seed: u64) -> Result<String> {
     let plain = !name.is_empty()
         && !name.starts_with('.')
         && name
@@ -148,7 +183,7 @@ fn reference_file_name(name: &str, rows: usize, seed: u64) -> Result<String> {
             "projection name {name:?} is not a plain file name"
         )));
     }
-    Ok(format!("{name}.rows{rows}.seed{seed}.f32"))
+    Ok(format!("{name}.rows{rows}.seed{seed}"))
 }
 
 /// The reference directory, opened once. Every reference is opened relative to it, without
@@ -240,19 +275,35 @@ impl RefDir {
         }
     }
 
-    /// Read `name` as exactly `len` little-endian f32 values.
-    fn read_f32(&self, name: &str, len: usize) -> Result<Vec<f32>> {
+    /// Read `name` as `header` followed by exactly `len` little-endian f32 values. A file with
+    /// another header (an older format or version, or other rows, width or seed) is refused.
+    fn read_f32(&self, name: &str, header: &[u8], len: usize) -> Result<Vec<f32>> {
         use std::io::Read;
-        let want = len.checked_mul(4).ok_or_else(|| {
-            ExtRuntimeError::Validation(format!("{name}: reference size overflows"))
-        })?;
+        let want = len
+            .checked_mul(4)
+            .and_then(|b| b.checked_add(header.len()))
+            .ok_or_else(|| {
+                ExtRuntimeError::Validation(format!("{name}: reference size overflows"))
+            })?;
         let mut f = self.openat(name, libc::O_RDONLY | libc::O_NONBLOCK, 0)?;
         let meta = f.metadata()?;
         if !meta.is_file() || meta.len() != want as u64 {
             return Err(ExtRuntimeError::Validation(format!(
-                "{}/{name}: {} bytes, expected a regular file of {want}",
+                "{}/{name}: {} bytes, expected a regular file of {want}; regenerate it with \
+                 --write-reference",
                 self.path.display(),
                 meta.len()
+            )));
+        }
+        let mut got = vec![0u8; header.len()];
+        f.read_exact(&mut got)?;
+        if got != header {
+            return Err(ExtRuntimeError::Validation(format!(
+                "{}/{name}: header {} is not {} (format, version {REF_VERSION}, device multiply \
+                 order, rows, width, seed); regenerate it with --write-reference",
+                self.path.display(),
+                hex(&got),
+                hex(header)
             )));
         }
         let mut out = try_zeroed(len, name)?;
@@ -272,10 +323,10 @@ impl RefDir {
         Ok(out)
     }
 
-    /// Write `values` to `name`: into a fresh temporary file first, synced, then published under
-    /// `name` with a hard link that fails if `name` exists. Nothing is ever overwritten, and a
-    /// failed write leaves neither a partial reference nor the temporary file.
-    fn write_f32(&self, name: &str, values: &[f32]) -> Result<()> {
+    /// Write `header` and then `values` to `name`: into a fresh temporary file first, synced,
+    /// then published under `name` with a hard link that fails if `name` exists. Nothing is ever
+    /// overwritten, and a failed write leaves neither a partial reference nor the temporary file.
+    fn write_f32(&self, name: &str, header: &[u8], values: &[f32]) -> Result<()> {
         use std::io::Write;
         use std::os::fd::AsRawFd;
         // A temporary name of its own for every write (process id and a process-wide counter),
@@ -298,6 +349,7 @@ impl RefDir {
             }
         };
         let res = (|| -> Result<()> {
+            f.write_all(header)?;
             let mut chunk = Vec::with_capacity(1 << 16);
             for part in values.chunks((1 << 16) / 4) {
                 chunk.clear();
@@ -336,6 +388,10 @@ fn name_ok(name: &str) -> Result<&str> {
         )));
     }
     Ok(name)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn compare(reference: &[f32], got: &[f32]) -> (usize, f32) {
@@ -421,7 +477,10 @@ pub fn probe_pack_projections(
         .iter()
         .map(|n| {
             if ref_dir.is_some() {
-                reference_file_name(n, opts.rows, opts.seed).map(Some)
+                Ok(Some((
+                    reference_file_name(n, opts.rows, opts.seed)?,
+                    format!("{}.f32", legacy_reference_stem(n, opts.rows, opts.seed)?),
+                )))
             } else {
                 Ok(None)
             }
@@ -436,13 +495,36 @@ pub fn probe_pack_projections(
         .and_then(|t| t.arena)
         .is_none_or(|a| a.shared_io);
 
+    // The device is opened, and the scratch bank checked against it, before any other work.
+    let dev: Option<Arc<dyn AriesDevice>> = match &opts.backend {
+        _ if opts.write_reference => None,
+        PackBackend::Device(path) => Some(AriesRuntime::open_device(path)?.device().clone()),
+        PackBackend::Mock => Some(Arc::new(aries_ioctl::MockDevice::new())),
+        PackBackend::CpuSim => unreachable!("rejected above"),
+    };
+    if let (Some(dev), Some(b)) = (dev.as_ref(), opts.scratch_bank) {
+        let banks = match dev.fast_info() {
+            Ok(Some(info)) if info.ddr_banks > 0 => info.ddr_banks as usize,
+            _ => {
+                return Err(ExtRuntimeError::Validation(format!(
+                    "scratch bank {b}: the driver does not report its DDR banks; run without a \
+                     scratch bank"
+                )));
+            }
+        };
+        if b >= banks {
+            return Err(ExtRuntimeError::Validation(format!(
+                "scratch bank {b} is not one of the device's {banks} banks"
+            )));
+        }
+    }
+
     // CPU reference for every projection first, so no device work starts on a bad name. Its
     // A8/O8 outputs round like the device path, which the comparison is made against.
-    let _device_order = crate::pack_llm::CpuSimDeviceOrder::enable();
-    let mut reference = Vec::with_capacity(names.len());
-    {
+    let reference = with_cpu_sim_device_order(|| -> Result<Vec<_>> {
+        let mut reference = Vec::with_capacity(names.len());
         let mut alloc = BankAllocator::new(opts.num_banks);
-        for (name, file_name) in names.iter().zip(&file_names) {
+        for (name, files) in names.iter().zip(&file_names) {
             let proj = load_sharded_proj(
                 &reader,
                 name,
@@ -471,9 +553,19 @@ pub fn probe_pack_projections(
                     ExtRuntimeError::Validation(format!("{name}: rows x width overflows"))
                 })?;
             let x = input_rows(opts.rows, k, opts.seed)?;
-            let file = ref_dir.as_ref().zip(file_name.as_deref());
+            let header = reference_header(opts.rows, n, opts.seed);
+            let file = ref_dir.as_ref().zip(files.as_ref());
             let dst = match file {
-                Some((d, f)) if !opts.write_reference => d.read_f32(f, rows_n)?,
+                Some((d, (f, legacy))) if !opts.write_reference => {
+                    if !d.exists(f) && d.exists(legacy) {
+                        return Err(ExtRuntimeError::Validation(format!(
+                            "{}/{legacy}: an unversioned reference, which rounds A8/O8 outputs \
+                             unlike the device; regenerate the directory with --write-reference",
+                            d.path.display()
+                        )));
+                    }
+                    d.read_f32(f, &header, rows_n)?
+                }
                 _ => {
                     let mut dst = try_zeroed(rows_n, name)?;
                     let mut ns = 0u64;
@@ -488,41 +580,24 @@ pub fn probe_pack_projections(
                         &mut dst,
                         &mut ns,
                     )?;
-                    if let Some((d, f)) = file.filter(|_| opts.write_reference) {
-                        d.write_f32(f, &dst)?;
+                    if let Some((d, (f, _))) = file.filter(|_| opts.write_reference) {
+                        d.write_f32(f, &header, &dst)?;
                     }
                     dst
                 }
             };
             reference.push((k, n, x, dst));
         }
-    }
-    if opts.write_reference {
+        Ok(reference)
+    })?;
+    let Some(dev) = dev else {
         return Ok(ProbeReport {
             pack: pack.display().to_string(),
             records: Vec::new(),
             stopped: None,
             scratch: None,
         });
-    }
-
-    let dev: Arc<dyn AriesDevice> = match &opts.backend {
-        PackBackend::Device(path) => AriesRuntime::open_device(path)?.device().clone(),
-        PackBackend::Mock => Arc::new(aries_ioctl::MockDevice::new()),
-        PackBackend::CpuSim => unreachable!("rejected above"),
     };
-    // The scratch bank must exist on this device, checked before any core is locked or any
-    // projection loaded.
-    if let Some(b) = opts.scratch_bank
-        && let Ok(Some(info)) = dev.fast_info()
-        && info.ddr_banks > 0
-        && b >= info.ddr_banks as usize
-    {
-        return Err(ExtRuntimeError::Validation(format!(
-            "scratch bank {b} is not one of the device's {} banks",
-            info.ddr_banks
-        )));
-    }
     dev.lock_cores(CoreSelection::all(), LockCoreMode::All)?;
     let mut alloc = BankAllocator::new(opts.num_banks);
     // Set at teardown if a dispatch stays unconfirmed: every DDR allocation is then kept (not
@@ -663,9 +738,20 @@ pub fn probe_pack_projections(
         .zip(td.loaded.iter())
         .take(to_run)
     {
+        // The codes that give the reference, at the offsets the readback reads. Before every
+        // record the output region holds their bytewise complement, so each read byte differs
+        // from its expected value until the dispatch stores it.
+        let (expect_raw, read_offsets) = match proj.expected_output_region(opts.rows, x, cpu_ref) {
+            Ok(e) => e,
+            Err(e) => {
+                report.stopped = Some(format!("{name}: expected output: {e}"));
+                break 'outer;
+            }
+        };
+        let fill: Vec<u8> = expect_raw.iter().map(|b| !b).collect();
         // MockDevice does not compute GEMMs: under Mock the first dispatch's output is the
         // reference, so the run checks that every mode moves the same bytes (plumbing only).
-        let mut mock_ref: Option<Vec<f32>> = None;
+        let mut mock_ref: Option<(Vec<f32>, Vec<u8>)> = None;
         for repeat in 0..opts.repeats {
             for mode in opts.modes.iter().map(String::as_str) {
                 let mut got = match try_zeroed(opts.rows * n, name) {
@@ -675,9 +761,9 @@ pub fn probe_pack_projections(
                         break 'outer;
                     }
                 };
-                // Every record starts from a filled output region, so a dispatch that reports
-                // completion but misses its store cannot pass on an earlier record's bytes.
-                if let Err(e) = proj.fill_output_region(&dev, opts.rows, OUTPUT_FILL) {
+                // Every record starts from the complement fill, so a dispatch that reports
+                // completion but misses a store cannot pass on an earlier record's bytes.
+                if let Err(e) = proj.write_output_region(&dev, opts.rows, &fill) {
                     report.stopped = Some(format!("{name} {mode} r{repeat}: output fill: {e}"));
                     break 'outer;
                 }
@@ -745,12 +831,24 @@ pub fn probe_pack_projections(
                     report.stopped = Some(format!("{name} {mode} r{repeat}: {e}"));
                     break 'outer;
                 }
-                let want: &[f32] = if mock {
-                    mock_ref.get_or_insert_with(|| got.clone())
+                let raw = match proj.read_output_region(&dev, opts.rows) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        report.stopped = Some(format!("{name} {mode} r{repeat}: output read: {e}"));
+                        break 'outer;
+                    }
+                };
+                let (want, want_raw): (&[f32], &[u8]) = if mock {
+                    let (f, r) = mock_ref.get_or_insert_with(|| (got.clone(), raw.clone()));
+                    (f, r)
                 } else {
-                    cpu_ref
+                    (cpu_ref, &expect_raw)
                 };
                 let (mismatches, max_abs) = compare(want, &got);
+                let raw_mismatches = read_offsets
+                    .iter()
+                    .filter(|&&o| raw[o] != want_raw[o])
+                    .count();
                 report.records.push(ProbeRecord {
                     name: name.clone(),
                     mode: mode.to_string(),
@@ -762,13 +860,15 @@ pub fn probe_pack_projections(
                     host_work_us: host_work_ns as f64 / 1e3,
                     wall_us: wall_ns as f64 / 1e3,
                     dma_noise_bytes: noise_written,
-                    exact: mismatches == 0,
+                    exact: mismatches == 0 && raw_mismatches == 0,
                     mismatches,
                     max_abs,
+                    raw_mismatches,
                 });
-                if mismatches != 0 {
+                if mismatches != 0 || raw_mismatches != 0 {
                     report.stopped = Some(format!(
-                        "{name} {mode} r{repeat}: {mismatches} outputs differ from CpuSim (max abs {max_abs})"
+                        "{name} {mode} r{repeat}: {mismatches} outputs differ from CpuSim (max abs \
+                         {max_abs}), {raw_mismatches} raw output bytes differ from its codes"
                     ));
                     break 'outer;
                 }
@@ -864,7 +964,10 @@ mod tests {
 
     #[test]
     fn reference_names_must_be_plain_files() {
-        assert!(reference_file_name("layer_00_qkv_proj", 64, 1).is_ok());
+        assert_eq!(
+            reference_file_name("layer_00_qkv_proj", 64, 1).unwrap(),
+            "layer_00_qkv_proj.rows64.seed1.v2.ref"
+        );
         for bad in ["", "../x", "/etc/passwd", ".hidden", "a/b", "a\\b", "a b"] {
             assert!(reference_file_name(bad, 64, 1).is_err(), "{bad:?}");
         }
@@ -877,30 +980,128 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let d = RefDir::open(&dir).unwrap();
-        let f = "p.rows2.seed1.f32";
-        d.write_f32(f, &[1.0, -2.0]).unwrap();
-        assert_eq!(d.read_f32(f, 2).unwrap(), vec![1.0, -2.0]);
-        // No overwrite, no temporary file left behind, and a wrong size is refused.
-        assert!(d.write_f32(f, &[3.0, 4.0]).is_err());
-        assert_eq!(d.read_f32(f, 2).unwrap(), vec![1.0, -2.0]);
+        let f = "p.rows2.seed1.v2.ref";
+        let h = reference_header(2, 1, 1);
+        d.write_f32(f, &h, &[1.0, -2.0]).unwrap();
+        assert_eq!(d.read_f32(f, &h, 2).unwrap(), vec![1.0, -2.0]);
+        // No overwrite, no temporary file left behind, and a wrong size or header is refused.
+        assert!(d.write_f32(f, &h, &[3.0, 4.0]).is_err());
+        assert_eq!(d.read_f32(f, &h, 2).unwrap(), vec![1.0, -2.0]);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
-        assert!(d.read_f32(f, 3).is_err());
-        assert!(d.read_f32(f, 1).is_err());
+        assert!(d.read_f32(f, &h, 3).is_err());
+        assert!(d.read_f32(f, &h, 1).is_err());
+        for other in [reference_header(2, 1, 2), reference_header(1, 2, 1)] {
+            let err = d.read_f32(f, &other, 2).unwrap_err().to_string();
+            assert!(err.contains("regenerate"), "{err}");
+        }
         // A link at the name is refused for reading, and is not followed for writing.
         let target = dir.join("target.f32");
-        std::fs::write(&target, [0u8; 8]).unwrap();
-        let link = "link.rows2.seed1.f32";
+        std::fs::write(&target, [0u8; REF_HEADER_LEN + 8]).unwrap();
+        let link = "link.rows2.seed1.v2.ref";
         std::os::unix::fs::symlink(&target, dir.join(link)).unwrap();
-        assert!(d.read_f32(link, 2).is_err());
-        assert!(d.write_f32(link, &[5.0, 6.0]).is_err());
-        assert_eq!(std::fs::read(&target).unwrap(), vec![0u8; 8]);
+        assert!(d.read_f32(link, &h, 2).is_err());
+        assert!(d.write_f32(link, &h, &[5.0, 6.0]).is_err());
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            vec![0u8; REF_HEADER_LEN + 8]
+        );
         // A FIFO at the name is refused without blocking.
-        let fifo = "fifo.rows2.seed1.f32";
+        let fifo = "fifo.rows2.seed1.v2.ref";
         let c = std::ffi::CString::new(dir.join(fifo).to_str().unwrap()).unwrap();
         // SAFETY: valid NUL-terminated path.
         assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0);
-        assert!(d.read_f32(fifo, 2).is_err());
+        assert!(d.read_f32(fifo, &h, 2).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn mock_options(reference_dir: Option<PathBuf>, write_reference: bool) -> ProbeOptions {
+        ProbeOptions {
+            backend: PackBackend::Mock,
+            rows: 8,
+            timeout_ms: 1000,
+            num_banks: 4,
+            seed: 1,
+            repeats: 2,
+            dma_noise_bytes: 0,
+            dma_noise_reps: 0,
+            scratch_bank: None,
+            modes: vec!["seq".into(), "split".into()],
+            reference_dir,
+            write_reference,
+            placement: None,
+        }
+    }
+
+    /// An unversioned reference (the bare f32 files before version 2) and a version-2 file with
+    /// a changed header are refused with a regenerate error; a regenerated directory runs, and
+    /// every record checks its raw bytes.
+    #[test]
+    fn probe_refuses_old_references_and_runs_regenerated_ones() {
+        let pack = crate::pack_llm::tests::synthetic_mxqv8_qwen3_pack(&[4, 8]);
+        let dir = std::env::temp_dir().join(format!("pack-probe-ver-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let names = vec!["layer_00_o_proj".to_string()];
+        let opts = mock_options(Some(dir.clone()), false);
+        // 8 rows x 512 outputs of f32, as version 1 wrote them.
+        std::fs::write(
+            dir.join("layer_00_o_proj.rows8.seed1.f32"),
+            vec![0u8; 8 * 512 * 4],
+        )
+        .unwrap();
+        let err = probe_pack_projections(&pack.0, &names, &opts)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("unversioned") && err.contains("regenerate"),
+            "{err}"
+        );
+
+        let written =
+            probe_pack_projections(&pack.0, &names, &mock_options(Some(dir.clone()), true))
+                .unwrap();
+        assert!(written.records.is_empty() && written.stopped.is_none());
+        let report = probe_pack_projections(&pack.0, &names, &opts).unwrap();
+        assert_eq!(report.stopped, None);
+        assert_eq!(report.records.len(), 4);
+        assert!(
+            report
+                .records
+                .iter()
+                .all(|r| r.exact && r.raw_mismatches == 0)
+        );
+
+        let file = dir.join("layer_00_o_proj.rows8.seed1.v2.ref");
+        let mut bytes = std::fs::read(&file).unwrap();
+        bytes[12] ^= REF_DEVICE_ORDER as u8;
+        std::fs::remove_file(&file).unwrap();
+        std::fs::write(&file, &bytes).unwrap();
+        let err = probe_pack_projections(&pack.0, &names, &opts)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("header") && err.contains("regenerate"),
+            "{err}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A scratch bank is refused before any work when the device does not have it.
+    #[test]
+    fn scratch_bank_is_checked_against_the_device_first() {
+        let pack = crate::pack_llm::tests::synthetic_mxqv8_qwen3_pack(&[4, 8]);
+        let opts = ProbeOptions {
+            num_banks: 8,
+            scratch_bank: Some(6),
+            dma_noise_bytes: 4096,
+            dma_noise_reps: 1,
+            modes: vec!["split_dma".into()],
+            ..mock_options(None, false)
+        };
+        let err = probe_pack_projections(&pack.0, &["no_such_proj".to_string()], &opts)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not one of the device's 4 banks"), "{err}");
     }
 
     #[test]
