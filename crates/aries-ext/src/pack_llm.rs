@@ -5385,25 +5385,25 @@ thread_local! {
     /// Make this thread's CPU-simulator A8/O8 projections round like the device path
     /// ([`dequant_o8`]) instead of in the simulator's historical order `(q * scale) *
     /// inv_ratio`, which its saved references were made with. Set through
-    /// [`CpuSimDeviceOrder`] by `pack-probe`, whose references are compared bit for bit with
-    /// device output.
+    /// [`with_cpu_sim_device_order`] by `pack-probe`, whose references are compared bit for
+    /// bit with device output.
     static CPU_SIM_DEVICE_ORDER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// While alive, this thread's CPU-simulator A8/O8 outputs use the device path's multiply
-/// order.
-pub(crate) struct CpuSimDeviceOrder(bool);
-
-impl CpuSimDeviceOrder {
-    pub(crate) fn enable() -> Self {
-        Self(CPU_SIM_DEVICE_ORDER.with(|c| c.replace(true)))
+/// Run `f` with this thread's CPU-simulator A8/O8 outputs in the device path's multiply order,
+/// then restore the previous setting, also when `f` panics. The setting cannot outlive the call
+/// or reach another thread.
+pub(crate) fn with_cpu_sim_device_order<T>(f: impl FnOnce() -> T) -> T {
+    /// Restores the previous setting when dropped. It lives only on this function's stack, so
+    /// it is dropped on this thread, after `f`, in call order.
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CPU_SIM_DEVICE_ORDER.with(|c| c.set(self.0));
+        }
     }
-}
-
-impl Drop for CpuSimDeviceOrder {
-    fn drop(&mut self) {
-        CPU_SIM_DEVICE_ORDER.with(|c| c.set(self.0));
-    }
+    let _restore = Restore(CPU_SIM_DEVICE_ORDER.with(|c| c.replace(true)));
+    f()
 }
 
 /// A CPU-simulator O8 output: the device path's order when `device_order` is set, otherwise
@@ -6145,31 +6145,220 @@ impl ShardedProj {
                 .all(|pv| handoff_ok || pv.imem_boots.is_empty())
     }
 
-    /// Fill the slot-0 output region of the dispatch that runs `rows` rows with `byte`, so a
-    /// dispatch that misses its output store leaves this pattern instead of an earlier result.
-    /// Only while no dispatch is in flight.
-    pub(crate) fn fill_output_region(
-        &self,
-        dev: &Arc<dyn AriesDevice>,
-        rows: usize,
-        byte: u8,
-    ) -> Result<()> {
+    /// The shard and variant of the single dispatch that runs `rows` rows.
+    fn single_dispatch(&self, rows: usize) -> Result<(&ResidentSubgraph, &BatchedVariant)> {
         let m_rows = self.single_dispatch_rows(rows).ok_or_else(|| {
             ExtRuntimeError::Validation(format!(
                 "{}: {rows} rows are not one dispatch",
                 self.label()
             ))
         })?;
-        let var = self.shards[0].variant_for_rows(m_rows).ok_or_else(|| {
+        let shard = &self.shards[0];
+        let var = shard.variant_for_rows(m_rows).ok_or_else(|| {
             ExtRuntimeError::Validation(format!("{}: no variant for {m_rows} rows", self.label()))
         })?;
-        let (_, out) = self.slot_io(0, m_rows)?;
-        let mut fill = Vec::new();
-        fill.try_reserve_exact(var.out_bytes).map_err(|e| {
-            ExtRuntimeError::Validation(format!("{}: output fill: {e}", self.label()))
+        Ok((shard, var))
+    }
+
+    /// Slot-0 address and length of the output region of the dispatch that runs `rows` rows.
+    pub(crate) fn output_region(&self, rows: usize) -> Result<(u64, usize)> {
+        let (_, var) = self.single_dispatch(rows)?;
+        let (_, out) = self.slot_io(0, var.rows)?;
+        Ok((out, var.out_bytes))
+    }
+
+    /// Write `bytes`, the region's full length, over the output region of the dispatch that runs
+    /// `rows` rows. Only while no dispatch is in flight.
+    pub(crate) fn write_output_region(
+        &self,
+        dev: &Arc<dyn AriesDevice>,
+        rows: usize,
+        bytes: &[u8],
+    ) -> Result<()> {
+        let (out, len) = self.output_region(rows)?;
+        if bytes.len() != len {
+            return Err(ExtRuntimeError::Validation(format!(
+                "{}: {} bytes for a {len}-byte output region",
+                self.label(),
+                bytes.len()
+            )));
+        }
+        dev.dma_write(out, bytes).map_err(ExtRuntimeError::from)
+    }
+
+    /// Read the output region of the dispatch that runs `rows` rows. Only while no dispatch is
+    /// in flight.
+    pub(crate) fn read_output_region(
+        &self,
+        dev: &Arc<dyn AriesDevice>,
+        rows: usize,
+    ) -> Result<Vec<u8>> {
+        let (out, len) = self.output_region(rows)?;
+        let mut back = Vec::new();
+        back.try_reserve_exact(len).map_err(|e| {
+            ExtRuntimeError::Validation(format!("{}: output read: {e}", self.label()))
         })?;
-        fill.resize(var.out_bytes, byte);
-        dev.dma_write(out, &fill).map_err(ExtRuntimeError::from)
+        back.resize(len, 0);
+        dev.dma_read(out, &mut back)
+            .map_err(ExtRuntimeError::from)?;
+        Ok(back)
+    }
+
+    /// Dequantize `raw`, the output region of the dispatch that runs `rows` rows of `x_rows`,
+    /// with the readback's own dequantizer into row-major `rows x n`.
+    pub(crate) fn decode_output_region(
+        &self,
+        rows: usize,
+        x_rows: &[f32],
+        raw: &[u8],
+    ) -> Result<Vec<f32>> {
+        let (shard, var, inv_ratios) = self.output_codec(rows, x_rows)?;
+        if raw.len() != var.out_bytes {
+            return Err(ExtRuntimeError::Validation(format!(
+                "{}: {} bytes for a {}-byte output region",
+                self.label(),
+                raw.len(),
+                var.out_bytes
+            )));
+        }
+        let mut out = Vec::new();
+        out.try_reserve_exact(rows * shard.n).map_err(|e| {
+            ExtRuntimeError::Validation(format!("{}: decoded output: {e}", self.label()))
+        })?;
+        out.resize(rows * shard.n, 0.0);
+        dequant_batched_shard_into(shard, var, raw, &inv_ratios, rows, 0, shard.n, 0, &mut out);
+        Ok(out)
+    }
+
+    /// The raw output region the dispatch that runs `rows` rows of `x_rows` must leave for its
+    /// dequantized output to be `want` (row-major `rows x n`), and the offsets the readback reads
+    /// it from. Each code is solved from `want` and then decoded again with the readback's own
+    /// dequantizer. A value that no code decodes to, or that several codes could (a zero,
+    /// subnormal or non-finite factor), is refused, so at the read offsets these are the only
+    /// bytes that give `want`.
+    pub(crate) fn expected_output_region(
+        &self,
+        rows: usize,
+        x_rows: &[f32],
+        want: &[f32],
+    ) -> Result<(Vec<u8>, Vec<usize>)> {
+        let (shard, var, inv_ratios) = self.output_codec(rows, x_rows)?;
+        let label = self.label();
+        let n = shard.n;
+        if want.len() != rows * n {
+            return Err(ExtRuntimeError::Validation(format!(
+                "{label}: {} reference values for {rows} x {n}",
+                want.len()
+            )));
+        }
+        let per_ch = shard.out_scales.len() >= n;
+        let fallback = shard.out_scales.first().copied().unwrap_or(1.0);
+        // The O16 decoder reads `(hi as i8) * 256 + (lo as i8)`.
+        let (q_min, q_max) = if shard.out_is_16 {
+            (-32_896.0f32, 32_639.0f32)
+        } else {
+            (-128.0, 127.0)
+        };
+        let mut raw = Vec::new();
+        raw.try_reserve_exact(var.out_bytes)
+            .map_err(|e| ExtRuntimeError::Validation(format!("{label}: expected output: {e}")))?;
+        raw.resize(var.out_bytes, 0u8);
+        let mut offsets = Vec::new();
+        offsets
+            .try_reserve_exact(rows * n * (1 + usize::from(shard.out_is_16)))
+            .map_err(|e| ExtRuntimeError::Validation(format!("{label}: read offsets: {e}")))?;
+        for r in 0..rows {
+            for c in 0..n {
+                let factor = if per_ch {
+                    shard.out_scales[c]
+                } else {
+                    fallback
+                } * inv_ratios[r];
+                let v = want[r * n + c];
+                let q = (v / factor).round();
+                if !factor.is_normal() || !v.is_finite() || !(q_min..=q_max).contains(&q) {
+                    return Err(ExtRuntimeError::Validation(format!(
+                        "{label}: row {r} col {c}: reference {v} with factor {factor} fixes no \
+                         single raw code"
+                    )));
+                }
+                let q = q as i32;
+                let (hi, lo) = output_offsets(var, shard.out_is_16, r, c);
+                let codes = match lo {
+                    None => [Some((hi, q)), None],
+                    Some(lo) => {
+                        let l = (q + 128).rem_euclid(256) - 128;
+                        [Some((hi, (q - l) >> 8)), Some((lo, l))]
+                    }
+                };
+                for (off, code) in codes.into_iter().flatten() {
+                    // In range by the layout check in `output_codec`.
+                    raw[off] = code as i8 as u8;
+                    offsets.push(off);
+                }
+            }
+        }
+        let back = self.decode_output_region(rows, x_rows, &raw)?;
+        if let Some(i) = back
+            .iter()
+            .zip(want)
+            .position(|(a, b)| a.to_bits() != b.to_bits())
+        {
+            return Err(ExtRuntimeError::Validation(format!(
+                "{label}: row {} col {}: no raw code decodes to the reference {}",
+                i / n,
+                i % n,
+                want[i]
+            )));
+        }
+        Ok((raw, offsets))
+    }
+
+    /// Shard, variant and per-row inverse ratios of the single dispatch that runs `rows` rows of
+    /// `x_rows`, after checking that its output region holds every byte the readback reads.
+    fn output_codec(
+        &self,
+        rows: usize,
+        x_rows: &[f32],
+    ) -> Result<(&ResidentSubgraph, &BatchedVariant, Vec<f32>)> {
+        let (shard, var) = self.single_dispatch(rows)?;
+        let staged = stage_single_dispatch(self, rows, x_rows).ok_or_else(|| {
+            ExtRuntimeError::Validation(format!(
+                "{}: {rows} input rows do not stage as one dispatch",
+                self.label()
+            ))
+        })?;
+        let tiles = shard.n.div_ceil(ARIES_TILE_OC);
+        let fits = match var.output_layout {
+            GemmOutputLayout::RowMajor => {
+                let row = if shard.out_is_16 {
+                    tiles * 128
+                } else {
+                    shard.n
+                };
+                row <= var.out_row_bytes
+                    && rows
+                        .checked_mul(var.out_row_bytes)
+                        .is_some_and(|b| b <= var.out_bytes)
+            }
+            GemmOutputLayout::PlanarPerOcTile => {
+                let tile_bytes = if shard.out_is_16 { 128 } else { 64 };
+                rows <= var.rows
+                    && tiles
+                        .checked_mul(var.rows)
+                        .and_then(|t| t.checked_mul(tile_bytes))
+                        .is_some_and(|b| b <= var.out_bytes)
+            }
+        };
+        if !fits || staged.inv_ratios.len() != rows {
+            return Err(ExtRuntimeError::Validation(format!(
+                "{}: a {}-byte output region does not hold {rows} rows of the {:?} layout",
+                self.label(),
+                var.out_bytes,
+                var.output_layout
+            )));
+        }
+        Ok((shard, var, staged.inv_ratios))
     }
 
     /// Whether `rows` input rows run as one staged batched dispatch of one shard.
@@ -7182,6 +7371,29 @@ fn run_sharded_proj_batched_impl(
         row_off += take;
     }
     Ok(())
+}
+
+/// Byte offsets of row `r`, column `c` in a batched output region, where
+/// [`dequant_batched_shard_into`] reads them: the O8 code, or the O16 high byte and the low byte.
+fn output_offsets(
+    var: &BatchedVariant,
+    out_is_16: bool,
+    r: usize,
+    c: usize,
+) -> (usize, Option<usize>) {
+    let (t, cc) = (c / ARIES_TILE_OC, c % ARIES_TILE_OC);
+    match var.output_layout {
+        GemmOutputLayout::RowMajor if out_is_16 => {
+            let hi = r * var.out_row_bytes + t * 128 + cc;
+            (hi, Some(hi + ARIES_TILE_OC))
+        }
+        GemmOutputLayout::RowMajor => (r * var.out_row_bytes + c, None),
+        GemmOutputLayout::PlanarPerOcTile => {
+            let tile_bytes = if out_is_16 { 128 } else { 64 };
+            let hi = t * var.rows * tile_bytes + r * 64 + cc;
+            (hi, out_is_16.then_some(hi + var.rows * 64))
+        }
+    }
 }
 
 /// Dequantize one shard's batched output (`take` valid rows of variant `var`) into row-major
@@ -11977,7 +12189,7 @@ impl PackLlmRunner {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::pack_qwen::tests::{
         SynthEntry, TempPack, build_synthetic_i8_mxq, write_synthetic_pack,
@@ -17068,7 +17280,7 @@ mod tests {
     /// variant and one `prefill_m{M}` variant per entry of `prefill_rows`. Layer 0's gate/up
     /// projection has two shards, so it takes the regular (unstaged) batched path; every other
     /// projection is a single shard.
-    fn synthetic_mxqv8_qwen3_pack(prefill_rows: &[usize]) -> TempPack {
+    pub(crate) fn synthetic_mxqv8_qwen3_pack(prefill_rows: &[usize]) -> TempPack {
         synthetic_mxqv8_qwen3_pack_with(prefill_rows, true)
     }
 
@@ -17907,9 +18119,10 @@ mod tests {
         assert!(new.dma_in_ms.is_some() && new.imem_ms.is_some() && new.dma_out_ms.is_some());
     }
 
-    /// With [`CpuSimDeviceOrder`] the simulator's O8 outputs round like the device path, on
-    /// both the single- and the multi-threaded path: the reviewer's case gives `0x410076c8`
-    /// there and `0x410076c9` in the simulator's historical order.
+    /// Inside [`with_cpu_sim_device_order`] the simulator's O8 outputs round like the device
+    /// path, on both the single- and the multi-threaded path: the reviewer's case gives
+    /// `0x410076c8` there and `0x410076c9` in the simulator's historical order. The setting ends
+    /// with the call, also after a panic or a nested call.
     #[test]
     fn cpu_sim_device_order_matches_the_device_dequant() {
         let (q, scale, inv) = (37i8, 0.31f32, 0.7f32);
@@ -17936,19 +18149,31 @@ mod tests {
             };
             let x_q = vec![0; ic];
             let mut output = [f32::NAN; ARIES_TILE_OC];
-            {
-                let _order = CpuSimDeviceOrder::enable();
-                sim.run_i8_into(&x_q, &[scale], inv, &mut output);
-            }
+            with_cpu_sim_device_order(|| sim.run_i8_into(&x_q, &[scale], inv, &mut output));
             assert!(output.iter().all(|v| v.to_bits() == 0x4100_76c8), "ic={ic}");
             sim.run_i8_into(&x_q, &[scale], inv, &mut output);
             assert!(output.iter().all(|v| v.to_bits() == 0x4100_76c9), "ic={ic}");
         }
+        let on = || CPU_SIM_DEVICE_ORDER.with(std::cell::Cell::get);
+        assert!(!on());
+        assert!(
+            std::panic::catch_unwind(|| with_cpu_sim_device_order(|| panic!("inside"))).is_err()
+        );
+        assert!(!on());
+        with_cpu_sim_device_order(|| {
+            with_cpu_sim_device_order(|| assert!(on()));
+            assert!(on());
+        });
+        assert!(!on());
     }
 
-    /// The probe's output fill reaches the slot-0 output region of the dispatch it checks.
+    /// The probe's expected output region, here for an all -91 output (what a constant 0xA5
+    /// fill decodes to) in O16 and O8: every read offset holds the code that decodes to the
+    /// reference, the complement differs at each of them, and an output region the dispatch left
+    /// untouched fails both the raw and the float check. Distinct codes come back exactly, and a
+    /// value between two codes is refused.
     #[test]
-    fn output_fill_covers_the_dispatch_output_region() {
+    fn expected_output_region_catches_an_untouched_all_minus_91_tile() {
         let pack = synthetic_mxqv8_qwen3_pack(&[4, 8]);
         let reader = MxqPackArchive::open(&pack.0).unwrap();
         let dev: Arc<dyn AriesDevice> = Arc::new(MockDevice::new());
@@ -17957,7 +18182,7 @@ mod tests {
         let mut alloc = BankAllocator::new(4);
         let (req_in, req_out) = pack_batched_arena_requirements(&reader, 4096, 4096).unwrap();
         let io = SharedIoArena::new(&dev, &mut alloc, req_in, req_out, false, true).unwrap();
-        let proj = load_sharded_proj(
+        let mut proj = load_sharded_proj(
             &reader,
             "layer_00_o_proj",
             &PackBackend::Mock,
@@ -17969,11 +18194,45 @@ mod tests {
         .unwrap();
         let m = proj.single_dispatch_rows(8).unwrap();
         let len = proj.shards[0].variant_for_rows(m).unwrap().out_bytes;
-        let (_, out) = proj.slot_io(0, m).unwrap();
-        proj.fill_output_region(&dev, 8, 0xA5).unwrap();
-        let mut back = vec![0u8; len];
-        dev.dma_read(out, &mut back).unwrap();
-        assert!(back.iter().all(|&b| b == 0xA5));
+        assert_eq!(
+            proj.output_region(8).unwrap(),
+            (proj.slot_io(0, m).unwrap().1, len)
+        );
+        let (k, n) = (proj.input_k().unwrap(), proj.output_n());
+        let x: Vec<f32> = (0..8 * k)
+            .map(|i| ((i * 37 % 101) as f32 - 50.0) / 25.0)
+            .collect();
+        for out_is_16 in [true, false] {
+            proj.shards[0].out_is_16 = out_is_16;
+            let a5 = vec![0xA5u8; len];
+            let want = proj.decode_output_region(8, &x, &a5).unwrap();
+            let (expect, offsets) = proj.expected_output_region(8, &x, &want).unwrap();
+            assert_eq!(offsets.len(), 8 * n * if out_is_16 { 2 } else { 1 });
+            assert!(offsets.iter().all(|&o| expect[o] == 0xA5));
+            let fill: Vec<u8> = expect.iter().map(|b| !b).collect();
+            proj.write_output_region(&dev, 8, &fill).unwrap();
+            let back = proj.read_output_region(&dev, 8).unwrap();
+            assert_eq!(back, fill);
+            assert!(offsets.iter().all(|&o| back[o] != expect[o]));
+            let got = proj.decode_output_region(8, &x, &back).unwrap();
+            assert!(
+                got.iter()
+                    .zip(&want)
+                    .all(|(a, b)| a.to_bits() != b.to_bits())
+            );
+            assert!(proj.write_output_region(&dev, 8, &fill[1..]).is_err());
+
+            let varied: Vec<u8> = (0..len).map(|i| (i * 29 + 3) as u8).collect();
+            let mut want = proj.decode_output_region(8, &x, &varied).unwrap();
+            let (expect, offsets) = proj.expected_output_region(8, &x, &want).unwrap();
+            assert!(offsets.iter().all(|&o| expect[o] == varied[o]));
+            want[3] = f32::from_bits(want[3].to_bits() ^ 1);
+            let err = proj
+                .expected_output_region(8, &x, &want)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("row 0 col 3"), "{err}");
+        }
     }
 
     /// Host work that panics while an overlapped dispatch runs still waits for the dispatch before
