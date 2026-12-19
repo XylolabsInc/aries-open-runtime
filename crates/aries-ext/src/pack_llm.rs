@@ -4091,6 +4091,29 @@ fn relocate_blob_redirected(
     Ok(patched)
 }
 
+/// The first relocated word of `copy` whose run-time address lies in one of `ranges`. A patched
+/// word's address is its low 32 bits in the bank its patch base was placed in (`placed(base)`),
+/// which is what the bank-nibble patches of the same relocation select.
+fn patched_word_into_ranges(
+    copy: &[u8],
+    rg: &RelocGroup,
+    placed: impl Fn(u64) -> Option<u64>,
+    ranges: &[(u64, u64)],
+) -> Option<(usize, u64)> {
+    rg.patches.iter().find_map(|p| {
+        let bank = placed(p.base_addr)? & !0xFFFF_FFFF;
+        p.offset_lists[0].iter().find_map(|&w| {
+            let off = (w as usize).checked_mul(8)?;
+            let lo = u32::from_le_bytes(copy.get(off..off + 4)?.try_into().ok()?);
+            let at = bank | u64::from(lo);
+            ranges
+                .iter()
+                .any(|&(s, e)| at >= s && at < e)
+                .then_some((w as usize, at))
+        })
+    })
+}
+
 /// Check that `copy` differs from `orig` only in the low word of MOVI instructions (opcode `0x20`
 /// or `0x24` in the high word), the words a runtime relocation of an address may change. Any
 /// other difference makes the copy a new stream, so the second slot is refused.
@@ -4229,6 +4252,15 @@ fn attach_second_slot(
         }
         let orig_lo = translate_multibank_addr(lo, &sg.bank_windows)?;
         let bank = ((orig_lo - ARIES_DRAM_BASE) / BANK_STRIDE) as usize;
+        // What slot 0 uses at run time: its I/O and this variant's resident streams. No relocated
+        // word of a second-slot copy may still point there. (A word no patch covers is not
+        // relocatable at all; the load already relies on the compiler patching every I/O and
+        // stream address, since the arena and the bank windows move them.)
+        let slot0_runtime = [
+            (in0, in0.saturating_add(sg.max_in_bytes() as u64)),
+            (out0, out0.saturating_add(sg.max_out_bytes() as u64)),
+            (orig_lo, orig_lo.saturating_add(hi - lo)),
+        ];
         let ddr = alloc.alloc_in_bank(dev, bank, hi - lo)?;
         let new_lo = ddr.phy_addr();
         if (new_lo - ARIES_DRAM_BASE) / BANK_STRIDE != bank as u64 {
@@ -4240,6 +4272,15 @@ fn attach_second_slot(
         let slot0: Vec<(u64, u64)> = vec![(sg.in_compiled, in0), (sg.out_compiled, out0)];
         let mut slot1_map = vec![(sg.in_compiled, slot1.0), (sg.out_compiled, slot1.1)];
         slot1_map.extend(instr.iter().map(|&(a, _)| (a, new_lo + (a - lo))));
+        // Where the copy's relocation places each patch base: its slot-1 target, or where the
+        // load placed it.
+        let placed = |base: u64| {
+            slot1_map
+                .iter()
+                .find(|(src, _)| *src == base)
+                .map(|&(_, dst)| dst)
+                .or_else(|| translate_multibank_addr(base, &sg.bank_windows).ok())
+        };
         // Every reference to a moved region must change in the copy, or the copy would still
         // read slot 0 or run the slot-0 streams: the input and output must each be relocated
         // somewhere, and every stream that refers to a moved region must come out different.
@@ -4334,6 +4375,14 @@ fn attach_second_slot(
             let copy =
                 relocate_blob_redirected(bundle, blob, a, raw, &sg.bank_windows, &slot1_map)?;
             ensure_movi_only_diff(&format!("{label} stream 0x{a:010x}"), &orig, &copy)?;
+            if let Some((w, at)) = group
+                .as_ref()
+                .and_then(|rg| patched_word_into_ranges(&copy, rg, placed, &slot0_runtime))
+            {
+                return Err(ExtRuntimeError::Validation(format!(
+                    "{label} stream 0x{a:010x} word {w}: copy still addresses slot 0 (0x{at:010x})"
+                )));
+            }
             if moved && orig == copy {
                 return Err(ExtRuntimeError::Validation(format!(
                     "{label} stream 0x{a:010x}: second-slot relocation left it unchanged"
@@ -4403,6 +4452,14 @@ fn attach_second_slot(
                         ))
                     })?;
                 ensure_movi_only_diff(&format!("{label} boot core {seq}"), orig, &copy)?;
+                if let Some((w, at)) = group
+                    .as_ref()
+                    .and_then(|rg| patched_word_into_ranges(&copy, rg, placed, &slot0_runtime))
+                {
+                    return Err(ExtRuntimeError::Validation(format!(
+                        "{label} boot core {seq} word {w}: copy still addresses slot 0 (0x{at:010x})"
+                    )));
+                }
                 if *orig == copy {
                     return Err(ExtRuntimeError::Validation(format!(
                         "{label} boot core {seq}: second-slot copy still starts the slot-0 streams"
@@ -16482,6 +16539,30 @@ mod tests {
         let one = fingerprint(1);
         assert!(!one.is_empty());
         assert_eq!(fingerprint(2), one);
+    }
+
+    #[test]
+    fn patched_word_scan_uses_the_placed_bank() {
+        let mut copy = vec![0u8; 32];
+        copy[8..12].copy_from_slice(&0x1afb_0010u32.to_le_bytes());
+        copy[16..20].copy_from_slice(&0x0000_0001u32.to_le_bytes());
+        let rg = RelocGroup {
+            patches: vec![aries_mxq::RelocPatch {
+                base_addr: 0x8_0000_0000,
+                offset_lists: [vec![1, 2], vec![], vec![]],
+            }],
+            regions: Vec::new(),
+            target_blobs: Vec::new(),
+        };
+        // Slot-0 input at the start of bank 0, slot-1 copy placed in bank 1.
+        let ranges = [(0x8_0000_0000u64, 0x8_0000_1000u64)];
+        let bank1 = |_| Some(0x9_0000_0000u64);
+        assert_eq!(patched_word_into_ranges(&copy, &rg, bank1, &ranges), None);
+        let bank0 = |_| Some(0x8_1afb_0000u64);
+        assert_eq!(
+            patched_word_into_ranges(&copy, &rg, bank0, &ranges),
+            Some((2, 0x8_0000_0001))
+        );
     }
 
     /// A relocated word whose address lies in a moved region but is patched against another
