@@ -4429,6 +4429,11 @@ impl ShardedProj {
         self.shards.iter().map(|s| s.n).sum()
     }
 
+    /// Whether a batched prefill variant covers `rows` input rows (one batched dispatch per wave).
+    pub(crate) fn has_batched_variant_for(&self, rows: usize) -> bool {
+        rows > 1 && self.common_prefill_rows().iter().any(|&m| m >= rows)
+    }
+
     /// Output width summed over shards (the row length of a projection's output).
     pub(crate) fn output_n(&self) -> usize {
         self.total_n()
@@ -4959,7 +4964,8 @@ pub(crate) fn run_sharded_proj_batched(
 ///
 /// On the batched device path the first dispatch is submitted without `WAIT_DONE`, `overlap` runs
 /// on the host while the NPU executes, and the dispatch is then waited for before its output is
-/// read. `overlap` must not touch the device or the `SharedIoArena`. On the per-row and `CpuSim`
+/// read. `overlap` must not touch the `SharedIoArena` or any DDR the projection uses; `pack-probe`
+/// deliberately issues DMA into a separate scratch allocation here. On the per-row and `CpuSim`
 /// paths it runs after the projection completes. `npu_ns` charges only the blocking submit and
 /// wait time, so NPU time hidden behind `overlap` is not counted.
 #[allow(clippy::too_many_arguments)]
