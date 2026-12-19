@@ -275,6 +275,58 @@ impl DispatchTrace {
     fn us(&self, time: Instant) -> f64 {
         time.saturating_duration_since(self.load_start).as_nanos() as f64 / 1000.0
     }
+
+    /// Record a transfer that a second prefill slot made outside any dispatch record.
+    pub(super) fn slot_transfer(&self, context: TraceContext, transfer: SlotTransfer<'_>) {
+        let [start, end] = transfer.span;
+        self.file.enqueue(&SlotDmaLine {
+            kind: "slot_dma",
+            phase: context.phase,
+            token: context.token,
+            slot: transfer.slot,
+            dir: transfer.dir,
+            name: transfer.name,
+            m_rows: transfer.m_rows,
+            bytes: transfer.bytes,
+            t_start: self.us(start),
+            t_end: self.us(end),
+        });
+    }
+}
+
+/// Direction of a [`SlotTransfer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum SlotDir {
+    /// A staged input uploaded before its dispatch is launched.
+    In,
+    /// A dispatch output left in its slot and read before the next host phase.
+    Out,
+}
+
+/// A transfer of one prompt chunk's arena slot made outside the dispatch it belongs to.
+pub(super) struct SlotTransfer<'a> {
+    pub(super) dir: SlotDir,
+    pub(super) slot: usize,
+    /// First shard of the projection whose dispatch reads or wrote the bytes.
+    pub(super) name: &'a str,
+    pub(super) m_rows: usize,
+    pub(super) bytes: usize,
+    pub(super) span: [Instant; 2],
+}
+
+#[derive(Serialize)]
+struct SlotDmaLine<'a> {
+    kind: &'static str,
+    phase: DispatchPhase,
+    token: usize,
+    slot: usize,
+    dir: SlotDir,
+    name: &'a str,
+    m_rows: usize,
+    bytes: usize,
+    t_start: f64,
+    t_end: f64,
 }
 
 /// The disabled implementation compiles out timing bookkeeping at every I/O hook.
@@ -293,6 +345,8 @@ pub(super) trait DispatchRecorder {
     fn submit_failed(&mut self, _core_mask: u32, _start: Instant) {}
     #[inline(always)]
     fn waited(&mut self, _start: Instant, _end: Instant, _done: bool) {}
+    #[inline(always)]
+    fn slot(&mut self, _slot: usize) {}
 }
 
 impl DispatchRecorder for () {}
@@ -328,6 +382,7 @@ struct DispatchLine<'a> {
     seq: u64,
     phase: DispatchPhase,
     token: usize,
+    slot: usize,
     site: &'static str,
     name: &'a str,
     mode: CoreMode,
@@ -364,6 +419,7 @@ pub(super) struct TracedDispatch<'a> {
     site: &'static str,
     shard: &'a ResidentSubgraph,
     m_rows: usize,
+    slot: usize,
     input: Transfer,
     imem: Option<[f64; 2]>,
     output: Transfer,
@@ -387,6 +443,7 @@ impl<'a> TracedDispatch<'a> {
             site,
             shard,
             m_rows,
+            slot: 0,
             input: Transfer::default(),
             imem: None,
             output: Transfer::default(),
@@ -429,6 +486,10 @@ impl DispatchRecorder for TracedDispatch<'_> {
         self.wait_start = Some(self.trace.us(start));
         self.done = done.then(|| self.trace.us(end));
     }
+
+    fn slot(&mut self, slot: usize) {
+        self.slot = slot;
+    }
 }
 
 impl Drop for TracedDispatch<'_> {
@@ -448,6 +509,7 @@ impl Drop for TracedDispatch<'_> {
             seq: self.trace.next_seq.fetch_add(1, Relaxed),
             phase: self.context.phase,
             token: self.context.token,
+            slot: self.slot,
             site: self.site,
             name: &self.shard.name,
             mode: self.shard.exec_mode,

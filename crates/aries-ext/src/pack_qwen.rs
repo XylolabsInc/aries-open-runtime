@@ -2688,6 +2688,12 @@ impl QwenLlamaPackRunner {
         {
             *slot_dma = SlotDma::new(arena);
         }
+        if TRACE
+            && any_two
+            && let (Some(dma), Some(arena)) = (slot_dma.as_mut(), io.as_ref())
+        {
+            dma.follow_trace(arena);
+        }
         // The reason is built only when it differs from the one already logged.
         let already_noted = matches!(setup_blocker, Some(b) if slot_note.as_deref() == Some(b));
         if requested && !already_noted {
@@ -2745,7 +2751,8 @@ impl QwenLlamaPackRunner {
             if two_now.get()
                 && let Some(dma) = slot_dma.borrow_mut().as_deref_mut()
             {
-                prefill_flush(st, dma)?;
+                let token = st.start;
+                prefill_flush::<_, _, TRACE>(st, dma, token)?;
             }
             host_ctx.phase(st, k, prompt_ids, states, scratch, &mut all_xns)
         };
@@ -2757,7 +2764,10 @@ impl QwenLlamaPackRunner {
                 return Ok(());
             }
             match slot_dma.borrow_mut().as_deref_mut() {
-                Some(dma) => prefill_upload(&jobs, st, dma),
+                Some(dma) => {
+                    let token = st.start;
+                    prefill_upload::<_, _, TRACE>(&jobs, st, dma, token)
+                }
                 None => Ok(()),
             }
         };
