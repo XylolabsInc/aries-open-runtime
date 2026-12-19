@@ -35,7 +35,7 @@ cargo run --release -p aries-rt --example simd_bench
 
 On an MLA100 with Global8 `M=64` packs, overlap reduced mean TTFT@512 across two runs by 16-20% on Qwen3-1.7B and 7-12% on Gemma-4-E2B-it (higher run-to-run variance), with logits matching the sequential path and `--cpu-sim` bit-for-bit.
 
-Prefill attention, the one compute-bound host step, splits its rows over every hardware thread (`ARIES_ATTN_THREADS` overrides it). The short memory-bound steps keep the host pool's cap of 8 threads (`ARIES_HOST_THREADS`), because with every hardware thread busy they lose more to descheduling than they gain. Splitting the rows does not change any row's arithmetic. On an MLA100 host with 6 cores and 12 threads, this cut TTFT@512 by about 16 ms on Qwen3-1.7B.
+Prefill attention, the one compute-bound host step, splits its rows over up to every hardware thread (at most 32, and fewer for short chunks; `ARIES_ATTN_THREADS` overrides the cap). The short memory-bound steps keep the host pool's cap of 8 threads (`ARIES_HOST_THREADS`), because with every hardware thread busy they lose more to descheduling than they gain. Splitting the rows does not change any row's arithmetic. On an MLA100 host with 6 cores and 12 threads, this cut TTFT@512 by about 16 ms on Qwen3-1.7B.
 
 `--prefill-overlap-lag K` starts the earlier chunk `K` NPU phases ahead of the later one (default `1` for Qwen/Llama packs, `0` for Gemma 4; logits match for every `K`).
 
