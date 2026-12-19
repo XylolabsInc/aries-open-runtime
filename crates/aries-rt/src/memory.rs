@@ -1359,7 +1359,6 @@ impl DdrAllocation {
         self.fault_guard = Some(fault_guard);
     }
 
-    /// Skip `free_ddr` on drop once `switch` is set (see [`DdrKeepSwitch`]).
     /// Free the region now and report the result; `Drop` then does nothing. A region whose keep
     /// switch is set stays allocated and returns `Ok`. On an error `Drop` tries once more.
     pub fn try_free(&mut self) -> Result<()> {
@@ -1376,6 +1375,7 @@ impl DdrAllocation {
         Ok(())
     }
 
+    /// Skip `free_ddr` on drop once `switch` is set (see [`DdrKeepSwitch`]).
     pub fn attach_keep_switch(&mut self, switch: DdrKeepSwitch) {
         self.keep_switch = Some(switch);
     }
