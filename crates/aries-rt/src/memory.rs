@@ -523,6 +523,19 @@ impl PinnedHostBuffer {
         }
     }
 
+    /// A zero-length buffer with no registration, returned with an error when nothing was pinned.
+    fn unpinned_empty(device: Arc<dyn AriesDevice>, dir: DmaDirection) -> Self {
+        Self {
+            device,
+            storage: Box::new([]),
+            align_off: 0,
+            byte_len: 0,
+            dir,
+            pinned_chunks: Vec::new(),
+            incomplete_pin: false,
+        }
+    }
+
     /// Allocate a 4 KiB-aligned DMA buffer and attempt to pin it.
     ///
     /// - Full pin success: returns `Ok(buf)` with `buf.is_pinned() == true`.
@@ -537,17 +550,8 @@ impl PinnedHostBuffer {
         dir: DmaDirection,
     ) -> std::result::Result<Self, Box<(Self, RuntimeError)>> {
         if byte_len == 0 {
-            let empty = Self {
-                device,
-                storage: Box::new([]),
-                align_off: 0,
-                byte_len: 0,
-                dir,
-                pinned_chunks: Vec::new(),
-                incomplete_pin: false,
-            };
             return Err(Box::new((
-                empty,
+                Self::unpinned_empty(device, dir),
                 RuntimeError::InvalidConfig("cannot pin zero-length DMA buffer".into()),
             )));
         }
@@ -594,7 +598,18 @@ impl PinnedHostBuffer {
         if byte_len == 0 || parts == 0 {
             return Self::new_or_retain(device, byte_len, dir);
         }
-        let piece = byte_len.div_ceil(parts).div_ceil(PAGE_SIZE) * PAGE_SIZE;
+        let Some(piece) = byte_len
+            .div_ceil(parts)
+            .div_ceil(PAGE_SIZE)
+            .checked_mul(PAGE_SIZE)
+        else {
+            return Err(Box::new((
+                Self::unpinned_empty(device, dir),
+                RuntimeError::InvalidConfig(format!(
+                    "split pin of {byte_len} B in {parts} parts overflows the page rounding"
+                )),
+            )));
+        };
         let mut planned_chunks = Vec::with_capacity(parts);
         let mut off = 0usize;
         while off < byte_len {
@@ -615,7 +630,15 @@ impl PinnedHostBuffer {
         planned_chunks: &[(usize, usize)],
     ) -> std::result::Result<Self, Box<(Self, RuntimeError)>> {
         const PAGE_SIZE: usize = 4096;
-        let storage = vec![0u8; byte_len + PAGE_SIZE].into_boxed_slice();
+        let Some(storage_len) = byte_len.checked_add(PAGE_SIZE) else {
+            return Err(Box::new((
+                Self::unpinned_empty(device, dir),
+                RuntimeError::InvalidConfig(format!(
+                    "DMA buffer of {byte_len} B overflows its alignment padding"
+                )),
+            )));
+        };
+        let storage = vec![0u8; storage_len].into_boxed_slice();
         let raw_ptr = storage.as_ptr() as usize;
         let align_off = (PAGE_SIZE - (raw_ptr & (PAGE_SIZE - 1))) & (PAGE_SIZE - 1);
         let base_ptr = (raw_ptr + align_off) as u64;
@@ -747,6 +770,7 @@ impl PinnedHostBuffer {
 
     pub fn write_to_npu(&self, npu_phy_addr: u64, len: usize) -> Result<()> {
         let n = self.verify_dma_coverage(len)?;
+        check_npu_range(npu_phy_addr, n)?;
         let slice = self.as_slice();
         if !self.pinned_chunks.is_empty() {
             let base_ptr = slice.as_ptr() as u64;
@@ -773,6 +797,7 @@ impl PinnedHostBuffer {
 
     pub fn read_from_npu(&mut self, npu_phy_addr: u64, len: usize) -> Result<()> {
         let n = self.verify_dma_coverage(len)?;
+        check_npu_range(npu_phy_addr, n)?;
         let base_ptr = self.as_slice().as_ptr() as u64;
         if !self.pinned_chunks.is_empty() {
             for idx in 0..self.pinned_chunks.len() {
@@ -819,26 +844,33 @@ impl PinnedHostBuffer {
         run: ChunkRunner<'_>,
     ) -> Result<()> {
         let n = self.verify_dma_coverage(len)?;
+        check_npu_range(npu_phy_addr, n)?;
         let pieces = self.transfer_pieces(n);
         if pieces.len() < 2 {
             return self.write_to_npu(npu_phy_addr, len);
         }
         let slice = self.as_slice();
         let base_ptr = slice.as_ptr() as u64;
-        let jobs = JobLedger::default();
+        let jobs = JobLedger::new(pieces.len());
         run(pieces.len(), &|i| {
             if jobs.stopped() {
                 return;
             }
-            let (off, take) = pieces[i];
-            jobs.record(self.device.dma_write_pinned(
-                npu_phy_addr + off as u64,
-                base_ptr + off as u64,
-                0,
-                &slice[off..off + take],
-            ));
+            let Some(&(off, take)) = pieces.get(i) else {
+                jobs.mark_bad_index();
+                return;
+            };
+            jobs.record(
+                i,
+                self.device.dma_write_pinned(
+                    npu_phy_addr + off as u64,
+                    base_ptr + off as u64,
+                    0,
+                    &slice[off..off + take],
+                ),
+            );
         });
-        jobs.finish(pieces.len())
+        jobs.finish()
     }
 
     /// Same transfer as [`Self::read_from_npu`], with the per-registration DMA jobs handed to
@@ -850,6 +882,7 @@ impl PinnedHostBuffer {
         run: ChunkRunner<'_>,
     ) -> Result<()> {
         let n = self.verify_dma_coverage(len)?;
+        check_npu_range(npu_phy_addr, n)?;
         let pieces = self.transfer_pieces(n);
         if pieces.len() < 2 {
             return self.read_from_npu(npu_phy_addr, len);
@@ -863,43 +896,85 @@ impl PinnedHostBuffer {
             dsts.push(Mutex::new(head));
             rest = tail;
         }
-        let jobs = JobLedger::default();
+        let jobs = JobLedger::new(pieces.len());
         run(pieces.len(), &|i| {
             if jobs.stopped() {
                 return;
             }
-            let off = pieces[i].0;
-            let mut dst = dsts[i].lock().expect("dma piece");
-            jobs.record(device.dma_read_pinned(
-                npu_phy_addr + off as u64,
-                base_ptr + off as u64,
-                0,
-                &mut dst,
-            ));
+            let (Some(&(off, _)), Some(slot)) = (pieces.get(i), dsts.get(i)) else {
+                jobs.mark_bad_index();
+                return;
+            };
+            let mut dst = slot.lock().expect("dma piece");
+            jobs.record(
+                i,
+                device.dma_read_pinned(
+                    npu_phy_addr + off as u64,
+                    base_ptr + off as u64,
+                    0,
+                    &mut dst,
+                ),
+            );
         });
-        jobs.finish(pieces.len())
+        jobs.finish()
     }
+}
+
+/// Reject a transfer whose last device byte would wrap past the end of the address space. Every
+/// transfer checks its whole range here before it issues any job, so no piece of a wrapped range
+/// reaches the driver.
+fn check_npu_range(npu_phy_addr: u64, len: usize) -> Result<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    u64::try_from(len - 1)
+        .ok()
+        .and_then(|last| npu_phy_addr.checked_add(last))
+        .map(|_| ())
+        .ok_or_else(|| {
+            RuntimeError::InvalidConfig(format!(
+                "DMA range 0x{npu_phy_addr:x} + {len} B wraps the device address space"
+            ))
+        })
 }
 
 /// Outcome of the DMA jobs of one [`ChunkRunner`] transfer: once a job fails, later jobs are
 /// skipped, and [`JobLedger::finish`] reports the first error, or an error when the runner did
-/// not run every job.
-#[derive(Default)]
+/// not run every job exactly once.
 struct JobLedger {
     failed: AtomicBool,
-    done: AtomicUsize,
+    done: Vec<AtomicBool>,
+    misrun: AtomicBool,
     first_err: Mutex<Option<RuntimeError>>,
 }
 
 impl JobLedger {
+    fn new(jobs: usize) -> Self {
+        Self {
+            failed: AtomicBool::new(false),
+            done: (0..jobs).map(|_| AtomicBool::new(false)).collect(),
+            misrun: AtomicBool::new(false),
+            first_err: Mutex::new(None),
+        }
+    }
+
     fn stopped(&self) -> bool {
         self.failed.load(Ordering::Acquire)
     }
 
-    fn record(&self, res: aries_ioctl::Result<()>) {
+    /// The runner passed an index outside `0..jobs`.
+    fn mark_bad_index(&self) {
+        self.misrun.store(true, Ordering::Release);
+        self.failed.store(true, Ordering::Release);
+    }
+
+    fn record(&self, i: usize, res: aries_ioctl::Result<()>) {
         match res {
             Ok(()) => {
-                self.done.fetch_add(1, Ordering::AcqRel);
+                if self.done[i].swap(true, Ordering::AcqRel) {
+                    // The same job ran twice, so some other job may never have run.
+                    self.misrun.store(true, Ordering::Release);
+                }
             }
             Err(e) => {
                 self.failed.store(true, Ordering::Release);
@@ -911,11 +986,21 @@ impl JobLedger {
         }
     }
 
-    fn finish(self, jobs: usize) -> Result<()> {
+    fn finish(self) -> Result<()> {
         if let Some(e) = self.first_err.into_inner().expect("dma error slot") {
             return Err(e);
         }
-        let done = self.done.into_inner();
+        let jobs = self.done.len();
+        if self.misrun.into_inner() {
+            return Err(RuntimeError::InvalidConfig(format!(
+                "DMA runner ran a job twice or outside 0..{jobs}"
+            )));
+        }
+        let done = self
+            .done
+            .into_iter()
+            .filter(|d| d.load(Ordering::Acquire))
+            .count();
         if done != jobs {
             return Err(RuntimeError::InvalidConfig(format!(
                 "DMA runner completed {done} of {jobs} jobs"
@@ -3554,6 +3639,71 @@ mod split_pin_tests {
             // its whole registration (the driver's pre-mapped path).
             assert_eq!(buf.transfer_pieces(len), buf.pinned_chunks);
         }
+    }
+
+    #[test]
+    fn wrapped_device_ranges_fail_before_any_job() {
+        let dev: Arc<dyn AriesDevice> = Arc::new(MockDevice::new());
+        let mut buf =
+            PinnedHostBuffer::new_split_or_retain(dev.clone(), 8_192, DmaDirection::ToDevice, 2)
+                .map_err(|b| b.1)
+                .unwrap();
+        assert_eq!(buf.pinned_chunk_count(), 2);
+        let calls = AtomicUsize::new(0);
+        let run: ChunkRunner<'_> = &|n, job| {
+            for i in 0..n {
+                calls.fetch_add(1, Ordering::SeqCst);
+                job(i);
+            }
+        };
+        let wrap = 0xffff_ffff_ffff_f800u64;
+        assert!(buf.write_to_npu_with(wrap, 8_192, run).is_err());
+        assert!(buf.read_from_npu_with(wrap, 8_192, run).is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(buf.write_to_npu(wrap, 8_192).is_err());
+        assert!(buf.read_from_npu(wrap, 8_192).is_err());
+        // The last byte of the address space is still a valid end.
+        assert!(check_npu_range(u64::MAX - 8_191, 8_192).is_ok());
+        assert!(check_npu_range(u64::MAX, 0).is_ok());
+    }
+
+    #[test]
+    fn a_runner_must_run_every_job_exactly_once() {
+        let dev: Arc<dyn AriesDevice> = Arc::new(MockDevice::new());
+        let len = 8_192usize;
+        let addr = dev.alloc_ddr(len as u64, 12, None).unwrap();
+        let buf =
+            PinnedHostBuffer::new_split_or_retain(dev.clone(), len, DmaDirection::ToDevice, 2)
+                .map_err(|b| b.1)
+                .unwrap();
+        let twice: ChunkRunner<'_> = &|_, job| {
+            job(0);
+            job(0);
+        };
+        let err = buf.write_to_npu_with(addr, len, twice).unwrap_err();
+        assert!(err.to_string().contains("twice"), "{err}");
+        let outside: ChunkRunner<'_> = &|n, job| {
+            for i in 0..n {
+                job(i + 1);
+            }
+        };
+        assert!(buf.write_to_npu_with(addr, len, outside).is_err());
+        let skip: ChunkRunner<'_> = &|_, job| job(1);
+        let err = buf.write_to_npu_with(addr, len, skip).unwrap_err();
+        assert!(err.to_string().contains("1 of 2"), "{err}");
+        let all: ChunkRunner<'_> = &|n, job| (0..n).for_each(job);
+        buf.write_to_npu_with(addr, len, all).unwrap();
+    }
+
+    #[test]
+    fn split_pin_of_an_unrepresentable_length_fails_cleanly() {
+        let dev: Arc<dyn AriesDevice> = Arc::new(MockDevice::new());
+        let (buf, err) =
+            *PinnedHostBuffer::new_split_or_retain(dev, usize::MAX - 10, DmaDirection::ToDevice, 1)
+                .err()
+                .expect("overflow must fail");
+        assert!(!buf.is_pinned());
+        assert!(err.to_string().contains("overflows"), "{err}");
     }
 
     #[test]
