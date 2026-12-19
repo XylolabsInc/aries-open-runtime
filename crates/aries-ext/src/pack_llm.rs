@@ -1817,7 +1817,9 @@ impl SharedIoArena {
             return;
         };
         let mut l = lock_ledger(ledger);
-        if l.begins == 1 && self.inflight == core_mask {
+        // An empty or saturated range cannot be trusted; the ledger then stays unknown.
+        let sound = ranges.iter().all(|&(s, e)| s < e && e != u64::MAX);
+        if sound && l.begins == 1 && self.inflight == core_mask {
             l.unknown = false;
             l.ranges.clear();
             l.ranges.extend_from_slice(&ranges);
@@ -4557,6 +4559,15 @@ fn attach_second_slot(
                         b.data_len
                     ))
                 })?;
+                if (a - ARIES_DRAM_BASE) / BANK_STRIDE
+                    != (end.max(a + 1) - 1 - ARIES_DRAM_BASE) / BANK_STRIDE
+                    || (a - ARIES_DRAM_BASE) / BANK_STRIDE >= ARIES_MAX_DDR_BANKS as u64
+                {
+                    return Err(ExtRuntimeError::Validation(format!(
+                        "{name}: stream 0x{a:010x} + {} B is not inside one DDR bank",
+                        b.data_len
+                    )));
+                }
                 all_streams.push((a, end));
             }
         }
