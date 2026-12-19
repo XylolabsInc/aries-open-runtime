@@ -5322,6 +5322,26 @@ impl ShardedProj {
         }
     }
 
+    /// Slot-0 placement and boots, for tests that check a second slot leaves them untouched.
+    #[cfg(test)]
+    pub(crate) fn slot0_fingerprint(&self) -> Vec<u64> {
+        let mut v = Vec::new();
+        for sg in &self.shards {
+            v.extend([sg.in_ddr_addr, sg.out_ddr_addr]);
+            v.extend(sg._ddr.iter().map(DdrAllocation::phy_addr));
+            let boots = sg.imem_boots.iter().chain(
+                sg.prefill_variants
+                    .iter()
+                    .flat_map(|pv| pv.imem_boots.iter()),
+            );
+            for (seq, boot) in boots {
+                v.push(*seq as u64);
+                v.extend(boot.iter().map(|&b| u64::from(b)));
+            }
+        }
+        v
+    }
+
     /// Whether `rows` input rows run as one dispatch that also has a second-slot copy.
     pub(crate) fn has_second_slot_for(&self, rows: usize) -> bool {
         self.single_dispatch_rows(rows).is_some_and(|m| {
@@ -16262,6 +16282,36 @@ mod tests {
                 assert_eq!(run(2, defer, lag), one, "lag {lag} defer {defer}");
             }
         }
+    }
+
+    /// A second slot is added after every load, so every projection keeps the slot-0 placement
+    /// and boots of a one-slot load.
+    #[test]
+    fn second_slot_leaves_slot0_placement_unchanged() {
+        SYNTH_FULL_RELOC.with(|f| f.set(true));
+        let pack = synthetic_mxqv8_qwen3_pack_with(&[4, 8], false);
+        SYNTH_FULL_RELOC.with(|f| f.set(false));
+        let fingerprint = |slots: usize| {
+            let mock = Arc::new(MockDevice::new());
+            TEST_MOCK_DEVICE.with(|d| *d.borrow_mut() = Some(mock.clone()));
+            let runner = PackLlmRunner::load(
+                &pack.0,
+                PackLlmOptions {
+                    backend: PackBackend::Mock,
+                    max_seq_len: 32,
+                    prefill_slots: slots,
+                    ..PackLlmOptions::default()
+                },
+            );
+            TEST_MOCK_DEVICE.with(|d| *d.borrow_mut() = None);
+            match runner.unwrap() {
+                PackLlmRunner::QwenLlama(mut r) => r.slot0_fingerprint(),
+                PackLlmRunner::Gemma4(_) => unreachable!("Qwen3 pack"),
+            }
+        };
+        let one = fingerprint(1);
+        assert!(!one.is_empty());
+        assert_eq!(fingerprint(2), one);
     }
 
     /// A copy whose input or output is not relocated by a MOVI patch is refused at load.
