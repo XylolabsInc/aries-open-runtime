@@ -203,7 +203,7 @@ enum Command {
         /// Host DMA writes issued while each such dispatch runs
         #[arg(long, default_value_t = 0)]
         dma_noise_reps: usize,
-        /// Comma-separated modes per projection and repeat: seq, split, split_dma
+        /// Comma-separated modes per projection and repeat: seq, split, split_dma, split_dma_read
         #[arg(long, default_value = "seq")]
         modes: String,
         /// Directory of CPU reference outputs to read (or to write with --write-reference)
