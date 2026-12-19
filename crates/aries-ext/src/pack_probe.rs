@@ -107,6 +107,9 @@ pub struct ProbeReport {
     pub scratch: Option<(u64, usize)>,
 }
 
+/// Byte the device output region is filled with before every record (int8 -91, int16 -23131).
+const OUTPUT_FILL: u8 = 0xA5;
+
 /// A zeroed `Vec<f32>` of `len`, or an error instead of an abort when it cannot be allocated.
 fn try_zeroed(len: usize, what: &str) -> Result<Vec<f32>> {
     let mut v = Vec::new();
@@ -278,8 +281,10 @@ impl RefDir {
         // A temporary name of its own for every write (process id and a process-wide counter),
         // created exclusively; only this write ever unlinks it.
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let mut tries = 0u32;
         let (tmp, mut f) = loop {
             let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tries += 1;
             let tmp = format!(".{name}.tmp{}.{n}", std::process::id());
             match self.openat(
                 name_ok(&tmp)?,
@@ -288,7 +293,7 @@ impl RefDir {
             ) {
                 Ok(f) => break (tmp, f),
                 // A name left by an earlier crash: take the next one.
-                Err(_) if n < 64 && self.exists(&tmp) => continue,
+                Err(_) if tries < 64 && self.exists(&tmp) => continue,
                 Err(e) => return Err(e),
             }
         };
@@ -431,7 +436,9 @@ pub fn probe_pack_projections(
         .and_then(|t| t.arena)
         .is_none_or(|a| a.shared_io);
 
-    // CPU reference for every projection first, so no device work starts on a bad name.
+    // CPU reference for every projection first, so no device work starts on a bad name. Its
+    // A8/O8 outputs round like the device path, which the comparison is made against.
+    let _device_order = crate::pack_llm::CpuSimDeviceOrder::enable();
     let mut reference = Vec::with_capacity(names.len());
     {
         let mut alloc = BankAllocator::new(opts.num_banks);
@@ -504,6 +511,18 @@ pub fn probe_pack_projections(
         PackBackend::Mock => Arc::new(aries_ioctl::MockDevice::new()),
         PackBackend::CpuSim => unreachable!("rejected above"),
     };
+    // The scratch bank must exist on this device, checked before any core is locked or any
+    // projection loaded.
+    if let Some(b) = opts.scratch_bank
+        && let Ok(Some(info)) = dev.fast_info()
+        && info.ddr_banks > 0
+        && b >= info.ddr_banks as usize
+    {
+        return Err(ExtRuntimeError::Validation(format!(
+            "scratch bank {b} is not one of the device's {} banks",
+            info.ddr_banks
+        )));
+    }
     dev.lock_cores(CoreSelection::all(), LockCoreMode::All)?;
     let mut alloc = BankAllocator::new(opts.num_banks);
     // Set at teardown if a dispatch stays unconfirmed: every DDR allocation is then kept (not
@@ -656,6 +675,12 @@ pub fn probe_pack_projections(
                         break 'outer;
                     }
                 };
+                // Every record starts from a filled output region, so a dispatch that reports
+                // completion but misses its store cannot pass on an earlier record's bytes.
+                if let Err(e) = proj.fill_output_region(&dev, opts.rows, OUTPUT_FILL) {
+                    report.stopped = Some(format!("{name} {mode} r{repeat}: output fill: {e}"));
+                    break 'outer;
+                }
                 let mut npu_ns = 0u64;
                 let mut noise_written = 0usize;
                 let mut host_work_ns = 0u64;
