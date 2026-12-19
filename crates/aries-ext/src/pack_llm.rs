@@ -2412,7 +2412,7 @@ impl SharedIoArena {
             };
             inv_ratios.push(ratios);
         }
-        let core_mask = batched_wave_imem_writes(wave, m_rows, 0, &mut imem_writes);
+        let core_mask = batched_wave_imem_writes(wave, m_rows, 0, &mut imem_writes)?;
         let t_io = Instant::now();
         self.upload_imem_batch(dev, &imem_writes)?;
         counters.imem_since(t_io);
@@ -2529,13 +2529,14 @@ impl SharedIoArena {
 }
 
 /// Append the IMEM bootstrap writes of one batched wave (variant `m_rows`) and return the
-/// dispatch core mask. Every shard must have a variant for `m_rows`.
+/// dispatch core mask. Every shard must have a variant for `m_rows`; slot 1 also needs its
+/// second-slot boots.
 fn batched_wave_imem_writes<'a>(
     wave: &'a [ResidentSubgraph],
     m_rows: usize,
     slot: usize,
     imem_writes: &mut Vec<(u64, &'a [u8])>,
-) -> u32 {
+) -> Result<u32> {
     let mut core_mask = 0u32;
     for (idx, shard) in wave.iter().enumerate() {
         let var = shard
@@ -2543,10 +2544,12 @@ fn batched_wave_imem_writes<'a>(
             .expect("validated batched variant");
         let boots = match slot {
             0 => &var.imem_boots,
-            _ => var
-                .slot1_boots
-                .as_ref()
-                .expect("second-slot boots checked before launch"),
+            _ => var.slot1_boots.as_ref().ok_or_else(|| {
+                ExtRuntimeError::Validation(format!(
+                    "{}[prefill_m{m_rows}]: no second-slot boots",
+                    shard.name
+                ))
+            })?,
         };
         if matches!(shard.exec_mode, CoreMode::Global4 | CoreMode::Global8) {
             for &(seq, ref boot) in boots {
@@ -2563,7 +2566,7 @@ fn batched_wave_imem_writes<'a>(
             core_mask |= 1u32 << seq;
         }
     }
-    core_mask
+    Ok(core_mask)
 }
 
 struct BatchedVariant {
@@ -5323,7 +5326,9 @@ impl SlotDma {
                 }
             }
         }
-        Ok(self.pins.get_mut(&(to_device, len)).expect("pinned above"))
+        self.pins.get_mut(&(to_device, len)).ok_or_else(|| {
+            ExtRuntimeError::Validation(format!("slot DMA buffer of {len} B missing"))
+        })
     }
 
     /// Write `bytes` to device address `addr`.
@@ -5670,7 +5675,7 @@ impl PrefillNpu<'_> {
         let t_imem = counters.dma_in_since(t_io);
         let mut imem_writes = Vec::with_capacity(2);
         let core_mask =
-            batched_wave_imem_writes(&proj.shards, m_rows, staged.slot, &mut imem_writes);
+            batched_wave_imem_writes(&proj.shards, m_rows, staged.slot, &mut imem_writes)?;
         #[cfg(test)]
         std::thread::sleep(TEST_IMEM_PREP_PAUSE.with(std::cell::Cell::get));
         io.upload_imem_batch(dev.as_ref(), &imem_writes)?;
