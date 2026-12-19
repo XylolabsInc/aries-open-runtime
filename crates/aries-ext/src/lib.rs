@@ -56,8 +56,9 @@ pub use ops::{
     YoloDetection,
 };
 pub use pack_llm::{
-    Gemma4PackRunner, PackBackend, PackGenReport, PackLlmOptions, PackLlmRunner,
-    format_gemma4_chat_prompt, runtime_build_info,
+    ArenaArgs, Gemma4PackRunner, LoadPoint, PackBackend, PackGenReport, PackLlmOptions,
+    PackLlmRunner, PlacementTrace, format_gemma4_chat_prompt, runtime_build_info,
+    trace_pack_placement,
 };
 pub use pack_mm::Gemma4MmEncoder;
 pub use pack_probe::{ProbeOptions, ProbeRecord, ProbeReport, probe_pack_projections};

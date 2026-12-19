@@ -948,6 +948,35 @@ impl BankAllocator {
         self.keep_switch.clone()
     }
 
+    /// Move the per-bank cursors and the round-robin bank to a recorded [`LoadPoint`], so the next
+    /// load lands where the runner placed it. Fails if any cursor would move backwards (the
+    /// region could then overlap an allocation this allocator already made).
+    pub(crate) fn restore(&mut self, point: &LoadPoint) -> Result<()> {
+        if point.cursors.len() != self.num_banks || point.rr >= self.num_banks {
+            return Err(ExtRuntimeError::Validation(format!(
+                "{}: recorded allocator has {} banks (rr {}), this one {}",
+                point.base_name,
+                point.cursors.len(),
+                point.rr,
+                self.num_banks
+            )));
+        }
+        if point
+            .cursors
+            .iter()
+            .zip(&self.cursors)
+            .any(|(want, have)| want < have)
+        {
+            return Err(ExtRuntimeError::Validation(format!(
+                "{}: recorded cursors {:?} are behind the current {:?}; probe names in load order",
+                point.base_name, point.cursors, self.cursors
+            )));
+        }
+        self.cursors.clone_from(&point.cursors);
+        self.rr = point.rr;
+        Ok(())
+    }
+
     fn alloc_ddr(
         &self,
         dev: &Arc<dyn AriesDevice>,
@@ -1176,7 +1205,129 @@ fn clear_all_cores_static_rmi(dev: &dyn AriesDevice) -> Result<()> {
     Ok(())
 }
 
+/// Arguments a runner passed to [`SharedIoArena::new`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArenaArgs {
+    pub max_in: usize,
+    pub max_out: usize,
+    pub use_mmap_imem: bool,
+    pub shared_io: bool,
+}
+
+/// Allocator state just before a runner loaded one projection, and a digest of what the load put
+/// on the device (DDR uploads with their addresses, I/O addresses, DDR spans and IMEM boots).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoadPoint {
+    pub base_name: String,
+    pub cursors: Vec<u64>,
+    pub rr: usize,
+    pub digest: String,
+}
+
+/// Device placement of every projection a runner loads, in load order (see
+/// [`trace_pack_placement`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlacementTrace {
+    pub arena: Option<ArenaArgs>,
+    pub loads: Vec<LoadPoint>,
+}
+
+#[derive(Default)]
+struct PlacementRecorder {
+    trace: PlacementTrace,
+    current: Option<sha2::Sha256>,
+}
+
+thread_local! {
+    static PLACEMENT: std::cell::RefCell<Option<PlacementRecorder>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` with placement recording on for this thread and return what it recorded.
+pub(crate) fn record_placement<T>(f: impl FnOnce() -> T) -> (T, PlacementTrace) {
+    PLACEMENT.with(|p| *p.borrow_mut() = Some(PlacementRecorder::default()));
+    let out = f();
+    let rec = PLACEMENT
+        .with(|p| p.borrow_mut().take())
+        .unwrap_or_default();
+    (out, rec.trace)
+}
+
+fn placement_arena(args: ArenaArgs) {
+    PLACEMENT.with(|p| {
+        if let Some(rec) = p.borrow_mut().as_mut()
+            && rec.trace.arena.is_none()
+        {
+            rec.trace.arena = Some(args);
+        }
+    });
+}
+
+fn placement_begin(base_name: &str, alloc: &BankAllocator) {
+    PLACEMENT.with(|p| {
+        if let Some(rec) = p.borrow_mut().as_mut() {
+            rec.trace.loads.push(LoadPoint {
+                base_name: base_name.to_string(),
+                cursors: alloc.cursors.clone(),
+                rr: alloc.rr,
+                digest: String::new(),
+            });
+            rec.current = Some(<sha2::Sha256 as sha2::Digest>::new());
+        }
+    });
+}
+
+fn placement_upload(addr: u64, data: &[u8]) {
+    PLACEMENT.with(|p| {
+        if let Some(h) = p.borrow_mut().as_mut().and_then(|r| r.current.as_mut()) {
+            use sha2::Digest;
+            h.update(b"upload");
+            h.update(addr.to_le_bytes());
+            h.update((data.len() as u64).to_le_bytes());
+            h.update(data);
+        }
+    });
+}
+
+fn placement_end(proj: &ShardedProj) {
+    PLACEMENT.with(|p| {
+        let mut guard = p.borrow_mut();
+        let Some(rec) = guard.as_mut() else {
+            return;
+        };
+        let Some(mut h) = rec.current.take() else {
+            return;
+        };
+        use sha2::Digest;
+        for sg in &proj.shards {
+            h.update(sg.name.as_bytes());
+            h.update(sg.in_ddr_addr.to_le_bytes());
+            h.update(sg.out_ddr_addr.to_le_bytes());
+            for d in &sg._ddr {
+                h.update(d.phy_addr().to_le_bytes());
+                h.update(d.byte_size().to_le_bytes());
+            }
+            for (seq, boot) in &sg.imem_boots {
+                h.update((*seq as u64).to_le_bytes());
+                h.update(boot);
+            }
+            for v in &sg.prefill_variants {
+                h.update((v.rows as u64).to_le_bytes());
+                for (seq, boot) in &v.imem_boots {
+                    h.update((*seq as u64).to_le_bytes());
+                    h.update(boot);
+                }
+            }
+        }
+        let digest: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        if let Some(last) = rec.trace.loads.last_mut() {
+            last.digest = digest;
+        }
+    });
+}
+
 fn upload_ddr_init(dev: &dyn AriesDevice, addr: u64, data: &[u8]) -> Result<()> {
+    placement_upload(addr, data);
     if data.len() <= 65_536 {
         dev.dma_write_fast(addr, data, 20_000)
             .map_err(|e| ExtRuntimeError::Validation(format!("dma_write_fast(0x{addr:010x}): {e}")))
@@ -1413,6 +1564,12 @@ impl SharedIoArena {
         use_mmap_imem: bool,
         shared_io_enabled: bool,
     ) -> Result<Self> {
+        placement_arena(ArenaArgs {
+            max_in,
+            max_out,
+            use_mmap_imem,
+            shared_io: shared_io_enabled,
+        });
         let in_cap = align_up_4k(max_in.max(65_536))?;
         // Reserve 4 KiB alignment padding per shard across an 8-core wave so each shard output
         // sits on its own 4 KiB-aligned, non-overlapping Bank-0 region.
@@ -1464,6 +1621,11 @@ impl SharedIoArena {
                 .map_or(65_536, |fi| fi.poll_dma_threshold as usize),
             dma_threads: io_dma_threads_from(std::env::var("ARIES_IO_DMA_THREADS").ok().as_deref()),
         })
+    }
+
+    /// Whether the arena's shared I/O redirect is on.
+    pub(crate) fn shared_io_on(&self) -> bool {
+        self.shared_io_enabled
     }
 
     /// Record a dispatch on `core_mask` before submitting it; it stays unconfirmed until a wait
@@ -3767,6 +3929,21 @@ pub(crate) fn pack_batched_arena_requirements(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn load_sharded_proj(
+    reader: &MxqPackArchive,
+    base_name: &str,
+    backend: &PackBackend,
+    dev: Option<&Arc<dyn AriesDevice>>,
+    alloc: &mut BankAllocator,
+    io: Option<&SharedIoArena>,
+    shared_io: bool,
+) -> Result<ShardedProj> {
+    placement_begin(base_name, alloc);
+    let proj = load_sharded_proj_inner(reader, base_name, backend, dev, alloc, io, shared_io)?;
+    placement_end(&proj);
+    Ok(proj)
+}
+
+fn load_sharded_proj_inner(
     reader: &MxqPackArchive,
     base_name: &str,
     backend: &PackBackend,
@@ -9746,6 +9923,21 @@ impl<'a> Gemma4PrefillPlan<'a> {
 
 /// Unified `.mxqpack` text-LLM runner auto-dispatching `Gemma4`, `Qwen2_5`, `Qwen3`, `Qwen3_5`,
 /// and `Llama3` bundles on MLA100 silicon, `MockDevice`, or `CpuSim`.
+/// Load `pack` the way `pack-llm` does, on a [`MockDevice`] with `num_banks` banks and the
+/// default [`PackLlmOptions`] otherwise, and return where every projection landed.
+/// `pack-probe --placement` replays it so a probed projection gets the same DDR addresses and
+/// relocated streams as in a `pack-llm` run.
+pub fn trace_pack_placement(pack: &Path, num_banks: usize) -> Result<PlacementTrace> {
+    let opts = PackLlmOptions {
+        backend: PackBackend::Mock,
+        num_banks,
+        ..PackLlmOptions::default()
+    };
+    let (runner, trace) = record_placement(|| PackLlmRunner::load(pack, opts));
+    drop(runner?);
+    Ok(trace)
+}
+
 pub enum PackLlmRunner {
     Gemma4(Box<Gemma4PackRunner>),
     QwenLlama(Box<crate::pack_qwen::QwenLlamaPackRunner>),
@@ -11456,6 +11648,54 @@ mod tests {
         buf[0..64].copy_from_slice(&hdr);
 
         MxqPackArchive::from_bytes(buf).expect("parse synthetic mxqpack")
+    }
+
+    #[test]
+    fn allocator_restore_moves_forward_only() {
+        let mut alloc = BankAllocator::new(4);
+        let point = LoadPoint {
+            base_name: "layer_00_o_proj".into(),
+            cursors: vec![4 << 20, 2 << 20, 2 << 20, 2 << 20],
+            rr: 1,
+            digest: String::new(),
+        };
+        alloc.restore(&point).unwrap();
+        assert_eq!(alloc.cursors, point.cursors);
+        assert_eq!(alloc.rr, 1);
+        let behind = LoadPoint {
+            cursors: vec![1 << 20, 2 << 20, 2 << 20, 2 << 20],
+            ..point.clone()
+        };
+        assert!(alloc.restore(&behind).is_err());
+        let wrong_banks = LoadPoint {
+            cursors: vec![8 << 20; 2],
+            ..point
+        };
+        assert!(alloc.restore(&wrong_banks).is_err());
+    }
+
+    #[test]
+    fn placement_recorder_captures_arena_and_load_points() {
+        let mock = Arc::new(MockDevice::new());
+        let dev: Arc<dyn AriesDevice> = mock.clone();
+        let (res, trace) = record_placement(|| {
+            let mut alloc = BankAllocator::new(4);
+            SharedIoArena::new(&dev, &mut alloc, 65_536, 524_288, true, true).map(|_| ())
+        });
+        res.unwrap();
+        assert_eq!(
+            trace.arena,
+            Some(ArenaArgs {
+                max_in: 65_536,
+                max_out: 524_288,
+                use_mmap_imem: true,
+                shared_io: true,
+            })
+        );
+        assert!(trace.loads.is_empty());
+        // Recording is off outside `record_placement`.
+        let (_, empty) = record_placement(|| ());
+        assert_eq!(empty, PlacementTrace::default());
     }
 
     #[test]

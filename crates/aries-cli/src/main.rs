@@ -212,6 +212,13 @@ enum Command {
         /// Only compute CPU references into --reference-dir; no device is opened
         #[arg(long)]
         write_reference: bool,
+        /// pack-llm placement trace (JSON) to replay: same arena, allocator state and relocated
+        /// streams as a pack-llm run; a projection whose digest differs is not dispatched
+        #[arg(long)]
+        placement: Option<PathBuf>,
+        /// Only trace pack-llm's placement of the whole pack on a MockDevice into this JSON file
+        #[arg(long)]
+        write_placement: Option<PathBuf>,
         /// Seed of the input rows
         #[arg(long, default_value_t = 20261219)]
         seed: u64,
@@ -1559,6 +1566,8 @@ fn main() -> ExitCode {
             modes,
             reference_dir,
             write_reference,
+            placement,
+            write_placement,
             seed,
             device,
             mock,
@@ -1568,6 +1577,9 @@ fn main() -> ExitCode {
         } => cmd_pack_probe(
             &pack,
             &names,
+            placement.as_deref(),
+            write_placement.as_deref(),
+            banks,
             aries_ext::ProbeOptions {
                 backend: if mock {
                     aries_ext::PackBackend::Mock
@@ -1589,6 +1601,7 @@ fn main() -> ExitCode {
                     .collect(),
                 reference_dir,
                 write_reference,
+                placement: None,
             },
             json,
         ),
@@ -3245,9 +3258,27 @@ fn cmd_pack_llm(
 fn cmd_pack_probe(
     pack: &Path,
     names: &str,
-    opts: aries_ext::ProbeOptions,
+    placement: Option<&Path>,
+    write_placement: Option<&Path>,
+    banks: usize,
+    mut opts: aries_ext::ProbeOptions,
     json: bool,
 ) -> Result<(), String> {
+    if let Some(out) = write_placement {
+        let trace = aries_ext::trace_pack_placement(pack, banks).map_err(|e| e.to_string())?;
+        let text = serde_json::to_string_pretty(&trace).map_err(|e| e.to_string())?;
+        std::fs::write(out, text).map_err(|e| e.to_string())?;
+        println!(
+            "PLACEMENT_WRITTEN loads={} file={}",
+            trace.loads.len(),
+            out.display()
+        );
+        return Ok(());
+    }
+    if let Some(path) = placement {
+        let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        opts.placement = Some(serde_json::from_str(&text).map_err(|e| e.to_string())?);
+    }
     let names: Vec<String> = names
         .split(',')
         .map(str::trim)
