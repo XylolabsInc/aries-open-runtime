@@ -1379,6 +1379,10 @@ impl QwenLlamaPackRunner {
                 }
             }
             let total: usize = layers.iter_mut().map(|l| l.prefill_projs_mut().len()).sum();
+            // No projection took a copy: drop the slot, so dispatches keep no ledger.
+            if copied == 0 {
+                arena.drop_second_slot();
+            }
             if opts.verbose || copied < total {
                 eprintln!(
                     "  [pack-llm] second prefill slot: in=0x{:010x} out=0x{:010x}, {copied} projections{}",
@@ -1519,6 +1523,16 @@ impl QwenLlamaPackRunner {
                 "  [pack-llm] prefill pair on one I/O slot although two were requested: {why}"
             );
             self.slot_note = Some(why);
+        }
+    }
+
+    /// Note a prompt that runs token by token (one token, or a pack without batched prefill),
+    /// which never uses the second slot.
+    fn note_unbatched(&mut self, len: usize) {
+        if len <= 1 {
+            self.note_one_slot(format!("a {len}-token prompt runs token by token"));
+        } else if self.batched_prefill_chunk_size() <= 1 {
+            self.note_one_slot("the pack has no batched prefill".to_string());
         }
     }
 
@@ -2646,9 +2660,12 @@ impl QwenLlamaPackRunner {
             let jobs = qwen_prefill_jobs(layers, k);
             let two = two_now.get();
             prefill_stage_slots(has_device, &jobs, st, two, defer_outputs);
+            if !two {
+                return Ok(());
+            }
             match slot_dma.borrow_mut().as_deref_mut() {
-                Some(dma) if two => prefill_upload(&jobs, st, dma),
-                _ => Ok(()),
+                Some(dma) => prefill_upload(&jobs, st, dma),
+                None => Ok(()),
             }
         };
         let mut npu_phase =
@@ -2696,6 +2713,7 @@ impl QwenLlamaPackRunner {
             prompt_logits_buffer(prompt_ids.len(), self.cfg.vocab_size, self.opts.max_seq_len)?;
         self.reset_state();
         let mut npu_ns = 0;
+        self.note_unbatched(prompt_ids.len());
         if prompt_ids.len() > 1 && self.batched_prefill_chunk_size() > 1 {
             let xns = self.forward_prompt_batched(prompt_ids, true, &mut npu_ns)?;
             for xn in xns {
@@ -2729,6 +2747,7 @@ impl QwenLlamaPackRunner {
         self.reset_state();
         let mut npu_ns = 0u64;
         let t0 = Instant::now();
+        self.note_unbatched(prompt_ids.len());
         if prompt_ids.len() > 1 && self.batched_prefill_chunk_size() > 1 {
             self.forward_prompt_batched(prompt_ids, false, &mut npu_ns)?;
         } else {
@@ -2783,6 +2802,7 @@ impl QwenLlamaPackRunner {
         let mut prefill_npu_ns = 0u64;
         let t_prefill = Instant::now();
         let mut last_logits = Vec::new();
+        self.note_unbatched(prompt_ids.len());
         if prompt_ids.len() > 1 && self.batched_prefill_chunk_size() > 1 {
             self.forward_prompt_batched(prompt_ids, false, &mut prefill_npu_ns)?;
             self.compute_logits(&mut prefill_npu_ns)?;

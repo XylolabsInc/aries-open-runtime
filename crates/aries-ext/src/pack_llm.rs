@@ -41,7 +41,7 @@ use crate::schema::ArchFamily;
 
 // Interleave Cluster 0 (1..=4) and Cluster 1 (6..=9) local cores to spread memory/NoC traffic.
 const LOCAL_CORES: [usize; 8] = [1, 6, 2, 7, 3, 8, 4, 9];
-const BANK_STRIDE: u64 = 0x1_0000_0000; // 4 GiB per LPDDR4X bank
+pub(crate) const BANK_STRIDE: u64 = 0x1_0000_0000; // 4 GiB per LPDDR4X bank
 const ARIES_TILE_OC: usize = 64;
 const ARIES_TILE_IC: usize = 64;
 const ARIES_POST_MAC_SHIFT_OFFSET: i32 = 23;
@@ -1784,6 +1784,26 @@ impl SharedIoArena {
         Ok((in1, out1))
     }
 
+    /// Free the arena's DDR (both slots) now and return the first error; `Drop` then frees
+    /// nothing more. Only after the cores are confirmed idle.
+    pub(crate) fn try_free_ddr(&mut self) -> Result<()> {
+        let mut first: Result<()> = Ok(());
+        let slot1 = self.slot1.iter_mut().flat_map(|(i, o)| [i, o]);
+        for d in [&mut self._in_ddr, &mut self._out_ddr]
+            .into_iter()
+            .chain(slot1)
+        {
+            first = first.and(d.try_free().map_err(ExtRuntimeError::from));
+        }
+        first
+    }
+
+    /// Release the second slot (no projection took a copy), so dispatches keep no ledger.
+    pub(crate) fn drop_second_slot(&mut self) {
+        self.slot1 = None;
+        self.ledger = None;
+    }
+
     /// `(input, output)` bytes of each slot.
     pub(crate) fn slot_sizes(&self) -> (u64, u64) {
         (self.in_ddr_size as u64, self.out_ddr_size as u64)
@@ -2892,15 +2912,10 @@ fn decode_dma_2d_word(hi: u32, lo: u32) -> Option<Dma2dWord> {
     })
 }
 
-/// One `DMA_2D` an instruction stream executes, with the register values it executes with
-/// (`None`: not known from the stream itself).
+/// One `DMA_2D` an instruction stream executes, with the register values it executes with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct TracedDma {
     word: usize,
-    /// A DMA word of the form with bit 16 of the low word set, whose operand layout is not
-    /// decoded: `regs` holds every register its 6-bit fields could name, with its value and
-    /// whether that value came from a word the second-slot relocation changed.
-    opaque: Option<[(u8, Option<u32>, bool); 6]>,
     unit: u8,
     bank_src: u8,
     bank_dst: u8,
@@ -2912,19 +2927,47 @@ struct TracedDma {
     num_lines: Option<u32>,
 }
 
-/// Execute the register and control-flow instructions of `data` and list every `DMA_2D` with
-/// its operands. Local GEMM streams (`local`) run from word 8, follow branches (a conditional
-/// one on a register the stream did not set fails the trace) and must halt, as the load's
-/// geometry check runs them. Bootstraps and controllers are read in word order like the load's
-/// chain check: their branches sit in the 8-word prologue or are the final word, anywhere
-/// else the trace fails. Running out of steps fails the trace.
-/// Registers other than `r0 = 0` and `r1 = 1` start unknown. A DMA form the decoder does not
-/// know fails the trace, so a caller that needs the trace refuses what it cannot see.
+/// Write `v` to register `reg`; `r0` and `r1` stay constant.
+fn set_reg(r: &mut [Option<u32>; 64], reg: usize, v: Option<u32>) {
+    if reg > 1 {
+        r[reg] = v;
+    }
+}
+
+/// What a traced stream is, which sets where it starts and how it may end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StreamRole {
+    /// IMEM bootstrap: starts at word 0 and ends after it has loaded its stream over itself
+    /// (a DMA into the core's IMEM base, then a fence); the next word then comes from the
+    /// loaded stream.
+    Boot,
+    /// Global-core controller or local GEMM stream, traced from `entry` until it halts.
+    Stream { entry: usize },
+}
+
+/// IMEM bases a bootstrap loads its stream into (global core, local core 0).
+const IMEM_SELF_BASES: [u32; 2] = [0x0880_0000, 0x0080_0000];
+/// On-chip completion doorbell a local core writes with the bit-16 DMA form.
+const SRAM_DONE_DOORBELL: u32 = 0x0081_ffc0;
+
+/// Execute `data` as the NPU would and list every `DMA_2D` with its operands; `Ok` also returns
+/// the word after the last one executed. The trace fails closed: an opcode whose register
+/// effects are not modelled, a branch it cannot resolve, a revisited word in a bootstrap, a
+/// `DMA` control form it does not know, or a stream that does not end the way `role` requires
+/// fails the trace, so a caller that needs it refuses what it cannot see.
+///
+/// Modelled: `MOVI` (`0x20`), `MOVI_PAIR` (`0x24`), `MOV_REG` (`0x2e`), `ALU_IMM` (`0x48` add,
+/// shl, shr, mul, and; `0x49` sub), `ALU_REG` (`0x4c` add, mul; `0x4d` sub), `CTRL_77`
+/// (`r[hi & 63] = lo`), `BRANCH` (`0x68`, `NOP_STALL` = `0x6800_0040_0000_0000`), `BEQ`/`BLT`
+/// (`0x6a`/`0x6b`) and `HALT` (`0x7c`). Known not to write registers: `DYN_DEP`, `DEP`,
+/// `SRAM_08`, `MAC`/`VEC`/`SFU_EXEC`, `FENCE`, `GLOBAL_70`. Of the bit-16 `DMA` forms only
+/// `DMA_SYNC`, the local doorbell (to [`SRAM_DONE_DOORBELL`]), the global doorbell and the
+/// global sync helper are accepted; none touches DDR. A `DMA` with both banks on chip is not a
+/// DDR access and is not listed. Registers other than `r0 = 0` and `r1 = 1` start unknown.
 fn trace_stream_dmas(
     data: &[u8],
-    local: bool,
-    relocated: &BTreeSet<usize>,
-) -> std::result::Result<Vec<TracedDma>, String> {
+    role: StreamRole,
+) -> std::result::Result<(Vec<TracedDma>, usize), String> {
     if !data.len().is_multiple_of(8) {
         return Err(format!("{} B is not whole words", data.len()));
     }
@@ -2933,11 +2976,13 @@ fn trace_stream_dmas(
     let mut r: [Option<u32>; 64] = [None; 64];
     r[0] = Some(0);
     r[1] = Some(1);
-    // Registers whose value came from a relocated word.
-    let mut moved = [false; 64];
     let mut out = Vec::new();
-    let mut pc = if local { 8 } else { 0 };
-    let mut halted = false;
+    let mut pc = match role {
+        StreamRole::Boot => 0,
+        StreamRole::Stream { entry } => entry,
+    };
+    let mut visited = vec![false; n];
+    let mut self_loaded = false;
     let mut steps = 0usize;
     let jump = |lo: u32| -> std::result::Result<usize, String> {
         let t = lo as usize / 8;
@@ -2949,116 +2994,119 @@ fn trace_stream_dmas(
     };
     loop {
         if pc >= n {
-            break;
+            return Err(format!("runs past the end of the stream ({n} words)"));
         }
         steps += 1;
         if steps > 200_000 {
             return Err("trace exceeds 200000 steps".into());
         }
+        if role == StreamRole::Boot {
+            if visited[pc] {
+                return Err(format!("bootstrap revisits word {pc}"));
+            }
+            visited[pc] = true;
+        }
         let w = &words[pc];
         let lo = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
         let hi = u32::from_le_bytes([w[4], w[5], w[6], w[7]]);
-        if (hi >> 26) == 0b00_0100 {
-            pc += 1;
-            continue;
-        }
+        let op = hi >> 24;
         let rd = (hi & 0x3f) as usize;
-        match hi >> 24 {
-            0x20 => {
-                if rd > 1 {
-                    r[rd] = Some(lo);
-                    moved[rd] = relocated.contains(&pc);
+        let rs_i = ((hi >> 6) & 0x3f) as usize;
+        match op {
+            // MAC_EXEC, VEC_EXEC, SFU_EXEC read registers only.
+            0x10..=0x1b => pc += 1,
+            0x00 | 0x02 | 0x04 | 0x05 | 0x06 | 0x08 | 0x70 => pc += 1,
+            0x6c => {
+                pc += 1;
+                if role == StreamRole::Boot && self_loaded {
+                    return Ok((out, pc));
                 }
+            }
+            0x20 => {
+                set_reg(&mut r, rd, Some(lo));
                 pc += 1;
             }
             0x24 => {
-                let r_hi = ((hi >> 6) & 0x3f) as usize;
-                if r_hi > 1 {
-                    r[r_hi] = Some(lo >> 16);
-                    moved[r_hi] = relocated.contains(&pc);
-                }
-                if rd > 1 {
-                    r[rd] = Some(lo & 0xffff);
-                    moved[rd] = relocated.contains(&pc);
-                }
+                set_reg(&mut r, rs_i, Some(lo >> 16));
+                set_reg(&mut r, rd, Some(lo & 0xffff));
                 pc += 1;
             }
             0x2e => {
-                let rs = ((lo >> 26) & 0x3f) as usize;
-                if rd > 1 {
-                    r[rd] = r[rs];
-                    moved[rd] = moved[rs];
-                }
+                let v = r[((lo >> 26) & 0x3f) as usize];
+                set_reg(&mut r, rd, v);
                 pc += 1;
             }
             0x48 => {
-                let rs_i = ((hi >> 6) & 0x3f) as usize;
-                let rs = r[rs_i];
-                if rd > 1 {
-                    moved[rd] = moved[rs_i];
-                    r[rd] = match ((hi >> 16) & 0xff, rs) {
-                        (0x00, Some(x)) => Some(x.wrapping_add(lo)),
-                        (0x20, Some(x)) => Some(x.wrapping_shl(lo & 31)),
-                        (0x40, Some(x)) => Some(x.wrapping_shr(lo & 31)),
-                        _ => None,
-                    };
+                let v = r[rs_i].and_then(|x| match (hi >> 20) & 0xf {
+                    0x0 | 0x1 => Some(x.wrapping_add(lo)),
+                    0x2 => Some(x.wrapping_shl(lo & 31)),
+                    0x4 => Some(x.wrapping_shr(lo & 31)),
+                    0x8 | 0x9 => Some(x.wrapping_mul(lo)),
+                    0xa => Some(x & lo),
+                    _ => None,
+                });
+                if v.is_none() && r[rs_i].is_some() {
+                    return Err(format!("ALU_IMM sub-op at word {pc} not modelled"));
                 }
+                set_reg(&mut r, rd, v);
                 pc += 1;
             }
-            0x68 | 0x6a | 0x6b if !local => {
-                if pc >= 8 && pc + 1 != n {
-                    return Err(format!("branch at word {pc} after the prologue"));
-                }
+            0x49 => {
+                let v = r[rs_i].map(|x| x.wrapping_sub(lo));
+                set_reg(&mut r, rd, v);
                 pc += 1;
             }
-            0x68 => pc = jump(lo)?,
-            op @ (0x6a | 0x6b) => {
-                let (a, b) = (r[((hi >> 6) & 0x3f) as usize], r[rd]);
-                let (Some(a), Some(b)) = (a, b) else {
+            0x4c | 0x4d => {
+                let (a, b) = (r[rs_i], r[((hi >> 12) & 0x3f) as usize]);
+                let v = match (op, (hi >> 18) & 0x3f, a, b) {
+                    (0x4c, 0x00, Some(a), Some(b)) => Some(a.wrapping_add(b)),
+                    (0x4c, 0x20, Some(a), Some(b)) => Some(a.wrapping_mul(b)),
+                    (0x4d, _, Some(a), Some(b)) => Some(a.wrapping_sub(b)),
+                    (0x4c, 0x00 | 0x20, _, _) | (0x4d, _, _, _) => None,
+                    _ => return Err(format!("ALU_REG sub-op at word {pc} not modelled")),
+                };
+                set_reg(&mut r, rd, v);
+                pc += 1;
+            }
+            0x77 => {
+                set_reg(&mut r, rd, Some(lo));
+                pc += 1;
+            }
+            0x68 if hi & 0x00ff_ffff == 0x40 && lo == 0 => pc += 1,
+            0x68 if hi & 0x00ff_ffff == 0 => pc = jump(lo)?,
+            0x6a | 0x6b => {
+                let (Some(a), Some(b)) = (r[rs_i], r[rd]) else {
                     return Err(format!("branch at word {pc} on an unknown register"));
                 };
                 let taken = if op == 0x6a { a == b } else { a < b };
                 pc = if taken { jump(lo)? } else { pc + 1 };
             }
             0x7c => {
-                halted = true;
-                break;
+                if role == StreamRole::Boot {
+                    return Err(format!(
+                        "bootstrap halts at word {pc} without loading a stream"
+                    ));
+                }
+                return Ok((out, pc + 1));
+            }
+            0x0c if lo & 0x0001_0000 != 0 => {
+                let sync = hi & 0x001f_ffff == 0 && matches!(lo, 0x0001_0000 | 0x0001_0001);
+                let local_bell = hi == 0x0c20_0000
+                    && lo & 0x0001_0fff == 0x0001_0800
+                    && r[((lo >> 23) & 0x3f) as usize] == Some(SRAM_DONE_DOORBELL);
+                let global_bell = hi == 0x0c00_0000 && lo == 0x0101_0801;
+                let global_sync = hi == 0x0c00_0410 && lo == 0x2005_0001;
+                if !(sync || local_bell || global_bell || global_sync) {
+                    return Err(format!(
+                        "DMA control word {hi:08x}_{lo:08x} at word {pc} not decoded"
+                    ));
+                }
+                pc += 1;
             }
             0x0c => {
-                // The bit-16 form's operand layout is not decoded. Operand-free words
-                // (`lo == 0x0001_0000`, no register fields) are per-unit waits; any other one is
-                // kept with every register its fields could name, for the caller to compare.
-                if lo & 0x0001_0000 != 0 {
-                    if lo != 0x0001_0000 || hi & 0x001f_ffff != 0 {
-                        let idx = [
-                            (hi >> 15) & 0x3f,
-                            (hi >> 9) & 0x3f,
-                            (hi >> 3) & 0x3f,
-                            ((hi & 0x7) << 3) | (lo >> 29),
-                            (lo >> 23) & 0x3f,
-                            (lo >> 17) & 0x3f,
-                        ];
-                        out.push(TracedDma {
-                            word: pc,
-                            opaque: Some(idx.map(|i| (i as u8, r[i as usize], moved[i as usize]))),
-                            unit: ((hi >> 21) & 0x7) as u8,
-                            bank_src: ((lo >> 8) & 0xf) as u8,
-                            bank_dst: (lo & 0xf) as u8,
-                            src: None,
-                            dst: None,
-                            src_stride: None,
-                            dst_stride: None,
-                            chunk_len: None,
-                            num_lines: None,
-                        });
-                    }
-                    pc += 1;
-                    continue;
-                }
                 if let Some(d) = decode_dma_2d_word(hi, lo) {
-                    out.push(TracedDma {
+                    let t = TracedDma {
                         word: pc,
-                        opaque: None,
                         unit: d.unit,
                         bank_src: d.bank_src,
                         bank_dst: d.bank_dst,
@@ -3068,29 +3116,24 @@ fn trace_stream_dmas(
                         dst_stride: r[d.dst_stride_reg as usize],
                         chunk_len: r[d.chunk_len_reg as usize],
                         num_lines: r[d.num_lines_reg as usize],
-                    });
+                    };
+                    if role == StreamRole::Boot
+                        && t.bank_dst == 1
+                        && t.dst.is_some_and(|a| IMEM_SELF_BASES.contains(&a))
+                    {
+                        self_loaded = true;
+                    }
+                    out.push(t);
                 }
                 pc += 1;
             }
-            _ => pc += 1,
+            _ => {
+                return Err(format!(
+                    "opcode 0x{op:02x} at word {pc} ({hi:08x}_{lo:08x}) not modelled"
+                ));
+            }
         }
     }
-    if local && !halted {
-        return Err("local stream does not halt within the step limit".into());
-    }
-    Ok(out)
-}
-
-/// Indices of the 8-byte words in which `a` and `b` differ.
-fn differing_words(a: &[u8], b: &[u8]) -> BTreeSet<usize> {
-    a.as_chunks::<8>()
-        .0
-        .iter()
-        .zip(b.as_chunks::<8>().0)
-        .enumerate()
-        .filter(|(_, (x, y))| x != y)
-        .map(|(i, _)| i)
-        .collect()
 }
 
 /// DDR extent `[start, end)` one side of a DMA touches, or `None` for an on-chip side (bank
@@ -3136,12 +3179,15 @@ fn traced_ddr_extent(
 /// slot-1 start)`) must move to the same offset of its slot-1 counterpart, one that straddles a
 /// region is refused, and any other DDR extent must stay the same and may not reach an
 /// instruction stream in `streams` (code that was not moved still runs with the slot-0 I/O).
+/// No slot-0 extent may reach `slot1` (the second slot's I/O and stream copies), so slot-1
+/// transfers beside a slot-0 dispatch never race it.
 fn check_slot1_trace(
     label: &str,
     orig: &[TracedDma],
     copy: &[TracedDma],
     moved: &[(u64, u64, u64)],
     streams: &[(u64, u64)],
+    slot1: &[(u64, u64)],
 ) -> Result<()> {
     let fail = |m: String| Err(ExtRuntimeError::Validation(format!("{label}: {m}")));
     if orig.len() != copy.len() {
@@ -3153,33 +3199,6 @@ fn check_slot1_trace(
     }
     for (o, c) in orig.iter().zip(copy) {
         let w = o.word;
-        if let (Some(ro), Some(rc)) = (o.opaque, c.opaque) {
-            // Not decoded, so it may only use registers that hold the same known value in both
-            // streams, none of them from a relocated word and none inside a moved slot-0 region
-            // (compared as bank offsets, since its bank is not known). Such a value is a
-            // compiled constant, the same in slot 0 and slot 1.
-            // r0 and r1 are the constants 0 and 1, never an address the load placed.
-            for ((i, vo, mo), (_, vc, mc)) in ro.into_iter().zip(rc).filter(|(x, _)| x.0 > 1) {
-                let Some(v) = vo.filter(|_| vo == vc && !mo && !mc) else {
-                    return fail(format!(
-                        "undecoded DMA at word {w} uses r{i}, which the copy changes or the stream does not set"
-                    ));
-                };
-                let off = u64::from(v);
-                if moved.iter().any(|&(s, e, _)| {
-                    let s_off = (s - ARIES_DRAM_BASE) % BANK_STRIDE;
-                    off >= s_off && off < s_off + (e - s)
-                }) {
-                    return fail(format!(
-                        "undecoded DMA at word {w} uses r{i} = 0x{v:x}, inside a moved slot-0 region"
-                    ));
-                }
-            }
-            continue;
-        }
-        if o.opaque.is_some() || c.opaque.is_some() {
-            return fail(format!("DMA at word {w} changes form in the copy"));
-        }
         if (
             o.word,
             o.unit,
@@ -3208,6 +3227,12 @@ fn check_slot1_trace(
             match (ext(bo, ao)?, ext(bc, ac)?) {
                 (None, None) if (bo, ao) == (bc, ac) => {}
                 (Some(eo), Some(ec)) => {
+                    if slot1.iter().any(|&(s, e)| eo.0 < e && s < eo.1) {
+                        return fail(format!(
+                            "slot-0 DMA at word {w} reaches second-slot memory at 0x{:010x}",
+                            eo.0
+                        ));
+                    }
                     if let Some(&(s, _, n)) =
                         moved.iter().find(|&&(s, e, _)| eo.0 >= s && eo.1 <= e)
                     {
@@ -4632,11 +4657,10 @@ fn attach_second_slot(
             .ok_or_else(|| {
                 ExtRuntimeError::Validation(format!("{label}: stream extent overflows"))
             })?;
-        // Which streams are local GEMM streams (traced with control flow) rather than
-        // controllers: the boots' targets in Local mode, the controllers' loads otherwise.
-        // A boot loads a whole block from its controller's start, which may run past the last
-        // stream; the copy's region covers that block too, so the copy's loads stay inside it.
-        let mut locals: BTreeSet<u64> = BTreeSet::new();
+        // Each boot must load a stream of this variant (a controller that loads four local
+        // streams, in Global modes). A boot loads a whole block from that stream's start, which
+        // may run past the last stream; the copy's region covers that block too, so the copy's
+        // loads stay inside it.
         let mut span_end = hi;
         for blob in bundle
             .instruction_blobs
@@ -4647,6 +4671,11 @@ fn attach_second_slot(
                 .ok_or_else(|| {
                     ExtRuntimeError::Validation(format!("{label}: a boot has no stream load"))
                 })?;
+            if load > ARIES_IMEM_WINDOW_BYTES as u64 {
+                return Err(ExtRuntimeError::Validation(format!(
+                    "{label}: a boot loads {load} B, more than the {ARIES_IMEM_WINDOW_BYTES} B IMEM window"
+                )));
+            }
             span_end = target
                 .checked_add(load)
                 .filter(|&e| e <= lo.saturating_add(BANK_STRIDE))
@@ -4660,15 +4689,13 @@ fn attach_second_slot(
                         "{label}: boot loads 0x{target:010x}, not a stream of the variant"
                     ))
                 })?;
-                let loads = extract_controller_local_loads_isa(archive.blob_bytes(ctrl.1))
-                    .ok_or_else(|| {
+                extract_controller_local_loads_isa(archive.blob_bytes(ctrl.1)).ok_or_else(
+                    || {
                         ExtRuntimeError::Validation(format!(
                             "{label}: controller 0x{target:010x} does not load four local streams"
                         ))
-                    })?;
-                locals.extend(loads.iter().map(|&(a, _)| a));
-            } else {
-                locals.insert(target);
+                    },
+                )?;
             }
         }
         if (lo - ARIES_DRAM_BASE) / BANK_STRIDE != (span_end - 1 - ARIES_DRAM_BASE) / BANK_STRIDE {
@@ -4694,6 +4721,21 @@ fn attach_second_slot(
                 "{label}: no room for the second-slot streams in bank {bank}"
             )));
         }
+        // Second-slot memory a slot-0 dispatch may never touch.
+        let slot1_regions = [
+            (slot1.0, slot1.0.saturating_add(slot_sizes.0)),
+            (slot1.1, slot1.1.saturating_add(slot_sizes.1)),
+            (new_lo, new_lo.saturating_add(span_end - lo)),
+        ];
+        // The copy region as uploaded: the stream copies at their offsets, zeros in every gap
+        // and in the block a boot loads past the last stream.
+        let span_len = usize::try_from(span_end - lo)
+            .map_err(|_| ExtRuntimeError::Validation(format!("{label}: copy region too large")))?;
+        let mut image: Vec<u8> = Vec::new();
+        image.try_reserve_exact(span_len).map_err(|e| {
+            ExtRuntimeError::Validation(format!("{label}: copy region of {span_len} B: {e}"))
+        })?;
+        image.resize(span_len, 0);
         // Slot-0 regions the copy moves, as `(start, end, slot-1 start)`: the whole arena slot
         // for the input and the output, and this variant's resident streams.
         let moved_slot0 = [
@@ -4794,26 +4836,37 @@ fn attach_second_slot(
                 moved
             });
             let orig = relocate_blob_redirected(bundle, blob, a, raw, &sg.bank_windows, &slot0)?;
-            // The recomputed slot-0 image must be what the load put on the device.
+            // The recomputed slot-0 image must be what the load put on the device; a difference
+            // means slot 0 itself is wrong, so it fails the load.
             let mut on_device = vec![0u8; orig.len()];
             let orig_at = translate_multibank_addr(a, &sg.bank_windows)?;
             dev.dma_read(orig_at, &mut on_device).map_err(|e| {
-                ExtRuntimeError::Validation(format!("{label}: read back 0x{orig_at:010x}: {e}"))
+                ExtRuntimeError::Io(std::io::Error::other(format!(
+                    "{label}: read back 0x{orig_at:010x}: {e}"
+                )))
             })?;
             if on_device != orig {
-                return Err(ExtRuntimeError::Validation(format!(
+                return Err(ExtRuntimeError::Io(std::io::Error::other(format!(
                     "{label} stream 0x{a:010x}: recomputed slot-0 image differs from the loaded one"
-                )));
+                ))));
             }
             let copy =
                 relocate_blob_redirected(bundle, blob, a, raw, &sg.bank_windows, &slot1_map)?;
             ensure_movi_only_diff(&format!("{label} stream 0x{a:010x}"), &orig, &copy)?;
             let what = format!("{label} stream 0x{a:010x}");
-            let flow = locals.contains(&a);
-            let relocated = differing_words(&orig, &copy);
-            let trace = |bytes: &[u8]| {
-                trace_stream_dmas(bytes, flow, &relocated)
-                    .map_err(|m| ExtRuntimeError::Validation(format!("{what}: {m}")))
+            // Every stream is traced from word 0 (where every later dispatch starts) and from
+            // word 8 (where the boot hands over on the first).
+            let entries: &[usize] = &[0, 8];
+            let trace = |bytes: &[u8]| -> Result<Vec<TracedDma>> {
+                let mut all = Vec::new();
+                for &entry in entries {
+                    let (t, _) =
+                        trace_stream_dmas(bytes, StreamRole::Stream { entry }).map_err(|m| {
+                            ExtRuntimeError::Validation(format!("{what} from word {entry}: {m}"))
+                        })?;
+                    all.extend(t);
+                }
+                Ok(all)
             };
             check_slot1_trace(
                 &what,
@@ -4821,6 +4874,7 @@ fn attach_second_slot(
                 &trace(&copy)?,
                 &moved_slot0,
                 &streams_resident,
+                &slot1_regions,
             )?;
             if let Some((w, at)) = group
                 .as_ref()
@@ -4835,25 +4889,8 @@ fn attach_second_slot(
                     "{label} stream 0x{a:010x}: second-slot relocation left it unchanged"
                 )));
             }
-            let at = new_lo + (a - lo);
-            upload_ddr_init(dev.as_ref(), at, &copy)?;
-            let mut back = vec![0u8; copy.len()];
-            dev.dma_read(at, &mut back).map_err(|e| {
-                ExtRuntimeError::Validation(format!("{label}: read back copy 0x{at:010x}: {e}"))
-            })?;
-            if back != copy {
-                return Err(ExtRuntimeError::Io(std::io::Error::other(format!(
-                    "{label}: second-slot copy at 0x{at:010x} reads back different"
-                ))));
-            }
-        }
-        // The block past the last stream that the boots also load: zeros, never executed.
-        if span_end > hi {
-            upload_ddr_init(
-                dev.as_ref(),
-                new_lo + (hi - lo),
-                &vec![0u8; (span_end - hi) as usize],
-            )?;
+            let off = (a - lo) as usize;
+            image[off..off + copy.len()].copy_from_slice(&copy);
         }
         if !saw_in || !saw_out {
             return Err(ExtRuntimeError::Validation(format!(
@@ -4908,10 +4945,17 @@ fn attach_second_slot(
                     })?;
                 ensure_movi_only_diff(&format!("{label} boot core {seq}"), orig, &copy)?;
                 let what = format!("{label} boot core {seq}");
-                let relocated = differing_words(orig, &copy);
-                let trace = |bytes: &[u8]| {
-                    trace_stream_dmas(bytes, false, &relocated)
-                        .map_err(|m| ExtRuntimeError::Validation(format!("{what}: {m}")))
+                // The boot hands over at the word after its fence, which must be word 8, where
+                // the loaded stream's first-dispatch entry was traced.
+                let trace = |bytes: &[u8]| -> Result<Vec<TracedDma>> {
+                    let (t, next) = trace_stream_dmas(bytes, StreamRole::Boot)
+                        .map_err(|m| ExtRuntimeError::Validation(format!("{what}: {m}")))?;
+                    if next != 8 {
+                        return Err(ExtRuntimeError::Validation(format!(
+                            "{what}: hands over at word {next}, not word 8"
+                        )));
+                    }
+                    Ok(t)
                 };
                 check_slot1_trace(
                     &what,
@@ -4919,6 +4963,7 @@ fn attach_second_slot(
                     &trace(&copy)?,
                     &moved_slot0,
                     &streams_resident,
+                    &slot1_regions,
                 )?;
                 if let Some((w, at)) = group
                     .as_ref()
@@ -4943,6 +4988,22 @@ fn attach_second_slot(
                 boots.len(),
                 loaded.imem_boots.len()
             )));
+        }
+        // Everything checked: upload the copy region once and read it back.
+        upload_ddr_init(dev.as_ref(), new_lo, &image).map_err(device_error)?;
+        let mut back = Vec::new();
+        back.try_reserve_exact(image.len())
+            .map_err(|e| ExtRuntimeError::Validation(format!("{label}: read-back buffer: {e}")))?;
+        back.resize(image.len(), 0);
+        dev.dma_read(new_lo, &mut back).map_err(|e| {
+            ExtRuntimeError::Io(std::io::Error::other(format!(
+                "{label}: read back copy region 0x{new_lo:010x}: {e}"
+            )))
+        })?;
+        if back != image {
+            return Err(ExtRuntimeError::Io(std::io::Error::other(format!(
+                "{label}: second-slot copy region at 0x{new_lo:010x} reads back different"
+            ))));
         }
         new_ddr.push(ddr);
         new_boots.push((v.rows, boots));
@@ -5813,11 +5874,15 @@ impl SlotDma {
                 }
                 Err(boxed) => {
                     let (quarantined, err) = *boxed;
-                    // Only a buffer the driver may still hold needs keeping.
+                    // A buffer the driver may still hold is kept and stops the slot; a clean
+                    // failure registered nothing, so it fails only this transfer.
                     if quarantined.is_pinned() {
                         self.quarantined.push(quarantined);
+                        return Err(self.fail(format!("slot DMA pin of {len} B failed: {err}")));
                     }
-                    return Err(self.fail(format!("slot DMA pin of {len} B failed: {err}")));
+                    return Err(ExtRuntimeError::Validation(format!(
+                        "slot DMA pin of {len} B failed cleanly: {err}"
+                    )));
                 }
             }
         }
@@ -5981,6 +6046,20 @@ impl ShardedProj {
             ));
         }
         Ok(k)
+    }
+
+    /// Free every DDR region of this projection now (weights, streams, second-slot copies) and
+    /// return the first error; `Drop` then frees nothing more. Only after the cores are idle.
+    pub(crate) fn try_free_ddr(&mut self) -> Result<()> {
+        let mut first: Result<()> = Ok(());
+        for d in self
+            .shards
+            .iter_mut()
+            .flat_map(|sg| sg._ddr.iter_mut().chain(sg._slot1_ddr.iter_mut()))
+        {
+            first = first.and(d.try_free().map_err(ExtRuntimeError::from));
+        }
+        first
     }
 
     /// Give this projection a second-slot copy of its batched prefill streams (see
@@ -6419,10 +6498,12 @@ pub(crate) fn prefill_dispatch<B: Copy, S: PrefillChunk<B>>(
     if !npu.has_device() {
         staged.iter_mut().for_each(|s| *s = None);
     }
-    let slotted = staged
-        .iter()
-        .flatten()
-        .any(|s| s.slot != 0 || s.defer_output);
+    // Only an arena with a second slot can have slot flags set.
+    let slotted = npu.io.as_deref().is_some_and(|io| io.ledger.is_some())
+        && staged
+            .iter()
+            .flatten()
+            .any(|s| s.slot != 0 || s.defer_output);
     if slotted && staged.iter().any(Option::is_none) {
         return Err(ExtRuntimeError::Validation(
             "prefill with two arena slots needs every job of a phase staged".into(),
@@ -6625,6 +6706,15 @@ fn wait_dispatch(
             io.mark_aborted(msg.clone());
             Err(ExtRuntimeError::Validation(msg))
         }
+    }
+}
+
+/// A device transfer failure during second-slot setup: an I/O error, which fails the load,
+/// unlike a `Validation` refusal, which only keeps the projection on one slot.
+fn device_error(e: ExtRuntimeError) -> ExtRuntimeError {
+    match e {
+        ExtRuntimeError::Validation(m) => ExtRuntimeError::Io(std::io::Error::other(m)),
+        other => other,
     }
 }
 
@@ -17154,91 +17244,103 @@ mod tests {
 
     #[test]
     fn slot1_trace_follows_the_dma_bank_and_registers() {
-        // Load 0x100 B from DDR bank 1 offset `src` into on-chip 0x0080_0000.
-        let s = |src: u32| {
+        const HALT: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0x7c];
+        // Load 0x100 B from DDR bank 1 offset `src` into on-chip 0x0080_0000, then halt.
+        let s = |src: u32, bank_src: u32| {
             stream(&[
                 movi(2, src),
                 movi(3, 0x0080_0000),
                 movi(4, 0x100),
                 movi(5, 1),
-                dma2d(9, 0),
+                dma2d(bank_src, 0),
+                HALT,
             ])
         };
         let base = ARIES_DRAM_BASE + BANK_STRIDE;
         // Slot-0 input [base + 0x1000, +0x200) moves to base + 0x5000.
         let moved = [(base + 0x1000, base + 0x1200, base + 0x5000)];
         let streams = [(base + 0x9000, base + 0xa000)];
-        let check = |o: &[u8], c: &[u8]| {
-            let rel = differing_words(o, c);
-            let to = trace_stream_dmas(o, false, &rel).unwrap();
-            let tc = trace_stream_dmas(c, false, &rel).unwrap();
-            assert_eq!(to.len(), 1);
-            check_slot1_trace("t", &to, &tc, &moved, &streams)
+        let slot1 = [(base + 0x5000, base + 0x5200)];
+        let run = |b: &[u8]| {
+            trace_stream_dmas(b, StreamRole::Stream { entry: 0 })
+                .unwrap()
+                .0
         };
-        assert!(check(&s(0x1000), &s(0x5000)).is_ok());
-        assert!(check(&s(0x1100), &s(0x5100)).is_ok());
+        let check = |o: &[u8], c: &[u8]| {
+            let (to, tc) = (run(o), run(c));
+            assert_eq!(to.len(), 1);
+            check_slot1_trace("t", &to, &tc, &moved, &streams, &slot1)
+        };
+        assert!(check(&s(0x1000, 9), &s(0x5000, 9)).is_ok());
+        assert!(check(&s(0x1100, 9), &s(0x5100, 9)).is_ok());
         // Unpatched: still slot 0. Wrong offset. Straddling the region. Unmoved code.
         let e = |r: Result<()>| r.unwrap_err().to_string();
-        assert!(e(check(&s(0x1000), &s(0x1000))).contains("expected the slot-1"));
-        assert!(e(check(&s(0x1000), &s(0x5100))).contains("expected the slot-1"));
-        assert!(e(check(&s(0x1180), &s(0x5180))).contains("straddles"));
-        assert!(e(check(&s(0x9000), &s(0x9000))).contains("not moved"));
+        assert!(e(check(&s(0x1000, 9), &s(0x1000, 9))).contains("expected the slot-1"));
+        assert!(e(check(&s(0x1000, 9), &s(0x5100, 9))).contains("expected the slot-1"));
+        assert!(e(check(&s(0x1180, 9), &s(0x5180, 9))).contains("straddles"));
+        assert!(e(check(&s(0x9000, 9), &s(0x9000, 9))).contains("not moved"));
+        // A slot-0 transfer into second-slot memory is refused.
+        assert!(e(check(&s(0x5000, 9), &s(0x5000, 9))).contains("second-slot memory"));
         // The same offset in bank 0 is another address: unmoved, and left alone.
-        let b0 = |src: u32| {
-            stream(&[
-                movi(2, src),
-                movi(3, 0x0080_0000),
-                movi(4, 0x100),
-                movi(5, 1),
-                dma2d(8, 0),
-            ])
-        };
-        assert!(check(&b0(0x1000), &b0(0x1000)).is_ok());
-        // An operand from a register the stream never set fails the trace.
+        assert!(check(&s(0x1000, 8), &s(0x1000, 8)).is_ok());
+        // An operand from a register the stream never set fails the check.
         let unknown = stream(&[
             movi(3, 0x0080_0000),
             movi(4, 0x100),
             movi(5, 1),
             dma2d(9, 0),
+            HALT,
         ]);
-        let t = trace_stream_dmas(&unknown, false, &BTreeSet::new()).unwrap();
-        assert!(check_slot1_trace("t", &t, &t, &moved, &streams).is_err());
+        let t = run(&unknown);
+        assert!(check_slot1_trace("t", &t, &t, &moved, &streams, &slot1).is_err());
     }
 
     #[test]
-    fn slot1_trace_refuses_undecoded_dmas_on_moved_values() {
-        // Bit-16 form naming r3 in its destination field.
-        let opaque = {
-            let lo: u32 = 0x0001_0000 | (3 << 23) | (8 << 8);
+    fn stream_trace_fails_closed_on_what_it_cannot_model() {
+        const HALT: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0x7c];
+        let word = |hi: u32, lo: u32| {
             let mut w = [0u8; 8];
             w[..4].copy_from_slice(&lo.to_le_bytes());
-            w[4..].copy_from_slice(&(0x0c20_0000u32).to_le_bytes());
+            w[4..].copy_from_slice(&hi.to_le_bytes());
             w
         };
-        let wait = {
-            let mut w = [0u8; 8];
-            w[..4].copy_from_slice(&0x0001_0000u32.to_le_bytes());
-            w[4..].copy_from_slice(&0x0ca0_0000u32.to_le_bytes());
-            w
-        };
-        let s = |v: u32| stream(&[movi(3, v), wait, opaque]);
-        let moved = [(
-            ARIES_DRAM_BASE + 0x1000,
-            ARIES_DRAM_BASE + 0x2000,
-            ARIES_DRAM_BASE + 0x8000,
-        )];
-        let check = |o: &[u8], c: &[u8]| {
-            let rel = differing_words(o, c);
-            let to = trace_stream_dmas(o, false, &rel).unwrap();
-            let tc = trace_stream_dmas(c, false, &rel).unwrap();
-            assert_eq!(to.len(), 1, "the operand-free wait is not recorded");
-            check_slot1_trace("t", &to, &tc, &moved, &[])
-        };
-        // A compiled constant outside the moved regions: allowed.
-        assert!(check(&s(0x0081_ffc0), &s(0x0081_ffc0)).is_ok());
-        // A value the relocation changed, or one inside a moved slot-0 region: refused.
-        assert!(check(&s(0x1000), &s(0x8000)).is_err());
-        assert!(check(&s(0x1800), &s(0x1800)).is_err());
+        let run = |b: &[u8]| trace_stream_dmas(b, StreamRole::Stream { entry: 0 });
+        // The operand-free sync and the local doorbell to SRAM_DONE_DOORBELL pass, unlisted.
+        let ok = stream(&[
+            word(0x0c00_0000, 0x0001_0000),
+            movi(7, SRAM_DONE_DOORBELL),
+            word(0x0c20_0000, 0x0381_0800),
+            HALT,
+        ]);
+        assert!(run(&ok).unwrap().0.is_empty());
+        // A doorbell to another address, an unknown bit-16 form, an unmodelled opcode, a
+        // conditional branch on an unset register, and running off the end all fail.
+        let bad_bell = stream(&[movi(7, 0x1000), word(0x0c20_0000, 0x0381_0800), HALT]);
+        assert!(run(&bad_bell).is_err());
+        assert!(run(&stream(&[word(0x0c20_0000, 0x0381_0900), HALT])).is_err());
+        assert!(run(&stream(&[word(0x3000_0001, 0), HALT])).is_err());
+        assert!(run(&stream(&[word(0x6b00_0083, 0x0), HALT])).is_err());
+        assert!(run(&stream(&[movi(2, 1)])).is_err());
+        // NOP_STALL is not a branch; a plain BRANCH is followed.
+        let jumps = stream(&[word(0x6800_0040, 0), word(0x6800_0000, 0x18), HALT, HALT]);
+        assert_eq!(run(&jumps).unwrap().1, 4);
+        // A bootstrap ends after loading over itself and fencing, at the next word; a revisit
+        // without the load fails.
+        let boot = stream(&[
+            word(0x6800_0000, 0x40),
+            movi(2, 0x1000),
+            movi(3, 0x0880_0000),
+            movi(4, 0x100),
+            movi(5, 1),
+            dma2d(8, 1),
+            word(0x6c00_0000, 0),
+            HALT,
+            word(0x6800_0000, 0x08),
+        ]);
+        let (t, next) = trace_stream_dmas(&boot, StreamRole::Boot).unwrap();
+        assert_eq!((t.len(), next), (1, 7));
+        let looping = stream(&[word(0x6800_0000, 0x08), word(0x6800_0000, 0x08)]);
+        assert!(trace_stream_dmas(&looping, StreamRole::Boot).is_err());
     }
 
     #[test]
