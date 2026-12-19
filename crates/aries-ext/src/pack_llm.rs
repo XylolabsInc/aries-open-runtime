@@ -42,7 +42,9 @@ use crate::schema::ArchFamily;
 mod dispatch_trace;
 pub use dispatch_trace::DispatchPhase;
 pub(crate) use dispatch_trace::DispatchTraceFile;
-use dispatch_trace::{DispatchRecorder, DispatchTrace, TraceContext, TracedDispatch};
+use dispatch_trace::{
+    DispatchRecorder, DispatchTrace, SlotDir, SlotTransfer, TraceContext, TracedDispatch,
+};
 
 // Select a specialization at the public inference entry point, before any token or dispatch
 // loops. The false specialization compiles out the trace checks and context updates.
@@ -1941,17 +1943,26 @@ impl SharedIoArena {
         }
     }
 
-    /// Read `len` bytes at device address `addr` through the arena's output pins.
-    fn read_at(&mut self, addr: u64, len: usize) -> Result<Vec<u8>> {
+    /// Read `len` bytes at device address `addr` through the arena's output pins. The recorded
+    /// interval includes the copy out of the pinned buffer.
+    fn read_at(
+        &mut self,
+        addr: u64,
+        len: usize,
+        trace: &mut impl DispatchRecorder,
+    ) -> Result<Vec<u8>> {
         let t_io = Instant::now();
         let threads = self.dma_threads;
         let res = {
             let (buf, _) = self.out_buf_for_len(len)?;
             arena_read(buf, addr, len, threads).map(|()| buf.as_slice()[..len].to_vec())
         };
-        self.counters.dma_out_since(t_io);
+        let t_end = self.counters.dma_out_since(t_io);
         match res {
-            Ok(bytes) => Ok(bytes),
+            Ok(bytes) => {
+                trace.dma_out(t_io, t_end, len);
+                Ok(bytes)
+            }
             Err(e) => {
                 let msg = format!("output DMA read at 0x{addr:010x} failed: {e}");
                 self.mark_aborted(msg.clone());
@@ -6085,6 +6096,8 @@ pub(crate) struct SlotDma {
     uses: u64,
     quarantined: Vec<PinnedHostBuffer>,
     failed: Option<String>,
+    /// The arena's dispatch trace for the current prefill call (see [`SlotDma::follow_trace`]).
+    trace: Option<ArenaDispatchTrace>,
 }
 
 /// Bytes of slot transfer buffers kept pinned at once; the least recently used one is released
@@ -6104,7 +6117,25 @@ impl SlotDma {
             uses: 0,
             quarantined: Vec::new(),
             failed: None,
+            trace: None,
         })
+    }
+
+    /// Record later transfers in `io`'s dispatch trace under its current phase. Called at the
+    /// start of each traced prefill call.
+    pub(crate) fn follow_trace(&mut self, io: &SharedIoArena) {
+        self.trace.clone_from(&io.trace);
+    }
+
+    /// Record `transfer` for the chunk that starts at prompt token `token`.
+    fn trace_transfer(&self, token: usize, transfer: SlotTransfer<'_>) {
+        if let Some(trace) = self.trace.as_ref().filter(|trace| trace.sink.is_enabled()) {
+            let context = TraceContext {
+                phase: trace.context.phase,
+                token,
+            };
+            trace.sink.slot_transfer(context, transfer);
+        }
     }
 
     pub(crate) fn failure(&self) -> Option<&str> {
@@ -6210,8 +6241,8 @@ impl SlotDma {
             })
     }
 
-    /// Write `bytes` to device address `addr`.
-    pub(crate) fn upload(&mut self, addr: u64, bytes: &[u8]) -> Result<()> {
+    /// Write `bytes` to device address `addr`; returns when the transfer started and ended.
+    pub(crate) fn upload(&mut self, addr: u64, bytes: &[u8]) -> Result<[Instant; 2]> {
         self.check(addr, bytes.len())?;
         let t_io = Instant::now();
         let res = {
@@ -6219,8 +6250,8 @@ impl SlotDma {
             buf.as_mut_slice()[..bytes.len()].copy_from_slice(bytes);
             arena_write(buf, addr, bytes.len(), 1)
         };
-        self.counters.dma_in_since(t_io);
-        res.map_err(|e| {
+        let t_end = self.counters.dma_in_since(t_io);
+        res.map(|()| [t_io, t_end]).map_err(|e| {
             let err = self.fail(format!("slot input DMA write at 0x{addr:010x} failed: {e}"));
             e.resume_panic();
             err
@@ -6247,16 +6278,17 @@ impl SlotDma {
         }
     }
 
-    /// Read `len` bytes at device address `addr`.
-    pub(crate) fn download(&mut self, addr: u64, len: usize) -> Result<Vec<u8>> {
+    /// Read `len` bytes at device address `addr`; returns them with when the transfer started
+    /// and ended.
+    pub(crate) fn download(&mut self, addr: u64, len: usize) -> Result<(Vec<u8>, [Instant; 2])> {
         self.check(addr, len)?;
         let t_io = Instant::now();
         let res = {
             let buf = self.buf(false, len)?;
             arena_read(buf, addr, len, 1).map(|()| buf.as_slice()[..len].to_vec())
         };
-        self.counters.dma_out_since(t_io);
-        res.map_err(|e| {
+        let t_end = self.counters.dma_out_since(t_io);
+        res.map(|bytes| (bytes, [t_io, t_end])).map_err(|e| {
             let err = self.fail(format!("slot output DMA read at 0x{addr:010x} failed: {e}"));
             e.resume_panic();
             err
@@ -6303,6 +6335,8 @@ pub(crate) struct RawRows {
     inv_ratios: Vec<f32>,
     /// `(address, length)` of an output still in its arena slot; [`prefill_flush`] reads it.
     in_slot: Option<(u64, usize)>,
+    /// With tracing, the dispatch's shard name for the `slot_dma` record of that read.
+    traced_name: Option<Box<str>>,
 }
 
 /// Chunk activation buffers addressed by a model-specific buffer id, plus the staged inputs of
@@ -6797,6 +6831,7 @@ impl<const TRACE: bool> PrefillNpu<'_, TRACE> {
             &proj.shards[0],
             staged.m_rows,
             |trace| {
+                trace.slot(staged.slot);
                 let core_mask = self.launch(proj, &staged, &counters, &mut trace)?;
                 self.complete(proj, staged, core_mask, host_work, &counters, &mut trace)
             }
@@ -6857,7 +6892,10 @@ impl<const TRACE: bool> PrefillNpu<'_, TRACE> {
         std::thread::sleep(TEST_IMEM_PREP_PAUSE.with(std::cell::Cell::get));
         io.upload_imem_batch(dev.as_ref(), &imem_writes)?;
         let t_imem_end = counters.imem_since(t_imem);
-        trace.dma_in(t_io, t_imem, var.in_bytes);
+        // A pre-uploaded input has its own `slot_dma` record (see `prefill_upload`).
+        if !staged.uploaded {
+            trace.dma_in(t_io, t_imem, var.in_bytes);
+        }
         trace.imem(t_imem, t_imem_end);
         let op = CqBatchOp {
             core_mask,
@@ -6928,16 +6966,18 @@ impl<const TRACE: bool> PrefillNpu<'_, TRACE> {
                 bytes: Vec::new(),
                 inv_ratios: staged.inv_ratios,
                 in_slot: Some((out_addr, var.out_bytes)),
+                traced_name: TRACE.then(|| shard.name.as_str().into()),
             });
         }
         if staged.slot != 0 {
-            let bytes = io.read_at(out_addr, var.out_bytes)?;
+            let bytes = io.read_at(out_addr, var.out_bytes, trace)?;
             return Ok(RawRows {
                 m_rows,
                 rows: staged.rows,
                 bytes,
                 inv_ratios: staged.inv_ratios,
                 in_slot: None,
+                traced_name: None,
             });
         }
         let wave_start = io.read_wave_output_batched(&proj.shards, m_rows, trace)?;
@@ -6954,6 +6994,7 @@ impl<const TRACE: bool> PrefillNpu<'_, TRACE> {
             bytes,
             inv_ratios: staged.inv_ratios,
             in_slot: None,
+            traced_name: None,
         })
     }
 }
@@ -7031,11 +7072,13 @@ pub(crate) fn prefill_stage_slots<B: Copy, S: PrefillChunk<B>>(
 /// Write the staged input of the phase's first job into the chunk's slot now. Only the first:
 /// every later job of the phase reuses the slot after the one before it, so its input goes in
 /// at its own launch. Safe whenever the chunk's previous phase has completed, which holds at
-/// every stage call; the other chunk never uses this slot.
-pub(crate) fn prefill_upload<B: Copy, S: PrefillChunk<B>>(
+/// every stage call; the other chunk never uses this slot. With `TRACE`, the upload is recorded
+/// for the chunk that starts at prompt token `token`.
+pub(crate) fn prefill_upload<B: Copy, S: PrefillChunk<B>, const TRACE: bool>(
     jobs: &[PrefillJob<'_, B>],
     st: &mut S,
     dma: &mut SlotDma,
+    token: usize,
 ) -> Result<()> {
     let (Some(job), Some(Some(staged))) = (jobs.first(), st.staged().first_mut()) else {
         return Ok(());
@@ -7044,20 +7087,50 @@ pub(crate) fn prefill_upload<B: Copy, S: PrefillChunk<B>>(
         return Ok(());
     }
     let (in_addr, _) = job.proj.slot_io(staged.slot, staged.m_rows)?;
-    dma.upload(in_addr, &staged.bytes)?;
+    let span = dma.upload(in_addr, &staged.bytes)?;
     staged.uploaded = true;
+    if TRACE {
+        dma.trace_transfer(
+            token,
+            SlotTransfer {
+                dir: SlotDir::In,
+                slot: staged.slot,
+                name: job.proj.label(),
+                m_rows: staged.m_rows,
+                bytes: staged.bytes.len(),
+                span,
+            },
+        );
+    }
     Ok(())
 }
 
 /// Read every output the chunk left in its slot, before its next host phase dequantizes them.
-pub(crate) fn prefill_flush<B: Copy, S: PrefillChunk<B>>(
+/// With `TRACE`, each read is recorded for the chunk that starts at prompt token `token`.
+pub(crate) fn prefill_flush<B: Copy, S: PrefillChunk<B>, const TRACE: bool>(
     st: &mut S,
     dma: &mut SlotDma,
+    token: usize,
 ) -> Result<()> {
+    let slot = st.slot();
     for (_, raw) in st.pending().iter_mut() {
         if let Some((addr, len)) = raw.in_slot {
-            raw.bytes = dma.download(addr, len)?;
+            let (bytes, span) = dma.download(addr, len)?;
+            raw.bytes = bytes;
             raw.in_slot = None;
+            if TRACE {
+                dma.trace_transfer(
+                    token,
+                    SlotTransfer {
+                        dir: SlotDir::Out,
+                        slot,
+                        name: raw.traced_name.as_deref().unwrap_or_default(),
+                        m_rows: raw.m_rows,
+                        bytes: len,
+                        span,
+                    },
+                );
+            }
         }
     }
     Ok(())
@@ -14347,7 +14420,7 @@ pub(crate) mod tests {
         for i in 0..(MAX_EXACT_PIN_SLOTS + 16) {
             let bytes = vec![i as u8; 4096 + 64 * i];
             dma.upload(in1, &bytes).unwrap();
-            assert_eq!(dma.download(in1, bytes.len()).unwrap(), bytes);
+            assert_eq!(dma.download(in1, bytes.len()).unwrap().0, bytes);
             assert!(dma.pins.len() <= MAX_EXACT_PIN_SLOTS);
         }
         assert!(dma.failure().is_none());
@@ -14385,7 +14458,7 @@ pub(crate) mod tests {
         let bytes = vec![7u8; 8192];
         // Idle: any slot may move.
         dma.upload(in1, &bytes).unwrap();
-        assert_eq!(dma.download(in1, bytes.len()).unwrap(), bytes);
+        assert_eq!(dma.download(in1, bytes.len()).unwrap().0, bytes);
         // A dispatch on slot 0 with recorded ranges: slot 1 moves, slot 0 is refused.
         io.begin_dispatch(1);
         io.note_dispatch_ranges(1, [(in0, in0 + 8192), (out0, out0 + 8192)]);
@@ -18740,6 +18813,201 @@ pub(crate) mod tests {
             let one = run(1, true, lag);
             for defer in [true, false] {
                 assert_eq!(run(2, defer, lag), one, "lag {lag} defer {defer}");
+            }
+        }
+    }
+
+    /// With two prefill slots, every dispatch record names its slot. A pre-uploaded input and a
+    /// deferred output each get a `slot_dma` record instead of being counted in their dispatch
+    /// record, and a slot-1 output read is recorded in its dispatch record. With those records
+    /// added back, every dispatch moves the same bytes as on one slot, and the trace intervals
+    /// add up to the `--dispatch-stats` DMA times.
+    #[test]
+    fn two_prefill_slot_trace_records_slots_and_slot_transfers() {
+        type Value = serde_json::Value;
+        // (phase, token, site, name, m_rows, input bytes, output bytes).
+        type DispatchIo = (String, u64, String, String, u64, u64, u64);
+        ALLOW_IMEM_HANDOFF.with(|f| f.set(true));
+        SYNTH_FULL_RELOC.with(|f| f.set(true));
+        let pack = synthetic_mxqv8_qwen3_pack_with(&[4, 8], false);
+        SYNTH_FULL_RELOC.with(|f| f.set(false));
+        let prompt: Vec<u32> = (0..21).map(|i| ((i * 37 + 11) % 509) as u32).collect();
+        let text = |line: &Value, field: &str| line[field].as_str().unwrap().to_owned();
+        let int = |line: &Value, field: &str| line[field].as_u64().unwrap();
+        let time = |line: &Value, field: &str| line[field].as_f64().unwrap();
+        let run = |slots: usize, defer: bool| {
+            let trace = TempPack(pack.0.with_extension(format!("slots{slots}.{defer}.jsonl")));
+            let mock = Arc::new(MockDevice::new());
+            mock.set_exec_model(std::time::Duration::from_micros(300), false);
+            let inputs_seen = Arc::new(Mutex::new(BTreeSet::new()));
+            mock.set_compute_hook(synthetic_gemm_hook_reloc(inputs_seen.clone()));
+            TEST_MOCK_DEVICE.with(|d| *d.borrow_mut() = Some(mock.clone()));
+            let runner = PackLlmRunner::load(
+                &pack.0,
+                PackLlmOptions {
+                    backend: PackBackend::Mock,
+                    max_seq_len: 32,
+                    prefill_overlap_lag: Some(1),
+                    prefill_slots: slots,
+                    prefill_slot_defer: defer,
+                    timeout_ms: 1000,
+                    dispatch_stats: true,
+                    dispatch_trace: Some(trace.0.clone()),
+                    ..PackLlmOptions::default()
+                },
+            );
+            TEST_MOCK_DEVICE.with(|d| *d.borrow_mut() = None);
+            let mut runner = runner.unwrap();
+            let logits = runner.eval_prompt_logits(&prompt).unwrap();
+            let report = runner.generate_ids(&prompt, 2, false).unwrap();
+            drop(runner);
+            assert_eq!(inputs_seen.lock().unwrap().len(), slots, "{slots} slot(s)");
+            let bits: Vec<u32> = logits.iter().map(|v| v.to_bits()).collect();
+            let lines = read_complete_dispatch_trace(&trace.0);
+            assert_eq!(lines[0]["kind"], "header");
+            (bits, report, lines)
+        };
+        // Pair each slot transfer with its dispatch and return every dispatch's bytes, sorted.
+        let dispatch_io = |lines: &[Value]| -> Vec<DispatchIo> {
+            let mut io: Vec<DispatchIo> = Vec::new();
+            let mut uploads: BTreeMap<(String, u64, u64), Value> = BTreeMap::new();
+            let mut latest: BTreeMap<(String, u64, u64), usize> = BTreeMap::new();
+            let mut deferred = BTreeSet::new();
+            for line in &lines[1..] {
+                let key = (text(line, "phase"), int(line, "token"), int(line, "slot"));
+                match line["kind"].as_str().unwrap() {
+                    "dispatch" => {
+                        let mut entry = (
+                            text(line, "phase"),
+                            int(line, "token"),
+                            text(line, "site"),
+                            text(line, "name"),
+                            int(line, "m_rows"),
+                            int(line, "in_bytes"),
+                            int(line, "out_bytes"),
+                        );
+                        if entry.5 == 0 {
+                            assert!(line["t_dma_in_start"].is_null(), "{line}");
+                            let upload = uploads
+                                .remove(&key)
+                                .unwrap_or_else(|| panic!("no slot_dma upload for {line}"));
+                            assert_eq!(text(&upload, "name"), entry.3, "{upload}");
+                            assert_eq!(int(&upload, "m_rows"), entry.4, "{upload}");
+                            assert!(time(&upload, "t_end") <= time(line, "t_submit"), "{upload}");
+                            entry.5 = int(&upload, "bytes");
+                        } else {
+                            assert!(!uploads.contains_key(&key), "{line}");
+                        }
+                        if entry.6 == 0 {
+                            assert!(line["t_dma_out_start"].is_null(), "{line}");
+                            assert!(line.get("host_copy_us").is_none(), "{line}");
+                            deferred.insert(io.len());
+                        } else if key.2 == 1 {
+                            // One read through the arena, copy included.
+                            assert!(line.get("host_copy_us").is_none(), "{line}");
+                            assert!(time(line, "t_done") <= time(line, "t_dma_out_start"));
+                        }
+                        latest.insert(key, io.len());
+                        io.push(entry);
+                    }
+                    "slot_dma" => {
+                        assert!(int(line, "bytes") > 0, "{line}");
+                        assert!(time(line, "t_start") <= time(line, "t_end"), "{line}");
+                        assert!(line.get("seq").is_none(), "{line}");
+                        match line["dir"].as_str().unwrap() {
+                            "in" => assert!(uploads.insert(key, line.clone()).is_none(), "{line}"),
+                            "out" => {
+                                let i = latest[&key];
+                                assert!(deferred.remove(&i), "{line}");
+                                assert_eq!(text(line, "name"), io[i].3, "{line}");
+                                assert_eq!(int(line, "m_rows"), io[i].4, "{line}");
+                                io[i].6 = int(line, "bytes");
+                            }
+                            dir => panic!("slot_dma dir {dir}"),
+                        }
+                    }
+                    kind => panic!("record kind {kind}"),
+                }
+            }
+            assert!(uploads.is_empty(), "{uploads:?}");
+            assert!(deferred.is_empty(), "{deferred:?}");
+            io.sort();
+            io
+        };
+
+        let (one_bits, _, one_lines) = run(1, false);
+        assert!(one_lines[1..].iter().all(|line| line["kind"] == "dispatch"));
+        assert!(one_lines[1..].iter().all(|line| line["slot"] == 0));
+        let one_io = dispatch_io(&one_lines);
+        for defer in [false, true] {
+            let (bits, report, lines) = run(2, defer);
+            assert_eq!(bits, one_bits, "defer {defer}");
+            let records = &lines[1..];
+            assert!(records.iter().all(|line| line["slot"].is_u64()));
+            let count = |kind: &str, dir: &str, slot: u64| {
+                records
+                    .iter()
+                    .filter(|line| {
+                        line["kind"] == kind
+                            && (dir.is_empty() || line["dir"] == dir)
+                            && line["slot"] == slot
+                    })
+                    .count()
+            };
+            assert!(count("dispatch", "", 1) > 0, "defer {defer}");
+            assert!(
+                records
+                    .iter()
+                    .filter(|line| line["kind"] == "dispatch" && line["slot"] == 1)
+                    .all(|line| line["site"] == "staged")
+            );
+            // Slot 1 pre-uploaded the inputs of these dispatches.
+            assert!(records.iter().any(|line| line["kind"] == "dispatch"
+                && line["slot"] == 1
+                && line["in_bytes"] == 0));
+            assert!(count("slot_dma", "in", 0) > 0 && count("slot_dma", "in", 1) > 0);
+            if defer {
+                assert!(count("slot_dma", "out", 0) > 0 && count("slot_dma", "out", 1) > 0);
+            } else {
+                assert_eq!(count("slot_dma", "out", 0) + count("slot_dma", "out", 1), 0);
+                assert!(records.iter().any(|line| line["kind"] == "dispatch"
+                    && line["slot"] == 1
+                    && line["out_bytes"].as_u64().unwrap() > 0));
+            }
+            assert_eq!(dispatch_io(&lines), one_io, "defer {defer}");
+
+            let prefill = report.dispatch.unwrap().prefill;
+            let records: Vec<_> = records
+                .iter()
+                .filter(|line| line["phase"] == "prefill")
+                .collect();
+            for (dir, ms) in [("in", prefill.dma_in_ms), ("out", prefill.dma_out_ms)] {
+                let part = format!("dma_{dir}");
+                let mut trace_us = 0.0;
+                for &line in &records {
+                    if line["kind"] == "slot_dma" {
+                        if line["dir"] == dir {
+                            trace_us += time(line, "t_end") - time(line, "t_start");
+                        }
+                    } else if let Some(spans) = line[format!("{part}_intervals")].as_array() {
+                        trace_us += spans
+                            .iter()
+                            .map(|span| span[1].as_f64().unwrap() - span[0].as_f64().unwrap())
+                            .sum::<f64>();
+                    } else if let (Some(start), Some(end)) = (
+                        line[format!("t_{part}_start")].as_f64(),
+                        line[format!("t_{part}_end")].as_f64(),
+                    ) {
+                        trace_us += end - start;
+                    }
+                    if dir == "out" {
+                        trace_us += line["host_copy_us"].as_f64().unwrap_or(0.0);
+                    }
+                }
+                assert!(
+                    (trace_us - 1000.0 * ms.unwrap()).abs() <= records.len() as f64,
+                    "defer {defer} {part}: trace {trace_us} us, stats {ms:?} ms"
+                );
             }
         }
     }
