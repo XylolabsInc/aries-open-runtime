@@ -6261,6 +6261,8 @@ impl SlotDma {
 
     /// Release every pinned buffer; any that cannot be released is kept and reported.
     pub(crate) fn shutdown(&mut self) -> Result<()> {
+        // Release the trace sink first, so the arena's shutdown can finish the trace.
+        self.trace = None;
         let mut first_err = None;
         for buf in self
             .pins
@@ -18842,7 +18844,7 @@ pub(crate) mod tests {
     /// deferred output each get a `slot_dma` record instead of being counted in their dispatch
     /// record, and a slot-1 output read is recorded in its dispatch record. With those records
     /// added back, every dispatch moves the same bytes as on one slot, and the trace intervals
-    /// add up to the `--dispatch-stats` DMA times.
+    /// add up to the `--dispatch-stats` DMA times. `shutdown` finishes the trace.
     #[test]
     fn two_prefill_slot_trace_records_slots_and_slot_transfers() {
         type Value = serde_json::Value;
@@ -18881,10 +18883,12 @@ pub(crate) mod tests {
             let mut runner = runner.unwrap();
             let logits = runner.eval_prompt_logits(&prompt).unwrap();
             let report = runner.generate_ids(&prompt, 2, false).unwrap();
+            // Shutdown, not drop, finishes the trace while the runner still holds its slot DMA.
+            runner.shutdown().unwrap();
+            let lines = read_complete_dispatch_trace(&trace.0);
             drop(runner);
             assert_eq!(inputs_seen.lock().unwrap().len(), slots, "{slots} slot(s)");
             let bits: Vec<u32> = logits.iter().map(|v| v.to_bits()).collect();
-            let lines = read_complete_dispatch_trace(&trace.0);
             assert_eq!(lines[0]["kind"], "header");
             (bits, report, lines)
         };
