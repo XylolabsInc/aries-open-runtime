@@ -1360,10 +1360,13 @@ impl QwenLlamaPackRunner {
             && opts.shared_io
         {
             let slot1 = arena.add_second_slot(d, &mut alloc)?;
+            let slot_sizes = arena.slot_sizes();
             let mut copied = 0usize;
             for layer in layers.iter_mut() {
                 for p in layer.prefill_projs_mut() {
-                    copied += usize::from(p.attach_second_slot(&reader, d, &mut alloc, slot1)?);
+                    copied += usize::from(
+                        p.attach_second_slot(&reader, d, &mut alloc, slot1, slot_sizes)?,
+                    );
                 }
             }
             let total: usize = layers.iter_mut().map(|l| l.prefill_projs_mut().len()).sum();
@@ -1373,7 +1376,7 @@ impl QwenLlamaPackRunner {
                     slot1.0,
                     slot1.1,
                     if copied < total {
-                        format!(" of {total}; the others are sharded and keep pairs on one slot")
+                        format!(" of {total}; pairs that use the others stay on one slot")
                     } else {
                         String::new()
                     }
