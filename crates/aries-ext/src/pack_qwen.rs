@@ -26,8 +26,8 @@ use crate::pack_llm::{
     parse_hadamard_max_block, prefill_chunk_bounds, prefill_dispatch, prefill_finish,
     prefill_flush, prefill_stage_slots, prefill_upload, prompt_logits_buffer, read_host_f32,
     read_host_table, rms_norm_heads_inplace, rms_norm_into, run_prefill_pair, run_sharded_argmax,
-    run_sharded_proj, run_sharded_proj_batched, runtime_build_info, split_rows, validate_length,
-    zeroed_f32, zeroed_rows,
+    run_sharded_proj, run_sharded_proj_batched, run_with_dispatch_trace, runtime_build_info,
+    split_rows, validate_length, zeroed_f32, zeroed_rows,
 };
 use crate::schema::{ArchFamily, XyloArch};
 
@@ -1545,7 +1545,9 @@ impl QwenLlamaPackRunner {
         self.ddr_allocated_bytes
     }
 
-    /// Explicitly release all pinned DMA registrations and report any kernel unpin failure.
+    /// Finish any active dispatch trace and release all pinned DMA registrations.
+    ///
+    /// Waits up to 100 ms for the trace writer to drain and flush. Reports kernel unpin failures.
     pub fn shutdown(&mut self) -> Result<()> {
         // Both cleanups always run; a slot failure poisons the arena through the shared ledger.
         let slot = self.slot_dma.as_mut().map_or(Ok(()), SlotDma::shutdown);
@@ -1634,7 +1636,7 @@ impl QwenLlamaPackRunner {
 
     /// One token through the stack into the final hidden state. `kv_compact` lets attention read
     /// the compact KV copy (`--kv-compact`); only the decode step of generated tokens sets it.
-    fn forward_to_final_xn(
+    fn forward_to_final_xn<const TRACE: bool>(
         &mut self,
         token_id: usize,
         pos: usize,
@@ -1686,7 +1688,7 @@ impl QwenLlamaPackRunner {
                     } = gdn.cfg;
                     match &gdn.in_proj {
                         GdnInProj::Fused(fused) => {
-                            run_sharded_proj(
+                            run_sharded_proj::<TRACE>(
                                 fused,
                                 &sc.xn_rot,
                                 &self.opts.backend,
@@ -1698,7 +1700,7 @@ impl QwenLlamaPackRunner {
                             )?;
                         }
                         GdnInProj::Separate { qkv, z } => {
-                            run_sharded_proj(
+                            run_sharded_proj::<TRACE>(
                                 qkv,
                                 &sc.xn_rot,
                                 &self.opts.backend,
@@ -1708,7 +1710,7 @@ impl QwenLlamaPackRunner {
                                 &mut sc.qkv_buf[..conv_dim],
                                 npu_ns,
                             )?;
-                            run_sharded_proj(
+                            run_sharded_proj::<TRACE>(
                                 z,
                                 &sc.xn_rot,
                                 &self.opts.backend,
@@ -1739,7 +1741,7 @@ impl QwenLlamaPackRunner {
                         hblk,
                         gdn.o_smooth_inv.as_deref(),
                     );
-                    run_sharded_proj(
+                    run_sharded_proj::<TRACE>(
                         &gdn.out_proj,
                         &sc.attn_buf[..val_dim],
                         &self.opts.backend,
@@ -1753,7 +1755,7 @@ impl QwenLlamaPackRunner {
                 MixerBlock::FullAttn(attn) => {
                     match &attn.qkv {
                         QkvProj::Fused(qkv) => {
-                            run_sharded_proj(
+                            run_sharded_proj::<TRACE>(
                                 qkv,
                                 &sc.xn_rot,
                                 &self.opts.backend,
@@ -1765,7 +1767,7 @@ impl QwenLlamaPackRunner {
                             )?;
                         }
                         QkvProj::Separate { q, k, v } => {
-                            run_sharded_proj(
+                            run_sharded_proj::<TRACE>(
                                 q,
                                 &sc.xn_rot,
                                 &self.opts.backend,
@@ -1775,7 +1777,7 @@ impl QwenLlamaPackRunner {
                                 &mut sc.qkv_buf[..q_proj_dim],
                                 npu_ns,
                             )?;
-                            run_sharded_proj(
+                            run_sharded_proj::<TRACE>(
                                 k,
                                 &sc.xn_rot,
                                 &self.opts.backend,
@@ -1785,7 +1787,7 @@ impl QwenLlamaPackRunner {
                                 &mut sc.qkv_buf[q_proj_dim..q_proj_dim + kv_dim],
                                 npu_ns,
                             )?;
-                            run_sharded_proj(
+                            run_sharded_proj::<TRACE>(
                                 v,
                                 &sc.xn_rot,
                                 &self.opts.backend,
@@ -1847,7 +1849,7 @@ impl QwenLlamaPackRunner {
                         hblk,
                         attn.o_smooth_inv.as_deref(),
                     );
-                    run_sharded_proj(
+                    run_sharded_proj::<TRACE>(
                         &attn.o_proj,
                         &sc.attn_buf[..q_dim],
                         &self.opts.backend,
@@ -1869,7 +1871,7 @@ impl QwenLlamaPackRunner {
             }
             match &layer.gate_up {
                 MlpGateUp::Fused(gu) => {
-                    run_sharded_proj(
+                    run_sharded_proj::<TRACE>(
                         gu,
                         &sc.xn_rot,
                         &self.opts.backend,
@@ -1881,7 +1883,7 @@ impl QwenLlamaPackRunner {
                     )?;
                 }
                 MlpGateUp::Separate { gate, up } => {
-                    run_sharded_proj(
+                    run_sharded_proj::<TRACE>(
                         gate,
                         &sc.xn_rot,
                         &self.opts.backend,
@@ -1891,7 +1893,7 @@ impl QwenLlamaPackRunner {
                         &mut sc.gu_buf[..inter],
                         npu_ns,
                     )?;
-                    run_sharded_proj(
+                    run_sharded_proj::<TRACE>(
                         up,
                         &sc.xn_rot,
                         &self.opts.backend,
@@ -1913,7 +1915,7 @@ impl QwenLlamaPackRunner {
                 hblk,
                 layer.down_smooth_inv.as_deref(),
             );
-            run_sharded_proj(
+            run_sharded_proj::<TRACE>(
                 &layer.down_proj,
                 &sc.act_buf[..inter],
                 &self.opts.backend,
@@ -1933,8 +1935,9 @@ impl QwenLlamaPackRunner {
         Ok(())
     }
 
-    /// Run a single autoregressive token step at position `pos`, returning full logits when
-    /// `compute_logits` is true (or `None` during intermediate prefill tokens).
+    /// Run an autoregressive decode step at position `pos`, returning full logits when requested.
+    /// Use [`Self::step_token_with_phase`] to label prompt processing or evaluation in the trace.
+    #[inline]
     pub fn step_token(
         &mut self,
         token_id: usize,
@@ -1942,19 +1945,44 @@ impl QwenLlamaPackRunner {
         compute_logits: bool,
         npu_ns: &mut u64,
     ) -> Result<Option<Vec<f32>>> {
-        if let Some(io) = &mut self.io {
-            io.set_dispatch_context(DispatchPhase::Prefill, pos);
+        self.step_token_with_phase(token_id, pos, compute_logits, npu_ns, DispatchPhase::Decode)
+    }
+
+    /// Run a token step with an explicit trace phase. When `compute_logits` is false, skip the
+    /// LM head and return `None`.
+    pub fn step_token_with_phase(
+        &mut self,
+        token_id: usize,
+        pos: usize,
+        compute_logits: bool,
+        npu_ns: &mut u64,
+        phase: DispatchPhase,
+    ) -> Result<Option<Vec<f32>>> {
+        if let Some(io) = self.io.as_mut().filter(|io| io.dispatch_trace_enabled()) {
+            io.set_dispatch_context(phase, pos);
+            self.step_token_impl::<true>(token_id, pos, compute_logits, npu_ns)
+        } else {
+            self.step_token_impl::<false>(token_id, pos, compute_logits, npu_ns)
         }
-        self.forward_to_final_xn(token_id, pos, npu_ns, false)?;
+    }
+
+    fn step_token_impl<const TRACE: bool>(
+        &mut self,
+        token_id: usize,
+        pos: usize,
+        compute_logits: bool,
+        npu_ns: &mut u64,
+    ) -> Result<Option<Vec<f32>>> {
+        self.forward_to_final_xn::<TRACE>(token_id, pos, npu_ns, false)?;
         if !compute_logits {
             return Ok(None);
         }
-        self.compute_logits(npu_ns)?;
+        self.compute_logits::<TRACE>(npu_ns)?;
         Ok(Some(self.scratch.logits.clone()))
     }
 
-    fn compute_logits(&mut self, npu_ns: &mut u64) -> Result<()> {
-        run_sharded_proj(
+    fn compute_logits<const TRACE: bool>(&mut self, npu_ns: &mut u64) -> Result<()> {
+        run_sharded_proj::<TRACE>(
             &self.lm_head,
             &self.scratch.xn_rot,
             &self.opts.backend,
@@ -2006,7 +2034,7 @@ impl QwenLlamaPackRunner {
             .unwrap_or(1)
     }
 
-    fn forward_prompt_batched(
+    fn forward_prompt_batched<const TRACE: bool>(
         &mut self,
         prompt_ids: &[u32],
         collect_all_xn: bool,
@@ -2014,7 +2042,12 @@ impl QwenLlamaPackRunner {
     ) -> Result<Vec<Vec<f32>>> {
         let chunk_cap = self.batched_prefill_chunk_size().max(1);
         if self.opts.prefill_overlap && prompt_ids.len() > chunk_cap {
-            self.forward_prompt_batched_overlap(prompt_ids, collect_all_xn, npu_ns, chunk_cap)
+            self.forward_prompt_batched_overlap::<TRACE>(
+                prompt_ids,
+                collect_all_xn,
+                npu_ns,
+                chunk_cap,
+            )
         } else {
             if self.opts.prefill_overlap && self.opts.prefill_slots >= 2 {
                 self.note_one_slot(format_args!(
@@ -2022,12 +2055,17 @@ impl QwenLlamaPackRunner {
                     prompt_ids.len()
                 ));
             }
-            self.forward_prompt_batched_chunked(prompt_ids, collect_all_xn, npu_ns, chunk_cap)
+            self.forward_prompt_batched_chunked::<TRACE>(
+                prompt_ids,
+                collect_all_xn,
+                npu_ns,
+                chunk_cap,
+            )
         }
     }
 
     /// Sequential batched prefill over chunks of at most `chunk_cap` prompt tokens.
-    fn forward_prompt_batched_chunked(
+    fn forward_prompt_batched_chunked<const TRACE: bool>(
         &mut self,
         prompt_ids: &[u32],
         collect_all_xn: bool,
@@ -2073,7 +2111,7 @@ impl QwenLlamaPackRunner {
 
         let mut chunk_start = 0usize;
         while chunk_start < prompt_ids.len() {
-            if let Some(io) = &mut self.io {
+            if TRACE && let Some(io) = &mut self.io {
                 io.set_dispatch_token(chunk_start);
             }
             let chunk_end = (chunk_start + chunk_cap).min(prompt_ids.len());
@@ -2120,7 +2158,7 @@ impl QwenLlamaPackRunner {
                         match &gdn.in_proj {
                             GdnInProj::Fused(fused) => {
                                 let mut in_rows = vec![0.0f32; c * in_proj_dim];
-                                run_sharded_proj_batched(
+                                run_sharded_proj_batched::<TRACE>(
                                     fused,
                                     c,
                                     &xn_rot_rows,
@@ -2154,7 +2192,7 @@ impl QwenLlamaPackRunner {
                                 let z_dim = in_proj_dim - conv_dim;
                                 let mut qkv_rows = vec![0.0f32; c * conv_dim];
                                 let mut z_rows = vec![0.0f32; c * z_dim];
-                                run_sharded_proj_batched(
+                                run_sharded_proj_batched::<TRACE>(
                                     qkv,
                                     c,
                                     &xn_rot_rows,
@@ -2165,7 +2203,7 @@ impl QwenLlamaPackRunner {
                                     &mut qkv_rows,
                                     npu_ns,
                                 )?;
-                                run_sharded_proj_batched(
+                                run_sharded_proj_batched::<TRACE>(
                                     z,
                                     c,
                                     &xn_rot_rows,
@@ -2200,7 +2238,7 @@ impl QwenLlamaPackRunner {
                                 gdn.o_smooth_inv.as_deref(),
                             );
                         }
-                        run_sharded_proj_batched(
+                        run_sharded_proj_batched::<TRACE>(
                             &gdn.out_proj,
                             c,
                             &attn_rows,
@@ -2222,7 +2260,7 @@ impl QwenLlamaPackRunner {
                         let is_fused = match &attn.qkv {
                             QkvProj::Fused(qkv) => {
                                 qkv_rows_fused.resize(c * qkv_stride, 0.0);
-                                run_sharded_proj_batched(
+                                run_sharded_proj_batched::<TRACE>(
                                     qkv,
                                     c,
                                     &xn_rot_rows,
@@ -2239,7 +2277,7 @@ impl QwenLlamaPackRunner {
                                 q_rows_sep.resize(c * q_proj_dim, 0.0);
                                 k_rows_sep.resize(c * kv_dim, 0.0);
                                 v_rows_sep.resize(c * kv_dim, 0.0);
-                                run_sharded_proj_batched(
+                                run_sharded_proj_batched::<TRACE>(
                                     q,
                                     c,
                                     &xn_rot_rows,
@@ -2250,7 +2288,7 @@ impl QwenLlamaPackRunner {
                                     &mut q_rows_sep,
                                     npu_ns,
                                 )?;
-                                run_sharded_proj_batched(
+                                run_sharded_proj_batched::<TRACE>(
                                     k,
                                     c,
                                     &xn_rot_rows,
@@ -2261,7 +2299,7 @@ impl QwenLlamaPackRunner {
                                     &mut k_rows_sep,
                                     npu_ns,
                                 )?;
-                                run_sharded_proj_batched(
+                                run_sharded_proj_batched::<TRACE>(
                                     v,
                                     c,
                                     &xn_rot_rows,
@@ -2375,7 +2413,7 @@ impl QwenLlamaPackRunner {
                             }
                             apply_prep_inplace(attn_r, hblk, attn.o_smooth_inv.as_deref());
                         }
-                        run_sharded_proj_batched(
+                        run_sharded_proj_batched::<TRACE>(
                             &attn.o_proj,
                             c,
                             &attn_rows,
@@ -2402,7 +2440,7 @@ impl QwenLlamaPackRunner {
                 match &layer.gate_up {
                     MlpGateUp::Fused(gu) => {
                         let mut gu_rows = vec![0.0f32; c * 2 * inter];
-                        run_sharded_proj_batched(
+                        run_sharded_proj_batched::<TRACE>(
                             gu,
                             c,
                             &xn_rot_rows,
@@ -2460,7 +2498,7 @@ impl QwenLlamaPackRunner {
                     MlpGateUp::Separate { gate, up } => {
                         let mut g_rows = vec![0.0f32; c * inter];
                         let mut u_rows = vec![0.0f32; c * inter];
-                        run_sharded_proj_batched(
+                        run_sharded_proj_batched::<TRACE>(
                             gate,
                             c,
                             &xn_rot_rows,
@@ -2471,7 +2509,7 @@ impl QwenLlamaPackRunner {
                             &mut g_rows,
                             npu_ns,
                         )?;
-                        run_sharded_proj_batched(
+                        run_sharded_proj_batched::<TRACE>(
                             up,
                             c,
                             &xn_rot_rows,
@@ -2521,7 +2559,7 @@ impl QwenLlamaPackRunner {
                         layer.down_smooth_inv.as_deref(),
                     );
                 }
-                run_sharded_proj_batched(
+                run_sharded_proj_batched::<TRACE>(
                     &layer.down_proj,
                     c,
                     &act_rows,
@@ -2570,7 +2608,7 @@ impl QwenLlamaPackRunner {
     /// Runs the same per-chunk operations as [`Self::forward_prompt_batched`], reordered by
     /// [`run_prefill_pair`] so one chunk's host phase runs while the other chunk's projection
     /// executes on the NPU. Results are bit-identical to the sequential path.
-    fn forward_prompt_batched_overlap(
+    fn forward_prompt_batched_overlap<const TRACE: bool>(
         &mut self,
         prompt_ids: &[u32],
         collect_all_xn: bool,
@@ -2692,7 +2730,7 @@ impl QwenLlamaPackRunner {
             prompt_len: prompt_ids.len(),
             collect_all_xn,
         };
-        let mut npu = PrefillNpu {
+        let mut npu = PrefillNpu::<TRACE> {
             backend: &opts.backend,
             dev: dev.as_ref(),
             io: io.as_mut(),
@@ -2725,7 +2763,7 @@ impl QwenLlamaPackRunner {
         };
         let mut npu_phase =
             |st: &mut QwenPrefillChunk, k: usize, overlap: Option<OverlapFn<'_>>| {
-                if let Some(io) = npu.io.as_deref_mut() {
+                if TRACE && let Some(io) = npu.io.as_deref_mut() {
                     io.set_dispatch_token(st.start);
                 }
                 prefill_dispatch(&mut npu, &qwen_prefill_jobs(layers, k), st, overlap)
@@ -2767,10 +2805,17 @@ impl QwenLlamaPackRunner {
 
     /// Evaluate one logit row per prompt token in sequence order.
     pub fn eval_prompt_logits(&mut self, prompt_ids: &[u32]) -> Result<Vec<f32>> {
+        run_with_dispatch_trace!(self, eval_prompt_logits_impl(prompt_ids))
+    }
+
+    fn eval_prompt_logits_impl<const TRACE: bool>(
+        &mut self,
+        prompt_ids: &[u32],
+    ) -> Result<Vec<f32>> {
         let mut logits =
             prompt_logits_buffer(prompt_ids.len(), self.cfg.vocab_size, self.opts.max_seq_len)?;
         self.reset_state();
-        if let Some(io) = &mut self.io {
+        if TRACE && let Some(io) = &mut self.io {
             io.set_dispatch_context(DispatchPhase::Eval, 0);
         }
         let mut npu_ns = 0;
@@ -2782,22 +2827,24 @@ impl QwenLlamaPackRunner {
         };
         self.note_unbatched(prompt_ids.len(), chunk_cap);
         if prompt_ids.len() > 1 && chunk_cap > 1 {
-            let xns = self.forward_prompt_batched(prompt_ids, true, &mut npu_ns)?;
-            for (pos, xn) in xns.into_iter().enumerate() {
-                if let Some(io) = &mut self.io {
+            let xns = self.forward_prompt_batched::<TRACE>(prompt_ids, true, &mut npu_ns)?;
+            let mut pos = 0;
+            for xn in xns {
+                if TRACE && let Some(io) = &mut self.io {
                     io.set_dispatch_token(pos);
+                    pos += 1;
                 }
                 self.scratch.xn_rot.copy_from_slice(&xn);
-                self.compute_logits(&mut npu_ns)?;
+                self.compute_logits::<TRACE>(&mut npu_ns)?;
                 logits.extend_from_slice(&self.scratch.logits);
             }
         } else {
             for (pos, &id) in prompt_ids.iter().enumerate() {
-                if let Some(io) = &mut self.io {
+                if TRACE && let Some(io) = &mut self.io {
                     io.set_dispatch_token(pos);
                 }
-                self.forward_to_final_xn(id as usize, pos, &mut npu_ns, false)?;
-                self.compute_logits(&mut npu_ns)?;
+                self.forward_to_final_xn::<TRACE>(id as usize, pos, &mut npu_ns, false)?;
+                self.compute_logits::<TRACE>(&mut npu_ns)?;
                 logits.extend_from_slice(&self.scratch.logits);
             }
         }
@@ -2807,6 +2854,13 @@ impl QwenLlamaPackRunner {
     /// Prefill `prompt_ids` and compute logits only at the final token position, returning
     /// `(last_logits, prefill_ms, prefill_npu_ms)`.
     pub fn eval_last_logits(&mut self, prompt_ids: &[u32]) -> Result<(Vec<f32>, f64, f64)> {
+        run_with_dispatch_trace!(self, eval_last_logits_impl(prompt_ids))
+    }
+
+    fn eval_last_logits_impl<const TRACE: bool>(
+        &mut self,
+        prompt_ids: &[u32],
+    ) -> Result<(Vec<f32>, f64, f64)> {
         if prompt_ids.is_empty() {
             return Err(ExtRuntimeError::Validation("empty prompt_ids".into()));
         }
@@ -2818,7 +2872,7 @@ impl QwenLlamaPackRunner {
             )));
         }
         self.reset_state();
-        if let Some(io) = &mut self.io {
+        if TRACE && let Some(io) = &mut self.io {
             io.set_dispatch_context(DispatchPhase::Eval, 0);
         }
         let mut npu_ns = 0u64;
@@ -2831,19 +2885,19 @@ impl QwenLlamaPackRunner {
         };
         self.note_unbatched(prompt_ids.len(), chunk_cap);
         if prompt_ids.len() > 1 && chunk_cap > 1 {
-            self.forward_prompt_batched(prompt_ids, false, &mut npu_ns)?;
+            self.forward_prompt_batched::<TRACE>(prompt_ids, false, &mut npu_ns)?;
         } else {
             for (pos, &id) in prompt_ids.iter().enumerate() {
-                if let Some(io) = &mut self.io {
+                if TRACE && let Some(io) = &mut self.io {
                     io.set_dispatch_token(pos);
                 }
-                self.forward_to_final_xn(id as usize, pos, &mut npu_ns, false)?;
+                self.forward_to_final_xn::<TRACE>(id as usize, pos, &mut npu_ns, false)?;
             }
         }
-        if let Some(io) = &mut self.io {
+        if TRACE && let Some(io) = &mut self.io {
             io.set_dispatch_token(prompt_ids.len() - 1);
         }
-        self.compute_logits(&mut npu_ns)?;
+        self.compute_logits::<TRACE>(&mut npu_ns)?;
         let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let prefill_npu_ms = npu_ns as f64 / 1e6;
         Ok((self.scratch.logits.clone(), prefill_ms, prefill_npu_ms))
@@ -2856,11 +2910,20 @@ impl QwenLlamaPackRunner {
         pos: usize,
         npu_ns: &mut u64,
     ) -> Result<u32> {
-        if let Some(io) = &mut self.io {
+        run_with_dispatch_trace!(self, step_token_argmax_impl(token_id, pos, npu_ns))
+    }
+
+    fn step_token_argmax_impl<const TRACE: bool>(
+        &mut self,
+        token_id: usize,
+        pos: usize,
+        npu_ns: &mut u64,
+    ) -> Result<u32> {
+        if TRACE && let Some(io) = &mut self.io {
             io.set_dispatch_context(DispatchPhase::Decode, pos);
         }
-        self.forward_to_final_xn(token_id, pos, npu_ns, true)?;
-        run_sharded_argmax(
+        self.forward_to_final_xn::<TRACE>(token_id, pos, npu_ns, true)?;
+        run_sharded_argmax::<TRACE>(
             &self.lm_head,
             &self.scratch.xn_rot,
             &self.opts.backend,
@@ -2879,11 +2942,23 @@ impl QwenLlamaPackRunner {
         max_new_tokens: usize,
         stop_on_eos: bool,
     ) -> Result<PackGenReport> {
+        run_with_dispatch_trace!(
+            self,
+            generate_ids_impl(prompt_ids, max_new_tokens, stop_on_eos)
+        )
+    }
+
+    fn generate_ids_impl<const TRACE: bool>(
+        &mut self,
+        prompt_ids: &[u32],
+        max_new_tokens: usize,
+        stop_on_eos: bool,
+    ) -> Result<PackGenReport> {
         if prompt_ids.is_empty() {
             return Err(ExtRuntimeError::Validation("empty prompt_ids".into()));
         }
         self.reset_state();
-        if let Some(io) = &mut self.io {
+        if TRACE && let Some(io) = &mut self.io {
             io.set_dispatch_context(DispatchPhase::Prefill, 0);
         }
 
@@ -2904,18 +2979,24 @@ impl QwenLlamaPackRunner {
         };
         self.note_unbatched(prompt_ids.len(), chunk_cap);
         if prompt_ids.len() > 1 && chunk_cap > 1 {
-            self.forward_prompt_batched(prompt_ids, false, &mut prefill_npu_ns)?;
-            if let Some(io) = &mut self.io {
+            self.forward_prompt_batched::<TRACE>(prompt_ids, false, &mut prefill_npu_ns)?;
+            if TRACE && let Some(io) = &mut self.io {
                 io.set_dispatch_token(prompt_ids.len() - 1);
             }
-            self.compute_logits(&mut prefill_npu_ns)?;
+            self.compute_logits::<TRACE>(&mut prefill_npu_ns)?;
             last_logits = self.scratch.logits.clone();
         } else {
             for (pos, &tid) in prompt_ids.iter().enumerate() {
+                if TRACE && let Some(io) = &mut self.io {
+                    io.set_dispatch_token(pos);
+                }
                 let need_logits = pos + 1 == prompt_ids.len();
-                if let Some(logits) =
-                    self.step_token(tid as usize, pos, need_logits, &mut prefill_npu_ns)?
-                {
+                if let Some(logits) = self.step_token_impl::<TRACE>(
+                    tid as usize,
+                    pos,
+                    need_logits,
+                    &mut prefill_npu_ns,
+                )? {
                     last_logits = logits;
                 }
             }
@@ -2946,7 +3027,8 @@ impl QwenLlamaPackRunner {
             if step + 1 == max_new_tokens || pos >= self.opts.max_seq_len {
                 break;
             }
-            next_tok = self.step_token_argmax(next_tok as usize, pos, &mut decode_npu_ns)?;
+            next_tok =
+                self.step_token_argmax_impl::<TRACE>(next_tok as usize, pos, &mut decode_npu_ns)?;
         }
         let decode_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
         let decode_steps = gen_ids.len().saturating_sub(1);
@@ -5166,10 +5248,10 @@ pub(crate) mod tests {
                     for cap in 1..=prompt.len() {
                         let mut ns = 0u64;
                         let seq_all = fresh()
-                            .forward_prompt_batched_chunked(&prompt, true, &mut ns, cap)
+                            .forward_prompt_batched_chunked::<false>(&prompt, true, &mut ns, cap)
                             .unwrap();
                         let ovl_all = fresh()
-                            .forward_prompt_batched_overlap(&prompt, true, &mut ns, cap)
+                            .forward_prompt_batched_overlap::<false>(&prompt, true, &mut ns, cap)
                             .unwrap();
                         assert_eq!(seq_all.len(), prompt.len());
                         assert_eq!(ovl_all.len(), prompt.len());
@@ -5178,10 +5260,10 @@ pub(crate) mod tests {
                         }
 
                         let mut seq = fresh();
-                        seq.forward_prompt_batched_chunked(&prompt, false, &mut ns, cap)
+                        seq.forward_prompt_batched_chunked::<false>(&prompt, false, &mut ns, cap)
                             .unwrap();
                         let mut ovl = fresh();
-                        ovl.forward_prompt_batched_overlap(&prompt, false, &mut ns, cap)
+                        ovl.forward_prompt_batched_overlap::<false>(&prompt, false, &mut ns, cap)
                             .unwrap();
                         let seq_last = &seq.scratch.xn_rot;
                         assert_eq!(
