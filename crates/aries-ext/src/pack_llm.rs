@@ -1650,9 +1650,15 @@ pub(crate) struct SharedIoArena {
 /// Lock `ledger`, recovering it if a panic poisoned the mutex: the fields stay meaningful, and
 /// every refusal reads them.
 fn lock_ledger(ledger: &Mutex<DispatchLedger>) -> std::sync::MutexGuard<'_, DispatchLedger> {
-    ledger
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    ledger.lock().unwrap_or_else(|e| {
+        // A panic while the ledger was held leaves its state unknown: treat it as a device
+        // fault, so no slot transfer or dispatch follows.
+        let mut l = e.into_inner();
+        l.poisoned
+            .get_or_insert_with(|| "dispatch ledger lock poisoned by a panic".into());
+        l.unknown = true;
+        l
+    })
 }
 
 /// Byte ranges the dispatch in flight reads or writes, shared by the arena and [`SlotDma`] so a
@@ -2042,6 +2048,12 @@ impl SharedIoArena {
         if let Some(ref reason) = self.aborted_reason.clone().or(poisoned) {
             return Err(ExtRuntimeError::Validation(format!(
                 "runner poisoned after prior device submission fault ({reason}); quiesce/reset device and recreate runner"
+            )));
+        }
+        if self.inflight != 0 {
+            return Err(ExtRuntimeError::Validation(format!(
+                "a dispatch on cores 0x{:x} is still unconfirmed; no new dispatch may start",
+                self.inflight
             )));
         }
         Ok(())
@@ -5684,10 +5696,16 @@ pub(crate) struct SlotDma {
     counters: Arc<DispatchCounters>,
     pin_parts: Option<usize>,
     poll_threshold: usize,
-    pins: BTreeMap<(bool, usize), PinnedHostBuffer>,
+    /// Pinned buffers by (direction, length), with the transfer count of their last use.
+    pins: BTreeMap<(bool, usize), (PinnedHostBuffer, u64)>,
+    uses: u64,
     quarantined: Vec<PinnedHostBuffer>,
     failed: Option<String>,
 }
+
+/// Bytes of slot transfer buffers kept pinned at once; the least recently used one is released
+/// to make room.
+const SLOT_PIN_BYTES: usize = 256 << 20;
 
 impl SlotDma {
     /// Transfers for `io`'s second slot; `None` when the arena has none.
@@ -5699,6 +5717,7 @@ impl SlotDma {
             pin_parts: io.pin_parts,
             poll_threshold: io.poll_threshold,
             pins: BTreeMap::new(),
+            uses: 0,
             quarantined: Vec::new(),
             failed: None,
         })
@@ -5746,12 +5765,32 @@ impl SlotDma {
     }
 
     fn buf(&mut self, to_device: bool, len: usize) -> Result<&mut PinnedHostBuffer> {
-        if !self.pins.contains_key(&(to_device, len)) && self.pins.len() >= MAX_EXACT_PIN_SLOTS {
-            return Err(self.fail(format!(
-                "slot DMA would pin more than {MAX_EXACT_PIN_SLOTS} buffer sizes"
-            )));
-        }
+        self.uses += 1;
         if !self.pins.contains_key(&(to_device, len)) {
+            // Room for one more: release the least recently used buffers past either budget.
+            loop {
+                let bytes: usize = self.pins.keys().map(|&(_, l)| l).sum();
+                if self.pins.len() < MAX_EXACT_PIN_SLOTS
+                    && bytes.saturating_add(len) <= SLOT_PIN_BYTES
+                {
+                    break;
+                }
+                let Some(key) = self
+                    .pins
+                    .iter()
+                    .min_by_key(|(_, (_, used))| *used)
+                    .map(|(k, _)| *k)
+                else {
+                    break;
+                };
+                if let Some((mut old, _)) = self.pins.remove(&key)
+                    && let Err(e) = old.try_unpin()
+                {
+                    // Kept for a later release; the slot stops here.
+                    self.quarantined.push(old);
+                    return Err(self.fail(format!("slot DMA buffer release failed: {e}")));
+                }
+            }
             let dir = if to_device {
                 DmaDirection::ToDevice
             } else {
@@ -5759,18 +5798,28 @@ impl SlotDma {
             };
             match pin_exact(&self.dev, len, dir, self.pin_parts, self.poll_threshold) {
                 Ok(buf) => {
-                    self.pins.insert((to_device, len), buf);
+                    self.pins.insert((to_device, len), (buf, 0));
                 }
                 Err(boxed) => {
                     let (quarantined, err) = *boxed;
-                    self.quarantined.push(quarantined);
+                    // Only a buffer the driver may still hold needs keeping.
+                    if quarantined.is_pinned() {
+                        self.quarantined.push(quarantined);
+                    }
                     return Err(self.fail(format!("slot DMA pin of {len} B failed: {err}")));
                 }
             }
         }
-        self.pins.get_mut(&(to_device, len)).ok_or_else(|| {
-            ExtRuntimeError::Validation(format!("slot DMA buffer of {len} B missing"))
-        })
+        let uses = self.uses;
+        self.pins
+            .get_mut(&(to_device, len))
+            .map(|(buf, used)| {
+                *used = uses;
+                buf
+            })
+            .ok_or_else(|| {
+                ExtRuntimeError::Validation(format!("slot DMA buffer of {len} B missing"))
+            })
     }
 
     /// Write `bytes` to device address `addr`.
@@ -5793,7 +5842,12 @@ impl SlotDma {
     /// Release every pinned buffer; any that cannot be released is kept and reported.
     pub(crate) fn shutdown(&mut self) -> Result<()> {
         let mut first_err = None;
-        for buf in self.pins.values_mut().chain(self.quarantined.iter_mut()) {
+        for buf in self
+            .pins
+            .values_mut()
+            .map(|(buf, _)| buf)
+            .chain(self.quarantined.iter_mut())
+        {
             if let Err(e) = buf.try_unpin() {
                 first_err.get_or_insert(e);
             }
@@ -6142,13 +6196,16 @@ impl PrefillNpu<'_> {
         let t_submit = Instant::now();
         io.begin_dispatch(core_mask);
         // The whole slot, not just this variant's bytes, so a device write past them is covered.
-        io.note_dispatch_ranges(
-            core_mask,
-            [
-                (in_addr, in_addr.saturating_add(io.in_ddr_size as u64)),
-                (out_addr, out_addr.saturating_add(io.out_ddr_size as u64)),
-            ],
-        );
+        // Only a second slot keeps a ledger; the one-slot path records nothing.
+        if io.ledger.is_some() {
+            io.note_dispatch_ranges(
+                core_mask,
+                [
+                    (in_addr, in_addr.saturating_add(io.in_ddr_size as u64)),
+                    (out_addr, out_addr.saturating_add(io.out_ddr_size as u64)),
+                ],
+            );
+        }
         match guard_device_call(io, "submit_batch", || dev.submit_batch(&[op])) {
             Ok(1) => {}
             Ok(n) => {
@@ -6561,8 +6618,9 @@ fn wait_dispatch(
 }
 
 /// Run `host_work` while the dispatch on `core_mask` executes, then wait for the dispatch whether
-/// the host work returned, failed, or panicked. A panic poisons the arena and resumes after the
-/// wait, so no caller can reuse the arena while the wave may still be running.
+/// the host work returned, failed, or panicked. A device failure or a panic poisons the arena (a
+/// panic resumes after the wait), so no caller can reuse the arena after host work went wrong
+/// beside a running wave.
 fn overlap_then_wait(
     dev: &dyn AriesDevice,
     io: &mut SharedIoArena,
@@ -6577,6 +6635,16 @@ fn overlap_then_wait(
     match host {
         Ok(host_res) => {
             waited?;
+            // A device failure in host work beside a dispatch (a slot or scratch transfer)
+            // leaves the device state unknown: no later dispatch may use this arena. A host-side
+            // validation error does not touch the device.
+            if let Err(e) = &host_res
+                && !matches!(e, ExtRuntimeError::Validation(_))
+            {
+                io.mark_aborted(format!(
+                    "{label}: host work beside the dispatch failed: {e}"
+                ));
+            }
             host_res
         }
         Err(payload) => {
@@ -8381,11 +8449,14 @@ impl Drop for Gemma4PackRunner {
             return;
         };
         let timeout_ms = self.opts.timeout_ms;
-        if self
-            .io
-            .as_mut()
-            .is_none_or(|io| io.confirm_idle(dev.as_ref(), timeout_ms))
-        {
+        // A wait that panics counts as unconfirmed, so the DDR is kept below.
+        let idle = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.io
+                .as_mut()
+                .is_none_or(|io| io.confirm_idle(dev.as_ref(), timeout_ms))
+        }))
+        .unwrap_or(false);
+        if idle {
             let _ = dev.unlock_cores(CoreSelection::all());
             return;
         }
@@ -10633,7 +10704,12 @@ impl Gemma4PackRunner {
         if prompt_ids.is_empty() {
             return Err(ExtRuntimeError::Validation("empty prompt_ids".into()));
         }
-        let dispatch_start = self.dispatch_totals();
+        let stats = self.opts.dispatch_stats;
+        let dispatch_start = if stats {
+            self.dispatch_totals()
+        } else {
+            DispatchTotals::default()
+        };
         let mut prefill_npu_ns = 0u64;
         let t_prefill = Instant::now();
         let mut last_logits = Vec::new();
@@ -10719,7 +10795,11 @@ impl Gemma4PackRunner {
 
         let mut next_tok = last_logits_top5.first().map(|x| x.0 as u32).unwrap_or(0);
         let mut gen_ids = Vec::with_capacity(max_new_tokens);
-        let dispatch_prefill = self.dispatch_totals();
+        let dispatch_prefill = if stats {
+            self.dispatch_totals()
+        } else {
+            DispatchTotals::default()
+        };
         let mut decode_npu_ns = 0u64;
         let t_decode = Instant::now();
 
@@ -13340,6 +13420,44 @@ mod tests {
         assert_eq!(a[..24], c[..24]);
         assert_ne!(a[24..], c[24..]);
         ensure_movi_only_diff("extra", &a, &c).unwrap();
+    }
+
+    #[test]
+    fn slot_dma_reuses_pins_past_the_size_limit() {
+        let dev: Arc<dyn AriesDevice> = Arc::new(MockDevice::new());
+        let mut alloc = BankAllocator::new(4);
+        let mut io = SharedIoArena::new(&dev, &mut alloc, 1 << 20, 1 << 20, false, true).unwrap();
+        let (in1, _) = io.add_second_slot(&dev, &mut alloc).unwrap();
+        let mut dma = SlotDma::new(&io).unwrap();
+        // More distinct sizes than the cache holds: the oldest are released, nothing fails.
+        for i in 0..(MAX_EXACT_PIN_SLOTS + 16) {
+            let bytes = vec![i as u8; 4096 + 64 * i];
+            dma.upload(in1, &bytes).unwrap();
+            assert_eq!(dma.download(in1, bytes.len()).unwrap(), bytes);
+            assert!(dma.pins.len() <= MAX_EXACT_PIN_SLOTS);
+        }
+        assert!(dma.failure().is_none());
+        dma.shutdown().unwrap();
+    }
+
+    #[test]
+    fn arena_refuses_a_dispatch_while_one_is_unconfirmed() {
+        let dev: Arc<dyn AriesDevice> = Arc::new(MockDevice::new());
+        let mut alloc = BankAllocator::new(4);
+        let mut io = SharedIoArena::new(&dev, &mut alloc, 1 << 20, 1 << 20, false, true).unwrap();
+        io.begin_dispatch(1);
+        assert!(io.ensure_usable().is_err());
+        io.end_dispatch();
+        io.ensure_usable().unwrap();
+        // A panic while the ledger is held poisons the arena.
+        io.add_second_slot(&dev, &mut alloc).unwrap();
+        let ledger = io.ledger.clone().unwrap();
+        let _ = std::thread::spawn(move || {
+            let _g = ledger.lock().unwrap();
+            panic!("held");
+        })
+        .join();
+        assert!(io.ensure_usable().is_err());
     }
 
     #[test]

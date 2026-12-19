@@ -1112,11 +1112,14 @@ impl Drop for QwenLlamaPackRunner {
             return;
         };
         let timeout_ms = self.opts.timeout_ms;
-        if self
-            .io
-            .as_mut()
-            .is_none_or(|io| io.confirm_idle(dev.as_ref(), timeout_ms))
-        {
+        // A wait that panics counts as unconfirmed, so the DDR is kept below.
+        let idle = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.io
+                .as_mut()
+                .is_none_or(|io| io.confirm_idle(dev.as_ref(), timeout_ms))
+        }))
+        .unwrap_or(false);
+        if idle {
             let _ = dev.unlock_cores(CoreSelection::all());
             return;
         }
@@ -1355,7 +1358,13 @@ impl QwenLlamaPackRunner {
 
         let lm_head = proj("lm_head", h, cfg.vocab_size)?;
         let mut io = io;
+        if opts.prefill_slots >= 2 && !opts.prefill_overlap {
+            eprintln!(
+                "  [pack-llm] no second prefill slot: overlapped prefill is off, and only it uses one"
+            );
+        }
         if opts.prefill_slots >= 2
+            && opts.prefill_overlap
             && let (Some(d), Some(arena)) = (dev.as_ref(), io.as_mut())
             && opts.shared_io
         {
@@ -1500,6 +1509,17 @@ impl QwenLlamaPackRunner {
         let slot = self.slot_dma.as_mut().map_or(Ok(()), SlotDma::shutdown);
         let arena = self.io.as_mut().map_or(Ok(()), |io| io.shutdown());
         slot.and(arena)
+    }
+
+    /// Log, once per distinct reason, that a prompt ran on one I/O slot although two were
+    /// requested.
+    fn note_one_slot(&mut self, why: String) {
+        if self.opts.prefill_slots >= 2 && self.slot_note.as_deref() != Some(why.as_str()) {
+            eprintln!(
+                "  [pack-llm] prefill pair on one I/O slot although two were requested: {why}"
+            );
+            self.slot_note = Some(why);
+        }
     }
 
     /// Use the model's chat template. Qwen3 and Qwen3.5 include an empty thought block by default.
@@ -1933,6 +1953,12 @@ impl QwenLlamaPackRunner {
         if self.opts.prefill_overlap && prompt_ids.len() > chunk_cap {
             self.forward_prompt_batched_overlap(prompt_ids, collect_all_xn, npu_ns, chunk_cap)
         } else {
+            if self.opts.prefill_overlap {
+                self.note_one_slot(format!(
+                    "a {}-token prompt fits one {chunk_cap}-row chunk, so there is no pair",
+                    prompt_ids.len()
+                ));
+            }
             self.forward_prompt_batched_chunked(prompt_ids, collect_all_xn, npu_ns, chunk_cap)
         }
     }
@@ -2539,15 +2565,18 @@ impl QwenLlamaPackRunner {
         } else {
             None
         };
-        let pair_two: Vec<bool> = bounds
-            .chunks(2)
-            .map(|pair| {
-                requested
-                    && setup_blocker.is_none()
-                    && pair.len() == 2
-                    && pair_blocker(pair[0].1 - pair[0].0, pair[1].1 - pair[1].0).is_none()
-            })
-            .collect();
+        // Decided only when two slots were requested; the one-slot default allocates nothing.
+        let pair_two: Vec<bool> = if requested && setup_blocker.is_none() {
+            bounds
+                .chunks(2)
+                .map(|pair| {
+                    pair.len() == 2
+                        && pair_blocker(pair[0].1 - pair[0].0, pair[1].1 - pair[1].0).is_none()
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let any_two = pair_two.iter().any(|&t| t);
         if any_two
             && slot_dma.is_none()
@@ -2557,8 +2586,8 @@ impl QwenLlamaPackRunner {
         }
         if requested {
             let note = setup_blocker.or_else(|| {
-                bounds.chunks(2).zip(&pair_two).find_map(|(pair, &two)| {
-                    (!two && pair.len() == 2)
+                bounds.chunks(2).enumerate().find_map(|(i, pair)| {
+                    (!pair_two.get(i).copied().unwrap_or(false) && pair.len() == 2)
                         .then(|| pair_blocker(pair[0].1 - pair[0].0, pair[1].1 - pair[1].0))
                         .flatten()
                 })
@@ -2585,6 +2614,7 @@ impl QwenLlamaPackRunner {
         let host_ctx = QwenPrefillHost {
             cfg,
             counters: counters.as_deref(),
+            phase_stats: opts.dispatch_stats,
             hblk: *hadamard_blk,
             embed_tokens,
             layers,
@@ -2626,7 +2656,8 @@ impl QwenLlamaPackRunner {
                 prefill_dispatch(&mut npu, &qwen_prefill_jobs(layers, k), st, overlap)
             };
         let mut res = Ok(());
-        for (pair, &two) in bounds.chunks(2).zip(&pair_two) {
+        for (i, pair) in bounds.chunks(2).enumerate() {
+            let two = pair_two.get(i).copied().unwrap_or(false);
             two_now.set(two);
             let mut a = QwenPrefillChunk::new(pair[0]);
             let mut b = pair.get(1).map(|&bounds| {
@@ -2743,7 +2774,12 @@ impl QwenLlamaPackRunner {
         }
         self.reset_state();
 
-        let dispatch_start = self.dispatch_totals();
+        let stats = self.opts.dispatch_stats;
+        let dispatch_start = if stats {
+            self.dispatch_totals()
+        } else {
+            crate::pack_llm::DispatchTotals::default()
+        };
         let mut prefill_npu_ns = 0u64;
         let t_prefill = Instant::now();
         let mut last_logits = Vec::new();
@@ -2771,7 +2807,11 @@ impl QwenLlamaPackRunner {
 
         let mut next_tok = last_logits_top5.first().map(|x| x.0 as u32).unwrap_or(0);
         let mut gen_ids = Vec::with_capacity(max_new_tokens);
-        let dispatch_prefill = self.dispatch_totals();
+        let dispatch_prefill = if stats {
+            self.dispatch_totals()
+        } else {
+            crate::pack_llm::DispatchTotals::default()
+        };
         let mut decode_npu_ns = 0u64;
         let t_decode = Instant::now();
 
@@ -2980,6 +3020,8 @@ impl QwenPrefillChunk {
 struct QwenPrefillHost<'a> {
     cfg: &'a QwenLlamaPackConfig,
     counters: Option<&'a DispatchCounters>,
+    /// Time each host phase (`--dispatch-stats` only).
+    phase_stats: bool,
     hblk: usize,
     embed_tokens: &'a HostTable,
     layers: &'a [QwenLlamaLayer],
@@ -3019,11 +3061,11 @@ impl QwenPrefillHost<'_> {
         prefill_finish(&qwen_prefill_jobs(self.layers, done), st, self.counters);
         let l = done / QWEN_PREFILL_NPU_PHASES;
         let layer = &self.layers[l];
-        let t_phase = Instant::now();
+        let t_phase = self.phase_stats.then(Instant::now);
         let kind = done % QWEN_PREFILL_NPU_PHASES;
         let res = self.phase_body(st, kind, l, layer, states, sc, all_xns);
-        if let Some(c) = self.counters {
-            c.host_phase_since(kind, t_phase);
+        if let (Some(c), Some(t)) = (self.counters, t_phase) {
+            c.host_phase_since(kind, t);
         }
         res
     }
