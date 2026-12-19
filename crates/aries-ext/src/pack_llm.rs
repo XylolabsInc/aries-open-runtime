@@ -1245,12 +1245,28 @@ thread_local! {
 
 /// Run `f` with placement recording on for this thread and return what it recorded.
 pub(crate) fn record_placement<T>(f: impl FnOnce() -> T) -> (T, PlacementTrace) {
+    /// Turns recording off again even if `f` panics.
+    struct Off;
+    impl Drop for Off {
+        fn drop(&mut self) {
+            PLACEMENT.with(|p| *p.borrow_mut() = None);
+        }
+    }
     PLACEMENT.with(|p| *p.borrow_mut() = Some(PlacementRecorder::default()));
+    let off = Off;
     let out = f();
     let rec = PLACEMENT
         .with(|p| p.borrow_mut().take())
         .unwrap_or_default();
+    drop(off);
     (out, rec.trace)
+}
+
+/// Feed `bytes` into a placement digest behind its length, so adjacent fields cannot run together.
+fn digest_field(h: &mut sha2::Sha256, bytes: &[u8]) {
+    use sha2::Digest;
+    h.update((bytes.len() as u64).to_le_bytes());
+    h.update(bytes);
 }
 
 fn placement_arena(args: ArenaArgs) {
@@ -1299,23 +1315,57 @@ fn placement_end(proj: &ShardedProj) {
             return;
         };
         use sha2::Digest;
+        h.update(b"aries-placement-v2");
         for sg in &proj.shards {
-            h.update(sg.name.as_bytes());
+            digest_field(&mut h, sg.name.as_bytes());
             h.update(sg.in_ddr_addr.to_le_bytes());
             h.update(sg.out_ddr_addr.to_le_bytes());
+            // Host-side metadata that shapes what the probe writes and expects.
+            digest_field(
+                &mut h,
+                format!(
+                    "{:?} k={} n={} in16={} out16={} in={} out={} in_scale={:08x} w_l2={:08x}",
+                    sg.exec_mode,
+                    sg.k,
+                    sg.n,
+                    sg.in_is_16,
+                    sg.out_is_16,
+                    sg.in_bytes,
+                    sg.out_bytes,
+                    sg.in_scale.to_bits(),
+                    sg.max_w_l2.to_bits()
+                )
+                .as_bytes(),
+            );
+            let scales: Vec<u8> = sg.out_scales.iter().flat_map(|v| v.to_le_bytes()).collect();
+            digest_field(&mut h, &scales);
             for d in &sg._ddr {
                 h.update(d.phy_addr().to_le_bytes());
                 h.update(d.byte_size().to_le_bytes());
             }
             for (seq, boot) in &sg.imem_boots {
                 h.update((*seq as u64).to_le_bytes());
-                h.update(boot);
+                digest_field(&mut h, boot);
             }
             for v in &sg.prefill_variants {
-                h.update((v.rows as u64).to_le_bytes());
+                digest_field(
+                    &mut h,
+                    format!(
+                        "rows={} {:?} {:?} ksl={} in_row={} out_row={} in={} out={}",
+                        v.rows,
+                        v.input_layout,
+                        v.output_layout,
+                        v.k_super_lim,
+                        v.in_row_bytes,
+                        v.out_row_bytes,
+                        v.in_bytes,
+                        v.out_bytes
+                    )
+                    .as_bytes(),
+                );
                 for (seq, boot) in &v.imem_boots {
                     h.update((*seq as u64).to_le_bytes());
-                    h.update(boot);
+                    digest_field(&mut h, boot);
                 }
             }
         }
@@ -11672,6 +11722,27 @@ mod tests {
             ..point
         };
         assert!(alloc.restore(&wrong_banks).is_err());
+    }
+
+    #[test]
+    fn placement_recording_stops_when_the_recorded_load_panics() {
+        let res = std::panic::catch_unwind(|| record_placement(|| panic!("load panicked")));
+        assert!(res.is_err());
+        assert!(PLACEMENT.with(|p| p.borrow().is_none()));
+        let ((), trace) = record_placement(|| ());
+        assert!(trace.loads.is_empty() && trace.arena.is_none());
+    }
+
+    #[test]
+    fn placement_digest_fields_are_length_prefixed() {
+        use sha2::Digest;
+        let mut a = <sha2::Sha256 as Digest>::new();
+        digest_field(&mut a, b"ab");
+        digest_field(&mut a, b"c");
+        let mut b = <sha2::Sha256 as Digest>::new();
+        digest_field(&mut b, b"a");
+        digest_field(&mut b, b"bc");
+        assert_ne!(a.finalize(), b.finalize());
     }
 
     #[test]
