@@ -205,6 +205,9 @@ enum Command {
         /// Scratch-region DMA transfers issued while each such dispatch runs
         #[arg(long, default_value_t = 0)]
         dma_noise_reps: usize,
+        /// DDR bank of the scratch region (default: where the driver places it)
+        #[arg(long)]
+        scratch_bank: Option<usize>,
         /// Comma-separated modes per projection and repeat: seq, split, split_dma, split_dma_read
         #[arg(long, default_value = "seq")]
         modes: String,
@@ -1569,6 +1572,7 @@ fn main() -> ExitCode {
             repeats,
             dma_noise_bytes,
             dma_noise_reps,
+            scratch_bank,
             modes,
             reference_dir,
             write_reference,
@@ -1599,6 +1603,7 @@ fn main() -> ExitCode {
                 repeats,
                 dma_noise_bytes,
                 dma_noise_reps,
+                scratch_bank,
                 modes: modes
                     .split(',')
                     .map(str::trim)

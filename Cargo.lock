@@ -75,6 +75,7 @@ dependencies = [
  "aries-prof",
  "aries-rt",
  "crc32fast",
+ "libc",
  "lz4_flex",
  "memmap2",
  "serde",

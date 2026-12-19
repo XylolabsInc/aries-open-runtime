@@ -1360,6 +1360,22 @@ impl DdrAllocation {
     }
 
     /// Skip `free_ddr` on drop once `switch` is set (see [`DdrKeepSwitch`]).
+    /// Free the region now and report the result; `Drop` then does nothing. A region whose keep
+    /// switch is set stays allocated and returns `Ok`. On an error `Drop` tries once more.
+    pub fn try_free(&mut self) -> Result<()> {
+        if self.keep_switch.as_ref().is_some_and(DdrKeepSwitch::is_set) {
+            return Ok(());
+        }
+        self.device
+            .free_ddr(self.phy_addr)
+            .map_err(RuntimeError::Ioctl)?;
+        let done = DdrKeepSwitch::new();
+        done.keep_allocated();
+        self.keep_switch = Some(done);
+        self.fault_guard = None;
+        Ok(())
+    }
+
     pub fn attach_keep_switch(&mut self, switch: DdrKeepSwitch) {
         self.keep_switch = Some(switch);
     }

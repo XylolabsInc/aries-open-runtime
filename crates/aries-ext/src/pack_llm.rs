@@ -1027,7 +1027,7 @@ impl BankAllocator {
             .ok_or_else(|| ExtRuntimeError::Validation(format!("DDR span {span} exceeds one bank")))
     }
 
-    fn alloc_in_bank(
+    pub(crate) fn alloc_in_bank(
         &mut self,
         dev: &Arc<dyn AriesDevice>,
         preferred_bank: usize,
