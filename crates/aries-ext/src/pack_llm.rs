@@ -1799,9 +1799,12 @@ impl SharedIoArena {
     }
 
     /// Release the second slot (no projection took a copy), so dispatches keep no ledger.
-    pub(crate) fn drop_second_slot(&mut self) {
-        self.slot1 = None;
+    /// Returns the bytes released.
+    pub(crate) fn drop_second_slot(&mut self) -> u64 {
         self.ledger = None;
+        self.slot1
+            .take()
+            .map_or(0, |(i, o)| i.byte_size().saturating_add(o.byte_size()))
     }
 
     /// `(input, output)` bytes of each slot.
@@ -3037,17 +3040,19 @@ fn trace_stream_dmas(
                 pc += 1;
             }
             0x48 => {
-                let v = r[rs_i].and_then(|x| match (hi >> 20) & 0xf {
-                    0x0 | 0x1 => Some(x.wrapping_add(lo)),
-                    0x2 => Some(x.wrapping_shl(lo & 31)),
-                    0x4 => Some(x.wrapping_shr(lo & 31)),
-                    0x8 | 0x9 => Some(x.wrapping_mul(lo)),
-                    0xa => Some(x & lo),
-                    _ => None,
-                });
-                if v.is_none() && r[rs_i].is_some() {
-                    return Err(format!("ALU_IMM sub-op at word {pc} not modelled"));
+                let sub = (hi >> 20) & 0xf;
+                if !matches!(sub, 0x0 | 0x1 | 0x2 | 0x4 | 0x8 | 0x9 | 0xa) {
+                    return Err(format!(
+                        "ALU_IMM sub-op 0x{sub:x} at word {pc} not modelled"
+                    ));
                 }
+                let v = r[rs_i].map(|x| match sub {
+                    0x0 | 0x1 => x.wrapping_add(lo),
+                    0x2 => x.wrapping_shl(lo & 31),
+                    0x4 => x.wrapping_shr(lo & 31),
+                    0x8 | 0x9 => x.wrapping_mul(lo),
+                    _ => x & lo,
+                });
                 set_reg(&mut r, rd, v);
                 pc += 1;
             }
@@ -3091,8 +3096,9 @@ fn trace_stream_dmas(
             }
             0x0c if lo & 0x0001_0000 != 0 => {
                 let sync = hi & 0x001f_ffff == 0 && matches!(lo, 0x0001_0000 | 0x0001_0001);
+                // Only the destination register field (bits 23-28) may vary.
                 let local_bell = hi == 0x0c20_0000
-                    && lo & 0x0001_0fff == 0x0001_0800
+                    && lo & !(0x3f << 23) == 0x0001_0800
                     && r[((lo >> 23) & 0x3f) as usize] == Some(SRAM_DONE_DOORBELL);
                 let global_bell = hi == 0x0c00_0000 && lo == 0x0101_0801;
                 let global_sync = hi == 0x0c00_0410 && lo == 0x2005_0001;
@@ -3180,7 +3186,8 @@ fn traced_ddr_extent(
 /// region is refused, and any other DDR extent must stay the same and may not reach an
 /// instruction stream in `streams` (code that was not moved still runs with the slot-0 I/O).
 /// No slot-0 extent may reach `slot1` (the second slot's I/O and stream copies), so slot-1
-/// transfers beside a slot-0 dispatch never race it.
+/// transfers beside a slot-0 dispatch never race it, and no store outside the I/O may reach
+/// code. `moved` lists the input slot first, then the output slot, then the streams.
 fn check_slot1_trace(
     label: &str,
     orig: &[TracedDma],
@@ -3216,9 +3223,9 @@ fn check_slot1_trace(
         ) {
             return fail(format!("DMA at word {w} changes shape in the copy"));
         }
-        for (bo, ao, so, bc, ac) in [
-            (o.bank_src, o.src, o.src_stride, c.bank_src, c.src),
-            (o.bank_dst, o.dst, o.dst_stride, c.bank_dst, c.dst),
+        for (is_dst, bo, ao, so, bc, ac) in [
+            (false, o.bank_src, o.src, o.src_stride, c.bank_src, c.src),
+            (true, o.bank_dst, o.dst, o.dst_stride, c.bank_dst, c.dst),
         ] {
             let ext = |bank, base| {
                 traced_ddr_extent(bank, base, so, o.chunk_len, o.num_lines)
@@ -3227,6 +3234,25 @@ fn check_slot1_trace(
             match (ext(bo, ao)?, ext(bc, ac)?) {
                 (None, None) if (bo, ao) == (bc, ac) => {}
                 (Some(eo), Some(ec)) => {
+                    // Narrowed scope (review R4-2): no DMA may write into code, slot 0's or any
+                    // copy's, so a verified copy cannot change before it runs. A store inside
+                    // the slot-0 I/O (`moved[0..2]`, the input and output slots) is data.
+                    let io_store = moved
+                        .iter()
+                        .take(2)
+                        .any(|&(s, e, _)| eo.0 >= s && eo.1 <= e);
+                    if is_dst
+                        && !io_store
+                        && streams
+                            .iter()
+                            .chain(slot1.iter())
+                            .any(|&(s, e)| (eo.0 < e && s < eo.1) || (ec.0 < e && s < ec.1))
+                    {
+                        return fail(format!(
+                            "DMA at word {w} stores into a code region at 0x{:010x}",
+                            eo.0
+                        ));
+                    }
                     if slot1.iter().any(|&(s, e)| eo.0 < e && s < eo.1) {
                         return fail(format!(
                             "slot-0 DMA at word {w} reaches second-slot memory at 0x{:010x}",
@@ -4636,6 +4662,24 @@ fn attach_second_slot(
     let mut new_boots = Vec::new();
     for v in gv.variants.iter().filter(|v| v.rows > 1) {
         let label = format!("{name}[prefill_m{}]", v.rows);
+        // Narrowed scope (review R4-1): a variant started through an IMEM bootstrap, which
+        // loads its stream over itself and hands over to it, keeps one slot. The trace does not
+        // yet prove which bytes that load leaves in IMEM, so a slot-1 dispatch could run
+        // instructions left there by a slot-0 dispatch.
+        #[cfg(test)]
+        let handoff_ok = tests::ALLOW_IMEM_HANDOFF.with(std::cell::Cell::get);
+        #[cfg(not(test))]
+        let handoff_ok = false;
+        if !handoff_ok
+            && bundle
+                .instruction_blobs
+                .iter()
+                .any(|b| b.variant_id == Some(v.id) && b.kind == BlobKind::ImemBootstrap)
+        {
+            return Err(ExtRuntimeError::Validation(format!(
+                "{label}: starts through an IMEM bootstrap handoff, not yet proven isolated"
+            )));
+        }
         let mut instr: Vec<(u64, &aries_mxq::BlobDesc)> = Vec::new();
         for blob in bundle
             .instruction_blobs
@@ -6396,15 +6440,19 @@ impl PrefillNpu<'_> {
 }
 
 /// Dequantize a deferred single-dispatch output into row-major `[rows, n]`.
-fn finish_raw_rows(proj: &ShardedProj, raw: &RawRows, dst_rows: &mut [f32]) {
-    assert!(
-        raw.in_slot.is_none(),
-        "prefill output still in its arena slot: prefill_flush must read it first"
-    );
+fn finish_raw_rows(proj: &ShardedProj, raw: &RawRows, dst_rows: &mut [f32]) -> Result<()> {
+    if raw.in_slot.is_some() {
+        return Err(ExtRuntimeError::Validation(
+            "prefill output still in its arena slot: prefill_flush must read it first".into(),
+        ));
+    }
     let shard = &proj.shards[0];
-    let var = shard
-        .variant_for_rows(raw.m_rows)
-        .expect("validated batched variant");
+    let var = shard.variant_for_rows(raw.m_rows).ok_or_else(|| {
+        ExtRuntimeError::Validation(format!(
+            "{}: no batched variant for {} rows",
+            shard.name, raw.m_rows
+        ))
+    })?;
     dequant_batched_shard_into(
         shard,
         var,
@@ -6416,6 +6464,7 @@ fn finish_raw_rows(proj: &ShardedProj, raw: &RawRows, dst_rows: &mut [f32]) {
         0,
         dst_rows,
     );
+    Ok(())
 }
 
 /// Quantize the inputs of NPU phase `jobs` ahead of its dispatch (host only; device backends).
@@ -6559,17 +6608,19 @@ pub(crate) fn prefill_finish<B: Copy, S: PrefillChunk<B>>(
     jobs: &[PrefillJob<'_, B>],
     st: &mut S,
     counters: Option<&DispatchCounters>,
-) {
+) -> Result<()> {
     for (i, raw) in std::mem::take(st.pending()) {
         let job = &jobs[i];
         let mut out = std::mem::take(st.buf(job.output));
         let t_dequant = Instant::now();
-        finish_raw_rows(job.proj, &raw, &mut out);
+        let res = finish_raw_rows(job.proj, &raw, &mut out);
         if let Some(c) = counters {
             c.dequant_since(t_dequant);
         }
         *st.buf(job.output) = out;
+        res?;
     }
+    Ok(())
 }
 
 /// Split `[0, len)` into consecutive batched-prefill chunks of at most `cap` rows.
@@ -11159,7 +11210,7 @@ impl Gemma4PrefillHost<'_> {
     ) -> Result<()> {
         let has_ple = self.cfg.has_ple();
         if k > 0 {
-            prefill_finish(&plan.jobs(k - 1), st, self.counters);
+            prefill_finish(&plan.jobs(k - 1), st, self.counters)?;
         }
         if k == 0 {
             self.embed(st, prompt_ids);
@@ -13480,6 +13531,7 @@ mod tests {
 
     #[test]
     fn second_slot_copies_may_differ_only_in_movi_addresses() {
+        ALLOW_IMEM_HANDOFF.with(|f| f.set(true));
         let stream = |a: u32, b: u32, c: u32| {
             [
                 word(0x2000_0015, a),
@@ -16767,6 +16819,10 @@ mod tests {
         /// Make `build_synthetic_gemm_variants_global8_mxq` emit reloc patches for every address
         /// a stream holds (input, output, local streams), as compiled packs do.
         static SYNTH_FULL_RELOC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Let the tests that check the copy and trace logic past the IMEM-handoff refusal
+        /// (tests only).
+        pub(crate) static ALLOW_IMEM_HANDOFF: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
         /// The last reason a projection kept one slot (tests only).
         pub(crate) static LAST_SLOT_REFUSAL: std::cell::RefCell<Option<String>> =
             const { std::cell::RefCell::new(None) };
@@ -17150,6 +17206,7 @@ mod tests {
     /// the relocated MOVI words, so a copy still pointing at slot 0 would show up as a mismatch.
     #[test]
     fn two_prefill_slots_match_one_slot_bit_for_bit() {
+        ALLOW_IMEM_HANDOFF.with(|f| f.set(true));
         SYNTH_FULL_RELOC.with(|f| f.set(true));
         let pack = synthetic_mxqv8_qwen3_pack_with(&[4, 8], false);
         SYNTH_FULL_RELOC.with(|f| f.set(false));
@@ -17198,6 +17255,7 @@ mod tests {
     /// and boots of a one-slot load.
     #[test]
     fn second_slot_leaves_slot0_placement_unchanged() {
+        ALLOW_IMEM_HANDOFF.with(|f| f.set(true));
         SYNTH_FULL_RELOC.with(|f| f.set(true));
         let pack = synthetic_mxqv8_qwen3_pack_with(&[4, 8], false);
         SYNTH_FULL_RELOC.with(|f| f.set(false));
@@ -17370,10 +17428,37 @@ mod tests {
         );
     }
 
+    /// Narrowed scope: a variant started through an IMEM bootstrap keeps one slot.
+    #[test]
+    fn second_slot_refuses_imem_bootstrap_handoff() {
+        ALLOW_IMEM_HANDOFF.with(|f| f.set(false));
+        SYNTH_FULL_RELOC.with(|f| f.set(true));
+        let pack = synthetic_mxqv8_qwen3_pack_with(&[4, 8], false);
+        SYNTH_FULL_RELOC.with(|f| f.set(false));
+        let mock = Arc::new(MockDevice::new());
+        TEST_MOCK_DEVICE.with(|d| *d.borrow_mut() = Some(mock.clone()));
+        let res = PackLlmRunner::load(
+            &pack.0,
+            PackLlmOptions {
+                backend: PackBackend::Mock,
+                max_seq_len: 32,
+                prefill_slots: 2,
+                ..PackLlmOptions::default()
+            },
+        );
+        TEST_MOCK_DEVICE.with(|d| *d.borrow_mut() = None);
+        assert!(res.is_ok());
+        let why = LAST_SLOT_REFUSAL
+            .with(|r| r.borrow_mut().take())
+            .expect("a refusal");
+        assert!(why.contains("IMEM bootstrap handoff"), "{why}");
+    }
+
     /// A relocated word whose address lies in a moved region but is patched against another
     /// region's base would keep a slot-0 reference in the copy; that projection keeps one slot.
     #[test]
     fn second_slot_refuses_misbased_references() {
+        ALLOW_IMEM_HANDOFF.with(|f| f.set(true));
         SYNTH_FULL_RELOC.with(|f| f.set(true));
         SYNTH_MISBASED_IN.with(|f| f.set(true));
         let pack = synthetic_mxqv8_qwen3_pack_with(&[4, 8], false);
@@ -17405,6 +17490,7 @@ mod tests {
     /// keeps one slot.
     #[test]
     fn second_slot_refuses_streams_without_io_relocation() {
+        ALLOW_IMEM_HANDOFF.with(|f| f.set(true));
         let pack = synthetic_mxqv8_qwen3_pack_with(&[4, 8], false);
         let mock = Arc::new(MockDevice::new());
         TEST_MOCK_DEVICE.with(|d| *d.borrow_mut() = Some(mock.clone()));
@@ -18163,7 +18249,7 @@ mod tests {
             assert_eq!(calls, 1);
             assert_eq!(st.pending.len(), 1);
             let before = io.counters().totals();
-            prefill_finish(&jobs, &mut st, Some(&io.counters()));
+            prefill_finish(&jobs, &mut st, Some(&io.counters())).unwrap();
             assert!(st.pending.is_empty());
             let report = io.counters().totals().since(before);
             assert_eq!(report.dispatches, 0);
