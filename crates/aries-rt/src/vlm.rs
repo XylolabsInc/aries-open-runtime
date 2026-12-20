@@ -473,6 +473,11 @@ impl VlmRunner {
     }
 
     /// Run multimodal image encoding + embedding splice + autoregressive text generation on NPU.
+    /// Decode past end-of-sequence ids until `max_new_tokens` (fixed-length benchmarks).
+    pub fn set_ignore_eos(&mut self, on: bool) {
+        self.llm.set_ignore_eos(on);
+    }
+
     pub fn generate(
         &mut self,
         img: &RgbImage,

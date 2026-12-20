@@ -126,6 +126,9 @@ enum Command {
         max_new: usize,
         #[arg(long, default_value_t = 0.0)]
         temperature: f32,
+        /// Keep decoding past end-of-sequence IDs until --max-new (fixed-length benchmarks)
+        #[arg(long)]
+        ignore_eos: bool,
         #[command(flatten)]
         profile: ProfileArgs,
         #[arg(long)]
@@ -1596,6 +1599,7 @@ fn main() -> ExitCode {
             mode,
             max_new,
             temperature,
+            ignore_eos,
             profile,
             json,
         } => cmd_vlm(
@@ -1608,6 +1612,7 @@ fn main() -> ExitCode {
             &mode,
             max_new,
             temperature,
+            ignore_eos,
             &profile,
             json,
         ),
@@ -2169,6 +2174,7 @@ fn cmd_vlm(
     mode: &Option<String>,
     max_new: usize,
     temperature: f32,
+    ignore_eos: bool,
     profile: &ProfileArgs,
     json: bool,
 ) -> Result<(), String> {
@@ -2213,6 +2219,7 @@ fn cmd_vlm(
     let res = if is_qwen3_vl {
         let mut runner =
             aries_rt::Qwen3VlRunner::load(&rt, model_dir, mode_opt).map_err(|e| e.to_string())?;
+        runner.set_ignore_eos(ignore_eos);
         if let Some(dev) = mock_dev {
             let text_model = runner.text_model().clone();
             let out_desc = text_model
@@ -2242,6 +2249,7 @@ fn cmd_vlm(
     } else if is_qwen25_vl {
         let mut runner =
             aries_rt::Qwen25VlRunner::load(&rt, model_dir, mode_opt).map_err(|e| e.to_string())?;
+        runner.set_ignore_eos(ignore_eos);
         if let Some(dev) = mock_dev {
             let text_model = runner.llm().model().clone();
             let out_desc = text_model
@@ -2271,6 +2279,7 @@ fn cmd_vlm(
     } else {
         let mut runner =
             aries_rt::VlmRunner::load(&rt, model_dir, mode_opt).map_err(|e| e.to_string())?;
+        runner.set_ignore_eos(ignore_eos);
         if let Some(dev) = mock_dev {
             let text_model = runner.llm().model().clone();
             let out_desc = text_model

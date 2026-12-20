@@ -488,6 +488,8 @@ pub struct Qwen3VlRunner {
     pos_embed_dim: usize,
     tokenizer: SimpleTokenizer,
     eos_ids: Vec<u32>,
+    /// Keep decoding past end-of-sequence ids until `max_new_tokens` (fixed-length benchmarks).
+    ignore_eos: bool,
     vision_cfg: HfVisionConfig,
     text_cfg: HfAriesConfig,
     image_mean: [f32; 3],
@@ -696,6 +698,7 @@ impl Qwen3VlRunner {
             pos_embed_dim,
             tokenizer,
             eos_ids,
+            ignore_eos: false,
             vision_cfg,
             text_cfg,
             image_mean,
@@ -819,6 +822,11 @@ impl Qwen3VlRunner {
     }
 
     /// Run single- or multi-image Qwen3-VL generation on NPU silicon.
+    /// Decode past end-of-sequence ids until `max_new_tokens` (fixed-length benchmarks).
+    pub fn set_ignore_eos(&mut self, on: bool) {
+        self.ignore_eos = on;
+    }
+
     pub fn generate_multi_image(
         &mut self,
         images: &[RgbImage],
@@ -1072,7 +1080,9 @@ impl Qwen3VlRunner {
         let zero_ds = vec![0.0f32; hidden];
         let mut tok_emb = Vec::with_capacity(hidden);
         let mut step_rope = vec![0.0f32; text_pe_size];
-        while llm_res.generated_tokens.len() < limit && !self.eos_ids.contains(&next) {
+        while llm_res.generated_tokens.len() < limit
+            && (self.ignore_eos || !self.eos_ids.contains(&next))
+        {
             self.embeddings.read_embedding_rows_into(
                 &self.embedding_name,
                 &[next],

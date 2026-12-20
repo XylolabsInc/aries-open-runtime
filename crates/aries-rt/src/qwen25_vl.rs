@@ -425,6 +425,11 @@ impl Qwen25VlRunner {
     }
 
     /// Run single- or multi-image Qwen2.5-VL multimodal generation on ARIES NPU silicon.
+    /// Decode past end-of-sequence ids until `max_new_tokens` (fixed-length benchmarks).
+    pub fn set_ignore_eos(&mut self, on: bool) {
+        self.llm.set_ignore_eos(on);
+    }
+
     pub fn generate_multi_image(
         &mut self,
         images: &[RgbImage],
