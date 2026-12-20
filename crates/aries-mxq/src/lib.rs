@@ -325,6 +325,52 @@ mod tests {
     }
 
     #[test]
+    fn parse_reads_and_rejects_w6_planes_metadata() {
+        let w6 = |inner: &[u8]| {
+            let mut m = b"\x81\xacw6_planes_v1".to_vec();
+            m.extend_from_slice(inner);
+            m
+        };
+        let good = w6(b"\x83\xa1k\xcd\x08\x00\xa6factor\x04\xaca16_code_max\xcd\x1f\xdf");
+        let raw = build_synthetic_mxq_v7(Some(&good), OUTPUT_SHAPES, TensorDesc::DTYPE_INT8);
+        assert_eq!(
+            MxqArchive::parse(&raw).unwrap().graph.w6_planes,
+            Some(W6PlanesMeta {
+                k: 2048,
+                factor: 4,
+                a16_code_max: 8159
+            })
+        );
+        let raw = build_synthetic_mxq_v7(Some(b"\x80"), OUTPUT_SHAPES, TensorDesc::DTYPE_INT8);
+        assert_eq!(MxqArchive::parse(&raw).unwrap().graph.w6_planes, None);
+        for (inner, key) in [
+            (&b"\x04"[..], "must be a map"),
+            (
+                &b"\x83\xa1k\xcd\x08\x00\xa6factor\x00\xaca16_code_max\xcd\x1f\xdf"[..],
+                "factor",
+            ),
+            (
+                &b"\x82\xa6factor\x04\xaca16_code_max\xcd\x1f\xdf"[..],
+                ".k ",
+            ),
+            (
+                &b"\x83\xa1k\xcd\x08\x00\xa6factor\x04\xaca16_code_max\xcd\x80\x00"[..],
+                "a16_code_max",
+            ),
+        ] {
+            let meta = w6(inner);
+            let raw = build_synthetic_mxq_v7(Some(&meta), OUTPUT_SHAPES, TensorDesc::DTYPE_INT8);
+            assert!(
+                matches!(
+                    MxqArchive::parse(&raw),
+                    Err(MxqError::InvalidFormat(ref message)) if message.contains(key)
+                ),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
     fn parse_rejects_invalid_activation_widths() {
         for (metadata, key) in [
             (&b"\x81\xabin_act_bits\x0c"[..], "in_act_bits"),

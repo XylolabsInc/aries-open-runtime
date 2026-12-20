@@ -189,6 +189,19 @@ fn default_k_super_lim() -> usize {
     32
 }
 
+/// W6-plane projection metadata inside `@MMA.mxcc_sim.w6_planes_v1`: the weights are a W4 plane
+/// and a W2 plane concatenated along `K`, so the subgraph input holds `2k` A16 channels
+/// `[factor * q ; q]` with `|q| <= a16_code_max`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct W6PlanesMeta {
+    /// Logical input channels of the projection (the subgraph input has `2k`).
+    pub k: usize,
+    /// Weight of the W4 plane.
+    pub factor: u32,
+    /// Largest A16 input code `q` the host may write.
+    pub a16_code_max: u32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelGraphMetadata {
     pub source_framework: String,
@@ -206,6 +219,8 @@ pub struct ModelGraphMetadata {
     pub out_act_bits: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gemm_variants: Option<GemmVariantsMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub w6_planes: Option<W6PlanesMeta>,
 }
 
 fn default_activation_bits() -> u8 {

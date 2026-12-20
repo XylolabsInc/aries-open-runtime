@@ -1130,6 +1130,32 @@ fn extract_graph_metadata(root: &MsgPackValue) -> Result<ModelGraphMetadata> {
         }
     };
 
+    let w6_planes = match sim.and_then(|sim| sim.get("w6_planes_v1")) {
+        None => None,
+        Some(w6) => {
+            if w6.as_map().is_none() {
+                return Err(MxqError::InvalidFormat(
+                    "@MMA mxcc_sim.w6_planes_v1 must be a map".into(),
+                ));
+            }
+            let field = |key: &str, max: u64| {
+                w6.get(key)
+                    .and_then(MsgPackValue::as_u64)
+                    .filter(|&v| (1..=max).contains(&v))
+                    .ok_or_else(|| {
+                        MxqError::InvalidFormat(format!(
+                            "@MMA mxcc_sim.w6_planes_v1.{key} must be an integer in 1..={max}"
+                        ))
+                    })
+            };
+            Some(W6PlanesMeta {
+                k: field("k", 1 << 24)? as usize,
+                factor: field("factor", 1 << 15)? as u32,
+                a16_code_max: field("a16_code_max", 32_767)? as u32,
+            })
+        }
+    };
+
     let info = root.get("info");
     let source_framework = info
         .and_then(|m| m.get("source"))
@@ -1203,6 +1229,7 @@ fn extract_graph_metadata(root: &MsgPackValue) -> Result<ModelGraphMetadata> {
         in_act_bits,
         out_act_bits,
         gemm_variants,
+        w6_planes,
     })
 }
 
