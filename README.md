@@ -17,7 +17,13 @@
   <a href="https://github.com/XylolabsInc/aries-open-runtime/blob/main/docs/README.md"><img src="https://img.shields.io/badge/docs-read-007ec6" alt="Documentation"></a>
 </p>
 
-Pure-Rust runtime (`aries-rt` and `libaries_open_rt`) for Mobilint ARIES (MLA100) over [aries-open-driver](https://github.com/XylolabsInc/aries-open-driver). Build, install, verify on the mock device, and run a published `.mxqpack` LLM in three commands:
+Pure-Rust runtime (`aries-rt` and `libaries_open_rt`) for Mobilint ARIES (MLA100) over [aries-open-driver](https://github.com/XylolabsInc/aries-open-driver). Install the prebuilt Linux `x86_64` binary in one command (no Rust toolchain needed):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/XylolabsInc/aries-open-runtime/main/scripts/install.sh | bash -s -- --prebuilt
+```
+
+Or build from source and run a published `.mxqpack` LLM:
 
 ```sh
 git clone https://github.com/XylolabsInc/aries-open-runtime.git && cd aries-open-runtime
@@ -31,9 +37,10 @@ Pass `--mock` or `--cpu-sim` to `scripts/run-hf.sh` (or `aries-rt`) to run witho
 
 ## Install and start
 
-Requires Rust 1.98+ (Edition 2024). On Linux hardware, install [aries-open-driver](https://github.com/XylolabsInc/aries-open-driver) first (`sudo ./install.sh`).
+Prebuilt Linux `x86_64` binaries need no Rust toolchain (`--prebuilt`); building from source requires Rust 1.98+ (Edition 2024). On Linux hardware, install [aries-open-driver](https://github.com/XylolabsInc/aries-open-driver) first (`sudo ./install.sh`).
 
 ```sh
+./scripts/install.sh --prebuilt      # downloads verified Linux x86_64 release tarball to ~/.local/bin
 ./scripts/install.sh                 # builds release aries-rt, installs to ~/.local/bin, runs selftest --mock
 ./scripts/install.sh --with-ffi      # also installs libaries_open_rt and aries_open_rt.h
 
