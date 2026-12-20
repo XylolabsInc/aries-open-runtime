@@ -1526,6 +1526,95 @@ const MAX_FAILED_EXACT_PINS: usize = 64;
 /// Per-bank whole-resident DDR cap (`56 MiB` per bank, `224 MiB` across 4 banks) enforced on
 /// resident subgraph allocations before allocating device DDR.
 const MAX_BANK_RESIDENT_BYTES: u64 = 56 * 1024 * 1024;
+/// Per-bank resident cap for packs built before the compiler adopted the 56 MiB budget
+/// (2026-12-18). Their 4-core bundles keep a quarter of `lm_head` in one bank (63-150 MiB); they
+/// ran on silicon with runtimes f632dec1 and 3713242b, before c563126 added the cap. 512 MiB is
+/// about 3.4x the largest listed shard (Qwen3-8B `lm_head_s0`, 149 MiB).
+const LEGACY_BANK_RESIDENT_BYTES: u64 = 512 * 1024 * 1024;
+/// Setting this to `1` applies the legacy cap to any pack, for local bundles built before the budget.
+pub(crate) const LEGACY_BANK_SPAN_ENV: &str = "ARIES_ALLOW_LEGACY_BANK_SPAN";
+/// Published `Xylolabs/*-Mobilint-ARIES` 4-core bundles built before the budget whose single-bank
+/// `lm_head` shards exceed it (the Qwen3 and Llama ones; the Gemma 4-core shards fit), keyed by the
+/// SHA-256 of their first MiB ([`MxqPackArchive::head_fingerprint`]). They load with the legacy cap
+/// without any flag.
+const LEGACY_BANK_SPAN_PACKS: &[(&str, &str)] = &[
+    (
+        "1a99e959a21703c592a8d834bf3d457b2f08260ffcd7645bd3940dead13642b9",
+        "Xylolabs/Llama-3.1-8B-Instruct-Mobilint-ARIES/llama31_8b_w8a16_4core.mxqpack",
+    ),
+    (
+        "ed931451bd81aa75a400f34aa7ea38a631bfb1b6dd60a322200add30538fd91b",
+        "Xylolabs/Llama-3.1-8B-Instruct-Mobilint-ARIES/w8a8/llama31_8b_w8a8_4core.mxqpack",
+    ),
+    (
+        "b38d5b34bb906c042e7c838861cda3823822b7ea641c4f3cb4f37efd7fe0a2e8",
+        "Xylolabs/Llama-3.2-1B-Instruct-Mobilint-ARIES/w8a8/llama32_1b_w8a8_4core.mxqpack",
+    ),
+    (
+        "5f02c79b7a695c8ac1ff91d43dcb989a28f1a8d1a98527e72452391b0f6de794",
+        "Xylolabs/Llama-3.2-3B-Instruct-Mobilint-ARIES/llama32_3b_w8a16_4core.mxqpack",
+    ),
+    (
+        "eacd39d2cc717d5d869e17d24e1b55e9305b0df4d4b86ec974020057da37419e",
+        "Xylolabs/Qwen3-1.7B-Mobilint-ARIES/w8a8/qwen3_1p7b_w8a8_4core.mxqpack",
+    ),
+    (
+        "6153f85f5cd54da3cbafb8c098ebcc8a2bc4f6145c65ce7250b09d728c21b8b7",
+        "Xylolabs/Qwen3-4B-Mobilint-ARIES/qwen3_4b_w8a16_4core.mxqpack",
+    ),
+    (
+        "682b7d900f4121ef5e5a42c4efc804c0348b968b0c2cd32744835d8602cfb4c0",
+        "Xylolabs/Qwen3-4B-Mobilint-ARIES/w8a8/qwen3_4b_w8a8_4core.mxqpack",
+    ),
+    (
+        "2440bbc6cab1a2fb4013cd78d9ed1226c7340792a69599d3285fca6bd55b17cd",
+        "Xylolabs/Qwen3-8B-Mobilint-ARIES/qwen3_8b_w8a16_4core.mxqpack",
+    ),
+    (
+        "5ee14a641ccaf26d0850fd72d111ee935a0b6f247ed454f276098b7dcaa9cfd4",
+        "Xylolabs/Qwen3-8B-Mobilint-ARIES/w8a8/qwen3_8b_w8a8_4core.mxqpack",
+    ),
+];
+
+fn hex32(bytes: &[u8; 32]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Per-bank resident cap for a pack with this head fingerprint: the legacy cap for a published
+/// pre-budget pack or under the opt-in variable, else the 56 MiB budget.
+fn bank_cap_for(head_fingerprint: &[u8; 32], env_opt_in: bool) -> BankCap {
+    let fp = hex32(head_fingerprint);
+    if let Some((_, name)) = LEGACY_BANK_SPAN_PACKS.iter().find(|(head, _)| *head == fp) {
+        BankCap::Legacy(name)
+    } else if env_opt_in {
+        BankCap::Legacy(LEGACY_BANK_SPAN_ENV)
+    } else {
+        BankCap::Budget
+    }
+}
+
+fn bank_resident_cap(reader: &MxqPackArchive) -> BankCap {
+    let opt_in = std::env::var(LEGACY_BANK_SPAN_ENV).is_ok_and(|v| v == "1");
+    bank_cap_for(&reader.head_fingerprint(), opt_in)
+}
+
+/// Which per-bank resident cap a subgraph load enforces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BankCap {
+    /// The 56 MiB budget of packs built since 2026-12-18.
+    Budget,
+    /// The pre-budget cap, with the reason (published pack name or the opt-in variable).
+    Legacy(&'static str),
+}
+
+impl BankCap {
+    fn per_bank(self) -> u64 {
+        match self {
+            Self::Budget => MAX_BANK_RESIDENT_BYTES,
+            Self::Legacy(_) => LEGACY_BANK_RESIDENT_BYTES,
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 struct WaveRead {
@@ -4285,6 +4374,7 @@ fn load_subgraph_archive(
     alloc: &mut BankAllocator,
     shared_io: Option<(u64, u64)>,
     tracing: bool,
+    bank_cap: BankCap,
 ) -> Result<ResidentSubgraph> {
     validate_subgraph_activations(name, archive, allow_a16, allow_batched)?;
     let exec_mode = select_pack_exec_mode(archive);
@@ -4493,7 +4583,8 @@ fn load_subgraph_archive(
 
     // Enforce the whole-resident 56 MiB per-bank / 224 MiB 4-bank allocation cap (including
     // weights, params, all variant instruction streams, and 64 KiB BankAllocator rounding) BEFORE
-    // allocating device DDR.
+    // allocating device DDR. Published pre-budget packs use the legacy cap (see `BankCap`).
+    let per_bank_cap = bank_cap.per_bank();
     let resident_windows = archive.resident_bank_windows(exec_mode, &[in_compiled, out_compiled]);
     let mut resident_active = 0u64;
     let mut resident_total = 0u64;
@@ -4502,11 +4593,24 @@ fn load_subgraph_archive(
             let len = end.saturating_sub(start);
             if len > 0 {
                 let aligned = BankAllocator::aligned_span(len)?;
-                if aligned > MAX_BANK_RESIDENT_BYTES {
+                if aligned > per_bank_cap {
+                    let hint = match bank_cap {
+                        BankCap::Budget if aligned <= LEGACY_BANK_RESIDENT_BYTES => format!(
+                            "; a pack built before the 56 MiB budget (2026-12-18) can load with {LEGACY_BANK_SPAN_ENV}=1"
+                        ),
+                        _ => String::new(),
+                    };
                     return Err(ExtRuntimeError::Validation(format!(
-                        "{name}: bank {b} resident DDR allocation ({aligned} B) exceeds {} MiB per-bank cap",
-                        MAX_BANK_RESIDENT_BYTES / (1024 * 1024)
+                        "{name}: bank {b} resident DDR allocation ({aligned} B) exceeds {} MiB per-bank cap{hint}",
+                        per_bank_cap / (1024 * 1024)
                     )));
+                }
+                if aligned > MAX_BANK_RESIDENT_BYTES
+                    && let BankCap::Legacy(why) = bank_cap
+                {
+                    eprintln!(
+                        "aries-ext: {name}: bank {b} resident {aligned} B is over the 56 MiB budget; allowed for a pre-budget pack ({why})"
+                    );
                 }
                 resident_active += 1;
                 resident_total = resident_total.checked_add(aligned).ok_or_else(|| {
@@ -4516,9 +4620,9 @@ fn load_subgraph_archive(
         }
     }
     let resident_cap = if resident_active > 1 {
-        4 * MAX_BANK_RESIDENT_BYTES
+        4 * per_bank_cap
     } else {
-        MAX_BANK_RESIDENT_BYTES
+        per_bank_cap
     };
     if resident_total > resident_cap {
         return Err(ExtRuntimeError::Validation(format!(
@@ -5308,7 +5412,16 @@ fn load_subgraph(
 ) -> Result<ResidentSubgraph> {
     let archive = MxqArchive::parse(mxq_bytes)?;
     load_subgraph_archive(
-        name, &archive, allow_a16, false, backend, dev, alloc, shared_io, false,
+        name,
+        &archive,
+        allow_a16,
+        false,
+        backend,
+        dev,
+        alloc,
+        shared_io,
+        false,
+        BankCap::Budget,
     )
 }
 
@@ -5430,6 +5543,7 @@ fn load_sharded_proj_inner(
 ) -> Result<ShardedProj> {
     let allow_a16 = reader.has_required_feature(FEATURE_A16_S8S8_V1);
     let allow_batched = reader.has_required_feature(FEATURE_BATCHED_GEMM_V1);
+    let bank_cap = bank_resident_cap(reader);
     let active_arena = io.filter(|a| a.shared_io_enabled);
     let effective_shared_io = io.map_or(shared_io, |a| a.shared_io_enabled);
     let shared_base = active_arena.map(|a| (a.in_phy, a.out_phy));
@@ -5448,6 +5562,7 @@ fn load_sharded_proj_inner(
             alloc,
             shared_base,
             trace.is_some(),
+            bank_cap,
         )?;
         if let Some(trace) = trace {
             trace.sink.note_mode(sg.exec_mode);
@@ -5511,6 +5626,7 @@ fn load_sharded_proj_inner(
             alloc,
             sio,
             trace.is_some(),
+            bank_cap,
         )?;
         if let Some(trace) = trace {
             trace.sink.note_mode(sg.exec_mode);
@@ -20800,6 +20916,7 @@ pub(crate) mod tests {
             &mut alloc,
             Some((io.in_phy, io.out_phy)),
             false,
+            BankCap::Budget,
         )
         .unwrap();
         let shards = [sg];
@@ -21209,6 +21326,7 @@ pub(crate) mod tests {
                 &mut alloc,
                 Some((io.in_phy, io.out_phy)),
                 false,
+                BankCap::Budget,
             )
             .unwrap();
             let proj = ShardedProj {
@@ -21372,32 +21490,36 @@ pub(crate) mod tests {
             false,
         );
 
-        let load_mutated = |mutate: &dyn Fn(&mut MxqArchive)| -> Result<ResidentSubgraph> {
-            let mut archive = MxqArchive::parse(&base_bytes).unwrap();
-            mutate(&mut archive);
-            let mock = Arc::new(MockDevice::new());
-            let dev: Arc<dyn AriesDevice> = mock.clone();
-            let mut alloc = BankAllocator::new(4);
-            let res = load_subgraph_archive(
-                "mutated",
-                &archive,
-                false,
-                true,
-                &PackBackend::Mock,
-                Some(&dev),
-                &mut alloc,
-                Some((ARIES_DRAM_BASE, ARIES_DRAM_BASE + 0x10000)),
-                false,
-            );
-            if res.is_err() {
-                assert_eq!(
-                    mock.active_ddr_allocations(),
-                    0,
-                    "failed pre-load validation must not leave DDR allocated"
+        let load_mutated_cap =
+            |mutate: &dyn Fn(&mut MxqArchive), bank_cap: BankCap| -> Result<ResidentSubgraph> {
+                let mut archive = MxqArchive::parse(&base_bytes).unwrap();
+                mutate(&mut archive);
+                let mock = Arc::new(MockDevice::new());
+                let dev: Arc<dyn AriesDevice> = mock.clone();
+                let mut alloc = BankAllocator::new(4);
+                let res = load_subgraph_archive(
+                    "mutated",
+                    &archive,
+                    false,
+                    true,
+                    &PackBackend::Mock,
+                    Some(&dev),
+                    &mut alloc,
+                    Some((ARIES_DRAM_BASE, ARIES_DRAM_BASE + 0x10000)),
+                    false,
+                    bank_cap,
                 );
-            }
-            res
-        };
+                if res.is_err() {
+                    assert_eq!(
+                        mock.active_ddr_allocations(),
+                        0,
+                        "failed pre-load validation must not leave DDR allocated"
+                    );
+                }
+                res
+            };
+        let load_mutated =
+            |mutate: &dyn Fn(&mut MxqArchive)| load_mutated_cap(mutate, BankCap::Budget);
 
         // 1. Mismatched @IVG row condition vs gemm_variants_v1 metadata (swapped rows=4 vs 8).
         let err_ivg = load_mutated(&|a| {
@@ -21492,6 +21614,45 @@ pub(crate) mod tests {
         .err()
         .expect("resident span over 56 MiB/bank must fail before alloc_ddr");
         assert!(err_cap.to_string().contains("per-bank cap"), "{err_cap}");
+        assert!(
+            err_cap.to_string().contains(LEGACY_BANK_SPAN_ENV),
+            "{err_cap}"
+        );
+
+        // 6b. The same over-budget span loads under the pre-budget cap, which still bounds it.
+        let over_budget = |a: &mut MxqArchive| {
+            let params_blob = a.bundles[0]
+                .static_blobs
+                .iter_mut()
+                .find(|b| b.kind == BlobKind::Descriptor)
+                .unwrap();
+            params_blob.locations[0].npu_addr =
+                ARIES_DRAM_BASE + 0x20000 + (56 * 1024 * 1024) + 0x80000;
+        };
+        load_mutated_cap(&over_budget, BankCap::Legacy("test"))
+            .expect("a pre-budget pack loads a span over 56 MiB/bank");
+        let err_legacy = load_mutated_cap(
+            &|a: &mut MxqArchive| {
+                let params_blob = a.bundles[0]
+                    .static_blobs
+                    .iter_mut()
+                    .find(|b| b.kind == BlobKind::Descriptor)
+                    .unwrap();
+                params_blob.locations[0].npu_addr =
+                    ARIES_DRAM_BASE + 0x20000 + LEGACY_BANK_RESIDENT_BYTES + 0x80000;
+            },
+            BankCap::Legacy("test"),
+        )
+        .err()
+        .expect("a span over the legacy cap still fails");
+        assert!(
+            err_legacy.to_string().contains("per-bank cap"),
+            "{err_legacy}"
+        );
+        assert!(
+            !err_legacy.to_string().contains(LEGACY_BANK_SPAN_ENV),
+            "{err_legacy}"
+        );
 
         // 7. Swapping @INB variant IDs (0 <-> 1) while leaving @IVG and gemm_variants_v1 intact
         // must fail executable row-geometry binding before alloc_ddr.
@@ -21586,6 +21747,7 @@ pub(crate) mod tests {
                     &mut alloc,
                     Some((ARIES_DRAM_BASE, ARIES_DRAM_BASE + 0x10000)),
                     false,
+                    BankCap::Budget,
                 );
                 if res.is_err() {
                     assert_eq!(
@@ -21925,5 +22087,109 @@ pub(crate) mod tests {
                 .build_multimodal_prompt_ids("a", 0, 0, Some(false))
                 .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod legacy_bank_span_tests {
+    use super::*;
+    use crate::archive::{HEAD_FINGERPRINT_BYTES, MxqPackHeader, MxqPackManifest, TOC_ENTRY_SIZE};
+    use sha2::{Digest, Sha256};
+
+    /// Checks every published pack's first MiB against the embedded list. Run with
+    /// `ARIES_PUBLISHED_HEADS=<dir> cargo test -p aries-ext -- --ignored published_pack_heads`, where
+    /// `<dir>/fingerprints.tsv` holds `head_sha256 repo path lfs_sha256 bytes` per published pack and
+    /// `<dir>/<repo_path with '/' as '_'>.head` holds its first MiB (an HTTP range read of the file).
+    #[test]
+    #[ignore = "needs the published pack heads"]
+    fn published_pack_heads() {
+        let dir = std::path::PathBuf::from(
+            std::env::var("ARIES_PUBLISHED_HEADS").expect("set ARIES_PUBLISHED_HEADS"),
+        );
+        let tsv = std::fs::read_to_string(dir.join("fingerprints.tsv")).unwrap();
+        let (mut legacy, mut budget) = (0, 0);
+        for line in tsv.lines().filter(|l| !l.trim().is_empty()) {
+            let f: Vec<&str> = line.split('\t').collect();
+            let (head_hex, repo, path) = (f[0], f[1], f[2]);
+            let name = format!("{repo}/{path}");
+            let bytes =
+                std::fs::read(dir.join(format!("{}.head", name.replace('/', "_")))).unwrap();
+            assert_eq!(bytes.len(), HEAD_FINGERPRINT_BYTES, "{name}: short head");
+            let fp: [u8; 32] = Sha256::digest(&bytes).into();
+            assert_eq!(hex32(&fp), head_hex, "{name}: head sha256");
+            let header = MxqPackHeader::parse(&bytes).unwrap();
+            let manifest_end = header.manifest_offset + header.manifest_size;
+            let toc_end = header.toc_offset + u64::from(header.toc_count) * TOC_ENTRY_SIZE as u64;
+            assert!(
+                header.payload_offset <= HEAD_FINGERPRINT_BYTES as u64
+                    && manifest_end <= HEAD_FINGERPRINT_BYTES as u64
+                    && toc_end <= HEAD_FINGERPRINT_BYTES as u64,
+                "{name}: header, TOC and manifest must lie inside the fingerprint"
+            );
+            let manifest: MxqPackManifest = serde_json::from_slice(
+                &bytes[header.manifest_offset as usize..manifest_end as usize],
+            )
+            .unwrap();
+            // A 4-core or s8 pack keeps each subgraph in one bank, so an entry over the budget
+            // means a resident span over it. Global8 subgraphs spread over four banks.
+            let over_budget = !path.contains("global8")
+                && manifest
+                    .entries
+                    .iter()
+                    .any(|e| e.name.ends_with(".mxq") && e.raw_len > MAX_BANK_RESIDENT_BYTES);
+            match bank_cap_for(&fp, false) {
+                BankCap::Legacy(listed) => {
+                    assert_eq!(listed, name);
+                    assert!(over_budget, "{name}: listed but within the budget");
+                    legacy += 1;
+                }
+                BankCap::Budget => {
+                    assert!(!over_budget, "{name}: over the budget but not listed");
+                    if !path.contains("global8") {
+                        let largest = manifest
+                            .entries
+                            .iter()
+                            .filter(|e| e.name.ends_with(".mxq"))
+                            .map(|e| e.raw_len)
+                            .max()
+                            .unwrap_or(0);
+                        eprintln!("{name}: largest single-bank subgraph {largest} B");
+                    }
+                    budget += 1;
+                }
+            }
+        }
+        assert_eq!(legacy, LEGACY_BANK_SPAN_PACKS.len());
+        eprintln!("published packs: {legacy} legacy, {budget} on the budget");
+    }
+
+    fn unhex(h: &str) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        for (i, b) in out.iter_mut().enumerate() {
+            *b = u8::from_str_radix(&h[2 * i..2 * i + 2], 16).unwrap();
+        }
+        out
+    }
+
+    #[test]
+    fn listed_packs_get_the_legacy_cap_and_others_the_budget() {
+        assert_eq!(bank_cap_for(&[0u8; 32], false), BankCap::Budget);
+        assert_eq!(
+            bank_cap_for(&[0u8; 32], true),
+            BankCap::Legacy(LEGACY_BANK_SPAN_ENV)
+        );
+        let mut seen = std::collections::BTreeSet::new();
+        for (head, name) in LEGACY_BANK_SPAN_PACKS {
+            assert_eq!(head.len(), 64, "{name}");
+            assert!(
+                head.bytes()
+                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+                "{name}"
+            );
+            assert!(seen.insert(*head), "duplicate fingerprint for {name}");
+            assert_eq!(bank_cap_for(&unhex(head), false), BankCap::Legacy(name));
+        }
+        assert_eq!(BankCap::Budget.per_bank(), 56 * 1024 * 1024);
+        assert!(BankCap::Legacy("x").per_bank() > MAX_BANK_RESIDENT_BYTES);
     }
 }

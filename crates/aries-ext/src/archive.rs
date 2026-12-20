@@ -5,6 +5,7 @@
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use aries_mxq::{BlobKind, MxqArchive};
 use memmap2::Mmap;
@@ -489,7 +490,12 @@ pub struct MxqPackArchive {
     header: MxqPackHeader,
     toc: Vec<TocEntry>,
     manifest: MxqPackManifest,
+    head_fingerprint: OnceLock<[u8; 32]>,
 }
+
+/// Bytes hashed by [`MxqPackArchive::head_fingerprint`]: the header, TOC and manifest of every
+/// published pack lie inside them.
+pub const HEAD_FINGERPRINT_BYTES: usize = 1 << 20;
 
 impl MxqPackArchive {
     /// Open and memory-map a `.mxqpack` file from disk, verifying header and manifest CRC-32.
@@ -667,6 +673,16 @@ impl MxqPackArchive {
             header,
             toc,
             manifest,
+            head_fingerprint: OnceLock::new(),
+        })
+    }
+
+    /// SHA-256 of the first MiB of the bundle (all of it when shorter). It covers the header,
+    /// TOC and manifest with their CRCs, so it names a published file without hashing it whole.
+    pub fn head_fingerprint(&self) -> [u8; 32] {
+        *self.head_fingerprint.get_or_init(|| {
+            let raw = self.backing.as_slice();
+            Sha256::digest(&raw[..raw.len().min(HEAD_FINGERPRINT_BYTES)]).into()
         })
     }
 
