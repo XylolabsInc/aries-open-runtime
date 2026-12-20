@@ -15,6 +15,9 @@ mod nfc;
 const QWEN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const QWEN35: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const LLAMA: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+const LLAMA_PLUS: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}+| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+const DIGITS_1_3: &str = r"\p{N}{1,3}";
+const O200K: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SplitMode {
@@ -22,6 +25,11 @@ enum SplitMode {
     /// Qwen2.5/Qwen3/Qwen2-VL (`digits = 1, include_marks = false`), Qwen3.5 (`digits = 1,
     /// include_marks = true`), and Llama-3 (`digits = 3, include_marks = false`) Split regexes.
     Tiktoken(usize, bool),
+    /// Two-stage Split: isolate `\p{N}{1,digits}` first, then apply Tiktoken Split on each
+    /// non-digit span (e.g. MiniCPM5 `Sequence[Split("\p{N}{1,3}"), Split(LLAMA_PLUS), ByteLevel]`).
+    DigitsThenTiktoken(usize, bool),
+    /// OpenAI `o200k_base` Split regex (used by Kanana-2, GPT-4o, etc.).
+    O200k,
     /// Standard GPT-2 `ByteLevel { use_regex: true }`.
     Gpt2,
 }
@@ -111,20 +119,41 @@ fn split_profile(pre: &Value) -> Result<SplitMode> {
     let (mode, byte_level) = match pre["type"].as_str() {
         Some("Sequence") => {
             let parts = pre["pretokenizers"].as_array().map(Vec::as_slice);
-            let Some([split, bytes]) = parts else {
-                return Err(unsupported("unsupported pre-tokenizer sequence"));
-            };
-            if split["type"] != "Split"
-                || split["behavior"] != "Isolated"
-                || split["invert"] != false
-            {
-                return Err(unsupported("unsupported Split settings"));
-            }
-            let (digits, include_marks) = match split["pattern"]["Regex"].as_str() {
-                Some(QWEN) => (1, false),
-                Some(QWEN35) => (1, true),
-                Some(LLAMA) => (3, false),
-                _ => return Err(unsupported("unsupported Split expression")),
+            let (mode, bytes) = match parts {
+                Some([split, bytes]) => {
+                    if split["type"] != "Split"
+                        || split["behavior"] != "Isolated"
+                        || split["invert"] != false
+                    {
+                        return Err(unsupported("unsupported Split settings"));
+                    }
+                    let mode = match split["pattern"]["Regex"].as_str() {
+                        Some(QWEN) => SplitMode::Tiktoken(1, false),
+                        Some(QWEN35) => SplitMode::Tiktoken(1, true),
+                        Some(LLAMA) => SplitMode::Tiktoken(3, false),
+                        Some(O200K) => SplitMode::O200k,
+                        _ => return Err(unsupported("unsupported Split expression")),
+                    };
+                    (mode, bytes)
+                }
+                Some([digit_split, split, bytes]) => {
+                    if digit_split["type"] != "Split"
+                        || digit_split["behavior"] != "Isolated"
+                        || digit_split["invert"] != false
+                        || digit_split["pattern"]["Regex"].as_str() != Some(DIGITS_1_3)
+                        || split["type"] != "Split"
+                        || split["behavior"] != "Isolated"
+                        || split["invert"] != false
+                    {
+                        return Err(unsupported("unsupported Split settings"));
+                    }
+                    let include_marks = match split["pattern"]["Regex"].as_str() {
+                        Some(LLAMA_PLUS) | Some(LLAMA) => false,
+                        _ => return Err(unsupported("unsupported Split expression")),
+                    };
+                    (SplitMode::DigitsThenTiktoken(3, include_marks), bytes)
+                }
+                _ => return Err(unsupported("unsupported pre-tokenizer sequence")),
             };
             if bytes["type"] != "ByteLevel"
                 || bytes["add_prefix_space"] != false
@@ -132,7 +161,7 @@ fn split_profile(pre: &Value) -> Result<SplitMode> {
             {
                 return Err(unsupported("unsupported ByteLevel settings"));
             }
-            (SplitMode::Tiktoken(digits, include_marks), bytes)
+            (mode, bytes)
         }
         Some("ByteLevel") => {
             if pre["add_prefix_space"] != false {
@@ -231,8 +260,18 @@ fn bos_prefix(
             if post["type"] == "ByteLevel" {
                 return Ok(None);
             }
-            if post["type"] == "TemplateProcessing" && template_is_sequence_a(post) {
-                return Ok(None);
+            if post["type"] == "TemplateProcessing" {
+                if template_is_sequence_a(post) {
+                    return Ok(None);
+                }
+                if let Some([prefix, body]) = post["single"].as_array().map(Vec::as_slice)
+                    && matches!(prefix["SpecialToken"]["id"].as_str(), Some("<s>" | "<|begin_of_text|>"))
+                    && template_type_id_zero(&prefix["SpecialToken"])
+                    && body["Sequence"]["id"] == "A"
+                    && template_type_id_zero(&body["Sequence"])
+                {
+                    return llama_template_bos_prefix(post, vocab);
+                }
             }
             // Llama's single-input template wraps ByteLevel + TemplateProcessing.
             if post["type"] == "Sequence"
@@ -526,18 +565,7 @@ impl SimpleTokenizer {
         if self.nfc && !nfc::is_nfc(text) {
             return Err(unsupported("input text requires NFC normalization"));
         }
-        let mut plain = text;
-        while !plain.is_empty() {
-            let len = match self.split_mode {
-                SplitMode::None => plain.len(),
-                SplitMode::Tiktoken(digits, include_marks) => {
-                    split_len_tiktoken(plain, digits, include_marks)
-                }
-                SplitMode::Gpt2 => split_len_gpt2(plain),
-            };
-            self.encode_piece_opts(&plain[..len], &mut tokens, false)?;
-            plain = &plain[len..];
-        }
+        self.encode_plain_with_split(text, &mut tokens, false)?;
         Ok(tokens)
     }
 
@@ -554,7 +582,7 @@ impl SimpleTokenizer {
                 })
                 .min();
             let end = next.map_or(text.len(), |x| x.0);
-            let mut plain = &text[..end];
+            let plain = &text[..end];
             // A leading explicit beginning-of-sequence token already supplies the post-processor prefix.
             // SentencePieceBpe (Gemma 4) requires the explicit prefix to start at byte zero so
             // leading whitespace before `<bos>` still receives the automatic prefix at index 0.
@@ -570,17 +598,7 @@ impl SimpleTokenizer {
             if self.nfc && !nfc::is_nfc(plain) {
                 return Err(unsupported("input text requires NFC normalization"));
             }
-            while !plain.is_empty() {
-                let len = match self.split_mode {
-                    SplitMode::None => plain.len(),
-                    SplitMode::Tiktoken(digits, include_marks) => {
-                        split_len_tiktoken(plain, digits, include_marks)
-                    }
-                    SplitMode::Gpt2 => split_len_gpt2(plain),
-                };
-                self.encode_piece_opts(&plain[..len], &mut tokens, true)?;
-                plain = &plain[len..];
-            }
+            self.encode_plain_with_split(plain, &mut tokens, true)?;
             if let Some((pos, std::cmp::Reverse(len), id)) = next {
                 tokens.push(id);
                 text = &text[pos + len..];
@@ -590,6 +608,74 @@ impl SimpleTokenizer {
         }
         tokens.extend(bos_prefix);
         Ok(tokens)
+    }
+
+    fn encode_plain_with_split(
+        &self,
+        mut plain: &str,
+        out: &mut Vec<u32>,
+        allow_added: bool,
+    ) -> Result<()> {
+        match self.split_mode {
+            SplitMode::None => {
+                if !plain.is_empty() {
+                    self.encode_piece_opts(plain, out, allow_added)?;
+                }
+            }
+            SplitMode::Tiktoken(digits, include_marks) => {
+                while !plain.is_empty() {
+                    let len = split_len_tiktoken(plain, digits, include_marks);
+                    self.encode_piece_opts(&plain[..len], out, allow_added)?;
+                    plain = &plain[len..];
+                }
+            }
+            SplitMode::DigitsThenTiktoken(digits, include_marks) => {
+                while !plain.is_empty() {
+                    let first = plain.chars().next().expect("non-empty");
+                    if first.is_numeric() {
+                        let mut count = 0usize;
+                        let mut end = 0usize;
+                        for (idx, c) in plain.char_indices() {
+                            if count < digits && c.is_numeric() {
+                                end = idx + c.len_utf8();
+                                count += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        self.encode_piece_opts(&plain[..end], out, allow_added)?;
+                        plain = &plain[end..];
+                    } else {
+                        let non_digit_end = plain
+                            .char_indices()
+                            .find_map(|(idx, c)| c.is_numeric().then_some(idx))
+                            .unwrap_or(plain.len());
+                        let mut sub = &plain[..non_digit_end];
+                        while !sub.is_empty() {
+                            let len = split_len_tiktoken(sub, digits, include_marks);
+                            self.encode_piece_opts(&sub[..len], out, allow_added)?;
+                            sub = &sub[len..];
+                        }
+                        plain = &plain[non_digit_end..];
+                    }
+                }
+            }
+            SplitMode::O200k => {
+                while !plain.is_empty() {
+                    let len = split_len_o200k(plain);
+                    self.encode_piece_opts(&plain[..len], out, allow_added)?;
+                    plain = &plain[len..];
+                }
+            }
+            SplitMode::Gpt2 => {
+                while !plain.is_empty() {
+                    let len = split_len_gpt2(plain);
+                    self.encode_piece_opts(&plain[..len], out, allow_added)?;
+                    plain = &plain[len..];
+                }
+            }
+        }
+        Ok(())
     }
 
     fn encode_piece_opts(&self, piece: &str, out: &mut Vec<u32>, allow_added: bool) -> Result<()> {
@@ -1167,6 +1253,186 @@ fn split_len_tiktoken(s: &str, digits: usize, include_marks: bool) -> usize {
     }
 }
 
+
+fn is_titlecase_letter(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x01C5
+            | 0x01C8
+            | 0x01CB
+            | 0x01F2
+            | 0x1F88..=0x1F8F
+            | 0x1F98..=0x1F9F
+            | 0x1FA8..=0x1FAF
+            | 0x1FBC
+            | 0x1FCC
+            | 0x1FFC
+    )
+}
+
+fn match_contraction_ci(s: &str) -> usize {
+    let bytes = s.as_bytes();
+    for suffix in ["'s", "'t", "'re", "'ve", "'m", "'ll", "'d"] {
+        if bytes.len() >= suffix.len() && bytes[..suffix.len()].eq_ignore_ascii_case(suffix.as_bytes()) {
+            return suffix.len();
+        }
+    }
+    0
+}
+
+#[inline]
+fn is_o200k_u(c: char) -> bool {
+    (c.is_alphabetic() && !c.is_lowercase()) || is_combining_mark(c)
+}
+
+#[inline]
+fn is_o200k_l(c: char) -> bool {
+    (c.is_alphabetic() && !c.is_uppercase() && !is_titlecase_letter(c)) || is_combining_mark(c)
+}
+
+/// Match `U* L+ (?i:'s|'t|'re|'ve|'m|'ll|'d)?` at the start of `s`.
+fn match_o200k_branch1(s: &str) -> Option<usize> {
+    let mut u_max = 0usize;
+    let mut last_l_in_u: Option<usize> = None;
+    for (idx, c) in s.char_indices() {
+        if is_o200k_u(c) {
+            u_max = idx + c.len_utf8();
+            if is_o200k_l(c) {
+                last_l_in_u = Some(u_max);
+            }
+        } else {
+            break;
+        }
+    }
+    let mut l_end = u_max;
+    for (idx, c) in s[u_max..].char_indices() {
+        if is_o200k_l(c) {
+            l_end = u_max + idx + c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    let body_end = if l_end > u_max {
+        l_end
+    } else {
+        last_l_in_u?
+    };
+    Some(body_end + match_contraction_ci(&s[body_end..]))
+}
+
+/// Match `U+ L* (?i:'s|'t|'re|'ve|'m|'ll|'d)?` at the start of `s`.
+fn match_o200k_branch2(s: &str) -> Option<usize> {
+    let mut u_max = 0usize;
+    for (idx, c) in s.char_indices() {
+        if is_o200k_u(c) {
+            u_max = idx + c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if u_max == 0 {
+        return None;
+    }
+    let mut l_end = u_max;
+    for (idx, c) in s[u_max..].char_indices() {
+        if is_o200k_l(c) {
+            l_end = u_max + idx + c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    Some(l_end + match_contraction_ci(&s[l_end..]))
+}
+
+/// Match OpenAI `o200k_base` Split regex.
+fn split_len_o200k(s: &str) -> usize {
+    let is_nl = |c: char| matches!(c, '\r' | '\n');
+    let Some(first) = s.chars().next() else {
+        return 0;
+    };
+    let first_len = first.len_utf8();
+    let prefix_ok = !is_nl(first) && !first.is_alphabetic() && !first.is_numeric();
+
+    // Branch 1: [^\r\n\p{L}\p{N}]? U* L+ contraction?
+    if prefix_ok
+        && let Some(m) = match_o200k_branch1(&s[first_len..])
+    {
+        return first_len + m;
+    }
+    if let Some(m) = match_o200k_branch1(s) {
+        return m;
+    }
+
+    // Branch 2: [^\r\n\p{L}\p{N}]? U+ L* contraction?
+    if prefix_ok
+        && let Some(m) = match_o200k_branch2(&s[first_len..])
+    {
+        return first_len + m;
+    }
+    if let Some(m) = match_o200k_branch2(s) {
+        return m;
+    }
+
+    // Branch 3: \p{N}{1,3}
+    if first.is_numeric() {
+        let mut count = 1usize;
+        let mut end = first_len;
+        for (idx, c) in s[first_len..].char_indices() {
+            if count < 3 && c.is_numeric() {
+                end = first_len + idx + c.len_utf8();
+                count += 1;
+            } else {
+                break;
+            }
+        }
+        return end;
+    }
+
+    // Branch 4: ` ?[^\s\p{L}\p{N}]+[\r\n/]*`
+    let start = if first == ' ' { 1 } else { 0 };
+    let mut end = start;
+    for (idx, c) in s[start..].char_indices() {
+        if !c.is_whitespace() && !c.is_alphabetic() && !c.is_numeric() {
+            end = start + idx + c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if end > start {
+        for (_, c) in s[end..].char_indices() {
+            if is_nl(c) || c == '/' {
+                end += c.len_utf8();
+            } else {
+                break;
+            }
+        }
+        return end;
+    }
+
+    // Branches 5-7: \s*[\r\n]+ | \s+(?!\S) | \s+
+    let mut ws_end = 0usize;
+    let mut last_nl_end = None;
+    let mut prev_ws_end = 0usize;
+    for (idx, c) in s.char_indices() {
+        if c.is_whitespace() {
+            prev_ws_end = ws_end;
+            ws_end = idx + c.len_utf8();
+            if is_nl(c) {
+                last_nl_end = Some(ws_end);
+            }
+        } else {
+            break;
+        }
+    }
+    if let Some(nl_end) = last_nl_end {
+        nl_end
+    } else if ws_end < s.len() && prev_ws_end > 0 {
+        prev_ws_end
+    } else {
+        ws_end.max(first_len)
+    }
+}
+
 /// Match standard GPT-2 `ByteLevel { use_regex: true }` pre-tokenization:
 /// `'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+`
 fn split_len_gpt2(s: &str) -> usize {
@@ -1596,5 +1862,36 @@ mod tests {
             }
         });
         assert!(SimpleTokenizer::parse(&serde_json::to_vec(&qwen_like).unwrap()).is_err());
+    }
+
+    #[test]
+    fn minicpm5_three_stage_split_and_bos_template() {
+        let mut f = fixture();
+        f["added_tokens"] = json!([
+            {"id": 100, "content": "<s>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+        ]);
+        f["pre_tokenizer"] = json!({
+            "type": "Sequence",
+            "pretokenizers": [
+                {"type": "Split", "pattern": {"Regex": DIGITS_1_3}, "behavior": "Isolated", "invert": false},
+                {"type": "Split", "pattern": {"Regex": LLAMA_PLUS}, "behavior": "Isolated", "invert": false},
+                {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false}
+            ]
+        });
+        f["post_processor"] = json!({
+            "type": "TemplateProcessing",
+            "single": [
+                {"SpecialToken": {"id": "<s>", "type_id": 0}},
+                {"Sequence": {"id": "A", "type_id": 0}}
+            ],
+            "special_tokens": {
+                "<s>": {"id": "<s>", "ids": [100], "tokens": ["<s>"]}
+            }
+        });
+        let tok = SimpleTokenizer::parse(&serde_json::to_vec(&f).unwrap()).unwrap();
+        assert_eq!(tok.declared_bos_token_id(), Some(100));
+        let ids = tok.encode("ab").unwrap();
+        assert_eq!(ids[0], 100);
+        assert_eq!(tok.decode(&ids[1..]).unwrap(), "ab");
     }
 }

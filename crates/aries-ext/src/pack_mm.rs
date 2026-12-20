@@ -20,10 +20,12 @@ use serde::Deserialize;
 use crate::pack_llm::{
     BankAllocator, HostTable, PackBackend, PackLlmOptions, ShardedProj, SharedIoArena,
     checked_arena_bytes, extract_pack_compiler_info, fast_tanh_f32, fwht_blocks_inplace,
-    gelu_pytorch_tanh, load_sharded_proj, parse_hadamard_max_block, read_host_f32,
-    read_host_f32_opt, read_host_table, rms_norm_add_into, rms_norm_heads_inplace, rms_norm_into,
-    run_sharded_proj, v_norm_heads_inplace,
+    gelu_pytorch_tanh, load_sharded_proj, pack_batched_arena_requirements,
+    parse_hadamard_max_block, read_host_f32, read_host_f32_opt, read_host_table,
+    rms_norm_add_into, rms_norm_heads_inplace, rms_norm_into, run_sharded_proj,
+    run_sharded_proj_batched, v_norm_heads_inplace, with_cpu_sim_device_order,
 };
+use crate::host_simd;
 use crate::{ExtRuntimeError, MxqPackArchive, Result};
 
 // ============================================================================
@@ -925,23 +927,20 @@ impl Gemma4MmEncoder {
         };
 
         let mut alloc = BankAllocator::new(opts.num_banks);
-        if reader.has_required_feature(crate::archive::FEATURE_BATCHED_GEMM_V1) {
-            return Err(ExtRuntimeError::Validation(
-                "Gemma 4 multimodal pack runner does not support batched_gemm_v1 bundles".into(),
-            ));
-        }
         let a16_scale = if reader.has_required_feature(crate::archive::FEATURE_A16_S8S8_V1) {
             2
         } else {
             1
         };
         let io = if let Some(ref d) = dev {
-            let arena_bytes = checked_arena_bytes(16_384, a16_scale, "Gemma 4 multimodal arena")?;
+            let base_arena = checked_arena_bytes(16_384, a16_scale, "Gemma 4 multimodal arena")?;
+            let (max_in, max_out) =
+                pack_batched_arena_requirements(&reader, base_arena, base_arena)?;
             Some(SharedIoArena::new(
                 d,
                 &mut alloc,
-                arena_bytes,
-                arena_bytes,
+                max_in,
+                max_out,
                 opts.use_mmap_imem,
                 opts.shared_io,
             )?)
@@ -1507,44 +1506,76 @@ impl Gemma4MmEncoder {
             }
 
             let gqa = (n_heads / n_kv.max(1)).max(1);
-            let mut attn = vec![vec![0.0f32; q_dim]; n_patch];
-            let mut scores = vec![0.0f32; n_patch];
-            for i in 0..n_patch {
-                for head in 0..n_heads {
-                    let kvh = head / gqa;
-                    let qh = &qs[i][head * hd..(head + 1) * hd];
-                    let mut max_s = f32::NEG_INFINITY;
-                    for j in 0..n_patch {
-                        let kh = &ks[j][kvh * hd..(kvh + 1) * hd];
-                        let mut dot = 0.0f32;
-                        for d in 0..hd {
-                            dot += qh[d] * kh[d];
-                        }
-                        scores[j] = dot;
-                        if dot > max_s {
-                            max_s = dot;
-                        }
-                    }
-                    let mut sum = 0.0f64;
-                    for s in &mut scores {
-                        let e = crate::portable_math::portable_exp_f64(f64::from(*s - max_s));
-                        *s = e as f32;
-                        sum += e;
-                    }
-                    let inv = (1.0f64 / sum.max(1e-30)) as f32;
-                    let dst = &mut attn[i][head * hd..(head + 1) * hd];
-                    for j in 0..n_patch {
-                        let w = scores[j] * inv;
-                        let vh = &vs[j][kvh * hd..(kvh + 1) * hd];
-                        for d in 0..hd {
-                            dst[d] += w * vh[d];
-                        }
-                    }
+            let mut k_by_kv = vec![vec![0.0f32; n_patch * hd]; n_kv];
+            let mut v_by_kv = vec![vec![0.0f32; n_patch * hd]; n_kv];
+            for j in 0..n_patch {
+                for kvh in 0..n_kv {
+                    k_by_kv[kvh][j * hd..(j + 1) * hd]
+                        .copy_from_slice(&ks[j][kvh * hd..(kvh + 1) * hd]);
+                    v_by_kv[kvh][j * hd..(j + 1) * hd]
+                        .copy_from_slice(&vs[j][kvh * hd..(kvh + 1) * hd]);
                 }
             }
-
+            let mut attn_by_h = vec![0.0f32; n_heads * n_patch * hd];
+            let head_lens = vec![n_patch * hd; n_heads];
+            host_simd::parallel_for_chunks_mut(
+                &mut attn_by_h,
+                &head_lens,
+                host_simd::attn_thread_cap(),
+                |head, out_h| {
+                    let kvh = head / gqa;
+                    let k_mat = &k_by_kv[kvh];
+                    let v_mat = &v_by_kv[kvh];
+                    let mut scores = vec![0.0f32; n_patch];
+                    for i in 0..n_patch {
+                        let qh = &qs[i][head * hd..(head + 1) * hd];
+                        let mut max_s = f32::NEG_INFINITY;
+                        let mut j = 0usize;
+                        while j + 4 <= n_patch {
+                            let d4 = host_simd::dot4_f32(
+                                qh,
+                                &k_mat[j * hd..(j + 1) * hd],
+                                &k_mat[(j + 1) * hd..(j + 2) * hd],
+                                &k_mat[(j + 2) * hd..(j + 3) * hd],
+                                &k_mat[(j + 3) * hd..(j + 4) * hd],
+                            );
+                            for t in 0..4 {
+                                scores[j + t] = d4[t];
+                                if d4[t] > max_s {
+                                    max_s = d4[t];
+                                }
+                            }
+                            j += 4;
+                        }
+                        while j < n_patch {
+                            let d = host_simd::dot_f32(qh, &k_mat[j * hd..(j + 1) * hd]);
+                            scores[j] = d;
+                            if d > max_s {
+                                max_s = d;
+                            }
+                            j += 1;
+                        }
+                        let sum = host_simd::softmax_exp_sum_inplace(&mut scores, max_s);
+                        let inv = (1.0f64 / sum.max(1e-30)) as f32;
+                        host_simd::scale_inplace(&mut scores, inv);
+                        host_simd::axpy_pv_into(
+                            &scores,
+                            v_mat,
+                            hd,
+                            &mut out_h[i * hd..(i + 1) * hd],
+                        );
+                    }
+                },
+            );
+            let (lo, hi) = (c[12], c[13]);
             for i in 0..n_patch {
-                clamp_slice(&attn[i], c[12], c[13], &mut cl_o[i]);
+                for head in 0..n_heads {
+                    let src = &attn_by_h[(head * n_patch + i) * hd..(head * n_patch + i + 1) * hd];
+                    let dst = &mut cl_o[i][head * hd..(head + 1) * hd];
+                    for d in 0..hd {
+                        dst[d] = src[d].clamp(lo, hi);
+                    }
+                }
             }
             let mut os = exec.run_batch(&lay.o_proj, &cl_o, h, npu_ns)?;
             for (hv, ov) in hidden.iter_mut().zip(os.iter_mut()) {
@@ -1804,79 +1835,88 @@ impl Gemma4MmEncoder {
             let ctx_sz = chunk_sz + max_past + max_fut;
             let pos_len = lay.rel_k.len();
             let num_blocks = t2.div_ceil(chunk_sz);
-            let mut ctx = vec![vec![0.0f32; h]; t2];
-            let mut bd_pad = vec![0.0f32; chunk_sz * (ctx_sz + 1)];
-            let mut scores = vec![0.0f32; ctx_sz];
-            for head in 0..n_heads {
-                let base = head * hd;
-                for blk in 0..num_blocks {
-                    let b0 = blk * chunk_sz;
-                    bd_pad.fill(0.0);
-                    for i in 0..chunk_sz {
-                        let tq = b0 + i;
-                        if tq < t2 {
-                            for p in 0..pos_len {
-                                let mut dot = 0.0f32;
-                                for d in 0..hd {
-                                    dot += qs[tq][base + d] * lay.rel_k[p][base + d];
+            let mut ctx_by_h = vec![0.0f32; n_heads * t2 * hd];
+            let head_lens = vec![t2 * hd; n_heads];
+            let logit_cap = a.cfg.attention_logit_cap;
+            let invalid_val = a.cfg.attention_invalid_logits_value;
+            host_simd::parallel_for_chunks_mut(
+                &mut ctx_by_h,
+                &head_lens,
+                host_simd::attn_thread_cap(),
+                |head, out_h| {
+                    let base = head * hd;
+                    let mut bd_pad = vec![0.0f32; chunk_sz * (ctx_sz + 1)];
+                    let mut scores = vec![0.0f32; ctx_sz];
+                    for blk in 0..num_blocks {
+                        let b0 = blk * chunk_sz;
+                        bd_pad.fill(0.0);
+                        for i in 0..chunk_sz {
+                            let tq = b0 + i;
+                            if tq < t2 {
+                                let qh = &qs[tq][base..base + hd];
+                                for p in 0..pos_len {
+                                    bd_pad[i * (ctx_sz + 1) + p] =
+                                        host_simd::dot_f32(qh, &lay.rel_k[p][base..base + hd]);
                                 }
-                                bd_pad[i * (ctx_sz + 1) + p] = dot;
+                            }
+                        }
+                        for i in 0..chunk_sz {
+                            let tq = b0 + i;
+                            if tq >= t2 {
+                                continue;
+                            }
+                            let qh = &qs[tq][base..base + hd];
+                            let mut max_s = f32::NEG_INFINITY;
+                            for ci in 0..ctx_sz {
+                                let tk = (b0 as isize) - (max_past as isize) + (ci as isize);
+                                let ac = if tk >= 0 && (tk as usize) < t2 {
+                                    host_simd::dot_f32(qh, &ks[tk as usize][base..base + hd])
+                                } else {
+                                    0.0
+                                };
+                                let bd = bd_pad[i * ctx_sz + ci];
+                                let mut w = logit_cap * fast_tanh_f32((ac + bd) / logit_cap);
+                                let rel = (tq as isize) - tk;
+                                let left_ok = rel >= 0 && rel < (max_past as isize);
+                                let right_ok = rel < 0 && (-rel) < (max_fut as isize);
+                                let ok = tk >= 0
+                                    && (tk as usize) < t2
+                                    && m2[tk as usize]
+                                    && (left_ok || right_ok);
+                                if !ok {
+                                    w = invalid_val;
+                                }
+                                scores[ci] = w;
+                                if w > max_s {
+                                    max_s = w;
+                                }
+                            }
+                            let sum = host_simd::softmax_exp_sum_inplace(&mut scores, max_s);
+                            let inv = (1.0f64 / sum.max(1e-30)) as f32;
+                            let dst = &mut out_h[tq * hd..(tq + 1) * hd];
+                            for (ci, &sc) in scores.iter().enumerate() {
+                                let tk = (b0 as isize) - (max_past as isize) + (ci as isize);
+                                if tk >= 0 && (tk as usize) < t2 {
+                                    let w = sc * inv;
+                                    let vh = &vs[tk as usize][base..base + hd];
+                                    for d in 0..hd {
+                                        dst[d] += w * vh[d];
+                                    }
+                                }
                             }
                         }
                     }
-                    for i in 0..chunk_sz {
-                        let tq = b0 + i;
-                        if tq >= t2 {
-                            continue;
-                        }
-                        let mut max_s = f32::NEG_INFINITY;
-                        for ci in 0..ctx_sz {
-                            let tk = (b0 as isize) - (max_past as isize) + (ci as isize);
-                            let mut ac = 0.0f32;
-                            if tk >= 0 && (tk as usize) < t2 {
-                                for d in 0..hd {
-                                    ac += qs[tq][base + d] * ks[tk as usize][base + d];
-                                }
-                            }
-                            let bd = bd_pad[i * ctx_sz + ci];
-                            let mut w = a.cfg.attention_logit_cap
-                                * fast_tanh_f32((ac + bd) / a.cfg.attention_logit_cap);
-                            let rel = (tq as isize) - tk;
-                            let left_ok = rel >= 0 && rel < (max_past as isize);
-                            let right_ok = rel < 0 && (-rel) < (max_fut as isize);
-                            let ok = tk >= 0
-                                && (tk as usize) < t2
-                                && m2[tk as usize]
-                                && (left_ok || right_ok);
-                            if !ok {
-                                w = a.cfg.attention_invalid_logits_value;
-                            }
-                            scores[ci] = w;
-                            if w > max_s {
-                                max_s = w;
-                            }
-                        }
-                        let mut sum = 0.0f64;
-                        for s in &mut scores {
-                            let e = crate::portable_math::portable_exp_f64(f64::from(*s - max_s));
-                            *s = e as f32;
-                            sum += e;
-                        }
-                        let inv = (1.0f64 / sum.max(1e-30)) as f32;
-                        for (ci, &sc) in scores.iter().enumerate() {
-                            let tk = (b0 as isize) - (max_past as isize) + (ci as isize);
-                            if tk >= 0 && (tk as usize) < t2 {
-                                let w = sc * inv;
-                                for d in 0..hd {
-                                    ctx[tq][base + d] += w * vs[tk as usize][base + d];
-                                }
-                            }
-                        }
+                },
+            );
+            let (lo, hi) = (c[20], c[21]);
+            for i in 0..t2 {
+                for head in 0..n_heads {
+                    let src = &ctx_by_h[(head * t2 + i) * hd..(head * t2 + i + 1) * hd];
+                    let dst = &mut cl_h[i][head * hd..(head + 1) * hd];
+                    for d in 0..hd {
+                        dst[d] = src[d].clamp(lo, hi);
                     }
                 }
-            }
-            for i in 0..t2 {
-                clamp_slice(&ctx[i], c[20], c[21], &mut cl_h[i]);
             }
             let mut ao = exec.run_batch(&lay.attn_post, &cl_h, h, npu_ns)?;
             for (hv, ov) in hidden.iter_mut().zip(ao.iter_mut()) {
@@ -2059,26 +2099,67 @@ impl MmExec<'_> {
         out_dim: usize,
         npu_ns: &mut u64,
     ) -> Result<Vec<Vec<f32>>> {
-        let mut out = vec![vec![0.0f32; out_dim]; xs.len()];
-        let mut tmp_in = vec![0.0f32; xs.first().map_or(0, Vec::len)];
-        for (src, dst) in xs.iter().zip(out.iter_mut()) {
-            let inp = if self.hblk > 1 {
-                tmp_in.copy_from_slice(src);
-                fwht_blocks_inplace(&mut tmp_in, self.hblk);
-                &tmp_in[..]
-            } else {
-                &src[..]
-            };
-            run_sharded_proj::<false>(
+        if xs.is_empty() {
+            return Ok(Vec::new());
+        }
+        if xs.len() > 1 && !matches!(self.backend, PackBackend::CpuSim) {
+            let in_dim = xs[0].len();
+            let mut x_flat = vec![0.0f32; xs.len() * in_dim];
+            for (i, src) in xs.iter().enumerate() {
+                let row = &mut x_flat[i * in_dim..(i + 1) * in_dim];
+                row.copy_from_slice(src);
+                if self.hblk > 1 {
+                    fwht_blocks_inplace(row, self.hblk);
+                }
+            }
+            let mut y_flat = vec![0.0f32; xs.len() * out_dim];
+            run_sharded_proj_batched::<false>(
                 proj,
-                inp,
+                xs.len(),
+                &x_flat,
                 self.backend,
                 self.dev,
                 self.io.as_deref_mut(),
                 self.timeout_ms,
-                dst,
+                &mut y_flat,
                 npu_ns,
             )?;
+            let mut out = Vec::with_capacity(xs.len());
+            for i in 0..xs.len() {
+                out.push(y_flat[i * out_dim..(i + 1) * out_dim].to_vec());
+            }
+            return Ok(out);
+        }
+        let mut out = vec![vec![0.0f32; out_dim]; xs.len()];
+        let mut tmp_in = vec![0.0f32; xs[0].len()];
+        // Match the live device O8 dequantization multiply order (`q * (scale * inv_ratio)`)
+        // on CpuSim so multimodal sidecars stay 0-ULP bit-identical across CpuSim and silicon.
+        let mut run_rows = |io: &mut Option<&mut SharedIoArena>| -> Result<()> {
+            for (src, dst) in xs.iter().zip(out.iter_mut()) {
+                let inp = if self.hblk > 1 {
+                    tmp_in.copy_from_slice(src);
+                    fwht_blocks_inplace(&mut tmp_in, self.hblk);
+                    &tmp_in[..]
+                } else {
+                    &src[..]
+                };
+                run_sharded_proj::<false>(
+                    proj,
+                    inp,
+                    self.backend,
+                    self.dev,
+                    io.as_deref_mut(),
+                    self.timeout_ms,
+                    dst,
+                    npu_ns,
+                )?;
+            }
+            Ok(())
+        };
+        if matches!(self.backend, PackBackend::CpuSim) {
+            with_cpu_sim_device_order(|| run_rows(&mut self.io))?;
+        } else {
+            run_rows(&mut self.io)?;
         }
         Ok(out)
     }

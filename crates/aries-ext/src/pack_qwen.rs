@@ -21,7 +21,7 @@ use crate::pack_llm::{
     BankAllocator, DispatchCounters, DispatchPhase, DispatchReport, DispatchTraceFile, FlatKvCache,
     HostTable, MlpGateUp, OverlapFn, PackBackend, PackGenReport, PackLlmOptions, PrefillChunk,
     PrefillJob, PrefillNpu, RawRows, ShardedProj, SharedIoArena, SlotDma, StagedRows,
-    apply_prep_inplace, checked_arena_bytes, checked_dimension, extract_pack_compiler_info,
+    apply_prep_inplace, apply_prep_rows_inplace, checked_arena_bytes, checked_dimension, extract_pack_compiler_info,
     fwht_blocks_inplace, has_proj_entry, load_sharded_proj, pack_batched_arena_requirements,
     parse_hadamard_max_block, prefill_chunk_bounds, prefill_dispatch, prefill_finish,
     prefill_flush, prefill_stage_slots, prefill_upload, prompt_logits_buffer, read_host_f32,
@@ -72,6 +72,22 @@ enum RopeScaling {
         high_freq_factor: f64,
         original_max_position_embeddings: f64,
     },
+    Yarn {
+        factor: f64,
+        original_max_position_embeddings: f64,
+        beta_fast: f64,
+        beta_slow: f64,
+        attention_factor: f64,
+        truncate: bool,
+    },
+}
+
+fn yarn_get_mscale(scale: f64, mscale: f64) -> f64 {
+    if scale <= 1.0 {
+        1.0
+    } else {
+        0.1 * mscale * scale.ln() + 1.0
+    }
 }
 
 impl RopeScaling {
@@ -84,7 +100,7 @@ impl RopeScaling {
             let kind = value
                 .as_str()
                 .ok_or_else(|| ExtRuntimeError::Validation(format!("{key} must be a string")))?;
-            if !matches!(kind, "default" | "llama3") {
+            if !matches!(kind, "default" | "llama3" | "yarn") {
                 return Err(ExtRuntimeError::Validation(format!(
                     "unsupported rope_type '{kind}'"
                 )));
@@ -99,8 +115,8 @@ impl RopeScaling {
         let rope_type = rope_type.ok_or_else(|| {
             ExtRuntimeError::Validation(format!("{field_name} must specify rope_type or type"))
         })?;
-        let allowed_keys: &[&str] = if rope_type == "llama3" {
-            &[
+        let allowed_keys: &[&str] = match rope_type {
+            "llama3" => &[
                 "rope_type",
                 "type",
                 "factor",
@@ -109,16 +125,29 @@ impl RopeScaling {
                 "original_max_position_embeddings",
                 "rope_theta",
                 "partial_rotary_factor",
-            ]
-        } else {
-            &[
+            ],
+            "yarn" => &[
+                "rope_type",
+                "type",
+                "factor",
+                "original_max_position_embeddings",
+                "beta_fast",
+                "beta_slow",
+                "attention_factor",
+                "mscale",
+                "mscale_all_dim",
+                "truncate",
+                "rope_theta",
+                "partial_rotary_factor",
+            ],
+            _ => &[
                 "rope_type",
                 "type",
                 "rope_theta",
                 "partial_rotary_factor",
                 "mrope_interleaved",
                 "mrope_section",
-            ]
+            ],
         };
         for key in params.keys() {
             if !allowed_keys.contains(&key.as_str()) {
@@ -126,6 +155,60 @@ impl RopeScaling {
                     "unsupported RoPE parameter '{key}'"
                 )));
             }
+        }
+        if rope_type == "yarn" {
+            let factor = config_f64(params.get("factor"), "factor")?.ok_or_else(|| {
+                ExtRuntimeError::Validation("yarn RoPE requires positive factor".into())
+            })?;
+            let original_max_position_embeddings = config_f64(
+                params.get("original_max_position_embeddings"),
+                "original_max_position_embeddings",
+            )?
+            .ok_or_else(|| {
+                ExtRuntimeError::Validation(
+                    "yarn RoPE requires positive original_max_position_embeddings".into(),
+                )
+            })?;
+            let beta_fast = config_f64(params.get("beta_fast"), "beta_fast")?.unwrap_or(32.0);
+            let beta_slow = config_f64(params.get("beta_slow"), "beta_slow")?.unwrap_or(1.0);
+            let mscale = config_f64(params.get("mscale"), "mscale")?;
+            let mscale_all_dim = config_f64(params.get("mscale_all_dim"), "mscale_all_dim")?;
+            let attention_factor = match config_f64(params.get("attention_factor"), "attention_factor")? {
+                Some(v) => v,
+                None => match (mscale, mscale_all_dim) {
+                    (Some(m), Some(ma)) if m != 0.0 && ma != 0.0 => {
+                        yarn_get_mscale(factor, m) / yarn_get_mscale(factor, ma)
+                    }
+                    _ => yarn_get_mscale(factor, 1.0),
+                },
+            };
+            let truncate = params
+                .get("truncate")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            if factor <= 0.0
+                || !factor.is_finite()
+                || original_max_position_embeddings <= 0.0
+                || !original_max_position_embeddings.is_finite()
+                || beta_fast <= 0.0
+                || !beta_fast.is_finite()
+                || beta_slow <= 0.0
+                || !beta_slow.is_finite()
+                || attention_factor <= 0.0
+                || !attention_factor.is_finite()
+            {
+                return Err(ExtRuntimeError::Validation(
+                    "yarn RoPE parameters must be finite and positive".into(),
+                ));
+            }
+            return Ok(Self::Yarn {
+                factor,
+                original_max_position_embeddings,
+                beta_fast,
+                beta_slow,
+                attention_factor,
+                truncate,
+            });
         }
         if rope_type != "llama3" {
             return Ok(Self::None);
@@ -206,6 +289,35 @@ impl PartialRopeTable {
         let len = checked_dimension(max_seq.checked_mul(rot_half), "RoPE table")?;
         let mut cos = zeroed_f32(len, "RoPE cosine table")?;
         let mut sin = zeroed_f32(len, "RoPE sine table")?;
+        let yarn_params = match scaling {
+            RopeScaling::Yarn {
+                factor,
+                original_max_position_embeddings,
+                beta_fast,
+                beta_slow,
+                attention_factor,
+                truncate,
+            } => {
+                let dim_f = rotary_dim as f64;
+                let find_corr = |rot: f64| {
+                    (dim_f * (original_max_position_embeddings / (rot * std::f64::consts::TAU)).ln())
+                        / (2.0 * theta.ln())
+                };
+                let mut low = find_corr(beta_fast);
+                let mut high = find_corr(beta_slow);
+                if truncate {
+                    low = low.floor();
+                    high = high.ceil();
+                }
+                low = low.max(0.0);
+                high = high.min(dim_f - 1.0);
+                if (high - low).abs() == 0.0 {
+                    high += 0.001;
+                }
+                Some((factor, low, high, attention_factor))
+            }
+            _ => None,
+        };
         for i in 0..rot_half {
             let exponent = 2.0 * i as f64 / rotary_dim as f64;
             let scaled = scaling.llama3_inv_freq(theta, exponent);
@@ -214,18 +326,32 @@ impl PartialRopeTable {
                     "llama3 RoPE inverse frequency must be finite".into(),
                 ));
             }
-            let base_inv = if scaled.is_none() {
-                theta.powf(exponent).recip()
+            let (base_inv, attn_scale) = if let Some((factor, low, high, attention_factor)) = yarn_params {
+                let pos_freq = f64::from(theta as f32).powf(f64::from(exponent as f32)) as f32;
+                let inv_extrap = pos_freq.recip();
+                let inv_interp = (factor as f32 * pos_freq).recip();
+                let linear = ((i as f32 - low as f32) / (high as f32 - low as f32)).clamp(0.0, 1.0);
+                let extrap_factor = 1.0 - linear;
+                let inv_f = inv_interp * (1.0 - extrap_factor) + inv_extrap * extrap_factor;
+                if !inv_f.is_finite() {
+                    return Err(ExtRuntimeError::Validation(
+                        "yarn RoPE inverse frequency must be finite".into(),
+                    ));
+                }
+                (f64::from(inv_f), attention_factor)
+            } else if scaled.is_none() {
+                (theta.powf(exponent).recip(), 1.0)
             } else {
-                0.0
+                (0.0, 1.0)
             };
             for pos in 0..max_seq {
                 let angle = match scaled {
                     Some(inv_freq) => f64::from(pos as f32 * inv_freq),
+                    None if yarn_params.is_some() => f64::from(pos as f32 * base_inv as f32),
                     None => pos as f64 * base_inv,
                 };
-                cos[pos * rot_half + i] = angle.cos() as f32;
-                sin[pos * rot_half + i] = angle.sin() as f32;
+                cos[pos * rot_half + i] = (angle.cos() * attn_scale) as f32;
+                sin[pos * rot_half + i] = (angle.sin() * attn_scale) as f32;
             }
         }
         Ok(Self {
@@ -388,6 +514,10 @@ struct QwenLlamaPackConfig {
     rope_theta: f64,
     rope_scaling: RopeScaling,
     partial_rotary_factor: f64,
+    sliding_window: Option<usize>,
+    sliding_rope_theta: Option<f64>,
+    sliding_rope_scaling: RopeScaling,
+    sliding_partial_rotary_factor: f64,
     rms_norm_eps: f32,
     attn_output_gate: bool,
     layer_types: Vec<String>,
@@ -477,25 +607,83 @@ impl QwenLlamaPackConfig {
             ));
         }
 
-        let rope_object = |key: &str| -> Result<Option<(&Value, RopeScaling)>> {
-            let mut params = None;
-            // Validate outer declarations before applying text_config overrides.
-            for value in configs.into_iter().flatten().filter_map(|c| c.get(key)) {
-                params = match value {
-                    Value::Null => None,
-                    Value::Object(fields) => Some((value, RopeScaling::from_config(fields, key)?)),
-                    _ => {
-                        return Err(ExtRuntimeError::Validation(format!(
-                            "{key} must be an object"
-                        )));
+        // Support both flat `rope_parameters` and per-attention-type nested
+        // `rope_parameters: { "full_attention": {...}, "sliding_attention": {...} }`
+        // (Kanana-2 Tiny / Gemma3 pattern).
+        let mut rope_params_full: Option<(&Value, RopeScaling)> = None;
+        let mut rope_params_sliding: Option<(&Value, RopeScaling)> = None;
+        for value in configs.into_iter().flatten().filter_map(|c| c.get("rope_parameters")) {
+            match value {
+                Value::Null => {
+                    rope_params_full = None;
+                    rope_params_sliding = None;
+                }
+                Value::Object(fields) => {
+                    let is_nested = fields.contains_key("full_attention")
+                        || fields.contains_key("sliding_attention");
+                    if is_nested {
+                        for k in fields.keys() {
+                            if !matches!(k.as_str(), "full_attention" | "sliding_attention") {
+                                return Err(ExtRuntimeError::Validation(format!(
+                                    "unsupported nested rope_parameters key '{k}'"
+                                )));
+                            }
+                        }
+                        if let Some(sub) = fields.get("full_attention") {
+                            let sub_obj = sub.as_object().ok_or_else(|| {
+                                ExtRuntimeError::Validation(
+                                    "rope_parameters.full_attention must be an object".into(),
+                                )
+                            })?;
+                            rope_params_full = Some((
+                                sub,
+                                RopeScaling::from_config(sub_obj, "rope_parameters.full_attention")?,
+                            ));
+                        }
+                        if let Some(sub) = fields.get("sliding_attention") {
+                            let sub_obj = sub.as_object().ok_or_else(|| {
+                                ExtRuntimeError::Validation(
+                                    "rope_parameters.sliding_attention must be an object".into(),
+                                )
+                            })?;
+                            rope_params_sliding = Some((
+                                sub,
+                                RopeScaling::from_config(
+                                    sub_obj,
+                                    "rope_parameters.sliding_attention",
+                                )?,
+                            ));
+                        }
+                    } else {
+                        rope_params_full = Some((
+                            value,
+                            RopeScaling::from_config(fields, "rope_parameters")?,
+                        ));
+                        rope_params_sliding = None;
                     }
-                };
+                }
+                _ => {
+                    return Err(ExtRuntimeError::Validation(
+                        "rope_parameters must be an object".into(),
+                    ));
+                }
             }
-            Ok(params)
-        };
-        let rope_params = rope_object("rope_parameters")?;
-        let scaling_params = rope_object("rope_scaling")?;
-        if let (Some((_, parameters)), Some((_, scaling))) = (rope_params, scaling_params)
+        }
+        let mut scaling_params: Option<(&Value, RopeScaling)> = None;
+        for value in configs.into_iter().flatten().filter_map(|c| c.get("rope_scaling")) {
+            scaling_params = match value {
+                Value::Null => None,
+                Value::Object(fields) => {
+                    Some((value, RopeScaling::from_config(fields, "rope_scaling")?))
+                }
+                _ => {
+                    return Err(ExtRuntimeError::Validation(
+                        "rope_scaling must be an object".into(),
+                    ));
+                }
+            };
+        }
+        if let (Some((_, parameters)), Some((_, scaling))) = (rope_params_full, scaling_params)
             && parameters != scaling
         {
             return Err(ExtRuntimeError::Validation(
@@ -503,14 +691,14 @@ impl QwenLlamaPackConfig {
             ));
         }
         let rope_field = |key: &str| {
-            rope_params
+            rope_params_full
                 .and_then(|(params, _)| params.get(key))
                 .or_else(|| scaling_params.and_then(|(params, _)| params.get(key)))
                 .or_else(|| v.get(key))
                 .or_else(|| top.get(key))
         };
         let rope_scaling = scaling_params
-            .or(rope_params)
+            .or(rope_params_full)
             .map_or(RopeScaling::None, |(_, scaling)| scaling);
         let rope_theta = config_f64(rope_field("rope_theta"), "rope_theta")?
             .or(arch.rope_theta)
@@ -518,6 +706,38 @@ impl QwenLlamaPackConfig {
         let partial_rotary_factor =
             config_f64(rope_field("partial_rotary_factor"), "partial_rotary_factor")?
                 .unwrap_or(1.0);
+        let use_sliding_window = v
+            .get("use_sliding_window")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true);
+        let sliding_window = if use_sliding_window {
+            config_usize(v, "sliding_window")?.filter(|&w| w > 0)
+        } else {
+            None
+        };
+        let (sliding_rope_theta, sliding_rope_scaling, sliding_partial_rotary_factor) =
+            if let Some((sub, sc)) = rope_params_sliding {
+                let stheta = config_f64(sub.get("rope_theta"), "sliding_attention.rope_theta")?
+                    .unwrap_or(rope_theta);
+                let sprf = config_f64(
+                    sub.get("partial_rotary_factor"),
+                    "sliding_attention.partial_rotary_factor",
+                )?
+                .unwrap_or(partial_rotary_factor);
+                if stheta <= 0.0 || !stheta.is_finite() {
+                    return Err(ExtRuntimeError::Validation(
+                        "sliding_attention.rope_theta must be finite and positive".into(),
+                    ));
+                }
+                if !(sprf > 0.0 && sprf <= 1.0) {
+                    return Err(ExtRuntimeError::Validation(
+                        "sliding_attention.partial_rotary_factor must be in (0, 1]".into(),
+                    ));
+                }
+                (Some(stheta), sc, sprf)
+            } else {
+                (None, RopeScaling::None, partial_rotary_factor)
+            };
         let rms_norm_eps = config_f64(v.get("rms_norm_eps"), "rms_norm_eps")?
             .or(arch.rms_norm_eps)
             .unwrap_or(1e-5) as f32;
@@ -632,6 +852,10 @@ impl QwenLlamaPackConfig {
             rope_theta,
             rope_scaling,
             partial_rotary_factor,
+            sliding_window,
+            sliding_rope_theta,
+            sliding_rope_scaling,
+            sliding_partial_rotary_factor,
             rms_norm_eps,
             attn_output_gate,
             layer_types,
@@ -652,8 +876,27 @@ impl QwenLlamaPackConfig {
             .is_some_and(|t| t == "linear_attention")
     }
 
+    fn is_sliding_attn_layer(&self, l: usize) -> bool {
+        self.layer_types
+            .get(l)
+            .is_some_and(|t| t == "sliding_attention")
+    }
+
+    fn sliding_window_for_layer(&self, l: usize) -> Option<usize> {
+        if self.is_sliding_attn_layer(l) {
+            self.sliding_window
+        } else {
+            None
+        }
+    }
+
     fn rotary_dim(&self) -> usize {
         let rdim = (self.head_dim as f64 * self.partial_rotary_factor) as usize;
+        rdim.min(self.head_dim) & !1
+    }
+
+    fn sliding_rotary_dim(&self) -> usize {
+        let rdim = (self.head_dim as f64 * self.sliding_partial_rotary_factor) as usize;
         rdim.min(self.head_dim) & !1
     }
 }
@@ -919,67 +1162,271 @@ impl GdnBlock {
             conv_hist[last_off..last_off + conv_dim].copy_from_slice(raw_qkv);
         }
 
-        // 2. Recurrent Gated Delta Rule per value head + one-centered gated RMSNorm
-        for head in 0..hv {
-            let a_row = &self.in_proj_a[head * h..(head + 1) * h];
-            let b_row = &self.in_proj_b[head * h..(head + 1) * h];
-            let mut a_val = 0.0f32;
-            let mut b_val = 0.0f32;
-            for i in 0..h {
-                let x = xn_raw[i];
-                a_val += a_row[i] * x;
-                b_val += b_row[i] * x;
-            }
-
-            let kh = head / rep;
+        let _ = (q_normed, k_normed, kv_mem, y_head);
+        let hk = hv / rep;
+        // Pre-normalize Q and K once per key head (0-ULP identical to per-value-head).
+        let mut q_all = vec![0.0f32; hk * dk];
+        let mut k_all = vec![0.0f32; hk * dk];
+        for kh in 0..hk {
             let q_raw = &mixed_buf[kh * dk..(kh + 1) * dk];
             let k_raw = &mixed_buf[key_dim + kh * dk..key_dim + (kh + 1) * dk];
-            let v_raw = &mixed_buf[2 * key_dim + head * dv..2 * key_dim + (head + 1) * dv];
-            let z_h = &z_vec[head * dv..(head + 1) * dv];
-
             let q_ss: f64 = q_raw.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
             let q_inv = ((q_ss + 1e-6).sqrt().recip() as f32) * q_scale;
+            let q_dst = &mut q_all[kh * dk..(kh + 1) * dk];
             for i in 0..dk {
-                q_normed[i] = q_raw[i] * q_inv;
+                q_dst[i] = q_raw[i] * q_inv;
             }
             let k_ss: f64 = k_raw.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
             let k_inv = (k_ss + 1e-6).sqrt().recip() as f32;
+            let k_dst = &mut k_all[kh * dk..(kh + 1) * dk];
             for i in 0..dk {
-                k_normed[i] = k_raw[i] * k_inv;
+                k_dst[i] = k_raw[i] * k_inv;
             }
+        }
 
-            let beta = sigmoid_f32(b_val);
-            let g = -crate::portable_math::portable_exp_f32(self.a_log[head])
-                * softplus_f32(a_val + self.dt_bias[head]);
-            let decay = crate::portable_math::portable_exp_f32(g);
+        // 2. Parallel recurrent Gated Delta Rule per value head + one-centered gated RMSNorm
+        let state_lens = vec![dk * dv; hv];
+        let out_lens = vec![dv; hv];
+        crate::host_simd::parallel_for_chunks_mut2(
+            &mut rec_state[..hv * dk * dv],
+            &state_lens,
+            &mut out[..hv * dv],
+            &out_lens,
+            crate::host_simd::attn_thread_cap(),
+            |head, state, dst_h| {
+                let a_row = &self.in_proj_a[head * h..(head + 1) * h];
+                let b_row = &self.in_proj_b[head * h..(head + 1) * h];
+                let mut a_val = 0.0f32;
+                let mut b_val = 0.0f32;
+                for i in 0..h {
+                    let x = xn_raw[i];
+                    a_val += a_row[i] * x;
+                    b_val += b_row[i] * x;
+                }
 
-            let s_off = head * dk * dv;
-            let state = &mut rec_state[s_off..s_off + dk * dv];
-            // Pass 1: decay state and project k -> kv_mem in a single cache sweep.
-            kv_mem[..dv].fill(0.0);
-            for (i, &ki) in k_normed[..dk].iter().enumerate() {
-                let row = &mut state[i * dv..(i + 1) * dv];
-                crate::host_simd::gdn_decay_read_row(row, decay, ki, &mut kv_mem[..dv]);
-            }
-            for j in 0..dv {
-                kv_mem[j] = (v_raw[j] - kv_mem[j]) * beta;
-            }
-            // Pass 2: rank-1 delta update and query readout in a single cache sweep.
-            y_head[..dv].fill(0.0);
-            for (i, (&ki, &qi)) in k_normed[..dk].iter().zip(q_normed[..dk].iter()).enumerate() {
-                let row = &mut state[i * dv..(i + 1) * dv];
-                crate::host_simd::gdn_delta_read_row(row, ki, qi, &kv_mem[..dv], &mut y_head[..dv]);
-            }
+                let kh = head / rep;
+                let qn = &q_all[kh * dk..(kh + 1) * dk];
+                let kn = &k_all[kh * dk..(kh + 1) * dk];
+                let v_raw = &mixed_buf[2 * key_dim + head * dv..2 * key_dim + (head + 1) * dv];
+                let z_h = &z_vec[head * dv..(head + 1) * dv];
 
-            let y_ms: f64 = y_head[..dv]
-                .iter()
-                .map(|&v| f64::from(v) * f64::from(v))
-                .sum::<f64>()
-                / (dv as f64);
-            let y_inv = (y_ms + f64::from(eps)).sqrt().recip() as f32;
-            let dst_h = &mut out[head * dv..(head + 1) * dv];
-            for j in 0..dv {
-                dst_h[j] = (y_head[j] * y_inv * self.gdn_norm[j]) * silu_f32(z_h[j]);
+                let beta = sigmoid_f32(b_val);
+                let g = -crate::portable_math::portable_exp_f32(self.a_log[head])
+                    * softplus_f32(a_val + self.dt_bias[head]);
+                let decay = crate::portable_math::portable_exp_f32(g);
+
+                let mut kv_m = [0.0f32; 256];
+                let mut y_h = [0.0f32; 256];
+                let mut kv_heap;
+                let mut y_heap;
+                let kv_slice: &mut [f32] = if dv <= 256 {
+                    &mut kv_m[..dv]
+                } else {
+                    kv_heap = vec![0.0f32; dv];
+                    &mut kv_heap[..]
+                };
+                let y_slice: &mut [f32] = if dv <= 256 {
+                    &mut y_h[..dv]
+                } else {
+                    y_heap = vec![0.0f32; dv];
+                    &mut y_heap[..]
+                };
+
+                // Pass 1: decay state and project k -> kv_mem in a single cache sweep.
+                for (i, &ki) in kn.iter().enumerate() {
+                    let row = &mut state[i * dv..(i + 1) * dv];
+                    crate::host_simd::gdn_decay_read_row(row, decay, ki, kv_slice);
+                }
+                for j in 0..dv {
+                    kv_slice[j] = (v_raw[j] - kv_slice[j]) * beta;
+                }
+                // Pass 2: rank-1 delta update and query readout in a single cache sweep.
+                for (i, (&ki, &qi)) in kn.iter().zip(qn.iter()).enumerate() {
+                    let row = &mut state[i * dv..(i + 1) * dv];
+                    crate::host_simd::gdn_delta_read_row(row, ki, qi, kv_slice, y_slice);
+                }
+
+                let y_ms: f64 = y_slice
+                    .iter()
+                    .map(|&v| f64::from(v) * f64::from(v))
+                    .sum::<f64>()
+                    / (dv as f64);
+                let y_inv = (y_ms + f64::from(eps)).sqrt().recip() as f32;
+                for j in 0..dv {
+                    dst_h[j] = (y_slice[j] * y_inv * self.gdn_norm[j]) * silu_f32(z_h[j]);
+                }
+            },
+        );
+    }
+
+    /// Head-outer parallel batched Gated DeltaNet prefill (`0-ULP` identical to calling
+    /// `step_into` for each row `0..rows`). Keeps each head's `dk x dv` state matrix (`64 KiB`)
+    /// L1/L2-cache-resident across all `rows` tokens while parallelizing across value heads.
+    #[allow(clippy::too_many_arguments)]
+    fn step_batch_into(
+        &self,
+        rec: &mut GdnRecurrent,
+        rows: usize,
+        xn_raw_rows: &[f32],
+        h: usize,
+        qkv_src: &[f32],
+        qkv_stride: usize,
+        z_src: &[f32],
+        z_offset: usize,
+        z_stride: usize,
+        eps: f32,
+        out_rows: &mut [f32],
+    ) {
+        if rows == 0 {
+            return;
+        }
+        let GdnConfig {
+            key_dim,
+            conv_dim,
+            val_dim,
+            num_value_heads: hv,
+            key_head_dim: dk,
+            value_head_dim: dv,
+            conv_kernel_dim: conv_k,
+            value_heads_per_key: rep,
+            ..
+        } = self.cfg;
+        let hk = hv / rep;
+        let q_scale = (dk as f32).sqrt().recip();
+        let hist_slots = conv_k - 1;
+        let GdnRecurrent {
+            conv_hist,
+            state: rec_state,
+        } = rec;
+
+        // 1. Causal depthwise conv1d + SiLU across all `rows` + pre-normalize Q/K per key head.
+        let mut q_norm_all = vec![0.0f32; rows * hk * dk];
+        let mut k_norm_all = vec![0.0f32; rows * hk * dk];
+        let mut v_all = vec![0.0f32; rows * hv * dv];
+        let mut mixed_tmp = vec![0.0f32; conv_dim];
+        for r in 0..rows {
+            let raw_qkv = &qkv_src[r * qkv_stride..r * qkv_stride + conv_dim];
+            for c in 0..conv_dim {
+                let cw = &self.conv1d_w[c * conv_k..(c + 1) * conv_k];
+                let mut acc = 0.0f32;
+                for (j, &wj) in cw.iter().take(hist_slots).enumerate() {
+                    acc += conv_hist[j * conv_dim + c] * wj;
+                }
+                acc += raw_qkv[c] * cw[conv_k - 1];
+                mixed_tmp[c] = silu_f32(acc);
+            }
+            if hist_slots > 0 {
+                if hist_slots > 1 {
+                    conv_hist.copy_within(conv_dim.., 0);
+                }
+                let last_off = (hist_slots - 1) * conv_dim;
+                conv_hist[last_off..last_off + conv_dim].copy_from_slice(raw_qkv);
+            }
+            for kh in 0..hk {
+                let q_raw = &mixed_tmp[kh * dk..(kh + 1) * dk];
+                let k_raw = &mixed_tmp[key_dim + kh * dk..key_dim + (kh + 1) * dk];
+                let q_ss: f64 = q_raw.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+                let q_inv = ((q_ss + 1e-6).sqrt().recip() as f32) * q_scale;
+                let q_dst = &mut q_norm_all[(r * hk + kh) * dk..(r * hk + kh + 1) * dk];
+                for i in 0..dk {
+                    q_dst[i] = q_raw[i] * q_inv;
+                }
+                let k_ss: f64 = k_raw.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+                let k_inv = (k_ss + 1e-6).sqrt().recip() as f32;
+                let k_dst = &mut k_norm_all[(r * hk + kh) * dk..(r * hk + kh + 1) * dk];
+                for i in 0..dk {
+                    k_dst[i] = k_raw[i] * k_inv;
+                }
+            }
+            v_all[r * val_dim..(r + 1) * val_dim]
+                .copy_from_slice(&mixed_tmp[2 * key_dim..2 * key_dim + val_dim]);
+        }
+
+        // 2. Parallel head-outer recurrent delta rule: each head keeps its 64 KiB state hot in L1/L2!
+        let mut out_by_head = vec![0.0f32; hv * rows * dv];
+        let state_lens = vec![dk * dv; hv];
+        let head_out_lens = vec![rows * dv; hv];
+        crate::host_simd::parallel_for_chunks_mut2(
+            &mut rec_state[..hv * dk * dv],
+            &state_lens,
+            &mut out_by_head,
+            &head_out_lens,
+            crate::host_simd::attn_thread_cap(),
+            |head, state, out_h_all| {
+                let a_row = &self.in_proj_a[head * h..(head + 1) * h];
+                let b_row = &self.in_proj_b[head * h..(head + 1) * h];
+                let neg_exp_a = -crate::portable_math::portable_exp_f32(self.a_log[head]);
+                let dt_b = self.dt_bias[head];
+                let kh = head / rep;
+                let mut kv_m = [0.0f32; 256];
+                let mut y_h = [0.0f32; 256];
+                let mut kv_heap;
+                let mut y_heap;
+                let kv_slice: &mut [f32] = if dv <= 256 {
+                    &mut kv_m[..dv]
+                } else {
+                    kv_heap = vec![0.0f32; dv];
+                    &mut kv_heap[..]
+                };
+                let y_slice: &mut [f32] = if dv <= 256 {
+                    &mut y_h[..dv]
+                } else {
+                    y_heap = vec![0.0f32; dv];
+                    &mut y_heap[..]
+                };
+
+                for r in 0..rows {
+                    let xn_raw = &xn_raw_rows[r * h..(r + 1) * h];
+                    let mut a_val = 0.0f32;
+                    let mut b_val = 0.0f32;
+                    for i in 0..h {
+                        let x = xn_raw[i];
+                        a_val += a_row[i] * x;
+                        b_val += b_row[i] * x;
+                    }
+                    let beta = sigmoid_f32(b_val);
+                    let g = neg_exp_a * softplus_f32(a_val + dt_b);
+                    let decay = crate::portable_math::portable_exp_f32(g);
+
+                    let qn = &q_norm_all[(r * hk + kh) * dk..(r * hk + kh + 1) * dk];
+                    let kn = &k_norm_all[(r * hk + kh) * dk..(r * hk + kh + 1) * dk];
+                    let v_raw = &v_all[r * val_dim + head * dv..r * val_dim + (head + 1) * dv];
+                    let z_base = r * z_stride + z_offset + head * dv;
+                    let z_h = &z_src[z_base..z_base + dv];
+
+                    kv_slice.fill(0.0);
+                    for (i, &ki) in kn.iter().enumerate() {
+                        let row = &mut state[i * dv..(i + 1) * dv];
+                        crate::host_simd::gdn_decay_read_row(row, decay, ki, kv_slice);
+                    }
+                    for j in 0..dv {
+                        kv_slice[j] = (v_raw[j] - kv_slice[j]) * beta;
+                    }
+                    y_slice.fill(0.0);
+                    for (i, (&ki, &qi)) in kn.iter().zip(qn.iter()).enumerate() {
+                        let row = &mut state[i * dv..(i + 1) * dv];
+                        crate::host_simd::gdn_delta_read_row(row, ki, qi, kv_slice, y_slice);
+                    }
+                    let y_ms: f64 = y_slice
+                        .iter()
+                        .map(|&v| f64::from(v) * f64::from(v))
+                        .sum::<f64>()
+                        / (dv as f64);
+                    let y_inv = (y_ms + f64::from(eps)).sqrt().recip() as f32;
+                    let dst_h = &mut out_h_all[r * dv..(r + 1) * dv];
+                    for j in 0..dv {
+                        dst_h[j] = (y_slice[j] * y_inv * self.gdn_norm[j]) * silu_f32(z_h[j]);
+                    }
+                }
+            },
+        );
+
+        // 3. Scatter head-major outputs back into row-major [rows, val_dim].
+        for r in 0..rows {
+            let row_dst = &mut out_rows[r * val_dim..(r + 1) * val_dim];
+            for head in 0..hv {
+                let src = &out_by_head[(head * rows + r) * dv..(head * rows + r + 1) * dv];
+                row_dst[head * dv..(head + 1) * dv].copy_from_slice(src);
             }
         }
     }
@@ -1098,6 +1545,7 @@ pub struct QwenLlamaPackRunner {
     final_norm: Vec<f32>,
     lm_head: ShardedProj,
     rope: PartialRopeTable,
+    rope_sliding: Option<PartialRopeTable>,
     scratch: QwenLlamaScratch,
     ddr_allocated_bytes: u64,
     load_ms: f64,
@@ -1425,6 +1873,17 @@ impl QwenLlamaPackRunner {
             cfg.rope_theta,
             cfg.rope_scaling,
         )?;
+        let rope_sliding = if let Some(stheta) = cfg.sliding_rope_theta {
+            Some(PartialRopeTable::new(
+                opts.max_seq_len,
+                cfg.head_dim,
+                cfg.sliding_rotary_dim(),
+                stheta,
+                cfg.sliding_rope_scaling,
+            )?)
+        } else {
+            None
+        };
         let scratch = QwenLlamaScratch {
             hidden: zeroed_f32(h, "hidden state")?,
             xn_raw: zeroed_f32(h, "normalized hidden state")?,
@@ -1480,6 +1939,7 @@ impl QwenLlamaPackRunner {
             final_norm,
             lm_head,
             rope,
+            rope_sliding,
             scratch,
             ddr_allocated_bytes: alloc.total_allocated,
             load_ms,
@@ -1657,7 +2117,7 @@ impl QwenLlamaPackRunner {
         self.embed_tokens
             .decode_row_scaled(token_id, 1.0, &mut sc.hidden);
 
-        for (layer, state) in self.layers.iter_mut().zip(self.states.iter_mut()) {
+        for (l, (layer, state)) in self.layers.iter_mut().zip(self.states.iter_mut()).enumerate() {
             rms_norm_into(&sc.hidden, &layer.in_ln, eps, &mut sc.xn_raw);
             sc.xn_rot.copy_from_slice(&sc.xn_raw);
             if hblk > 1 {
@@ -1812,15 +2272,16 @@ impl QwenLlamaPackRunner {
                     if let Some(ref kn) = attn.k_norm {
                         rms_norm_heads_inplace(k_part, kn, eps);
                     }
-                    self.rope.apply_inplace(q_slice, pos);
-                    self.rope.apply_inplace(k_part, pos);
+                    let rope_l = if self.cfg.is_sliding_attn_layer(l) { self.rope_sliding.as_ref().unwrap_or(&self.rope) } else { &self.rope };
+                    rope_l.apply_inplace(q_slice, pos);
+                    rope_l.apply_inplace(k_part, pos);
                     state.kv().write_pos(pos, k_part, v_part);
                     state.kv().attend_into(
                         q_slice,
                         pos + 1,
                         n_heads,
                         attn_scale,
-                        None,
+                        self.cfg.sliding_window_for_layer(l),
                         &mut sc.scores_buf,
                         &mut sc.attn_buf[..q_dim],
                         kv_compact,
@@ -2119,8 +2580,8 @@ impl QwenLlamaPackRunner {
                 );
             }
 
-            let sc = &mut self.scratch;
-            for (layer, state) in self.layers.iter_mut().zip(self.states.iter_mut()) {
+            let _sc = &mut self.scratch;
+            for (l, (layer, state)) in self.layers.iter_mut().zip(self.states.iter_mut()).enumerate() {
                 for r in 0..c {
                     let h_r = &h_rows[r * h..(r + 1) * h];
                     let raw_r = &mut xn_raw_rows[r * h..(r + 1) * h];
@@ -2155,24 +2616,19 @@ impl QwenLlamaPackRunner {
                                     &mut in_rows,
                                     npu_ns,
                                 )?;
-                                for r in 0..c {
-                                    let (raw_qkv, z_vec) = in_rows
-                                        [r * in_proj_dim..(r + 1) * in_proj_dim]
-                                        .split_at(conv_dim);
-                                    gdn.step_into(
-                                        state.gdn(),
-                                        &xn_raw_rows[r * h..(r + 1) * h],
-                                        raw_qkv,
-                                        z_vec,
-                                        eps,
-                                        &mut sc.gdn_mixed,
-                                        &mut sc.gdn_q_norm,
-                                        &mut sc.gdn_k_norm,
-                                        &mut sc.gdn_kv_mem,
-                                        &mut sc.gdn_y_head,
-                                        &mut attn_rows[r * val_dim..(r + 1) * val_dim],
-                                    );
-                                }
+                                gdn.step_batch_into(
+                                    state.gdn(),
+                                    c,
+                                    &xn_raw_rows,
+                                    h,
+                                    &in_rows,
+                                    in_proj_dim,
+                                    &in_rows,
+                                    conv_dim,
+                                    in_proj_dim,
+                                    eps,
+                                    &mut attn_rows,
+                                );
                             }
                             GdnInProj::Separate { qkv, z } => {
                                 let z_dim = in_proj_dim - conv_dim;
@@ -2200,21 +2656,19 @@ impl QwenLlamaPackRunner {
                                     &mut z_rows,
                                     npu_ns,
                                 )?;
-                                for r in 0..c {
-                                    gdn.step_into(
-                                        state.gdn(),
-                                        &xn_raw_rows[r * h..(r + 1) * h],
-                                        &qkv_rows[r * conv_dim..(r + 1) * conv_dim],
-                                        &z_rows[r * z_dim..(r + 1) * z_dim],
-                                        eps,
-                                        &mut sc.gdn_mixed,
-                                        &mut sc.gdn_q_norm,
-                                        &mut sc.gdn_k_norm,
-                                        &mut sc.gdn_kv_mem,
-                                        &mut sc.gdn_y_head,
-                                        &mut attn_rows[r * val_dim..(r + 1) * val_dim],
-                                    );
-                                }
+                                gdn.step_batch_into(
+                                    state.gdn(),
+                                    c,
+                                    &xn_raw_rows,
+                                    h,
+                                    &qkv_rows,
+                                    conv_dim,
+                                    &z_rows,
+                                    0,
+                                    z_dim,
+                                    eps,
+                                    &mut attn_rows,
+                                );
                             }
                         }
                         for r in 0..c {
@@ -2351,10 +2805,12 @@ impl QwenLlamaPackRunner {
                             if let Some(ref kn) = attn.k_norm {
                                 rms_norm_heads_inplace(k_part, kn, eps);
                             }
-                            self.rope.apply_inplace(q_slice, pos);
-                            self.rope.apply_inplace(k_part, pos);
+                            let rope_l = if self.cfg.is_sliding_attn_layer(l) { self.rope_sliding.as_ref().unwrap_or(&self.rope) } else { &self.rope };
+                            rope_l.apply_inplace(q_slice, pos);
+                            rope_l.apply_inplace(k_part, pos);
                             state.kv().write_pos(pos, k_part, v_part);
                         }
+                        let sw = self.cfg.sliding_window_for_layer(l);
                         if attn_output_gate {
                             state.kv().attend_batch_into(
                                 chunk_start,
@@ -2363,7 +2819,7 @@ impl QwenLlamaPackRunner {
                                 q_dim,
                                 n_heads,
                                 attn_scale,
-                                None,
+                                sw,
                                 &mut attn_rows,
                             );
                         } else if is_fused {
@@ -2374,7 +2830,7 @@ impl QwenLlamaPackRunner {
                                 qkv_stride,
                                 n_heads,
                                 attn_scale,
-                                None,
+                                sw,
                                 &mut attn_rows,
                             );
                         } else {
@@ -2385,7 +2841,7 @@ impl QwenLlamaPackRunner {
                                 q_proj_dim,
                                 n_heads,
                                 attn_scale,
-                                None,
+                                sw,
                                 &mut attn_rows,
                             );
                         }
@@ -2623,6 +3079,7 @@ impl QwenLlamaPackRunner {
             states,
             final_norm,
             rope,
+            rope_sliding,
             scratch,
             ..
         } = self;
@@ -2718,6 +3175,7 @@ impl QwenLlamaPackRunner {
             embed_tokens,
             layers,
             rope,
+            rope_sliding: rope_sliding.as_ref(),
             final_norm,
             prompt_len: prompt_ids.len(),
             collect_all_xn,
@@ -3227,6 +3685,7 @@ struct QwenPrefillHost<'a> {
     embed_tokens: &'a HostTable,
     layers: &'a [QwenLlamaLayer],
     rope: &'a PartialRopeTable,
+    rope_sliding: Option<&'a PartialRopeTable>,
     final_norm: &'a [f32],
     prompt_len: usize,
     collect_all_xn: bool,
@@ -3285,7 +3744,7 @@ impl QwenPrefillHost<'_> {
         let h = self.cfg.hidden_size;
         let c = st.rows;
         match kind {
-            0 => self.mixer(st, layer, &mut states[l], sc),
+            0 => self.mixer(st, l, layer, &mut states[l], sc),
             1 => {
                 let eps = self.cfg.rms_norm_eps;
                 crate::host_simd::add_inplace(&mut st.h_rows, &st.o_rows);
@@ -3332,9 +3791,10 @@ impl QwenPrefillHost<'_> {
     fn mixer(
         &self,
         st: &mut QwenPrefillChunk,
+        l: usize,
         layer: &QwenLlamaLayer,
         state: &mut LayerState,
-        sc: &mut QwenLlamaScratch,
+        _sc: &mut QwenLlamaScratch,
     ) {
         let cfg = self.cfg;
         let h = cfg.hidden_size;
@@ -3349,40 +3809,40 @@ impl QwenPrefillHost<'_> {
                     ..
                 } = gdn.cfg;
                 let attn_rows = zeroed_rows(&mut st.attn_rows, c * val_dim);
-                for r in 0..c {
-                    let (raw_qkv, z_vec) = match &gdn.in_proj {
-                        GdnInProj::Fused(_) => {
-                            st.mix_rows[r * in_proj_dim..(r + 1) * in_proj_dim].split_at(conv_dim)
-                        }
-                        GdnInProj::Separate { .. } => {
-                            let z_dim = in_proj_dim - conv_dim;
-                            (
-                                &st.mix_rows[r * conv_dim..(r + 1) * conv_dim],
-                                &st.k_rows[r * z_dim..(r + 1) * z_dim],
-                            )
-                        }
-                    };
-                    gdn.step_into(
-                        state.gdn(),
-                        &st.xn_raw_rows[r * h..(r + 1) * h],
-                        raw_qkv,
-                        z_vec,
-                        eps,
-                        &mut sc.gdn_mixed,
-                        &mut sc.gdn_q_norm,
-                        &mut sc.gdn_k_norm,
-                        &mut sc.gdn_kv_mem,
-                        &mut sc.gdn_y_head,
-                        &mut attn_rows[r * val_dim..(r + 1) * val_dim],
-                    );
+                match &gdn.in_proj {
+                    GdnInProj::Fused(_) => {
+                        gdn.step_batch_into(
+                            state.gdn(),
+                            c,
+                            &st.xn_raw_rows,
+                            h,
+                            &st.mix_rows,
+                            in_proj_dim,
+                            &st.mix_rows,
+                            conv_dim,
+                            in_proj_dim,
+                            eps,
+                            attn_rows,
+                        );
+                    }
+                    GdnInProj::Separate { .. } => {
+                        let z_dim = in_proj_dim - conv_dim;
+                        gdn.step_batch_into(
+                            state.gdn(),
+                            c,
+                            &st.xn_raw_rows,
+                            h,
+                            &st.mix_rows,
+                            conv_dim,
+                            &st.k_rows,
+                            0,
+                            z_dim,
+                            eps,
+                            attn_rows,
+                        );
+                    }
                 }
-                for r in 0..c {
-                    apply_prep_inplace(
-                        &mut attn_rows[r * val_dim..(r + 1) * val_dim],
-                        self.hblk,
-                        gdn.o_smooth_inv.as_deref(),
-                    );
-                }
+                apply_prep_rows_inplace(attn_rows, c, val_dim, self.hblk, gdn.o_smooth_inv.as_deref());
             }
             MixerBlock::FullAttn(attn) => {
                 let q_dim = cfg.q_dim;
@@ -3437,8 +3897,15 @@ impl QwenPrefillHost<'_> {
                     if let Some(ref kn) = attn.k_norm {
                         rms_norm_heads_inplace(k_part, kn, eps);
                     }
-                    self.rope.apply_inplace(q_slice, pos);
-                    self.rope.apply_inplace(k_part, pos);
+                    let rope_l = if self.cfg.is_sliding_attn_layer(l)
+                        && let Some(rs) = self.rope_sliding
+                    {
+                        rs
+                    } else {
+                        self.rope
+                    };
+                    rope_l.apply_inplace(q_slice, pos);
+                    rope_l.apply_inplace(k_part, pos);
                     kv.write_pos(pos, k_part, v_part);
                 }
                 let attn_rows = zeroed_rows(&mut st.attn_rows, c * q_dim);
@@ -3450,7 +3917,14 @@ impl QwenPrefillHost<'_> {
                     (&st.mix_rows, q_proj_dim)
                 };
                 kv.attend_batch_into(
-                    st.start, c, q_src, q_stride, n_heads, attn_scale, None, attn_rows,
+                    st.start,
+                    c,
+                    q_src,
+                    q_stride,
+                    n_heads,
+                    attn_scale,
+                    self.cfg.sliding_window_for_layer(l),
+                    attn_rows,
                 );
                 for r in 0..c {
                     let attn_r = &mut attn_rows[r * q_dim..(r + 1) * q_dim];
@@ -3472,6 +3946,8 @@ impl QwenPrefillHost<'_> {
         let act_rows = zeroed_rows(&mut st.act_rows, c * inter);
         let n_threads = crate::host_simd::host_thread_cap().min(c);
         let threaded = c >= 16 && c.saturating_mul(inter) >= 65_536 && n_threads > 1;
+        let hblk = self.hblk;
+        let down_smooth = layer.down_smooth_inv.as_deref();
         match &layer.gate_up {
             MlpGateUp::Fused(_) => {
                 let gu_rows = &st.gu_rows;
@@ -3494,17 +3970,20 @@ impl QwenPrefillHost<'_> {
                                     &gu_r[inter..2 * inter],
                                     act_r,
                                 );
+                                apply_prep_inplace(act_r, hblk, down_smooth);
                             }
                         },
                     );
                 } else {
                     for r in 0..c {
                         let gu_r = &gu_rows[r * 2 * inter..(r + 1) * 2 * inter];
+                        let act_r = &mut act_rows[r * inter..(r + 1) * inter];
                         crate::host_simd::silu_mul_into(
                             &gu_r[..inter],
                             &gu_r[inter..2 * inter],
-                            &mut act_rows[r * inter..(r + 1) * inter],
+                            act_r,
                         );
+                        apply_prep_inplace(act_r, hblk, down_smooth);
                     }
                 }
             }
@@ -3524,19 +4003,18 @@ impl QwenPrefillHost<'_> {
                                 &u_rows[off..off + len],
                                 act_c,
                             );
+                            for act_r in act_c.chunks_exact_mut(inter) {
+                                apply_prep_inplace(act_r, hblk, down_smooth);
+                            }
                         },
                     );
                 } else {
                     crate::host_simd::silu_mul_into(g_rows, u_rows, act_rows);
+                    for act_r in act_rows.chunks_exact_mut(inter) {
+                        apply_prep_inplace(act_r, hblk, down_smooth);
+                    }
                 }
             }
-        }
-        for r in 0..c {
-            apply_prep_inplace(
-                &mut act_rows[r * inter..(r + 1) * inter],
-                self.hblk,
-                layer.down_smooth_inv.as_deref(),
-            );
         }
     }
 
@@ -4384,6 +4862,35 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn yarn_rope_matches_hf_transformers_kanana2_3b() {
+        let mut fields = serde_json::Map::new();
+        fields.insert("rope_type".into(), json!("yarn"));
+        fields.insert("factor".into(), json!(40.0));
+        fields.insert("original_max_position_embeddings".into(), json!(4096));
+        let scaling = RopeScaling::from_config(&fields, "rope_scaling").unwrap();
+        let tbl = PartialRopeTable::new(16, 128, 128, 10000.0, scaling).unwrap();
+        let af = 1.3688879454f64;
+        let expected = [
+            (0usize, 1.0000000000e+00f64),
+            (1, 8.6596435308e-01),
+            (10, 2.3713736236e-01),
+            (20, 5.6234128773e-02),
+            (31, 6.7843440920e-03),
+            (32, 5.5000004359e-03),
+            (48, 2.4999999368e-05),
+            (63, 2.8869546895e-06),
+        ];
+        for (i, inv_f) in expected {
+            let want_cos = (inv_f.cos() * af) as f32;
+            let want_sin = (inv_f.sin() * af) as f32;
+            let got_cos = tbl.cos[64 + i];
+            let got_sin = tbl.sin[64 + i];
+            assert!((got_cos - want_cos).abs() < 1e-5, "i={i} cos got={got_cos} want={want_cos}");
+            assert!((got_sin - want_sin).abs() < 1e-5, "i={i} sin got={got_sin} want={want_sin}");
+        }
+    }
+
+    #[test]
     fn unknown_rope_scaling_keys_and_types_are_rejected() {
         for (key, value, expected) in [
             (
@@ -4399,8 +4906,8 @@ pub(crate) mod tests {
             ),
             (
                 "rope_parameters",
-                json!({"rope_type": "yarn"}),
-                "unsupported rope_type 'yarn'",
+                json!({"rope_type": "longrope"}),
+                "unsupported rope_type 'longrope'",
             ),
             (
                 "rope_scaling",
@@ -4977,6 +5484,56 @@ pub(crate) mod tests {
                 max_diff < 1e-6,
                 "GDN step {t} diverged from batch reference: max_diff={max_diff}"
             );
+        }
+
+        // Verify head-outer parallel step_batch_into matches step_into bit-for-bit (0-ULP)!
+        let mut rec_seq = GdnRecurrent {
+            conv_hist: vec![0.0f32; (conv_k - 1) * conv_dim],
+            state: vec![0.0f32; hv * dk * dv],
+        };
+        let mut seq_outs = vec![0.0f32; seq_len * val_dim];
+        for t in 0..seq_len {
+            block.step_into(
+                &mut rec_seq,
+                &xns[t],
+                &raw_qkvs[t],
+                &zs[t],
+                eps,
+                &mut mixed,
+                &mut qn,
+                &mut kn,
+                &mut kv_mem,
+                &mut yh,
+                &mut seq_outs[t * val_dim..(t + 1) * val_dim],
+            );
+        }
+        let mut rec_bat = GdnRecurrent {
+            conv_hist: vec![0.0f32; (conv_k - 1) * conv_dim],
+            state: vec![0.0f32; hv * dk * dv],
+        };
+        let xn_flat: Vec<f32> = xns.iter().flat_map(|r| r.iter().copied()).collect();
+        let qkv_flat: Vec<f32> = raw_qkvs.iter().flat_map(|r| r.iter().copied()).collect();
+        let z_flat: Vec<f32> = zs.iter().flat_map(|r| r.iter().copied()).collect();
+        let mut bat_outs = vec![0.0f32; seq_len * val_dim];
+        block.step_batch_into(
+            &mut rec_bat,
+            seq_len,
+            &xn_flat,
+            h,
+            &qkv_flat,
+            conv_dim,
+            &z_flat,
+            0,
+            val_dim,
+            eps,
+            &mut bat_outs,
+        );
+        assert_eq!(bat_outs.len(), seq_outs.len());
+        for (i, (&a, &b)) in bat_outs.iter().zip(seq_outs.iter()).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "GDN step_batch_into 0-ULP mismatch at {i}: {a} vs {b}");
+        }
+        for (i, (&a, &b)) in rec_bat.state.iter().zip(rec_seq.state.iter()).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "GDN state 0-ULP mismatch at {i}: {a} vs {b}");
         }
     }
 

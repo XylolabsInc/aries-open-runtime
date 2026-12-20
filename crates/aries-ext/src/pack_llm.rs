@@ -4190,7 +4190,19 @@ fn validate_v8_variants_before_load(
                     _ => {}
                 }
             }
-            let (expected_inst_count, is_global) = match exec_mode {
+            let var_exec_mode = match v.core_mode.as_deref() {
+                None => exec_mode,
+                Some("single") => CoreMode::Single,
+                Some("global4") => CoreMode::Global4,
+                Some("global8") => CoreMode::Global8,
+                Some(other) => {
+                    return Err(ExtRuntimeError::Validation(format!(
+                        "{name}: variant id={} unsupported core_mode '{other}'",
+                        v.id
+                    )));
+                }
+            };
+            let (expected_inst_count, is_global) = match var_exec_mode {
                 CoreMode::Single => {
                     if boot_seqs.len() != 1
                         || !matches!(boot_seqs.iter().next().copied(), Some(1..=4 | 6..=9))
@@ -4760,8 +4772,35 @@ fn load_subgraph_archive(
             }
         }
     }
+    let decode_exec_mode = selected_v8_variant
+        .and_then(|vid| {
+            archive
+                .graph
+                .gemm_variants
+                .as_ref()?
+                .variants
+                .iter()
+                .find(|v| v.id == vid)
+                .and_then(|v| v.core_mode.as_deref())
+        })
+        .map(|cm| match cm {
+            "single" => Ok(CoreMode::Single),
+            "global4" => Ok(CoreMode::Global4),
+            "global8" => Ok(CoreMode::Global8),
+            other => Err(ExtRuntimeError::Validation(format!(
+                "{name}: unsupported decode variant core_mode '{other}'"
+            ))),
+        })
+        .transpose()?
+        .unwrap_or(exec_mode);
     imem_boots.sort_by_key(|(seq, _)| *seq);
-    validate_imem_boots_for_mode(name, exec_mode, &imem_boots)?;
+    validate_imem_boots_for_mode(name, decode_exec_mode, &imem_boots)?;
+    if decode_exec_mode == CoreMode::Global4 && imem_boots.len() != 1 {
+        return Err(ExtRuntimeError::Validation(format!(
+            "{name}: Global4 decode variant requires exactly 1 IMEM bootstrap (seq 0), got {}",
+            imem_boots.len()
+        )));
+    }
 
     let mut prefill_variants = Vec::new();
     if let Some(ref gv) = archive.graph.gemm_variants {
@@ -4776,9 +4815,21 @@ fn load_subgraph_archive(
                 }
             }
             var_boots.sort_by_key(|(seq, _)| *seq);
+            let var_exec_mode = match v.core_mode.as_deref() {
+                None => exec_mode,
+                Some("single") => CoreMode::Single,
+                Some("global4") => CoreMode::Global4,
+                Some("global8") => CoreMode::Global8,
+                Some(other) => {
+                    return Err(ExtRuntimeError::Validation(format!(
+                        "{name}[prefill_m{}]: unsupported variant core_mode '{other}'",
+                        v.rows
+                    )));
+                }
+            };
             validate_imem_boots_for_mode(
                 &format!("{name}[prefill_m{}]", v.rows),
-                exec_mode,
+                var_exec_mode,
                 &var_boots,
             )?;
             prefill_variants.push(build_variant_meta(
@@ -5667,12 +5718,11 @@ fn load_sharded_proj_inner(
 
 #[inline]
 fn quantize_input_dynamic(x_f32: &[f32], in_scale: f32, dst_u8: &mut [u8]) -> f32 {
-    let amax = x_f32.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+    let amax = crate::host_simd::amax_f32(x_f32);
     let dyn_in = (amax / 127.0).max(1e-7);
     let inv_dyn = 1.0 / dyn_in;
-    for (d, &v) in dst_u8.iter_mut().zip(x_f32.iter()) {
-        *d = (v * inv_dyn).round().clamp(-128.0, 127.0) as i8 as u8;
-    }
+    let n = x_f32.len().min(dst_u8.len());
+    crate::host_simd::quantize_a8_into(&x_f32[..n], inv_dyn, &mut dst_u8[..n]);
     dyn_in / in_scale.max(1e-12)
 }
 
@@ -5761,16 +5811,18 @@ fn dequant_o8(q: i8, scale: f32, inv_ratio: f32) -> f32 {
 
 #[inline]
 fn dequant_into(raw: &[u8], out_scales: &[f32], inv_ratio: f32, dst: &mut [f32]) {
-    if out_scales.len() >= raw.len() {
-        for ((&b, &sc), d) in raw.iter().zip(out_scales.iter()).zip(dst.iter_mut()) {
-            *d = dequant_o8(b as i8, sc, inv_ratio);
-        }
-    } else {
-        let sc = out_scales.first().copied().unwrap_or(1.0) * inv_ratio;
-        for (&b, d) in raw.iter().zip(dst.iter_mut()) {
-            *d = f32::from(b as i8) * sc;
-        }
-    }
+    let lim = raw.len().min(dst.len());
+    let per_ch = out_scales.len() >= raw.len();
+    let fallback = out_scales.first().copied().unwrap_or(1.0) * inv_ratio;
+    let sc_slice = if per_ch { &out_scales[..lim] } else { &[] };
+    crate::host_simd::dequant_o8_into(
+        &raw[..lim],
+        sc_slice,
+        fallback,
+        per_ch,
+        inv_ratio,
+        &mut dst[..lim],
+    );
 }
 
 #[inline]
@@ -5829,13 +5881,12 @@ fn run_sharded_proj_at_offset<const TRACE: bool>(
     if matches!(backend, PackBackend::CpuSim) {
         let any_a8 = proj.shards.iter().any(|sh| !sh.in_is_16);
         let (x_q8, dyn_in_8) = if any_a8 {
-            let mut x_q = vec![0i8; x_f32.len()];
-            let amax = x_f32.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+            let mut x_u8 = vec![0u8; x_f32.len()];
+            let amax = crate::host_simd::amax_f32(x_f32);
             let dyn_in = (amax / 127.0).max(1e-7);
             let inv_dyn = 1.0 / dyn_in;
-            for (d, &v) in x_q.iter_mut().zip(x_f32.iter()) {
-                *d = (v * inv_dyn).round().clamp(-128.0, 127.0) as i8;
-            }
+            crate::host_simd::quantize_a8_into(x_f32, inv_dyn, &mut x_u8);
+            let x_q: Vec<i8> = x_u8.into_iter().map(|b| b as i8).collect();
             (x_q, dyn_in)
         } else {
             (Vec::new(), 1.0)
@@ -5940,7 +5991,7 @@ fn pack_batched_planar_tile_major_into(
     dst: &mut [u8],
 ) {
     let step = super_lim.max(2);
-    let mut out_off = 0usize;
+    let mut tile_order = Vec::with_capacity(k_tiles);
     for parity in 0..2usize {
         let mut s = 0usize;
         while s < k_tiles {
@@ -5948,33 +5999,57 @@ fn pack_batched_planar_tile_major_into(
             let even_c = c.div_ceil(2);
             let q = if parity == 0 { even_c } else { c - even_c };
             for j in 0..q {
-                let kt = s + parity + 2 * j;
-                if in_is_16 {
-                    for row in 0..m_rows {
-                        let src_off = (row * k_tiles + kt) * 128;
-                        dst[out_off..out_off + 64]
-                            .copy_from_slice(&row_major[src_off..src_off + 64]);
-                        out_off += 64;
-                    }
-                    for row in 0..m_rows {
-                        let src_off = (row * k_tiles + kt) * 128 + 64;
-                        dst[out_off..out_off + 64]
-                            .copy_from_slice(&row_major[src_off..src_off + 64]);
-                        out_off += 64;
-                    }
-                } else {
-                    for row in 0..m_rows {
-                        let src_off = (row * k_tiles + kt) * 64;
-                        dst[out_off..out_off + 64]
-                            .copy_from_slice(&row_major[src_off..src_off + 64]);
-                        out_off += 64;
-                    }
-                }
+                tile_order.push(s + parity + 2 * j);
             }
             s += c;
         }
     }
-    debug_assert_eq!(out_off, dst.len());
+    let tile_block_bytes = m_rows * if in_is_16 { 128 } else { 64 };
+    debug_assert_eq!(tile_order.len() * tile_block_bytes, dst.len());
+    let copy_tiles = |kts: &[usize], out: &mut [u8]| {
+        let mut out_off = 0usize;
+        for &kt in kts {
+            if in_is_16 {
+                for row in 0..m_rows {
+                    let src_off = (row * k_tiles + kt) * 128;
+                    out[out_off..out_off + 64]
+                        .copy_from_slice(&row_major[src_off..src_off + 64]);
+                    out_off += 64;
+                }
+                for row in 0..m_rows {
+                    let src_off = (row * k_tiles + kt) * 128 + 64;
+                    out[out_off..out_off + 64]
+                        .copy_from_slice(&row_major[src_off..src_off + 64]);
+                    out_off += 64;
+                }
+            } else {
+                for row in 0..m_rows {
+                    let src_off = (row * k_tiles + kt) * 64;
+                    out[out_off..out_off + 64]
+                        .copy_from_slice(&row_major[src_off..src_off + 64]);
+                    out_off += 64;
+                }
+            }
+        }
+    };
+    let n_threads = crate::host_simd::host_thread_cap().min(tile_order.len());
+    if dst.len() >= 65_536 && n_threads > 1 {
+        let per = tile_order.len().div_ceil(n_threads);
+        let mut chunk_lens = Vec::with_capacity(n_threads);
+        let mut t_ranges = Vec::with_capacity(n_threads);
+        let mut idx = 0usize;
+        while idx < tile_order.len() {
+            let take = per.min(tile_order.len() - idx);
+            t_ranges.push(idx..idx + take);
+            chunk_lens.push(take * tile_block_bytes);
+            idx += take;
+        }
+        crate::host_simd::parallel_for_chunks_mut(dst, &chunk_lens, n_threads, |ci, out_c| {
+            copy_tiles(&tile_order[t_ranges[ci].clone()], out_c);
+        });
+    } else {
+        copy_tiles(&tile_order, dst);
+    }
 }
 
 /// Reorder row-major batched activation tiles `[m_rows, k_tiles, tile_bytes]` into
@@ -6062,21 +6137,24 @@ fn dequant_planar_per_oc_tile_into(
                     );
                 }
             } else {
+                let sc_slice = if per_ch {
+                    &out_scales[o0..o0 + lim]
+                } else {
+                    &[]
+                };
                 for local_r in 0..count {
                     let r = r_start + local_r;
                     let inv_ratio = inv_ratios[r];
                     let row_raw = &raw[base + r * 64..base + r * 64 + lim];
                     let out_base = local_r * total_n + global_off + o0;
-                    let dst = &mut row_dst[out_base..out_base + lim];
-                    let fallback = fallback_scale * inv_ratio;
-                    for c in 0..lim {
-                        let sc = if per_ch {
-                            out_scales[o0 + c] * inv_ratio
-                        } else {
-                            fallback
-                        };
-                        dst[c] = f32::from(row_raw[c] as i8) * sc;
-                    }
+                    crate::host_simd::dequant_o8_into(
+                        row_raw,
+                        sc_slice,
+                        fallback_scale * inv_ratio,
+                        per_ch,
+                        inv_ratio,
+                        &mut row_dst[out_base..out_base + lim],
+                    );
                 }
             }
         }
@@ -7168,6 +7246,7 @@ fn finish_raw_rows(proj: &ShardedProj, raw: &RawRows, dst_rows: &mut [f32]) -> R
 }
 
 /// Quantize the inputs of NPU phase `jobs` ahead of its dispatch (host only; device backends).
+#[cfg(test)]
 pub(crate) fn prefill_stage<B: Copy, S: PrefillChunk<B>>(
     has_device: bool,
     jobs: &[PrefillJob<'_, B>],
@@ -7886,30 +7965,8 @@ fn dequant_batched_shard_into(
 }
 
 #[inline]
-fn argmax_raw_bytes(raw: &[u8], out_scales: &[f32], inv_ratio: f32) -> (usize, f32) {
-    let mut best_i = 0usize;
-    let mut best_v = f32::NEG_INFINITY;
-    if out_scales.len() >= raw.len() {
-        for (i, (&b, &sc)) in raw.iter().zip(out_scales.iter()).enumerate() {
-            let v = f32::from(b as i8) * (sc * inv_ratio);
-            if v > best_v {
-                best_v = v;
-                best_i = i;
-            }
-        }
-    } else {
-        let sc = out_scales.first().copied().unwrap_or(1.0) * inv_ratio;
-        let mut best_q = i8::MIN;
-        for (i, &b) in raw.iter().enumerate() {
-            let q = b as i8;
-            if q > best_q {
-                best_q = q;
-                best_i = i;
-            }
-        }
-        best_v = f32::from(best_q) * sc;
-    }
-    (best_i, best_v)
+fn argmax_raw_bytes(raw: &[u8], n: usize, out_scales: &[f32], inv_ratio: f32) -> (usize, f32) {
+    crate::host_simd::argmax_o8_into(raw, n, out_scales, inv_ratio)
 }
 
 #[inline]
@@ -7983,7 +8040,7 @@ pub(crate) fn run_sharded_argmax<const TRACE: bool>(
                 let (li, lv) = if p.out_is_16 {
                     argmax_raw_o16_bytes(raw, p.n, &p.out_scales, inv_ratios[idx])
                 } else {
-                    argmax_raw_bytes(raw, &p.out_scales, inv_ratios[idx])
+                    argmax_raw_bytes(raw, p.n, &p.out_scales, inv_ratios[idx])
                 };
                 counters.dequant_since(t_dequant);
                 if lv > best.1 {
@@ -8261,24 +8318,8 @@ pub(crate) fn fwht_blocks_inplace(x: &mut [f32], max_block: usize) {
     if b < 2 {
         return;
     }
-    let scale = 1.0f32 / (b as f32).sqrt();
     for blk in x.chunks_exact_mut(b) {
-        let mut h = 1usize;
-        while h < b {
-            for pair in blk.chunks_exact_mut(h << 1) {
-                let (lo, hi) = pair.split_at_mut(h);
-                for (u, v) in lo.iter_mut().zip(hi.iter_mut()) {
-                    let a = *u;
-                    let c = *v;
-                    *u = a + c;
-                    *v = a - c;
-                }
-            }
-            h <<= 1;
-        }
-        for v in blk.iter_mut() {
-            *v *= scale;
-        }
+        crate::host_simd::fwht_block_inplace(blk);
     }
 }
 
@@ -8334,8 +8375,41 @@ pub(crate) fn apply_prep_inplace(x: &mut [f32], hadamard_blk: usize, smooth_inv:
         fwht_blocks_inplace(x, hadamard_blk);
     }
     if let Some(inv) = smooth_inv {
-        for (v, &s) in x.iter_mut().zip(inv.iter()) {
-            *v *= s;
+        crate::host_simd::mul_inplace(x, inv);
+    }
+}
+
+/// Apply [`apply_prep_inplace`] to `rows` contiguous vectors of length `dim`, parallelizing
+/// across [`crate::host_simd::host_thread_cap`] when the total work is large enough.
+pub(crate) fn apply_prep_rows_inplace(
+    buf: &mut [f32],
+    rows: usize,
+    dim: usize,
+    hadamard_blk: usize,
+    smooth_inv: Option<&[f32]>,
+) {
+    if hadamard_blk <= 1 && smooth_inv.is_none() {
+        return;
+    }
+    debug_assert_eq!(buf.len(), rows * dim);
+    let n_threads = crate::host_simd::host_thread_cap().min(rows);
+    if rows >= 16 && buf.len() >= 65_536 && n_threads > 1 {
+        let per = rows.div_ceil(n_threads);
+        let mut chunk_lens = Vec::with_capacity(n_threads);
+        let mut rem = rows;
+        while rem > 0 {
+            let take = per.min(rem);
+            chunk_lens.push(take * dim);
+            rem -= take;
+        }
+        crate::host_simd::parallel_for_chunks_mut(buf, &chunk_lens, n_threads, |_, chunk| {
+            for r in chunk.chunks_exact_mut(dim) {
+                apply_prep_inplace(r, hadamard_blk, smooth_inv);
+            }
+        });
+    } else {
+        for r in buf.chunks_exact_mut(dim) {
+            apply_prep_inplace(r, hadamard_blk, smooth_inv);
         }
     }
 }
@@ -9313,6 +9387,40 @@ struct Gemma4Layer {
     layer_scalar: f32,
 }
 
+impl Gemma4Layer {
+    fn prefill_projs_mut(&mut self) -> Vec<&mut ShardedProj> {
+        let mut out = Vec::with_capacity(8);
+        match &mut self.attn_proj {
+            AttnProj::QOnly(q) | AttnProj::FusedQk(q) | AttnProj::FusedQkv(q) => out.push(q),
+            AttnProj::SeparateQk { q, k } => {
+                out.push(q);
+                out.push(k);
+            }
+            AttnProj::SeparateQkv { q, k, v } => {
+                out.push(q);
+                out.push(k);
+                out.push(v);
+            }
+        }
+        out.push(&mut self.o_proj);
+        match &mut self.gate_up {
+            MlpGateUp::Fused(gu) => out.push(gu),
+            MlpGateUp::Separate { gate, up } => {
+                out.push(gate);
+                out.push(up);
+            }
+        }
+        out.push(&mut self.down_proj);
+        if let Some(pg) = &mut self.ple_gate {
+            out.push(pg);
+        }
+        if let Some(pp) = &mut self.ple_proj {
+            out.push(pp);
+        }
+        out
+    }
+}
+
 /// Format a user prompt with the official Gemma 4 IT chat template.
 pub fn format_gemma4_chat_prompt(user_prompt: &str, no_think: bool) -> String {
     if no_think {
@@ -9363,6 +9471,8 @@ pub struct Gemma4PackRunner {
     rope_full: RopeTable,
     kv_caches: HashMap<usize, FlatKvCache>,
     scratch: Gemma4Scratch,
+    slot_dma: Option<SlotDma>,
+    slot_note: Option<String>,
     ddr_allocated_bytes: u64,
     load_ms: f64,
     pack_compiler: String,
@@ -9392,11 +9502,7 @@ impl Gemma4PackRunner {
         opts: PackLlmOptions,
         trace_file: Option<DispatchTraceFile>,
     ) -> Result<Self> {
-        if opts.prefill_slots >= 2 {
-            eprintln!(
-                "  [pack-llm] Gemma 4 packs take no second prefill I/O slot yet; prefill uses one slot"
-            );
-        }
+
         let t_load = Instant::now();
         let reader = MxqPackArchive::open(pack_path)?;
 
@@ -9487,7 +9593,7 @@ impl Gemma4PackRunner {
         };
 
         let mut alloc = BankAllocator::new(opts.num_banks);
-        let io = if let Some(ref d) = dev {
+        let mut io = if let Some(ref d) = dev {
             Some(
                 SharedIoArena::new(
                     d,
@@ -9510,7 +9616,7 @@ impl Gemma4PackRunner {
             h,
             cfg.vocab_size,
         )?;
-        let (embed_ple, ple_proj_norm, ple_model_proj, ple_model_proj_smooth_inv) = if cfg.has_ple()
+        let (embed_ple, ple_proj_norm, mut ple_model_proj, ple_model_proj_smooth_inv) = if cfg.has_ple()
         {
             // Each token has one row (and one quantization scale) per layer.
             let ple_rows = checked_dimension(
@@ -9796,6 +9902,74 @@ impl Gemma4PackRunner {
             opts.shared_io,
         )?;
 
+        let candidates = opts.prefill_slots >= 2
+            && opts.prefill_overlap
+            && (ple_model_proj
+                .as_ref()
+                .is_some_and(ShardedProj::second_slot_candidate)
+                || layers.iter_mut().any(|l| {
+                    l.prefill_projs_mut()
+                        .iter()
+                        .any(|p| p.second_slot_candidate())
+                }));
+        if opts.prefill_slots >= 2 && opts.prefill_overlap && !candidates {
+            let batched = ple_model_proj
+                .as_ref()
+                .is_some_and(|p| p.max_prefill_rows() > 1)
+                || layers.iter_mut().any(|l| {
+                    l.prefill_projs_mut()
+                        .iter()
+                        .any(|p| p.max_prefill_rows() > 1)
+                });
+            eprintln!(
+                "  [pack-llm] no second prefill slot: {}",
+                if batched {
+                    "no batched prefill projection qualifies (one shard on shared I/O, with no IMEM bootstrap handoff, which is not yet proven isolated)"
+                } else {
+                    "the pack has no batched prefill variants"
+                }
+            );
+        }
+        if candidates
+            && let (Some(d), Some(arena)) = (dev.as_ref(), io.as_mut())
+            && opts.shared_io
+        {
+            let slot1 = arena.add_second_slot(d, &mut alloc)?;
+            let slot_sizes = arena.slot_sizes();
+            let mut copied = 0usize;
+            let mut total = 0usize;
+            if let Some(p) = ple_model_proj.as_mut() {
+                total += 1;
+                copied += usize::from(
+                    p.attach_second_slot(&reader, d, &mut alloc, slot1, slot_sizes)?,
+                );
+            }
+            for layer in layers.iter_mut() {
+                for p in layer.prefill_projs_mut() {
+                    total += 1;
+                    copied += usize::from(
+                        p.attach_second_slot(&reader, d, &mut alloc, slot1, slot_sizes)?,
+                    );
+                }
+            }
+            if copied == 0 {
+                let freed = arena.drop_second_slot();
+                alloc.total_allocated = alloc.total_allocated.saturating_sub(freed);
+            }
+            if opts.verbose || copied < total {
+                eprintln!(
+                    "  [pack-llm] second prefill slot: in=0x{:010x} out=0x{:010x}, {copied} projections{}",
+                    slot1.0,
+                    slot1.1,
+                    if copied < total {
+                        format!(" of {total}; pairs that use the others stay on one slot")
+                    } else {
+                        String::new()
+                    }
+                );
+            }
+        }
+
         let rope_sliding =
             RopeTable::new(opts.max_seq_len, cfg.head_dim, cfg.sliding_rope_theta, None)?;
         let rope_full = RopeTable::new(
@@ -9856,6 +10030,8 @@ impl Gemma4PackRunner {
             rope_full,
             kv_caches,
             scratch,
+            slot_dma: None,
+            slot_note: None,
             ddr_allocated_bytes: alloc.total_allocated,
             load_ms,
             pack_compiler,
@@ -11215,8 +11391,97 @@ impl Gemma4PackRunner {
             rope_full,
             kv_caches,
             scratch,
+            slot_dma,
+            slot_note,
             ..
         } = self;
+        let plan = Gemma4PrefillPlan {
+            layers,
+            ple_model_proj: if has_ple {
+                Some(ple_model_proj.as_ref().expect("ple_model_proj"))
+            } else {
+                None
+            },
+            per_layer,
+        };
+        let pair_blocker = |a_rows: usize, b_rows: usize| -> Option<String> {
+            (0..n_npu).find_map(|k| {
+                plan.jobs(k).iter().find_map(|j| {
+                    if !j.proj.has_second_slot_for(b_rows) {
+                        Some(format!(
+                            "{} has no second-slot copy for {b_rows} rows",
+                            j.proj.label()
+                        ))
+                    } else if !j.proj.stages_rows(a_rows) {
+                        Some(format!("{} runs {a_rows} rows unstaged", j.proj.label()))
+                    } else {
+                        None
+                    }
+                })
+            })
+        };
+        let requested = opts.prefill_slots >= 2;
+        let setup_blocker: Option<&'static str> = if !requested {
+            None
+        } else if matches!(opts.backend, PackBackend::CpuSim) || dev.is_none() {
+            Some("the CPU simulator has no I/O arena")
+        } else if !io.as_ref().is_some_and(|io| io.slot1_phys().is_some()) {
+            Some("the arena has no second slot (shared I/O off or no projection took a copy)")
+        } else {
+            None
+        };
+        let pair_two: Vec<bool> = if requested && setup_blocker.is_none() {
+            bounds
+                .chunks(2)
+                .map(|pair| {
+                    pair.len() == 2
+                        && pair_blocker(pair[0].1 - pair[0].0, pair[1].1 - pair[1].0).is_none()
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let any_two = pair_two.iter().any(|&t| t);
+        if any_two
+            && slot_dma.is_none()
+            && let Some(arena) = io.as_ref()
+        {
+            *slot_dma = SlotDma::new(arena);
+        }
+        if TRACE
+            && any_two
+            && let (Some(dma), Some(arena)) = (slot_dma.as_mut(), io.as_ref())
+        {
+            dma.follow_trace(arena);
+        }
+        let already_noted = matches!(setup_blocker, Some(b) if slot_note.as_deref() == Some(b));
+        if requested && !already_noted {
+            let note: Option<String> = match setup_blocker {
+                Some(b) => Some(b.to_string()),
+                None => bounds.chunks(2).enumerate().find_map(|(i, pair)| {
+                    (!pair_two.get(i).copied().unwrap_or(false) && pair.len() == 2)
+                        .then(|| pair_blocker(pair[0].1 - pair[0].0, pair[1].1 - pair[1].0))
+                        .flatten()
+                }),
+            };
+            if note.is_some() && note != *slot_note {
+                eprintln!(
+                    "  [pack-llm] prefill pair on one I/O slot although two were requested: {}",
+                    note.as_deref().unwrap_or_default()
+                );
+            }
+            *slot_note = note;
+        }
+        let defer_outputs = opts.prefill_slot_defer;
+        if any_two && opts.verbose {
+            eprintln!(
+                "  [pack-llm] prefill on two I/O slots ({} chunks, deferred outputs {})",
+                bounds.len(),
+                if defer_outputs { "on" } else { "off" }
+            );
+        }
+        let two_now = std::cell::Cell::new(false);
+        let slot_dma = std::cell::RefCell::new(if any_two { slot_dma.as_mut() } else { None });
         let counters = io.as_ref().map(|io| io.counters());
         let host_ctx = Gemma4PrefillHost {
             cfg,
@@ -11241,20 +11506,17 @@ impl Gemma4PackRunner {
             timeout_ms: opts.timeout_ms,
             npu_ns,
         };
-        let plan = Gemma4PrefillPlan {
-            layers,
-            ple_model_proj: if has_ple {
-                Some(ple_model_proj.as_ref().expect("ple_model_proj"))
-            } else {
-                None
-            },
-            per_layer,
-        };
         let has_device = npu.has_device();
         let lag = opts
             .prefill_overlap_lag
             .unwrap_or(GEMMA4_DEFAULT_PREFILL_OVERLAP_LAG);
         let mut host = |st: &mut Gemma4PrefillChunk, k: usize| {
+            if two_now.get()
+                && let Some(dma) = slot_dma.borrow_mut().as_deref_mut()
+            {
+                let token = st.start;
+                prefill_flush::<_, _, TRACE>(st, dma, token)?;
+            }
             host_ctx.phase(
                 st,
                 k,
@@ -11266,8 +11528,19 @@ impl Gemma4PackRunner {
             )
         };
         let mut stage = |st: &mut Gemma4PrefillChunk, k: usize| {
-            prefill_stage(has_device, &plan.jobs(k), st);
-            Ok(())
+            let jobs = plan.jobs(k);
+            let two = two_now.get();
+            prefill_stage_slots(has_device, &jobs, st, two, defer_outputs);
+            if !two {
+                return Ok(());
+            }
+            match slot_dma.borrow_mut().as_deref_mut() {
+                Some(dma) => {
+                    let token = st.start;
+                    prefill_upload::<_, _, TRACE>(&jobs, st, dma, token)
+                }
+                None => Ok(()),
+            }
         };
         let mut npu_phase =
             |st: &mut Gemma4PrefillChunk, k: usize, overlap: Option<OverlapFn<'_>>| {
@@ -11276,10 +11549,17 @@ impl Gemma4PackRunner {
                 }
                 prefill_dispatch(&mut npu, &plan.jobs(k), st, overlap)
             };
-        for pair in bounds.chunks(2) {
+        let mut res = Ok(());
+        for (i, pair) in bounds.chunks(2).enumerate() {
+            let two = pair_two.get(i).copied().unwrap_or(false);
+            two_now.set(two);
             let mut a = Gemma4PrefillChunk::new(pair[0]);
-            let mut b = pair.get(1).map(|&bounds| Gemma4PrefillChunk::new(bounds));
-            run_prefill_pair(
+            let mut b = pair.get(1).map(|&bounds| {
+                let mut b = Gemma4PrefillChunk::new(bounds);
+                b.slot = usize::from(two);
+                b
+            });
+            res = run_prefill_pair(
                 &mut a,
                 b.as_mut(),
                 n_npu,
@@ -11287,8 +11567,19 @@ impl Gemma4PackRunner {
                 &mut host,
                 &mut stage,
                 &mut npu_phase,
-            )?;
+            );
+            if res.is_err() {
+                break;
+            }
         }
+        drop(npu_phase);
+        drop(host);
+        if let Some(reason) = slot_dma.borrow().as_deref().and_then(SlotDma::failure)
+            && let Some(arena) = npu.io.as_deref_mut()
+        {
+            arena.mark_aborted(format!("second prefill slot: {reason}"));
+        }
+        res?;
         Ok(all_xns)
     }
 
@@ -11958,6 +12249,7 @@ const GEMMA4_DEFAULT_PREFILL_OVERLAP_LAG: usize = 0;
 struct Gemma4PrefillChunk {
     start: usize,
     rows: usize,
+    slot: usize,
     h_rows: Vec<f32>,
     xn_rows: Vec<f32>,
     tok_ple_rows: Vec<f32>,
@@ -12027,6 +12319,10 @@ impl PrefillChunk<Gemma4Buf> for Gemma4PrefillChunk {
     fn pending(&mut self) -> &mut Vec<(usize, RawRows)> {
         &mut self.pending
     }
+
+    fn slot(&self) -> usize {
+        self.slot
+    }
 }
 
 impl Gemma4PrefillChunk {
@@ -12034,6 +12330,7 @@ impl Gemma4PrefillChunk {
         Self {
             start,
             rows: end - start,
+            slot: 0,
             h_rows: Vec::new(),
             xn_rows: Vec::new(),
             tok_ple_rows: Vec::new(),

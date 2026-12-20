@@ -1100,12 +1100,26 @@ fn extract_graph_metadata(root: &MsgPackValue) -> Result<ModelGraphMetadata> {
                         "@MMA mxcc_sim.gemm_variants_v1 duplicate variant rows {rows}"
                     )));
                 }
+                let core_mode = match item.get("core_mode") {
+                    None | Some(MsgPackValue::Null) => None,
+                    Some(v) => Some(
+                        v.as_str()
+                            .ok_or_else(|| {
+                                MxqError::InvalidFormat(
+                                    "@MMA mxcc_sim.gemm_variants_v1 variant.core_mode must be a string"
+                                        .into(),
+                                )
+                            })?
+                            .to_string(),
+                    ),
+                };
                 variants.push(GemmVariantMeta {
                     id,
                     rows,
                     input_layout,
                     output_layout,
                     k_super_lim: var_k_super_lim,
+                    core_mode,
                 });
             }
             Some(GemmVariantsMeta {

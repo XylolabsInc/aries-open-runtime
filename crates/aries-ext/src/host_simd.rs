@@ -830,6 +830,78 @@ pub(crate) mod scalar {
     }
 
     #[inline]
+    pub(crate) fn amax_f32(x: &[f32]) -> f32 {
+        let mut amax = 0.0f32;
+        for &v in x {
+            amax = amax.max(v.abs());
+        }
+        amax
+    }
+
+    #[inline]
+    pub(crate) fn quantize_a8_into(x: &[f32], inv_dyn: f32, dst: &mut [u8]) {
+        let n = x.len();
+        assert!(dst.len() >= n);
+        for c in 0..n {
+            let q = round_half_away_f32_scalar(x[c] * inv_dyn).clamp(-128.0, 127.0) as i8;
+            dst[c] = q as u8;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn dequant_o8_into(
+        raw: &[u8],
+        scales: &[f32],
+        fallback: f32,
+        per_ch: bool,
+        inv_ratio: f32,
+        dst: &mut [f32],
+    ) {
+        let lim = dst.len();
+        assert!(raw.len() >= lim && (!per_ch || scales.len() >= lim));
+        if per_ch {
+            for c in 0..lim {
+                dst[c] = f32::from(raw[c] as i8) * (scales[c] * inv_ratio);
+            }
+        } else {
+            for c in 0..lim {
+                dst[c] = f32::from(raw[c] as i8) * fallback;
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn fwht_block_inplace(blk: &mut [f32]) {
+        let b = blk.len();
+        debug_assert!(b >= 2 && b.is_power_of_two());
+        let scale = 1.0f32 / (b as f32).sqrt();
+        let mut h = 1usize;
+        while h < b {
+            for pair in blk.chunks_exact_mut(h << 1) {
+                let (lo, hi) = pair.split_at_mut(h);
+                for (u, v) in lo.iter_mut().zip(hi.iter_mut()) {
+                    let a = *u;
+                    let c = *v;
+                    *u = a + c;
+                    *v = a - c;
+                }
+            }
+            h <<= 1;
+        }
+        for v in blk.iter_mut() {
+            *v *= scale;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn mul_inplace(x: &mut [f32], s: &[f32]) {
+        let n = x.len().min(s.len());
+        for i in 0..n {
+            x[i] *= s[i];
+        }
+    }
+
+    #[inline]
     pub(crate) fn argmax_o16_into(
         raw: &[u8],
         n: usize,
@@ -858,6 +930,33 @@ pub(crate) mod scalar {
                     best_v = v;
                     best_i = o0 + c;
                 }
+            }
+        }
+        (best_i, best_v)
+    }
+
+    #[inline]
+    pub(crate) fn argmax_o8_into(
+        raw: &[u8],
+        n: usize,
+        out_scales: &[f32],
+        inv_ratio: f32,
+    ) -> (usize, f32) {
+        let len = n.min(raw.len());
+        let per_ch = out_scales.len() >= len;
+        let fallback = out_scales.first().copied().unwrap_or(1.0) * inv_ratio;
+        let mut best_i = 0usize;
+        let mut best_v = f32::NEG_INFINITY;
+        for (i, &b) in raw[..len].iter().enumerate() {
+            let sc = if per_ch {
+                out_scales[i] * inv_ratio
+            } else {
+                fallback
+            };
+            let v = f32::from(b as i8) * sc;
+            if v > best_v {
+                best_v = v;
+                best_i = i;
             }
         }
         (best_i, best_v)
@@ -1694,6 +1793,192 @@ pub(crate) mod avx2 {
     }
 
     #[target_feature(enable = "avx2")]
+    pub(crate) unsafe fn amax_f32(x: &[f32]) -> f32 {
+        let n = x.len();
+        let xp = x.as_ptr();
+        let abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffff_u32 as i32));
+        let mut vmax = _mm256_setzero_ps();
+        let mut i = 0usize;
+        while i + 8 <= n {
+            // SAFETY: `i + 8 <= n`.
+            unsafe {
+                let v = _mm256_loadu_ps(xp.add(i));
+                let av = _mm256_and_ps(v, abs_mask);
+                // Put `vmax` second so NaN in `av` preserves `vmax` (matching `f32::max`).
+                vmax = _mm256_max_ps(av, vmax);
+            }
+            i += 8;
+        }
+        let mut max_arr = [0.0f32; 8];
+        // SAFETY: fixed-size stack array.
+        unsafe {
+            _mm256_storeu_ps(max_arr.as_mut_ptr(), vmax);
+        }
+        let mut amax = 0.0f32;
+        for &m in &max_arr {
+            amax = amax.max(m);
+        }
+        for &v in &x[i..] {
+            amax = amax.max(v.abs());
+        }
+        amax
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(crate) unsafe fn quantize_a8_into(x: &[f32], inv_dyn: f32, dst: &mut [u8]) {
+        let n = x.len();
+        assert!(dst.len() >= n);
+        let vinv = _mm256_set1_ps(inv_dyn);
+        let sign_bit = _mm256_set1_ps(-0.0);
+        let abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffff_u32 as i32));
+        let vhalf = _mm256_set1_ps(0.5);
+        let vone = _mm256_set1_ps(1.0);
+        let vlo = _mm256_set1_ps(-128.0);
+        let vhi = _mm256_set1_ps(127.0);
+        let mut c = 0usize;
+        while c + 8 <= n {
+            // SAFETY: `c + 8 <= n <= dst.len()`.
+            unsafe {
+                let v = _mm256_mul_ps(_mm256_loadu_ps(x.as_ptr().add(c)), vinv);
+                let ax = _mm256_and_ps(v, abs_mask);
+                let tr = _mm256_round_ps::<{ _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC }>(ax);
+                let frac = _mm256_sub_ps(ax, tr);
+                let ge_half = _mm256_cmp_ps::<_CMP_GE_OQ>(frac, vhalf);
+                let r_abs = _mm256_add_ps(tr, _mm256_and_ps(ge_half, vone));
+                let r = _mm256_or_ps(r_abs, _mm256_and_ps(v, sign_bit));
+                let cl = _mm256_min_ps(vhi, _mm256_max_ps(vlo, r));
+                let not_nan = _mm256_cmp_ps::<_CMP_ORD_Q>(cl, cl);
+                let safe = _mm256_and_ps(not_nan, cl);
+                let q = _mm256_cvttps_epi32(safe);
+                let q_lo = _mm256_castsi256_si128(q);
+                let q_hi = _mm256_extracti128_si256::<1>(q);
+                let q16 = _mm_packs_epi32(q_lo, q_hi);
+                let q8 = _mm_packs_epi16(q16, q16);
+                let q_u64 = _mm_cvtsi128_si64(q8) as u64;
+                std::ptr::copy_nonoverlapping(q_u64.to_ne_bytes().as_ptr(), dst.as_mut_ptr().add(c), 8);
+            }
+            c += 8;
+        }
+        for k in c..n {
+            let q = round_half_away_f32_scalar(x[k] * inv_dyn).clamp(-128.0, 127.0) as i8;
+            dst[k] = q as u8;
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(crate) unsafe fn dequant_o8_into(
+        raw: &[u8],
+        scales: &[f32],
+        fallback: f32,
+        per_ch: bool,
+        inv_ratio: f32,
+        dst: &mut [f32],
+    ) {
+        let lim = dst.len();
+        assert!(raw.len() >= lim && (!per_ch || scales.len() >= lim));
+        let vinv = _mm256_set1_ps(inv_ratio);
+        let vfb = _mm256_set1_ps(fallback);
+        let mut c = 0usize;
+        while c + 8 <= lim {
+            // SAFETY: `c + 8 <= lim`.
+            unsafe {
+                let b = _mm_loadl_epi64(raw.as_ptr().add(c).cast::<__m128i>());
+                let vf = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(b));
+                let sc = if per_ch {
+                    _mm256_mul_ps(_mm256_loadu_ps(scales.as_ptr().add(c)), vinv)
+                } else {
+                    vfb
+                };
+                _mm256_storeu_ps(dst.as_mut_ptr().add(c), _mm256_mul_ps(vf, sc));
+            }
+            c += 8;
+        }
+        for k in c..lim {
+            let sc = if per_ch {
+                scales[k] * inv_ratio
+            } else {
+                fallback
+            };
+            dst[k] = f32::from(raw[k] as i8) * sc;
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(crate) unsafe fn fwht_block_inplace(blk: &mut [f32]) {
+        let b = blk.len();
+        debug_assert!(b >= 2 && b.is_power_of_two());
+        if b < 8 {
+            scalar::fwht_block_inplace(blk);
+            return;
+        }
+        let scale = 1.0f32 / (b as f32).sqrt();
+        let vscale = _mm256_set1_ps(scale);
+        let ptr = blk.as_mut_ptr();
+        let mut i = 0usize;
+        while i < b {
+            // SAFETY: `b` is a power of two >= 8 and `i + 8 <= b`.
+            unsafe {
+                let mut v = _mm256_loadu_ps(ptr.add(i));
+                let sw1 = _mm256_permute_ps::<0xB1>(v);
+                v = _mm256_blend_ps::<0xAA>(_mm256_add_ps(v, sw1), _mm256_sub_ps(sw1, v));
+                let sw2 = _mm256_permute_ps::<0x4E>(v);
+                v = _mm256_blend_ps::<0xCC>(_mm256_add_ps(v, sw2), _mm256_sub_ps(sw2, v));
+                let sw4 = _mm256_permute2f128_ps::<0x01>(v, v);
+                v = _mm256_blend_ps::<0xF0>(_mm256_add_ps(v, sw4), _mm256_sub_ps(sw4, v));
+                if b == 8 {
+                    v = _mm256_mul_ps(v, vscale);
+                }
+                _mm256_storeu_ps(ptr.add(i), v);
+            }
+            i += 8;
+        }
+        let mut h = 8usize;
+        while h < b {
+            let last = (h << 1) == b;
+            let mut base = 0usize;
+            while base < b {
+                let mut j = 0usize;
+                while j < h {
+                    // SAFETY: `h` and `b` are powers of two >= 8, `base + h + j + 8 <= b`.
+                    unsafe {
+                        let u = _mm256_loadu_ps(ptr.add(base + j));
+                        let w = _mm256_loadu_ps(ptr.add(base + h + j));
+                        let mut sum = _mm256_add_ps(u, w);
+                        let mut dif = _mm256_sub_ps(u, w);
+                        if last {
+                            sum = _mm256_mul_ps(sum, vscale);
+                            dif = _mm256_mul_ps(dif, vscale);
+                        }
+                        _mm256_storeu_ps(ptr.add(base + j), sum);
+                        _mm256_storeu_ps(ptr.add(base + h + j), dif);
+                    }
+                    j += 8;
+                }
+                base += h << 1;
+            }
+            h <<= 1;
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(crate) unsafe fn mul_inplace(x: &mut [f32], s: &[f32]) {
+        let n = x.len().min(s.len());
+        let mut i = 0usize;
+        while i + 8 <= n {
+            // SAFETY: `i + 8 <= n`.
+            unsafe {
+                let vx = _mm256_loadu_ps(x.as_ptr().add(i));
+                let vs = _mm256_loadu_ps(s.as_ptr().add(i));
+                _mm256_storeu_ps(x.as_mut_ptr().add(i), _mm256_mul_ps(vx, vs));
+            }
+            i += 8;
+        }
+        for k in i..n {
+            x[k] *= s[k];
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
     pub(crate) unsafe fn argmax_o16_into(
         raw: &[u8],
         n: usize,
@@ -1759,6 +2044,63 @@ pub(crate) mod avx2 {
                     best_i = o0 + k;
                     vbest = _mm256_set1_ps(best_v);
                 }
+            }
+        }
+        (best_i, best_v)
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(crate) unsafe fn argmax_o8_into(
+        raw: &[u8],
+        n: usize,
+        out_scales: &[f32],
+        inv_ratio: f32,
+    ) -> (usize, f32) {
+        let len = n.min(raw.len());
+        let per_ch = out_scales.len() >= len;
+        let fallback = out_scales.first().copied().unwrap_or(1.0) * inv_ratio;
+        let vinv = _mm256_set1_ps(inv_ratio);
+        let vfb = _mm256_set1_ps(fallback);
+        let mut best_i = 0usize;
+        let mut best_v = f32::NEG_INFINITY;
+        let mut vbest = _mm256_set1_ps(f32::NEG_INFINITY);
+        let mut i = 0usize;
+        while i + 8 <= len {
+            // SAFETY: `i + 8 <= len <= raw.len()`, and `out_scales.len() >= len` when `per_ch`.
+            unsafe {
+                let b8 = _mm_loadl_epi64(raw.as_ptr().add(i).cast::<__m128i>());
+                let vf = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(b8));
+                let sc = if per_ch {
+                    _mm256_mul_ps(_mm256_loadu_ps(out_scales.as_ptr().add(i)), vinv)
+                } else {
+                    vfb
+                };
+                let val = _mm256_mul_ps(vf, sc);
+                let gt = _mm256_cmp_ps::<_CMP_GT_OQ>(val, vbest);
+                if _mm256_movemask_ps(gt) != 0 {
+                    let mut vals = [0.0f32; 8];
+                    _mm256_storeu_ps(vals.as_mut_ptr(), val);
+                    for (lane, &v) in vals.iter().enumerate() {
+                        if v > best_v {
+                            best_v = v;
+                            best_i = i + lane;
+                        }
+                    }
+                    vbest = _mm256_set1_ps(best_v);
+                }
+            }
+            i += 8;
+        }
+        for k in i..len {
+            let sc = if per_ch {
+                out_scales[k] * inv_ratio
+            } else {
+                fallback
+            };
+            let v = f32::from(raw[k] as i8) * sc;
+            if v > best_v {
+                best_v = v;
+                best_i = k;
             }
         }
         (best_i, best_v)
@@ -2873,6 +3215,225 @@ pub(crate) mod avx512 {
         enable = "avx512bw",
         enable = "avx512vl"
     )]
+    pub(crate) unsafe fn amax_f32(x: &[f32]) -> f32 {
+        let n = x.len();
+        let xp = x.as_ptr();
+        let abs_mask = _mm512_set1_epi32(0x7fff_ffff_u32 as i32);
+        let mut vmax = _mm512_setzero_ps();
+        let mut i = 0usize;
+        while i + 16 <= n {
+            // SAFETY: `i + 16 <= n`.
+            unsafe {
+                let v = _mm512_loadu_ps(xp.add(i));
+                let av = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(v), abs_mask));
+                // Put `vmax` second so NaN in `av` preserves `vmax` (matching `f32::max`).
+                vmax = _mm512_max_ps(av, vmax);
+            }
+            i += 16;
+        }
+        let mut max_arr = [0.0f32; 16];
+        // SAFETY: fixed-size stack array.
+        unsafe {
+            _mm512_storeu_ps(max_arr.as_mut_ptr(), vmax);
+        }
+        let mut amax = 0.0f32;
+        for &m in &max_arr {
+            amax = amax.max(m);
+        }
+        for &v in &x[i..] {
+            amax = amax.max(v.abs());
+        }
+        amax
+    }
+
+    #[target_feature(
+        enable = "avx2",
+        enable = "avx512f",
+        enable = "avx512dq",
+        enable = "avx512bw",
+        enable = "avx512vl"
+    )]
+    pub(crate) unsafe fn quantize_a8_into(x: &[f32], inv_dyn: f32, dst: &mut [u8]) {
+        let n = x.len();
+        assert!(dst.len() >= n);
+        let vinv = _mm512_set1_ps(inv_dyn);
+        let sign_bit = _mm512_set1_epi32(0x8000_0000_u32 as i32);
+        let abs_mask = _mm512_set1_epi32(0x7fff_ffff_u32 as i32);
+        let vhalf = _mm512_set1_ps(0.5);
+        let vone = _mm512_set1_ps(1.0);
+        let vlo = _mm512_set1_ps(-128.0);
+        let vhi = _mm512_set1_ps(127.0);
+        let mut c = 0usize;
+        while c + 16 <= n {
+            // SAFETY: `c + 16 <= n <= dst.len()`.
+            unsafe {
+                let v = _mm512_mul_ps(_mm512_loadu_ps(x.as_ptr().add(c)), vinv);
+                let vi = _mm512_castps_si512(v);
+                let ax = _mm512_castsi512_ps(_mm512_and_si512(vi, abs_mask));
+                let tr = _mm512_roundscale_ps::<{ _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC }>(ax);
+                let frac = _mm512_sub_ps(ax, tr);
+                let ge_half = _mm512_cmp_ps_mask::<_CMP_GE_OQ>(frac, vhalf);
+                let r_abs = _mm512_mask_add_ps(tr, ge_half, tr, vone);
+                let r = _mm512_castsi512_ps(_mm512_or_si512(
+                    _mm512_castps_si512(r_abs),
+                    _mm512_and_si512(vi, sign_bit),
+                ));
+                let cl = _mm512_min_ps(vhi, _mm512_max_ps(vlo, r));
+                let ord = _mm512_cmp_ps_mask::<_CMP_ORD_Q>(cl, cl);
+                let safe = _mm512_maskz_mov_ps(ord, cl);
+                let q = _mm512_cvttps_epi32(safe);
+                let q8 = _mm512_cvtepi32_epi8(q);
+                _mm_storeu_si128(dst.as_mut_ptr().add(c).cast::<__m128i>(), q8);
+            }
+            c += 16;
+        }
+        for k in c..n {
+            let q = round_half_away_f32_scalar(x[k] * inv_dyn).clamp(-128.0, 127.0) as i8;
+            dst[k] = q as u8;
+        }
+    }
+
+    #[target_feature(
+        enable = "avx2",
+        enable = "avx512f",
+        enable = "avx512dq",
+        enable = "avx512bw",
+        enable = "avx512vl"
+    )]
+    pub(crate) unsafe fn dequant_o8_into(
+        raw: &[u8],
+        scales: &[f32],
+        fallback: f32,
+        per_ch: bool,
+        inv_ratio: f32,
+        dst: &mut [f32],
+    ) {
+        let lim = dst.len();
+        assert!(raw.len() >= lim && (!per_ch || scales.len() >= lim));
+        let vinv = _mm512_set1_ps(inv_ratio);
+        let vfb = _mm512_set1_ps(fallback);
+        let mut c = 0usize;
+        while c + 16 <= lim {
+            // SAFETY: `c + 16 <= lim`.
+            unsafe {
+                let b = _mm_loadu_si128(raw.as_ptr().add(c).cast::<__m128i>());
+                let vf = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(b));
+                let sc = if per_ch {
+                    _mm512_mul_ps(_mm512_loadu_ps(scales.as_ptr().add(c)), vinv)
+                } else {
+                    vfb
+                };
+                _mm512_storeu_ps(dst.as_mut_ptr().add(c), _mm512_mul_ps(vf, sc));
+            }
+            c += 16;
+        }
+        for k in c..lim {
+            let sc = if per_ch {
+                scales[k] * inv_ratio
+            } else {
+                fallback
+            };
+            dst[k] = f32::from(raw[k] as i8) * sc;
+        }
+    }
+
+    #[target_feature(
+        enable = "avx2",
+        enable = "avx512f",
+        enable = "avx512dq",
+        enable = "avx512bw",
+        enable = "avx512vl"
+    )]
+    pub(crate) unsafe fn fwht_block_inplace(blk: &mut [f32]) {
+        let b = blk.len();
+        debug_assert!(b >= 2 && b.is_power_of_two());
+        if b < 16 {
+            // SAFETY: avx512 target_feature enables avx2 as well.
+            unsafe { avx2::fwht_block_inplace(blk) };
+            return;
+        }
+        let scale = 1.0f32 / (b as f32).sqrt();
+        let vscale = _mm512_set1_ps(scale);
+        let ptr = blk.as_mut_ptr();
+        let mut i = 0usize;
+        while i < b {
+            // SAFETY: `b` is a power of two >= 16 and `i + 16 <= b`.
+            unsafe {
+                let mut v = _mm512_loadu_ps(ptr.add(i));
+                let sw1 = _mm512_permute_ps::<0xB1>(v);
+                v = _mm512_mask_blend_ps(0xAAAA, _mm512_add_ps(v, sw1), _mm512_sub_ps(sw1, v));
+                let sw2 = _mm512_permute_ps::<0x4E>(v);
+                v = _mm512_mask_blend_ps(0xCCCC, _mm512_add_ps(v, sw2), _mm512_sub_ps(sw2, v));
+                let sw4 = _mm512_shuffle_f32x4::<0xB1>(v, v);
+                v = _mm512_mask_blend_ps(0xF0F0, _mm512_add_ps(v, sw4), _mm512_sub_ps(sw4, v));
+                let sw8 = _mm512_shuffle_f32x4::<0x4E>(v, v);
+                v = _mm512_mask_blend_ps(0xFF00, _mm512_add_ps(v, sw8), _mm512_sub_ps(sw8, v));
+                if b == 16 {
+                    v = _mm512_mul_ps(v, vscale);
+                }
+                _mm512_storeu_ps(ptr.add(i), v);
+            }
+            i += 16;
+        }
+        let mut h = 16usize;
+        while h < b {
+            let last = (h << 1) == b;
+            let mut base = 0usize;
+            while base < b {
+                let mut j = 0usize;
+                while j < h {
+                    // SAFETY: `h` and `b` are powers of two >= 16, `base + h + j + 16 <= b`.
+                    unsafe {
+                        let u = _mm512_loadu_ps(ptr.add(base + j));
+                        let w = _mm512_loadu_ps(ptr.add(base + h + j));
+                        let mut sum = _mm512_add_ps(u, w);
+                        let mut dif = _mm512_sub_ps(u, w);
+                        if last {
+                            sum = _mm512_mul_ps(sum, vscale);
+                            dif = _mm512_mul_ps(dif, vscale);
+                        }
+                        _mm512_storeu_ps(ptr.add(base + j), sum);
+                        _mm512_storeu_ps(ptr.add(base + h + j), dif);
+                    }
+                    j += 16;
+                }
+                base += h << 1;
+            }
+            h <<= 1;
+        }
+    }
+
+    #[target_feature(
+        enable = "avx2",
+        enable = "avx512f",
+        enable = "avx512dq",
+        enable = "avx512bw",
+        enable = "avx512vl"
+    )]
+    pub(crate) unsafe fn mul_inplace(x: &mut [f32], s: &[f32]) {
+        let n = x.len().min(s.len());
+        let mut i = 0usize;
+        while i + 16 <= n {
+            // SAFETY: `i + 16 <= n`.
+            unsafe {
+                let vx = _mm512_loadu_ps(x.as_ptr().add(i));
+                let vs = _mm512_loadu_ps(s.as_ptr().add(i));
+                _mm512_storeu_ps(x.as_mut_ptr().add(i), _mm512_mul_ps(vx, vs));
+            }
+            i += 16;
+        }
+        for k in i..n {
+            x[k] *= s[k];
+        }
+    }
+
+    #[target_feature(
+        enable = "avx2",
+        enable = "avx512f",
+        enable = "avx512dq",
+        enable = "avx512bw",
+        enable = "avx512vl"
+    )]
     pub(crate) unsafe fn argmax_o16_into(
         raw: &[u8],
         n: usize,
@@ -2937,6 +3498,69 @@ pub(crate) mod avx512 {
                     best_i = o0 + k;
                     vbest = _mm512_set1_ps(best_v);
                 }
+            }
+        }
+        (best_i, best_v)
+    }
+
+    #[target_feature(
+        enable = "avx2",
+        enable = "avx512f",
+        enable = "avx512dq",
+        enable = "avx512bw",
+        enable = "avx512vl"
+    )]
+    pub(crate) unsafe fn argmax_o8_into(
+        raw: &[u8],
+        n: usize,
+        out_scales: &[f32],
+        inv_ratio: f32,
+    ) -> (usize, f32) {
+        let len = n.min(raw.len());
+        let per_ch = out_scales.len() >= len;
+        let fallback = out_scales.first().copied().unwrap_or(1.0) * inv_ratio;
+        let vinv = _mm512_set1_ps(inv_ratio);
+        let vfb = _mm512_set1_ps(fallback);
+        let mut best_i = 0usize;
+        let mut best_v = f32::NEG_INFINITY;
+        let mut vbest = _mm512_set1_ps(f32::NEG_INFINITY);
+        let mut i = 0usize;
+        while i + 16 <= len {
+            // SAFETY: `i + 16 <= len <= raw.len()`, and `out_scales.len() >= len` when `per_ch`.
+            unsafe {
+                let b16 = _mm_loadu_si128(raw.as_ptr().add(i).cast::<__m128i>());
+                let vf = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(b16));
+                let sc = if per_ch {
+                    _mm512_mul_ps(_mm512_loadu_ps(out_scales.as_ptr().add(i)), vinv)
+                } else {
+                    vfb
+                };
+                let val = _mm512_mul_ps(vf, sc);
+                let mask = _mm512_cmp_ps_mask::<_CMP_GT_OQ>(val, vbest);
+                if mask != 0 {
+                    let mut vals = [0.0f32; 16];
+                    _mm512_storeu_ps(vals.as_mut_ptr(), val);
+                    for (lane, &v) in vals.iter().enumerate() {
+                        if v > best_v {
+                            best_v = v;
+                            best_i = i + lane;
+                        }
+                    }
+                    vbest = _mm512_set1_ps(best_v);
+                }
+            }
+            i += 16;
+        }
+        for k in i..len {
+            let sc = if per_ch {
+                out_scales[k] * inv_ratio
+            } else {
+                fallback
+            };
+            let v = f32::from(raw[k] as i8) * sc;
+            if v > best_v {
+                best_v = v;
+                best_i = k;
             }
         }
         (best_i, best_v)
@@ -3766,6 +4390,180 @@ pub(crate) mod neon {
         }
     }
 
+    pub(crate) fn amax_f32(x: &[f32]) -> f32 {
+        let n = x.len();
+        let xp = x.as_ptr();
+        // SAFETY: NEON is mandatory on aarch64; `i + 8 <= n`.
+        unsafe {
+            let mut vmax0 = vdupq_n_f32(0.0);
+            let mut vmax1 = vdupq_n_f32(0.0);
+            let mut i = 0usize;
+            while i + 8 <= n {
+                let av0 = vabsq_f32(vld1q_f32(xp.add(i)));
+                let av1 = vabsq_f32(vld1q_f32(xp.add(i + 4)));
+                vmax0 = vbslq_f32(vcgtq_f32(av0, vmax0), av0, vmax0);
+                vmax1 = vbslq_f32(vcgtq_f32(av1, vmax1), av1, vmax1);
+                i += 8;
+            }
+            let mut max_arr = [0.0f32; 4];
+            let vmax = vbslq_f32(vcgtq_f32(vmax1, vmax0), vmax1, vmax0);
+            vst1q_f32(max_arr.as_mut_ptr(), vmax);
+            let mut amax = 0.0f32;
+            for &m in &max_arr {
+                amax = amax.max(m);
+            }
+            for &v in &x[i..] {
+                amax = amax.max(v.abs());
+            }
+            amax
+        }
+    }
+
+    pub(crate) fn quantize_a8_into(x: &[f32], inv_dyn: f32, dst: &mut [u8]) {
+        let n = x.len();
+        assert!(dst.len() >= n);
+        // SAFETY: NEON is mandatory on aarch64; `c + 8 <= n <= dst.len()`.
+        unsafe {
+            let vinv = vdupq_n_f32(inv_dyn);
+            let vlo = vdupq_n_f32(-128.0);
+            let vhi = vdupq_n_f32(127.0);
+            let mut c = 0usize;
+            while c + 8 <= n {
+                let v0 = vmulq_f32(vld1q_f32(x.as_ptr().add(c)), vinv);
+                let v1 = vmulq_f32(vld1q_f32(x.as_ptr().add(c + 4)), vinv);
+                let r0 = vminq_f32(vhi, vmaxq_f32(vlo, vrndaq_f32(v0)));
+                let r1 = vminq_f32(vhi, vmaxq_f32(vlo, vrndaq_f32(v1)));
+                let q0 = vcvtq_s32_f32(r0);
+                let q1 = vcvtq_s32_f32(r1);
+                let q16 = vcombine_s16(vqmovn_s32(q0), vqmovn_s32(q1));
+                let q8 = vreinterpret_u8_s8(vqmovn_s16(q16));
+                vst1_u8(dst.as_mut_ptr().add(c), q8);
+                c += 8;
+            }
+            for k in c..n {
+                let q = round_half_away_f32_scalar(x[k] * inv_dyn).clamp(-128.0, 127.0) as i8;
+                dst[k] = q as u8;
+            }
+        }
+    }
+
+    pub(crate) fn dequant_o8_into(
+        raw: &[u8],
+        scales: &[f32],
+        fallback: f32,
+        per_ch: bool,
+        inv_ratio: f32,
+        dst: &mut [f32],
+    ) {
+        let lim = dst.len();
+        assert!(raw.len() >= lim && (!per_ch || scales.len() >= lim));
+        // SAFETY: NEON is mandatory on aarch64; `c + 8 <= lim`.
+        unsafe {
+            let vinv = vdupq_n_f32(inv_ratio);
+            let vfb = vdupq_n_f32(fallback);
+            let mut c = 0usize;
+            while c + 8 <= lim {
+                let b8 = vreinterpret_s8_u8(vld1_u8(raw.as_ptr().add(c)));
+                let b16 = vmovl_s8(b8);
+                let f0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(b16)));
+                let f1 = vcvtq_f32_s32(vmovl_high_s16(b16));
+                let (s0, s1) = if per_ch {
+                    (
+                        vmulq_f32(vld1q_f32(scales.as_ptr().add(c)), vinv),
+                        vmulq_f32(vld1q_f32(scales.as_ptr().add(c + 4)), vinv),
+                    )
+                } else {
+                    (vfb, vfb)
+                };
+                vst1q_f32(dst.as_mut_ptr().add(c), vmulq_f32(f0, s0));
+                vst1q_f32(dst.as_mut_ptr().add(c + 4), vmulq_f32(f1, s1));
+                c += 8;
+            }
+            for k in c..lim {
+                let sc = if per_ch {
+                    scales[k] * inv_ratio
+                } else {
+                    fallback
+                };
+                dst[k] = f32::from(raw[k] as i8) * sc;
+            }
+        }
+    }
+
+    pub(crate) fn fwht_block_inplace(blk: &mut [f32]) {
+        let b = blk.len();
+        debug_assert!(b >= 2 && b.is_power_of_two());
+        if b < 4 {
+            scalar::fwht_block_inplace(blk);
+            return;
+        }
+        let scale = 1.0f32 / (b as f32).sqrt();
+        // SAFETY: NEON is mandatory on aarch64; `b` is a power of two >= 4.
+        unsafe {
+            let vscale = vdupq_n_f32(scale);
+            let ptr = blk.as_mut_ptr();
+            for chunk in blk.chunks_exact_mut(4) {
+                let a = chunk[0];
+                let c = chunk[1];
+                let d = chunk[2];
+                let e = chunk[3];
+                let u0 = a + c;
+                let u1 = a - c;
+                let u2 = d + e;
+                let u3 = d - e;
+                chunk[0] = u0 + u2;
+                chunk[1] = u1 + u3;
+                chunk[2] = u0 - u2;
+                chunk[3] = u1 - u3;
+            }
+            if b == 4 {
+                let v = vmulq_f32(vld1q_f32(ptr), vscale);
+                vst1q_f32(ptr, v);
+                return;
+            }
+            let mut h = 4usize;
+            while h < b {
+                let last = (h << 1) == b;
+                let mut base = 0usize;
+                while base < b {
+                    let mut j = 0usize;
+                    while j < h {
+                        let u = vld1q_f32(ptr.add(base + j));
+                        let w = vld1q_f32(ptr.add(base + h + j));
+                        let mut sum = vaddq_f32(u, w);
+                        let mut dif = vsubq_f32(u, w);
+                        if last {
+                            sum = vmulq_f32(sum, vscale);
+                            dif = vmulq_f32(dif, vscale);
+                        }
+                        vst1q_f32(ptr.add(base + j), sum);
+                        vst1q_f32(ptr.add(base + h + j), dif);
+                        j += 4;
+                    }
+                    base += h << 1;
+                }
+                h <<= 1;
+            }
+        }
+    }
+
+    pub(crate) fn mul_inplace(x: &mut [f32], s: &[f32]) {
+        let n = x.len().min(s.len());
+        // SAFETY: NEON is mandatory on aarch64; `i + 4 <= n`.
+        unsafe {
+            let mut i = 0usize;
+            while i + 4 <= n {
+                let vx = vld1q_f32(x.as_ptr().add(i));
+                let vs = vld1q_f32(s.as_ptr().add(i));
+                vst1q_f32(x.as_mut_ptr().add(i), vmulq_f32(vx, vs));
+                i += 4;
+            }
+            for k in i..n {
+                x[k] *= s[k];
+            }
+        }
+    }
+
     pub(crate) fn argmax_o16_into(
         raw: &[u8],
         n: usize,
@@ -3839,6 +4637,69 @@ pub(crate) mod neon {
                         best_i = o0 + k;
                         vbest = vdupq_n_f32(best_v);
                     }
+                }
+            }
+            (best_i, best_v)
+        }
+    }
+
+    pub(crate) fn argmax_o8_into(
+        raw: &[u8],
+        n: usize,
+        out_scales: &[f32],
+        inv_ratio: f32,
+    ) -> (usize, f32) {
+        let len = n.min(raw.len());
+        let per_ch = out_scales.len() >= len;
+        let fallback = out_scales.first().copied().unwrap_or(1.0) * inv_ratio;
+        // SAFETY: NEON is mandatory on aarch64; bounds checked via `i + 8 <= len`.
+        unsafe {
+            let vinv = vdupq_n_f32(inv_ratio);
+            let vfb = vdupq_n_f32(fallback);
+            let mut best_i = 0usize;
+            let mut best_v = f32::NEG_INFINITY;
+            let mut vbest = vdupq_n_f32(f32::NEG_INFINITY);
+            let mut i = 0usize;
+            while i + 8 <= len {
+                let s8 = vreinterpret_s8_u8(vld1_u8(raw.as_ptr().add(i)));
+                let s16 = vmovl_s8(s8);
+                let f0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(s16)));
+                let f1 = vcvtq_f32_s32(vmovl_high_s16(s16));
+                let (s0, s1) = if per_ch {
+                    (
+                        vmulq_f32(vld1q_f32(out_scales.as_ptr().add(i)), vinv),
+                        vmulq_f32(vld1q_f32(out_scales.as_ptr().add(i + 4)), vinv),
+                    )
+                } else {
+                    (vfb, vfb)
+                };
+                let val0 = vmulq_f32(f0, s0);
+                let val1 = vmulq_f32(f1, s1);
+                let gt = vorrq_u32(vcgtq_f32(val0, vbest), vcgtq_f32(val1, vbest));
+                if vmaxvq_u32(gt) != 0 {
+                    let mut vals = [0.0f32; 8];
+                    vst1q_f32(vals.as_mut_ptr(), val0);
+                    vst1q_f32(vals.as_mut_ptr().add(4), val1);
+                    for (lane, &v) in vals.iter().enumerate() {
+                        if v > best_v {
+                            best_v = v;
+                            best_i = i + lane;
+                        }
+                    }
+                    vbest = vdupq_n_f32(best_v);
+                }
+                i += 8;
+            }
+            for k in i..len {
+                let sc = if per_ch {
+                    out_scales[k] * inv_ratio
+                } else {
+                    fallback
+                };
+                let v = f32::from(raw[k] as i8) * sc;
+                if v > best_v {
+                    best_v = v;
+                    best_i = k;
                 }
             }
             (best_i, best_v)
@@ -4157,6 +5018,40 @@ pub(crate) fn dequant_o16_tile_into(
 }
 
 #[inline]
+pub(crate) fn amax_f32(x: &[f32]) -> f32 {
+    dispatch!(amax_f32(x))
+}
+
+#[inline]
+pub(crate) fn quantize_a8_into(x: &[f32], inv_dyn: f32, dst: &mut [u8]) {
+    dispatch!(quantize_a8_into(x, inv_dyn, dst));
+}
+
+#[inline]
+pub(crate) fn dequant_o8_into(
+    raw: &[u8],
+    scales: &[f32],
+    fallback: f32,
+    per_ch: bool,
+    inv_ratio: f32,
+    dst: &mut [f32],
+) {
+    dispatch!(dequant_o8_into(
+        raw, scales, fallback, per_ch, inv_ratio, dst
+    ));
+}
+
+#[inline]
+pub(crate) fn fwht_block_inplace(blk: &mut [f32]) {
+    dispatch!(fwht_block_inplace(blk));
+}
+
+#[inline]
+pub(crate) fn mul_inplace(x: &mut [f32], s: &[f32]) {
+    dispatch!(mul_inplace(x, s));
+}
+
+#[inline]
 pub(crate) fn argmax_o16_into(
     raw: &[u8],
     n: usize,
@@ -4164,6 +5059,16 @@ pub(crate) fn argmax_o16_into(
     inv_ratio: f32,
 ) -> (usize, f32) {
     dispatch!(argmax_o16_into(raw, n, out_scales, inv_ratio))
+}
+
+#[inline]
+pub(crate) fn argmax_o8_into(
+    raw: &[u8],
+    n: usize,
+    out_scales: &[f32],
+    inv_ratio: f32,
+) -> (usize, f32) {
+    dispatch!(argmax_o8_into(raw, n, out_scales, inv_ratio))
 }
 
 #[inline]
@@ -4190,6 +5095,91 @@ pub(crate) fn gdn_delta_read_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn argmax_o8_bit_exact_across_simd_levels() {
+        let mut raw = vec![0u8; 533];
+        let mut scales = vec![0.0f32; 533];
+        for i in 0..533 {
+            let q = ((i * 73 + 19) % 255) as i32 - 127;
+            raw[i] = (q as i8) as u8;
+            scales[i] = 0.01 + ((i * 37) % 100) as f32 * 0.002;
+        }
+        // Put high padding value beyond logical `n = 517` to verify `n` truncation!
+        raw[520] = 127u8;
+        scales[520] = 999.0;
+        let ref_per = scalar::argmax_o8_into(&raw, 517, &scales[..517], 0.25);
+        let ref_one = scalar::argmax_o8_into(&raw, 517, &[0.125], 0.25);
+        assert!(ref_per.0 < 517 && ref_one.0 < 517);
+        let d_per = argmax_o8_into(&raw, 517, &scales[..517], 0.25);
+        let d_one = argmax_o8_into(&raw, 517, &[0.125], 0.25);
+        assert_eq!(d_per.0, ref_per.0);
+        assert_eq!(d_per.1.to_bits(), ref_per.1.to_bits());
+        assert_eq!(d_one.0, ref_one.0);
+        assert_eq!(d_one.1.to_bits(), ref_one.1.to_bits());
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            if std::arch::is_x86_feature_detected!("avx2") {
+                unsafe {
+                    let a_per = avx2::argmax_o8_into(&raw, 517, &scales[..517], 0.25);
+                    let a_one = avx2::argmax_o8_into(&raw, 517, &[0.125], 0.25);
+                    assert_eq!(a_per.0, ref_per.0);
+                    assert_eq!(a_per.1.to_bits(), ref_per.1.to_bits());
+                    assert_eq!(a_one.0, ref_one.0);
+                    assert_eq!(a_one.1.to_bits(), ref_one.1.to_bits());
+                }
+            }
+            if std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx512bw")
+                && std::arch::is_x86_feature_detected!("avx512dq")
+                && std::arch::is_x86_feature_detected!("avx512vl")
+            {
+                unsafe {
+                    let a_per = avx512::argmax_o8_into(&raw, 517, &scales[..517], 0.25);
+                    let a_one = avx512::argmax_o8_into(&raw, 517, &[0.125], 0.25);
+                    assert_eq!(a_per.0, ref_per.0);
+                    assert_eq!(a_per.1.to_bits(), ref_per.1.to_bits());
+                    assert_eq!(a_one.0, ref_one.0);
+                    assert_eq!(a_one.1.to_bits(), ref_one.1.to_bits());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fwht_block_and_mul_inplace_bit_exact_across_simd_levels() {
+        for &b in &[2usize, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048] {
+            let input: Vec<f32> = (0..b)
+                .map(|i| ((i as f32 * 0.3719).sin() * 7.5) - ((i as f32 * 0.113).cos() * 2.25))
+                .collect();
+            let mut ref_out = input.clone();
+            with_simd_level(SimdLevel::Scalar, || fwht_block_inplace(&mut ref_out));
+            for level in supported_simd_levels() {
+                let mut got = input.clone();
+                with_simd_level(level, || fwht_block_inplace(&mut got));
+                for (k, (&a, &c)) in ref_out.iter().zip(got.iter()).enumerate() {
+                    assert_eq!(
+                        a.to_bits(),
+                        c.to_bits(),
+                        "fwht mismatch at b={b} level={level:?} idx={k}: {a} vs {c}"
+                    );
+                }
+            }
+        }
+        let x0: Vec<f32> = (0..73).map(|i| (i as f32) * 0.125 - 4.0).collect();
+        let s0: Vec<f32> = (0..73).map(|i| 0.5 + (i as f32) * 0.03125).collect();
+        let mut ref_m = x0.clone();
+        with_simd_level(SimdLevel::Scalar, || mul_inplace(&mut ref_m, &s0));
+        for level in supported_simd_levels() {
+            let mut got = x0.clone();
+            with_simd_level(level, || mul_inplace(&mut got, &s0));
+            assert_eq!(
+                ref_m.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "mul_inplace mismatch for level={level:?}"
+            );
+        }
+    }
 
     #[test]
     fn dot4x4_matches_dot4_for_each_query() {
@@ -5011,6 +6001,49 @@ mod tests {
                 "sum_sq_f64 n={n}: diff={} > bound={bound_sq64}",
                 (new_sq64 - old_sq64).abs()
             );
+        }
+    }
+
+    #[test]
+    fn a8_o8_simd_matches_scalar_zero_ulp() {
+        for level in supported_simd_levels() {
+            with_simd_level(level, || {
+                let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+                for n in [0usize, 1, 7, 8, 15, 16, 17, 63, 64, 65, 137, 256] {
+                    let mut x = make_vec(&mut seed, n, 160.0);
+                    let scales = make_vec(&mut seed, n, 0.25);
+                    if n >= 10 {
+                        x[0] = 0.5;
+                        x[1] = -0.5;
+                        x[2] = 1.5;
+                        x[3] = -1.5;
+                        x[4] = 127.5;
+                        x[5] = -128.5;
+                        x[6] = f32::NAN;
+                        x[7] = f32::INFINITY;
+                        x[8] = f32::NEG_INFINITY;
+                        x[9] = -0.0;
+                    }
+                    assert_eq!(
+                        amax_f32(&x).to_bits(),
+                        scalar::amax_f32(&x).to_bits(),
+                        "amax_f32 {level:?} n={n}"
+                    );
+                    let mut q_s = vec![0xAAu8; n];
+                    let mut q_r = vec![0xAAu8; n];
+                    quantize_a8_into(&x, 1.0, &mut q_s);
+                    scalar::quantize_a8_into(&x, 1.0, &mut q_r);
+                    assert_eq!(q_s, q_r, "quantize_a8 {level:?} n={n}");
+
+                    for per_ch in [true, false] {
+                        let mut d_s = vec![0.0f32; n];
+                        let mut d_r = vec![0.0f32; n];
+                        dequant_o8_into(&q_s, &scales, 0.125, per_ch, 0.75, &mut d_s);
+                        scalar::dequant_o8_into(&q_s, &scales, 0.125, per_ch, 0.75, &mut d_r);
+                        assert_bits_eq(&d_s, &d_r, "dequant_o8");
+                    }
+                }
+            });
         }
     }
 }

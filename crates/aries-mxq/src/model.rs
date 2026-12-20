@@ -170,6 +170,10 @@ pub struct GemmVariantMeta {
     pub output_layout: GemmOutputLayout,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub k_super_lim: Option<usize>,
+    /// Optional per-variant execution core mode override (e.g. `"global4"` for 1-doorbell
+    /// 4-core decode sharing a 4-bank `Global8` container's weights).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core_mode: Option<String>,
 }
 
 /// Optional multi-variant batched GEMM metadata emitted by `aries-open-compiler`.
