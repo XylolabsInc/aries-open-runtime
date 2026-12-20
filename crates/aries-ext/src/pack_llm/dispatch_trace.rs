@@ -262,6 +262,13 @@ impl DispatchTrace {
         }
     }
 
+    pub(super) fn m1_probe(&self) -> Option<&Mutex<M1Capture>> {
+        match &self.sink {
+            Sink::Probe(capture) => Some(capture),
+            Sink::Jsonl(_) => None,
+        }
+    }
+
     pub(super) fn note_mode(&self, mode: CoreMode) {
         self.modes.fetch_or(1 << mode.mode_nibble(), Relaxed);
     }
@@ -490,10 +497,7 @@ impl<'a> TracedDispatch<'a> {
 
 impl DispatchRecorder for TracedDispatch<'_> {
     fn m1_probe(&self) -> Option<&Mutex<M1Capture>> {
-        match &self.trace.sink {
-            Sink::Probe(capture) => Some(capture),
-            Sink::Jsonl(_) => None,
-        }
+        self.trace.m1_probe()
     }
 
     fn dma_in(&mut self, start: Instant, end: Instant, bytes: usize) {

@@ -531,7 +531,42 @@ struct QwenLlamaPackConfig {
     eos_token_ids: Vec<u32>,
 }
 
+/// A reduced probe pack can omit layers, host tables and the tokenizer. The tokenizer
+/// only contributes stop IDs to the config, never dimensions.
+pub(crate) fn qwen_llama_arena_requirements(
+    reader: &MxqPackArchive,
+    arch: &XyloArch,
+) -> Result<(usize, usize)> {
+    QwenLlamaPackConfig::from_pack(reader, arch, None)?.arena_requirements(reader)
+}
+
 impl QwenLlamaPackConfig {
+    fn arena_requirements(&self, reader: &MxqPackArchive) -> Result<(usize, usize)> {
+        let gdn = self.gdn.unwrap_or_default();
+        let a16_scale = if reader.has_required_feature(FEATURE_A16_S8S8_V1) {
+            2
+        } else {
+            1
+        };
+        let base_max_in = checked_arena_bytes(
+            self.hidden_size
+                .max(self.intermediate_size)
+                .max(self.q_dim)
+                .max(gdn.val_dim),
+            a16_scale,
+            "Qwen/Llama input arena",
+        )?;
+        let base_max_out = checked_arena_bytes(
+            self.vocab_size
+                .max(self.gate_up_dim)
+                .max(self.qkv_proj_dim)
+                .max(gdn.in_proj_dim),
+            a16_scale,
+            "Qwen/Llama output arena",
+        )?;
+        pack_batched_arena_requirements(reader, base_max_in, base_max_out)
+    }
+
     fn from_pack(
         reader: &MxqPackArchive,
         arch: &XyloArch,
@@ -1634,23 +1669,7 @@ impl QwenLlamaPackRunner {
         let kv_dim = cfg.kv_dim;
         let gdn_dims = cfg.gdn.unwrap_or_default();
         let qkv_buf_len = cfg.qkv_proj_dim.max(gdn_dims.in_proj_dim);
-        let a16_scale = if reader.has_required_feature(FEATURE_A16_S8S8_V1) {
-            2
-        } else {
-            1
-        };
-        let base_max_in = checked_arena_bytes(
-            h.max(inter).max(q_dim).max(gdn_dims.val_dim),
-            a16_scale,
-            "Qwen/Llama input arena",
-        )?;
-        let base_max_out = checked_arena_bytes(
-            cfg.vocab_size.max(cfg.gate_up_dim).max(qkv_buf_len),
-            a16_scale,
-            "Qwen/Llama output arena",
-        )?;
-        let (max_in, max_out) =
-            pack_batched_arena_requirements(&reader, base_max_in, base_max_out)?;
+        let (max_in, max_out) = cfg.arena_requirements(&reader)?;
 
         let embed_tokens = read_host_table(
             &reader,
@@ -4515,7 +4534,9 @@ pub(crate) mod tests {
         };
 
         let config_entry = SynthEntry {
-            name: if family == ArchFamily::Gemma4 {
+            name: if config.get("mm_kind").is_some() {
+                "gemma4_mm_config.json"
+            } else if family == ArchFamily::Gemma4 {
                 "gemma4_config.json"
             } else {
                 "config.json"

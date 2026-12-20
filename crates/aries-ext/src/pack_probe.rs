@@ -14,8 +14,10 @@
 //! is the reference, so a mock run checks the plumbing only.
 //!
 //! [`ProbeOptions::m1_stages`] runs the production one-row projection instead. It checks each
-//! wave's own readback before the arena is reused, with no extra device transfers. In this
-//! mode MockDevice runs CpuSim on the staged input bytes, including on the first repeat.
+//! wave's readback before reuse. Its sole extra transfer per shard writes the complement
+//! before input staging. MockDevice runs CpuSim on the staged bytes even on the first repeat.
+//! Only Global8 decode is covered. Hybrid decode and `batched_gemm_v1` vision sidecars
+//! are rejected before device work.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -32,7 +34,7 @@ use crate::pack_llm::{
     BankAllocator, PackBackend, PlacementTrace, ShardedProj, SharedIoArena, fwht_blocks_inplace,
     load_sharded_proj, pack_batched_arena_requirements, parse_hadamard_max_block, record_placement,
     run_sharded_argmax, run_sharded_proj, run_sharded_proj_batched,
-    run_sharded_proj_batched_overlap, with_cpu_sim_device_order,
+    run_sharded_proj_batched_overlap, text_arena_requirements, with_cpu_sim_device_order,
 };
 
 /// Options of [`probe_pack_projections`].
@@ -98,6 +100,34 @@ pub struct ProbeDispatch {
     pub wall_us: f64,
 }
 
+/// A physical DDR region after relocation. Bank numbers are zero-based.
+#[derive(Debug, Clone, Serialize)]
+pub struct ProbeDdrRegion {
+    pub addr: u64,
+    pub bank: u64,
+    pub bytes: usize,
+}
+
+/// One relocated bootstrap in dispatch order.
+#[derive(Debug, Clone, Serialize)]
+pub struct ProbeImem {
+    pub core_seq: usize,
+    pub addr: u64,
+    pub bytes: usize,
+    pub sha256: String,
+}
+
+/// The one-row I/O, weight and parameter destinations and IMEM boots of a loaded shard.
+#[derive(Debug, Clone, Serialize)]
+pub struct ProbeShardPlacement {
+    pub name: String,
+    pub input: ProbeDdrRegion,
+    pub output: ProbeDdrRegion,
+    pub weights: Vec<ProbeDdrRegion>,
+    pub params: Vec<ProbeDdrRegion>,
+    pub imem: Vec<ProbeImem>,
+}
+
 /// Result of one projection in one repeat and mode.
 #[derive(Debug, Clone, Serialize)]
 pub struct ProbeRecord {
@@ -130,8 +160,11 @@ pub struct ProbeRecord {
     /// Decode waves only. Batched reports retain their original JSON shape.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub dispatches: Vec<ProbeDispatch>,
-    /// `--m1-stages` only: bytes of the 0xA5 poison written over the shard output regions by
-    /// host DMA before this repeat (one transfer per shard, before input staging and submit).
+    /// Actual placement in shard order, including when no placement trace was supplied.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub placement: Vec<ProbeShardPlacement>,
+    /// Bytes of output poison written during this repeat, including tile padding.
+    /// Each attempted wave gets one complement write before input staging and submit.
     /// A production decode does not make these transfers.
     #[serde(skip_serializing_if = "is_zero")]
     pub poison_bytes: usize,
@@ -140,10 +173,6 @@ pub struct ProbeRecord {
 fn is_zero(v: &usize) -> bool {
     *v == 0
 }
-
-/// Byte written over every shard output region before each `--m1-stages` repeat, so a store
-/// the card skips cannot pass on the previous repeat's correct bytes.
-pub const M1_POISON: u8 = 0xA5;
 
 /// Report of [`probe_pack_projections`].
 #[derive(Debug, Clone, Serialize)]
@@ -476,6 +505,7 @@ struct ProbeInput {
     cpu_ref: Vec<f32>,
     // Retain the simulator weights only for MockDevice's compute hook.
     mock_proj: Option<ShardedProj>,
+    placement: Vec<ProbeShardPlacement>,
 }
 
 /// One complete production projection per repeat. The trace checks raw bytes in the
@@ -484,19 +514,18 @@ struct ProbeInput {
 fn probe_m1_repeats(
     name: &str,
     proj: &ShardedProj,
-    x: &[f32],
+    input: &ProbeInput,
     opts: &ProbeOptions,
     dev: &Arc<dyn AriesDevice>,
     io: &mut SharedIoArena,
     capture: &Mutex<M1Capture>,
     report: &mut ProbeReport,
 ) -> Result<()> {
+    let x = &input.x;
     let n = proj.output_n();
     for repeat in 0..opts.repeats {
         let mut got = try_zeroed(n, name)?;
         let mut npu_ns = 0;
-        // Poison every output region the shards' stores cover, cold and warm alike.
-        let poison_bytes = proj.poison_outputs(dev.as_ref(), M1_POISON)?;
         let t_call = Instant::now();
         let result = if name == "lm_head" {
             run_sharded_argmax::<true>(
@@ -544,7 +573,8 @@ fn probe_m1_repeats(
             max_abs,
             raw_mismatches,
             dispatches: std::mem::take(&mut trace.dispatches),
-            poison_bytes,
+            placement: input.placement.clone(),
+            poison_bytes: std::mem::take(&mut trace.poison_bytes),
         });
         if !exact {
             let why = result.err().map_or_else(
@@ -579,6 +609,19 @@ pub(crate) fn probe_with_mock(
     opts: &ProbeOptions,
     open_mock: impl FnOnce() -> (Arc<MockDevice>, Arc<dyn AriesDevice>),
 ) -> Result<ProbeReport> {
+    probe_with_inputs(pack, names, opts, open_mock, |_, k| {
+        input_rows(opts.rows, k, opts.seed)
+    })
+}
+
+// Equivalence tests replay actual runner activations at the same boundary as input_rows.
+pub(crate) fn probe_with_inputs(
+    pack: &Path,
+    names: &[String],
+    opts: &ProbeOptions,
+    open_mock: impl FnOnce() -> (Arc<MockDevice>, Arc<dyn AriesDevice>),
+    mut make_input: impl FnMut(&str, usize) -> Result<Vec<f32>>,
+) -> Result<ProbeReport> {
     if matches!(opts.backend, PackBackend::CpuSim) {
         return Err(ExtRuntimeError::Validation(
             "probe needs a device or mock backend; CpuSim is the reference".into(),
@@ -592,6 +635,14 @@ pub(crate) fn probe_with_mock(
     if opts.m1_stages && (opts.rows != 1 || opts.modes != ["seq"]) {
         return Err(ExtRuntimeError::Validation(
             "--m1-stages requires --rows 1 and --modes seq".into(),
+        ));
+    }
+    if opts.m1_stages
+        && (opts.dma_noise_bytes != 0 || opts.dma_noise_reps != 0 || opts.scratch_bank.is_some())
+    {
+        return Err(ExtRuntimeError::Validation(
+            "--m1-stages does not support --dma-noise-bytes, --dma-noise-reps or --scratch-bank"
+                .into(),
         ));
     }
     for m in &opts.modes {
@@ -664,9 +715,20 @@ pub(crate) fn probe_with_mock(
             .find_entry("gemma4_mm_config.json")
             .is_some()
     {
+        let cfg: serde_json::Value =
+            serde_json::from_slice(&reader.read_entry("gemma4_mm_config.json")?)
+                .map_err(|e| ExtRuntimeError::Validation(format!("gemma4_mm_config.json: {e}")))?;
+        if cfg["mm_kind"] != "gemma4_vision" {
+            return Err(ExtRuntimeError::Validation(format!(
+                "--m1-stages: untested Gemma 4 sidecar {}, expected gemma4_vision",
+                cfg["mm_kind"]
+            )));
+        }
+        // Multi-row images can select a common prefill variant instead of M=1.
+        // The probe has no image context to reproduce that selection.
         if reader.has_required_feature(crate::archive::FEATURE_BATCHED_GEMM_V1) {
             return Err(ExtRuntimeError::Validation(
-                "--m1-stages: batched_gemm_v1 vision packs can dispatch multiple rows together; only decode-only vision packs are supported".into(),
+                "--m1-stages: batched_gemm_v1 vision packs can dispatch multiple rows together. Only decode-only vision packs are supported".into(),
             ));
         }
         (
@@ -684,40 +746,11 @@ pub(crate) fn probe_with_mock(
         .and_then(|t| t.arena)
         .is_none_or(|a| a.shared_io);
 
-    // The device is opened, and the scratch bank checked against it, before any other work.
-    let mut m1_mock = None;
-    let dev: Option<Arc<dyn AriesDevice>> = match &opts.backend {
-        _ if opts.write_reference => None,
-        PackBackend::Device(path) => Some(AriesRuntime::open_device(path)?.device().clone()),
-        PackBackend::Mock => {
-            let (mock, dev) = open_mock();
-            if opts.m1_stages {
-                m1_mock = Some(mock);
-            }
-            Some(dev)
-        }
-        PackBackend::CpuSim => unreachable!("rejected above"),
-    };
-    if let (Some(dev), Some(b)) = (dev.as_ref(), opts.scratch_bank) {
-        let banks = match dev.fast_info() {
-            Ok(Some(info)) if info.ddr_banks > 0 => info.ddr_banks as usize,
-            _ => {
-                return Err(ExtRuntimeError::Validation(format!(
-                    "scratch bank {b}: the driver does not report its DDR banks; run without a \
-                     scratch bank"
-                )));
-            }
-        };
-        if b >= banks {
-            return Err(ExtRuntimeError::Validation(format!(
-                "scratch bank {b} is not one of the device's {banks} banks"
-            )));
-        }
-    }
-
+    let keep_mock_proj =
+        opts.m1_stages && !opts.write_reference && matches!(opts.backend, PackBackend::Mock);
     // CPU reference for every projection first, so no device work starts on a bad name. Its
     // A8/O8 outputs round like the device path, which the comparison is made against.
-    let reference = with_cpu_sim_device_order(|| -> Result<Vec<_>> {
+    let mut prepare = || -> Result<Vec<_>> {
         let mut reference = Vec::with_capacity(names.len());
         let mut alloc = BankAllocator::new(opts.num_banks);
         for (name, files) in names.iter().zip(&file_names) {
@@ -730,6 +763,9 @@ pub(crate) fn probe_with_mock(
                 None,
                 shared_io,
             )?;
+            if opts.m1_stages {
+                proj.validate_m1_probe(mm_arena.is_some())?;
+            }
             // The default probe requires one batched dispatch of one shard.
             if !opts.m1_stages && !proj.stages_rows(opts.rows) {
                 return Err(ExtRuntimeError::Validation(format!(
@@ -747,7 +783,7 @@ pub(crate) fn probe_with_mock(
                 .ok_or_else(|| {
                     ExtRuntimeError::Validation(format!("{name}: rows x width overflows"))
                 })?;
-            let mut x = input_rows(opts.rows, k, opts.seed)?;
+            let mut x = make_input(name, k)?;
             if mm_block > 1 {
                 fwht_blocks_inplace(&mut x, mm_block);
             }
@@ -804,11 +840,64 @@ pub(crate) fn probe_with_mock(
                 n,
                 x,
                 cpu_ref: dst,
-                mock_proj: m1_mock.is_some().then_some(proj),
+                mock_proj: keep_mock_proj.then_some(proj),
+                placement: Vec::new(),
             });
         }
         Ok(reference)
-    })?;
+    };
+
+    // Reject untested one-row modes before opening a device, even on a host with
+    // no driver. Preserve the batched path's early device and scratch-bank checks.
+    let m1_inputs = if opts.m1_stages {
+        Some(with_cpu_sim_device_order(&mut prepare)?)
+    } else {
+        None
+    };
+    // Read the model dimensions before opening a device. A trace already has the
+    // production arena arguments. The batched probe keeps its original bases.
+    let m1_arena = if opts.m1_stages && !opts.write_reference && opts.placement.is_none() {
+        Some(match mm_arena {
+            Some(sizes) => sizes,
+            None => text_arena_requirements(&reader)?,
+        })
+    } else {
+        None
+    };
+    let mut m1_mock = None;
+    let dev: Option<Arc<dyn AriesDevice>> = match &opts.backend {
+        _ if opts.write_reference => None,
+        PackBackend::Device(path) => Some(AriesRuntime::open_device(path)?.device().clone()),
+        PackBackend::Mock => {
+            let (mock, dev) = open_mock();
+            if opts.m1_stages {
+                m1_mock = Some(mock);
+            }
+            Some(dev)
+        }
+        PackBackend::CpuSim => unreachable!("rejected above"),
+    };
+    if let (Some(dev), Some(b)) = (dev.as_ref(), opts.scratch_bank) {
+        let banks = match dev.fast_info() {
+            Ok(Some(info)) if info.ddr_banks > 0 => info.ddr_banks as usize,
+            _ => {
+                return Err(ExtRuntimeError::Validation(format!(
+                    "scratch bank {b}: the driver does not report its DDR banks; run without a \
+                     scratch bank"
+                )));
+            }
+        };
+        if b >= banks {
+            return Err(ExtRuntimeError::Validation(format!(
+                "scratch bank {b} is not one of the device's {banks} banks"
+            )));
+        }
+    }
+
+    let mut reference = match m1_inputs {
+        Some(inputs) => inputs,
+        None => with_cpu_sim_device_order(prepare)?,
+    };
     let Some(dev) = dev else {
         return Ok(ProbeReport {
             pack: pack.display().to_string(),
@@ -837,7 +926,7 @@ pub(crate) fn probe_with_mock(
             )?
         }
         None => {
-            let (max_in, max_out) = match mm_arena {
+            let (max_in, max_out) = match m1_arena {
                 Some(sizes) => sizes,
                 None => pack_batched_arena_requirements(&reader, 65_536, 524_288)?,
             };
@@ -866,7 +955,7 @@ pub(crate) fn probe_with_mock(
     // Load every projection first (at the runner's allocator state when a placement trace is
     // given), then the scratch region, so neither shifts the other. `td` owns them and frees
     // them only after teardown has confirmed the cores idle, on every exit path.
-    for name in names {
+    for (name, input) in names.iter().zip(&mut reference) {
         let point = match opts.placement.as_ref() {
             Some(trace) => match trace.loads.iter().find(|p| &p.base_name == name) {
                 Some(p) => Some(p),
@@ -909,6 +998,9 @@ pub(crate) fn probe_with_mock(
             .unwrap_or_default();
         let batched = proj.has_batched_variant_for(opts.rows);
         td.loaded.push(proj);
+        if let Some(capture) = &m1 {
+            input.placement = std::mem::take(&mut capture.lock().unwrap().placement);
+        }
         if let Some(p) = point
             && p.digest != digest
         {
@@ -957,16 +1049,18 @@ pub(crate) fn probe_with_mock(
     } else {
         0
     };
-    'outer: for ((name, input), proj) in names.iter().zip(reference).zip(&td.loaded).take(to_run) {
+    'outer: for ((name, mut input), proj) in
+        names.iter().zip(reference).zip(&td.loaded).take(to_run)
+    {
         if let Some(capture) = &m1 {
-            if let (Some(mock), Some(cpu)) = (&m1_mock, input.mock_proj) {
+            if let (Some(mock), Some(cpu)) = (&m1_mock, input.mock_proj.take()) {
                 mock.set_compute_hook(proj.m1_mock_hook(cpu));
             }
-            capture.lock().unwrap().reference = input.cpu_ref;
+            capture.lock().unwrap().reference = std::mem::take(&mut input.cpu_ref);
             probe_m1_repeats(
                 name,
                 proj,
-                &input.x,
+                &input,
                 opts,
                 &dev,
                 &mut td.io,
@@ -1112,6 +1206,7 @@ pub(crate) fn probe_with_mock(
                     max_abs,
                     raw_mismatches,
                     dispatches: Vec::new(),
+                    placement: Vec::new(),
                     poison_bytes: 0,
                 });
                 if mismatches != 0 || raw_mismatches != 0 {
@@ -1143,7 +1238,10 @@ pub(crate) fn probe_with_mock(
 
 /// Output regions use staged DMA directly. Region validation and host allocation
 /// can fail before the device call, while a panic leaves completion unknown.
-fn probe_output_dma<T>(keep: &DdrKeepSwitch, f: impl FnOnce() -> Result<T>) -> Result<T> {
+pub(crate) fn probe_output_dma<T>(
+    keep: &DdrKeepSwitch,
+    f: impl FnOnce() -> Result<T>,
+) -> Result<T> {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
         Ok(result) => {
             if let Err(ExtRuntimeError::Ioctl(e)) = &result
@@ -1493,12 +1591,12 @@ mod tests {
         );
         opts.rows = 8;
         let report = probe_pack_projections(&pack.0, &names, &opts).unwrap();
-        assert!(
-            report
-                .records
+        assert!(report.records.iter().all(|r| {
+            let json = serde_json::to_value(r).unwrap();
+            ["dispatches", "placement", "poison_bytes"]
                 .iter()
-                .all(|r| serde_json::to_value(r).unwrap().get("dispatches").is_none())
-        );
+                .all(|key| json.get(*key).is_none())
+        }));
         opts.m1_stages = true;
         for (rows, mode) in [
             (8, "seq"),
@@ -1511,6 +1609,111 @@ mod tests {
             let err = probe_pack_projections(Path::new("/nonexistent.mxqpack"), &names, &opts)
                 .unwrap_err();
             assert!(err.to_string().contains("--m1-stages requires"));
+        }
+    }
+
+    #[test]
+    fn m1_vision_reference_matches_encoder_cpu_sim_device_order() {
+        use crate::pack_llm::tests::{capture_m1_rows, m1_vision_pack};
+        use crate::pack_qwen::tests::TempPack;
+
+        let pack = m1_vision_pack(8, false);
+        let image = TempPack(pack.0.with_extension("ppm"));
+        std::fs::write(&image.0, b"P3\n2 1\n255\n255 32 64 0 128 48\n").unwrap();
+        let mut encoder = crate::Gemma4MmEncoder::load(
+            &pack.0,
+            crate::PackLlmOptions {
+                backend: PackBackend::CpuSim,
+                ..crate::PackLlmOptions::default()
+            },
+        )
+        .unwrap();
+        let mut embeddings = Vec::new();
+        let rows = capture_m1_rows(|| {
+            (embeddings, _) = encoder.encode_image_file(&image.0, None).unwrap();
+        });
+        assert_eq!(embeddings.len(), 2);
+        assert_eq!(rows.len(), 18);
+        // The encoder returns embed_proj's output directly. Replay its pre-FWHT
+        // inputs through the probe's actual reference writer, including O8 rounding.
+        let name = "vision_embed_proj";
+        let digest = pack_digest(&MxqPackArchive::open(&pack.0).unwrap());
+        let dir = pack.0.with_extension("vision-refs");
+        std::fs::create_dir(&dir).unwrap();
+        for (i, embedding) in embeddings.iter().enumerate() {
+            let opts = ProbeOptions {
+                rows: 1,
+                m1_stages: true,
+                modes: vec!["seq".into()],
+                seed: i as u64,
+                ..mock_options(Some(dir.clone()), true)
+            };
+            probe_with_inputs(
+                &pack.0,
+                &[name.into()],
+                &opts,
+                || panic!("reference writer opened a device"),
+                |_, _| Ok(rows[16 + i].clone()),
+            )
+            .unwrap();
+            let file = reference_file_name(name, 1, opts.seed).unwrap();
+            let header = reference_header(1, embedding.len(), opts.seed, &digest);
+            let saved = RefDir::open(&dir)
+                .unwrap()
+                .read_f32(&file, &header, embedding.len())
+                .unwrap();
+            assert!(embedding.iter().any(|&x| x != 0.0));
+            assert_eq!(compare(embedding, &saved), (0, 0.0));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn m1_reads_cached_cpu_codes_on_both_shards_and_repeats() {
+        let pack = crate::pack_llm::tests::synthetic_mxqv8_qwen3_pack(&[2]);
+        let dir = pack.0.with_extension("m1-refs");
+        std::fs::create_dir(&dir).unwrap();
+        let names = ["layer_00_gate_up_proj".to_owned()];
+        let mut opts = ProbeOptions {
+            rows: 1,
+            m1_stages: true,
+            modes: vec!["seq".into()],
+            ..mock_options(Some(dir.clone()), true)
+        };
+        let written = probe_with_mock(&pack.0, &names, &opts, || {
+            panic!("reference writer opened a device")
+        })
+        .unwrap();
+        assert!(written.records.is_empty() && written.stopped.is_none());
+        opts.write_reference = false;
+        let read = probe_pack_projections(&pack.0, &names, &opts).unwrap();
+        assert_eq!(read.stopped, None);
+        assert_eq!(read.records.len(), 2);
+        for record in read.records {
+            assert!(record.exact && record.raw_mismatches == 0);
+            assert_eq!(record.dispatches.len(), 2);
+            assert_eq!(record.poison_bytes, 2 * record.n);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn m1_rejects_dma_noise_and_scratch_before_opening_pack() {
+        for (dma_noise_bytes, dma_noise_reps, scratch_bank) in
+            [(1, 0, None), (0, 1, None), (0, 0, Some(0))]
+        {
+            let opts = ProbeOptions {
+                m1_stages: true,
+                rows: 1,
+                modes: vec!["seq".into()],
+                dma_noise_bytes,
+                dma_noise_reps,
+                scratch_bank,
+                ..mock_options(None, false)
+            };
+            let err =
+                probe_pack_projections(Path::new("/nonexistent.mxqpack"), &[], &opts).unwrap_err();
+            assert!(err.to_string().contains("--m1-stages does not support"));
         }
     }
 

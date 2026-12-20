@@ -2474,6 +2474,18 @@ impl SharedIoArena {
         input: &[f32],
         trace: &mut impl DispatchRecorder,
     ) -> Result<(u32, [f32; LOCAL_CORES.len()])> {
+        #[cfg(test)]
+        if self.trace.is_some() {
+            tests::note_m1_row(input);
+        }
+        // Global8 waves reuse the same output address. Fill only the next shard,
+        // after the previous readback and before any staging for this wave.
+        if let Some(probe) = trace.m1_probe() {
+            probe
+                .lock()
+                .unwrap()
+                .poison(dev, &self.keep, &wave[0], input)?;
+        }
         let counters = self.counters.clone();
         let mut core_mask = 0;
         let mut inv_ratios = [1.0; LOCAL_CORES.len()];
@@ -2936,6 +2948,8 @@ struct ResidentSubgraph {
     name: String,
     one_row_variant: Option<TraceVariant>,
     exec_mode: CoreMode,
+    /// The selected M=1 program can use fewer cores than its MXQv8 carrier.
+    decode_exec_mode: CoreMode,
     k: usize,
     n: usize,
     in_is_16: bool,
@@ -3957,7 +3971,7 @@ fn verify_local_gemm_stream_geometry(
 /// enforces unique `@IVG` mode+row matching per variant ID, matching kind-1/kind-2 relocation
 /// coverage, complete bootstrap -> controller -> local instruction chain with exact IMEM bases,
 /// executable `MAC_EXEC` row-count & `DMA_2D` bounds matching declared `rows`, and disjoint
-/// resident DDR blob ranges.
+/// resident DDR blob ranges. Return the selected decode mode for both CpuSim and device loads.
 #[allow(clippy::too_many_arguments)]
 fn validate_v8_variants_before_load(
     name: &str,
@@ -3969,7 +3983,8 @@ fn validate_v8_variants_before_load(
     out_compiled: u64,
     in_row_padded: usize,
     out_row_padded: usize,
-) -> Result<()> {
+) -> Result<CoreMode> {
+    let mut decode_exec_mode = exec_mode;
     let mut active_variant_ids: BTreeSet<u32> = BTreeSet::new();
     if let Some(vid) = selected_v8_variant {
         active_variant_ids.insert(vid);
@@ -4210,6 +4225,9 @@ fn validate_v8_variants_before_load(
                     )));
                 }
             };
+            if Some(v.id) == selected_v8_variant {
+                decode_exec_mode = var_exec_mode;
+            }
             let (expected_inst_count, is_global) = match var_exec_mode {
                 CoreMode::Single => {
                     if boot_seqs.len() != 1
@@ -4380,7 +4398,7 @@ fn validate_v8_variants_before_load(
         }
     }
 
-    Ok(())
+    Ok(decode_exec_mode)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4393,9 +4411,10 @@ fn load_subgraph_archive(
     dev: Option<&Arc<dyn AriesDevice>>,
     alloc: &mut BankAllocator,
     shared_io: Option<(u64, u64)>,
-    tracing: bool,
+    trace: Option<&ArenaDispatchTrace>,
     bank_cap: BankCap,
 ) -> Result<ResidentSubgraph> {
+    let tracing = trace.is_some();
     validate_subgraph_activations(name, archive, allow_a16, allow_batched)?;
     let exec_mode = select_pack_exec_mode(archive);
     let bundle = archive
@@ -4533,7 +4552,7 @@ fn load_subgraph_archive(
             tracing.then(|| TraceVariant::from(var)),
         )
     };
-    validate_v8_variants_before_load(
+    let decode_exec_mode = validate_v8_variants_before_load(
         name,
         archive,
         bundle,
@@ -4566,6 +4585,7 @@ fn load_subgraph_archive(
             name: name.to_string(),
             one_row_variant,
             exec_mode,
+            decode_exec_mode,
             k,
             n,
             in_is_16,
@@ -4685,8 +4705,10 @@ fn load_subgraph_archive(
     });
     let needs_inst_reloc = any_bank_shifted || in_redirect.is_some() || out_redirect.is_some();
 
-    let process_blob = |blob: &aries_mxq::BlobDesc,
-                        target_boots: &mut Vec<(usize, Vec<u8>)>|
+    let probe = trace.and_then(|t| t.sink.m1_probe());
+    let mut uploads = probe.map(|_| m1_probe::ProbeUploads::default());
+    let mut process_blob = |blob: &aries_mxq::BlobDesc,
+                            target_boots: &mut Vec<(usize, Vec<u8>)>|
      -> Result<()> {
         let addrs = blob.addrs_for_mode(exec_mode);
         if addrs.is_empty() {
@@ -4696,6 +4718,9 @@ fn load_subgraph_archive(
         for target_addr in addrs {
             if target_addr >= ARIES_DRAM_BASE {
                 let dst = translate_multibank_addr(target_addr, &bank_windows)?;
+                if let Some(uploads) = &mut uploads {
+                    uploads.record(blob.kind, dst, raw.len());
+                }
                 if blob.kind == BlobKind::Instruction && needs_inst_reloc {
                     let mut patched = raw.to_vec();
                     if let Some(ref rg) = blob.inline_reloc {
@@ -4780,27 +4805,6 @@ fn load_subgraph_archive(
             }
         }
     }
-    let decode_exec_mode = selected_v8_variant
-        .and_then(|vid| {
-            archive
-                .graph
-                .gemm_variants
-                .as_ref()?
-                .variants
-                .iter()
-                .find(|v| v.id == vid)
-                .and_then(|v| v.core_mode.as_deref())
-        })
-        .map(|cm| match cm {
-            "single" => Ok(CoreMode::Single),
-            "global4" => Ok(CoreMode::Global4),
-            "global8" => Ok(CoreMode::Global8),
-            other => Err(ExtRuntimeError::Validation(format!(
-                "{name}: unsupported decode variant core_mode '{other}'"
-            ))),
-        })
-        .transpose()?
-        .unwrap_or(exec_mode);
     imem_boots.sort_by_key(|(seq, _)| *seq);
     validate_imem_boots_for_mode(name, decode_exec_mode, &imem_boots)?;
     if decode_exec_mode == CoreMode::Global4 && imem_boots.len() != 1 {
@@ -4860,10 +4864,11 @@ fn load_subgraph_archive(
         None => translate_multibank_addr(out_compiled, &bank_windows)?,
     };
 
-    Ok(ResidentSubgraph {
+    let shard = ResidentSubgraph {
         name: name.to_string(),
         one_row_variant,
         exec_mode,
+        decode_exec_mode,
         k,
         n,
         in_is_16,
@@ -4885,7 +4890,15 @@ fn load_subgraph_archive(
         out_compiled,
         slot1_io: None,
         _slot1_ddr: Vec::new(),
-    })
+    };
+    if let (Some(probe), Some(uploads)) = (probe, uploads) {
+        probe
+            .lock()
+            .unwrap()
+            .placement
+            .push(uploads.placement(&shard));
+    }
+    Ok(shard)
 }
 
 /// Relocate one blob of `bundle` loaded at compiled `target_addr`, using its inline reloc group
@@ -5479,7 +5492,7 @@ fn load_subgraph(
         dev,
         alloc,
         shared_io,
-        false,
+        None,
         BankCap::Budget,
     )
 }
@@ -5620,7 +5633,7 @@ fn load_sharded_proj_inner(
             dev,
             alloc,
             shared_base,
-            trace.is_some(),
+            trace,
             bank_cap,
         )?;
         if let Some(trace) = trace {
@@ -5684,7 +5697,7 @@ fn load_sharded_proj_inner(
             dev,
             alloc,
             sio,
-            trace.is_some(),
+            trace,
             bank_cap,
         )?;
         if let Some(trace) = trace {
@@ -9358,6 +9371,97 @@ impl Gemma4PackConfig {
     }
 }
 
+struct Gemma4Dimensions {
+    cfg: Gemma4PackConfig,
+    max_inter: usize,
+    max_q: usize,
+    gate_up_dim: usize,
+    qkv_buf_len: usize,
+    total_ple: usize,
+    max_in: usize,
+    max_out: usize,
+}
+
+fn gemma4_dimensions(reader: &MxqPackArchive) -> Result<Gemma4Dimensions> {
+    let g4_raw = reader.read_entry("gemma4_config.json")?;
+    let cfg: Gemma4PackConfig = serde_json::from_slice(&g4_raw)
+        .map_err(|e| ExtRuntimeError::Validation(format!("gemma4_config.json: {e}")))?;
+    if cfg.num_hidden_layers > reader.manifest().entries.len() {
+        return Err(ExtRuntimeError::Validation(format!(
+            "num_hidden_layers {} exceeds the number of pack entries",
+            cfg.num_hidden_layers,
+        )));
+    }
+
+    let (mut max_inter, mut max_q, mut max_kv) = if cfg.num_hidden_layers == 0 {
+        (cfg.intermediate_size, cfg.hidden_size, cfg.hidden_size)
+    } else {
+        (0, 0, 0)
+    };
+    for l in 0..cfg.num_hidden_layers {
+        max_inter = max_inter.max(cfg.inter(l)?);
+        max_q = max_q.max(cfg.q_dim(l)?);
+        max_kv = max_kv.max(cfg.kv_dim(l)?);
+    }
+    let gate_up_dim = checked_dimension(max_inter.checked_mul(2), "Gemma 4 gate/up")?;
+    let attn_out_dim = checked_dimension(max_q.checked_mul(2), "Gemma 4 attention output")?;
+    let qkv_buf_len = checked_dimension(
+        max_kv.checked_mul(2).and_then(|n| max_q.checked_add(n)),
+        "Gemma 4 QKV projection",
+    )?;
+    let ple_dim = cfg.hidden_size_per_layer_input;
+    let total_ple = checked_dimension(
+        cfg.num_hidden_layers.checked_mul(ple_dim),
+        "Gemma 4 per-layer input",
+    )?;
+    let a16_scale = if reader.has_required_feature(FEATURE_A16_S8S8_V1) {
+        2
+    } else {
+        1
+    };
+    let h = cfg.hidden_size;
+    let base_max_in = checked_arena_bytes(
+        h.max(max_inter).max(max_q),
+        a16_scale,
+        "Gemma 4 input arena",
+    )?;
+    let base_max_out = checked_arena_bytes(
+        cfg.vocab_size.max(gate_up_dim).max(attn_out_dim),
+        a16_scale,
+        "Gemma 4 output arena",
+    )?;
+    let (max_in, max_out) = pack_batched_arena_requirements(reader, base_max_in, base_max_out)?;
+    Ok(Gemma4Dimensions {
+        cfg,
+        max_inter,
+        max_q,
+        gate_up_dim,
+        qkv_buf_len,
+        total_ple,
+        max_in,
+        max_out,
+    })
+}
+
+/// Use the loader's dimensions without loading missing projections of a reduced pack.
+pub(crate) fn text_arena_requirements(reader: &MxqPackArchive) -> Result<(usize, usize)> {
+    let arch = reader.xylo_ext().xylo_arch.as_ref().ok_or_else(|| {
+        ExtRuntimeError::Validation("--m1-stages needs a pack-llm xylo_arch".into())
+    })?;
+    match arch.family {
+        ArchFamily::Gemma4 => {
+            let dims = gemma4_dimensions(reader)?;
+            Ok((dims.max_in, dims.max_out))
+        }
+        ArchFamily::Qwen2_5 | ArchFamily::Qwen3 | ArchFamily::Qwen3_5 | ArchFamily::Llama3 => {
+            crate::pack_qwen::qwen_llama_arena_requirements(reader, arch)
+        }
+        other => Err(ExtRuntimeError::Validation(format!(
+            "--m1-stages: unsupported pack-llm architecture {other:?}"
+        ))),
+    }
+}
+
 enum AttnProj {
     QOnly(ShardedProj),
     FusedQk(ShardedProj),
@@ -9535,55 +9639,18 @@ impl Gemma4PackRunner {
             )));
         }
 
-        let g4_raw = reader.read_entry("gemma4_config.json")?;
-        let cfg: Gemma4PackConfig = serde_json::from_slice(&g4_raw)
-            .map_err(|e| ExtRuntimeError::Validation(format!("gemma4_config.json: {e}")))?;
-        if cfg.num_hidden_layers > reader.manifest().entries.len() {
-            return Err(ExtRuntimeError::Validation(format!(
-                "num_hidden_layers {} exceeds the number of pack entries",
-                cfg.num_hidden_layers,
-            )));
-        }
-
-        let (mut max_inter, mut max_q, mut max_kv) = if cfg.num_hidden_layers == 0 {
-            (cfg.intermediate_size, cfg.hidden_size, cfg.hidden_size)
-        } else {
-            (0, 0, 0)
-        };
-        for l in 0..cfg.num_hidden_layers {
-            max_inter = max_inter.max(cfg.inter(l)?);
-            max_q = max_q.max(cfg.q_dim(l)?);
-            max_kv = max_kv.max(cfg.kv_dim(l)?);
-        }
-        let gate_up_dim = checked_dimension(max_inter.checked_mul(2), "Gemma 4 gate/up")?;
-        let attn_out_dim = checked_dimension(max_q.checked_mul(2), "Gemma 4 attention output")?;
-        let qkv_buf_len = checked_dimension(
-            max_kv.checked_mul(2).and_then(|n| max_q.checked_add(n)),
-            "Gemma 4 QKV projection",
-        )?;
-        let ple_dim = cfg.hidden_size_per_layer_input;
-        let total_ple = checked_dimension(
-            cfg.num_hidden_layers.checked_mul(ple_dim),
-            "Gemma 4 per-layer input",
-        )?;
-        let a16_scale = if reader.has_required_feature(FEATURE_A16_S8S8_V1) {
-            2
-        } else {
-            1
-        };
+        let Gemma4Dimensions {
+            cfg,
+            max_inter,
+            max_q,
+            gate_up_dim,
+            qkv_buf_len,
+            total_ple,
+            max_in,
+            max_out,
+        } = gemma4_dimensions(&reader)?;
         let h = cfg.hidden_size;
-        let base_max_in = checked_arena_bytes(
-            h.max(max_inter).max(max_q),
-            a16_scale,
-            "Gemma 4 input arena",
-        )?;
-        let base_max_out = checked_arena_bytes(
-            cfg.vocab_size.max(gate_up_dim).max(attn_out_dim),
-            a16_scale,
-            "Gemma 4 output arena",
-        )?;
-        let (max_in, max_out) =
-            pack_batched_arena_requirements(&reader, base_max_in, base_max_out)?;
+        let ple_dim = cfg.hidden_size_per_layer_input;
         let hadamard_blk = parse_hadamard_max_block(&reader)?;
 
         let tokenizer = if reader.manifest().find_entry("tokenizer.json").is_some() {
@@ -16254,12 +16321,13 @@ pub(crate) mod tests {
         a16: bool,
     ) -> Vec<u8> {
         use aries_mxq::{MXQ_MAGIC, MXQ_SENTINEL, mxq_byte_sum};
-        let k = 64u32;
         let n = 512u32;
-        assert_eq!(weights_full.len(), 8 * 4096);
+        let k = (weights_full.len() / n as usize) as u32;
+        assert!(k.is_multiple_of(64));
+        assert_eq!(weights_full.len(), (k * n) as usize);
         assert_eq!(params.len(), 8 * 512);
-        let bank_w = weights_full.len() / 4; // 2 OC tiles = 8192 B per bank
-        let in_pad = if a16 { 128u32 } else { k };
+        let bank_w = weights_full.len() / 4; // two OC tiles per bank
+        let in_pad = if a16 { 2 * k } else { k };
         let out_pad = if a16 { 1024u32 } else { n };
 
         let mut out = Vec::new();
@@ -16355,8 +16423,8 @@ pub(crate) mod tests {
             ARIES_DRAM_BASE + 2 * BANK_STRIDE,
             ARIES_DRAM_BASE + 3 * BANK_STRIDE,
         ];
-        let p_addr = ARIES_DRAM_BASE + 0x5000;
-        let isa_addr = ARIES_DRAM_BASE + 0x7000;
+        let p_addr = w_addrs[0] + bank_w as u64 + 0x1000;
+        let isa_addr = p_addr + 0x2000;
         let c0_imem = core_seq_to_imem_addr(0).unwrap();
         let c1_imem = core_seq_to_imem_addr(5).unwrap();
 
@@ -16446,7 +16514,7 @@ pub(crate) mod tests {
             isa_bytes.extend_from_slice(&bs.to_le_bytes());
             isa_bytes.extend_from_slice(&hi_dma.to_le_bytes());
         }
-        let boot_c0 = program_loader(0x7000);
+        let boot_c0 = program_loader((isa_addr - ARIES_DRAM_BASE) as u32);
         let mut boot_c1 = boot_c0.clone();
         boot_c1[16] = 0xC1;
 
@@ -16844,12 +16912,23 @@ pub(crate) mod tests {
         assert!(rep.prefill_ms >= 0.0 && rep.prefill_npu_ms == 0.0 && rep.prefill_host_ms >= 0.0);
     }
 
+    // Keep the historical event fixture's (address, length) serialization. The
+    // in-memory equality check also includes the payload actually sent to the device.
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+    struct DeviceWrite(u64, usize, #[serde(skip)] [u8; 32]);
+
+    impl DeviceWrite {
+        fn new(addr: u64, bytes: &[u8]) -> Self {
+            Self(addr, bytes.len(), crate::sha256_bytes(bytes))
+        }
+    }
+
     #[derive(serde::Serialize)]
     #[serde(rename_all = "snake_case")]
     enum DeviceEvent {
-        DmaWrite(u64, usize),
-        DmaRead(u64, usize),
-        ImemBatch(Vec<(u64, usize)>),
+        DmaWrite(DeviceWrite),
+        DmaRead(u64, usize, #[serde(skip)] Vec<u8>),
+        ImemBatch(Vec<DeviceWrite>),
         Submit(Vec<CqBatchOp>),
         Wait(u32, u64),
     }
@@ -16963,7 +17042,7 @@ pub(crate) mod tests {
             self.inner.free_ddr(phy_addr)
         }
         fn dma_write(&self, npu_phy_addr: u64, src: &[u8]) -> aries_ioctl::Result<()> {
-            self.log(DeviceEvent::DmaWrite(npu_phy_addr, src.len()));
+            self.log(DeviceEvent::DmaWrite(DeviceWrite::new(npu_phy_addr, src)));
             if npu_phy_addr < ARIES_DRAM_BASE {
                 self.imem_write_calls
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -16976,9 +17055,9 @@ pub(crate) mod tests {
             self.inner.dma_write(npu_phy_addr, src)
         }
         fn dma_read(&self, npu_phy_addr: u64, dst: &mut [u8]) -> aries_ioctl::Result<()> {
-            self.log(DeviceEvent::DmaRead(npu_phy_addr, dst.len()));
             self.ddr_transfer(&self.ddr_reads);
             self.inner.dma_read(npu_phy_addr, dst)?;
+            self.log(DeviceEvent::DmaRead(npu_phy_addr, dst.len(), dst.to_vec()));
             if self.corrupt_after_submit == Some(Self::count(&self.submit_calls)) {
                 dst[64] ^= 1;
             }
@@ -17084,7 +17163,7 @@ pub(crate) mod tests {
             self.log(DeviceEvent::ImemBatch(
                 writes
                     .iter()
-                    .map(|(addr, bytes)| (*addr, bytes.len()))
+                    .map(|(addr, bytes)| DeviceWrite::new(*addr, bytes))
                     .collect(),
             ));
             for (addr, _) in writes {
@@ -17760,7 +17839,7 @@ pub(crate) mod tests {
             params,
             out_scales,
             &[m_prefill],
-            (0, "decode_m1"),
+            (0, "decode_m1", CoreMode::Global8),
             layout_tag,
             io_hole_bytes,
             a16,
@@ -17777,16 +17856,17 @@ pub(crate) mod tests {
         params: &[u8],
         out_scales: &[f32],
         prefill_rows: &[usize],
-        one_row: (u8, &str),
+        one_row: (u8, &str, CoreMode),
         layout_tag: &str,
         io_hole_bytes: u64,
         a16: bool,
     ) -> Vec<u8> {
         use aries_mxq::{MXQ_MAGIC, MXQ_SENTINEL, mxq_byte_sum};
-        let (one_row_id, one_row_name) = one_row;
+        let (one_row_id, one_row_name, mode) = one_row;
+        assert!(matches!(mode, CoreMode::Global8 | CoreMode::Global4));
+        let hybrid = mode == CoreMode::Global4;
         assert!(k.is_multiple_of(64) && n.is_multiple_of(512));
         let oc_tiles = (n / 64) as usize;
-        let tiles_per_core = n / 512;
         assert_eq!(weights.len(), oc_tiles * (k as usize / 64) * 4096);
         assert_eq!(params.len(), oc_tiles * 512);
         assert_eq!(out_scales.len(), n as usize);
@@ -17836,7 +17916,11 @@ pub(crate) mod tests {
         mp_str(&mut mp, "variants");
         mp.push(0x90 | (1 + prefill_rows.len() as u8));
         // The one-row variant.
-        mp.push(0x85);
+        mp.push(if hybrid { 0x86 } else { 0x85 });
+        if hybrid {
+            mp_str(&mut mp, "core_mode");
+            mp_str(&mut mp, "global4");
+        }
         mp_str(&mut mp, "id");
         mp.push(one_row_id);
         mp_str(&mut mp, "rows");
@@ -18022,7 +18106,7 @@ pub(crate) mod tests {
             ((word >> 32) as u32, word as u32)
         };
 
-        // @INB: 12 blobs per variant (8 local + 2 cluster controllers + 2 bootstraps)
+        // @INB: 4 local streams, one controller and one boot per active cluster.
         let variants: Vec<(u32, u32)> = std::iter::once((u32::from(one_row_id), 1u32))
             .chain(
                 prefill_rows
@@ -18032,14 +18116,17 @@ pub(crate) mod tests {
             )
             .collect();
         out.extend_from_slice(b"@INB");
-        out.extend_from_slice(&(12 * variants.len() as u32).to_le_bytes());
+        let blob_count = 12 * variants.len() as u32 - if hybrid { 6 } else { 0 };
+        out.extend_from_slice(&blob_count.to_le_bytes());
         let in_row_bytes = k * elem_mul;
         let out_tile_bytes = 64 * elem_mul;
         let mut cursor = isa_base_addr;
         for &(vid, rows) in &variants {
+            let clusters = if hybrid && rows == 1 { 1 } else { 2 };
+            let tiles_per_core = n / (256 * clusters as u32);
             let mut local_addrs = [0u64; 8];
             let mut ctrl_addrs = [0u64; 2];
-            for (cl, ctrl_slot) in ctrl_addrs.iter_mut().enumerate() {
+            for (cl, ctrl_slot) in ctrl_addrs[..clusters].iter_mut().enumerate() {
                 for c in 0..4usize {
                     let gcore = cl * 4 + c;
                     let laddr = cursor;
@@ -18396,6 +18483,16 @@ pub(crate) mod tests {
         one_row: (u8, &str),
         shard_gate_up: bool,
     ) -> TempPack {
+        synthetic_mxqv8_llm_pack_bits(family, prefill_rows, one_row, shard_gate_up, true)
+    }
+
+    fn synthetic_mxqv8_llm_pack_bits(
+        family: ArchFamily,
+        prefill_rows: &[usize],
+        one_row: (u8, &str),
+        shard_gate_up: bool,
+        a16: bool,
+    ) -> TempPack {
         use crate::archive::{FLAG_HAS_A16_ACTIVATIONS, FLAG_HAS_BATCHED_PREFILL};
         use crate::pack_qwen::tests::write_synthetic_pack_full;
         let (h, inter, vocab, heads, kv_heads, hd) = (512usize, 512usize, 512usize, 4, 2, 128);
@@ -18412,7 +18509,7 @@ pub(crate) mod tests {
             })
         } else {
             json!({
-                "model_type": "qwen3",
+                "model_type": if family == ArchFamily::Llama3 { "llama" } else { "qwen3" },
                 "hidden_size": h,
                 "intermediate_size": inter,
                 "num_hidden_layers": 2,
@@ -18442,10 +18539,10 @@ pub(crate) mod tests {
                 &params,
                 &vec![0.002f32; n],
                 prefill_rows,
-                one_row,
+                (one_row.0, one_row.1, CoreMode::Global8),
                 "planar_tile_major",
                 0x10_0000,
-                true,
+                a16,
             );
             SynthEntry::mxq(name, mxq)
         };
@@ -18493,8 +18590,16 @@ pub(crate) mod tests {
             false,
             None,
             &entries,
-            &[FEATURE_A16_S8S8_V1, FEATURE_BATCHED_GEMM_V1],
-            FLAG_HAS_A16_ACTIVATIONS | FLAG_HAS_BATCHED_PREFILL,
+            if a16 {
+                &[FEATURE_A16_S8S8_V1, FEATURE_BATCHED_GEMM_V1]
+            } else {
+                &[FEATURE_BATCHED_GEMM_V1]
+            },
+            if a16 {
+                FLAG_HAS_A16_ACTIVATIONS | FLAG_HAS_BATCHED_PREFILL
+            } else {
+                FLAG_HAS_BATCHED_PREFILL
+            },
         )
     }
 
@@ -18599,9 +18704,171 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn m1_probe_matches_greedy_decode_dispatches_and_cpu_sim_on_every_repeat() {
-        let pack = synthetic_mxqv8_qwen3_pack(&[2]);
+    thread_local! {
+        // Record the actual inputs to the production text GEMMs or vision row preparation.
+        static M1_ROWS: std::cell::RefCell<Option<Vec<Vec<f32>>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    pub(crate) fn note_m1_row(input: &[f32]) {
+        M1_ROWS.with_borrow_mut(|rows| {
+            if let Some(rows) = rows {
+                rows.push(input.to_vec());
+            }
+        });
+    }
+
+    pub(crate) fn capture_m1_rows(run: impl FnOnce()) -> Vec<Vec<f32>> {
+        M1_ROWS.set(Some(Vec::new()));
+        run();
+        M1_ROWS.take().unwrap()
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct Global8Wave {
+        input: DeviceWrite,
+        boots: Vec<DeviceWrite>,
+        submit: serde_json::Value,
+        read: (u64, usize),
+    }
+
+    /// Consume the entire suffix from the recorded load boundary. Every event has a
+    /// fixed position, including each BAR4 fallback and the single probe-only fill.
+    fn global8_waves(events: &[DeviceEvent], count: usize, probe: bool) -> Vec<Global8Wave> {
+        use DeviceEvent::*;
+        let width = 6 + usize::from(probe);
+        assert_eq!(
+            events.len(),
+            count * width,
+            "extra or missing post-load events"
+        );
+        events
+            .chunks_exact(width)
+            .map(|chunk| {
+                let [
+                    DmaWrite(input),
+                    ImemBatch(boots),
+                    DmaWrite(c0),
+                    DmaWrite(c1),
+                    Submit(ops),
+                    DmaRead(addr, len, raw),
+                ] = &chunk[usize::from(probe)..]
+                else {
+                    panic!("unexpected wave: {}", json!(chunk));
+                };
+                assert_eq!(boots, &[c0.clone(), c1.clone()]);
+                assert_eq!(ops.len(), 1);
+                assert_eq!(ops[0].core_mask, 0x21);
+                assert_eq!(ops[0].cq_value, 0);
+                assert_eq!(ops[0].flags, ARIES_OPEN_OP_WAIT_DONE);
+                if probe {
+                    let DmaWrite(fill) = &chunk[0] else {
+                        panic!("missing poison")
+                    };
+                    // All fixture widths are tile-aligned. Check every byte and its destination.
+                    let complement: Vec<_> = raw.iter().map(|b| !b).collect();
+                    assert_eq!(fill, &DeviceWrite::new(*addr, &complement));
+                }
+                Global8Wave {
+                    input: input.clone(),
+                    boots: boots.clone(),
+                    submit: json!(ops),
+                    read: (*addr, *len),
+                }
+            })
+            .collect()
+    }
+
+    /// Replay every projection in load order. The whole upload prefix must also match,
+    /// so the runner's measured boundary identifies the probe's boundary independently
+    /// of the first submit, input transfer or poison.
+    fn replay_m1(
+        pack: &TempPack,
+        opts: &crate::ProbeOptions,
+        inputs: &[(String, Vec<f32>)],
+        uploads: &[DeviceEvent],
+        expected: &[&Global8Wave],
+    ) -> crate::ProbeReport {
+        let probe = Arc::new(FaultDevice::new(Arc::new(MockDevice::new())));
+        let names: Vec<_> = inputs.iter().map(|(name, _)| name.clone()).collect();
+        let mut rows = inputs.iter();
+        let report = crate::pack_probe::probe_with_inputs(
+            &pack.0,
+            &names,
+            opts,
+            || (probe.inner.clone(), probe.clone()),
+            |name, k| {
+                let (base, row) = rows.next().unwrap();
+                assert_eq!(name, base);
+                assert_eq!(row.len(), k);
+                Ok(row.clone())
+            },
+        )
+        .unwrap();
+        assert_eq!(report.stopped, None);
+        assert!(rows.next().is_none());
+        assert_eq!(report.records.len(), names.len() * opts.repeats);
+        let events = probe.events.lock().unwrap();
+        let (loaded, post_load) = events.split_at(uploads.len());
+        assert!(!loaded.is_empty());
+        for (actual, expected) in loaded.iter().zip(uploads) {
+            let (DeviceEvent::DmaWrite(a), DeviceEvent::DmaWrite(b)) = (actual, expected) else {
+                panic!("unexpected event in load prefix")
+            };
+            assert_eq!(a, b, "load-time destination or payload differs");
+        }
+        let observed = global8_waves(post_load, expected.len() * opts.repeats, true);
+        let mut observed = observed.iter();
+        let mut offset = 0;
+        for (i, group) in report.records.chunks_exact(opts.repeats).enumerate() {
+            let shards = group[0].placement.len();
+            assert!(shards > 0);
+            for (repeat, record) in group.iter().enumerate() {
+                assert_eq!(record.name, names[i]);
+                assert_eq!(record.repeat, repeat);
+                assert!(record.exact);
+                assert_eq!((record.mismatches, record.raw_mismatches), (0, 0));
+                assert_eq!(record.dispatches.len(), shards);
+                assert_eq!(record.placement.len(), shards);
+                assert_eq!(
+                    record.poison_bytes,
+                    record.dispatches.iter().map(|d| d.out_bytes).sum::<usize>()
+                );
+                for (j, (dispatch, sh)) in
+                    record.dispatches.iter().zip(&record.placement).enumerate()
+                {
+                    let wave = observed.next().unwrap();
+                    assert_eq!(wave, expected[offset + j], "{} repeat {repeat}", sh.name);
+                    assert_eq!(&sh.name, &dispatch.name);
+                    assert_eq!(
+                        (sh.input.addr, sh.input.bytes),
+                        (wave.input.0, wave.input.1)
+                    );
+                    assert_eq!((sh.output.addr, sh.output.bytes), wave.read);
+                    assert_eq!((sh.input.bank, sh.output.bank), (0, 0));
+                    assert_eq!(sh.weights.len(), 4);
+                    assert_eq!(sh.params.len(), 1);
+                    for region in sh.weights.iter().chain(&sh.params) {
+                        assert_eq!(region.bank, (region.addr - ARIES_DRAM_BASE) / BANK_STRIDE);
+                        assert!(loaded.iter().any(|e| matches!(e,
+                            DeviceEvent::DmaWrite(DeviceWrite(a, n, _)) if (*a, *n) == (region.addr, region.bytes)
+                        )));
+                    }
+                    assert_eq!(sh.imem.len(), wave.boots.len());
+                    for (imem, write) in sh.imem.iter().zip(&wave.boots) {
+                        assert_eq!(core_seq_to_imem_addr(imem.core_seq), Some(write.0));
+                        assert_eq!((imem.addr, imem.bytes), (write.0, write.1));
+                        assert_eq!(imem.sha256, crate::hex_encode(&write.2));
+                    }
+                }
+            }
+            offset += shards;
+        }
+        assert_eq!(offset, expected.len());
+        assert!(observed.next().is_none());
+        report
+    }
+
+    fn compare_greedy_decode(pack: TempPack, a16: bool) {
         let trace = TempPack(pack.0.with_extension("decode.jsonl"));
         let llm = Arc::new(FaultDevice::new(Arc::new(MockDevice::new())));
         let (mut runner, placement) = record_placement(|| {
@@ -18615,75 +18882,521 @@ pub(crate) mod tests {
                 },
             )
         });
-        // Two prompt tokens and two generated tokens give exactly one greedy decode step.
-        runner.generate_ids(&[1, 2], 2, false).unwrap();
+        let load_end = llm.events.lock().unwrap().len();
+        // One prompt token keeps prefill on the same blocking one-row path. The
+        // second generated token runs a full greedy decode including argmax.
+        let rows = capture_m1_rows(|| {
+            runner.generate_ids(&[1], 2, false).unwrap();
+        });
         drop(runner);
+        let events = llm.events.lock().unwrap();
+        let (uploads, post_load) = events.split_at(load_end);
         let lines = read_complete_dispatch_trace(&trace.0);
-        let names = ["layer_00_gate_up_proj".to_string(), "lm_head".to_string()];
-        let probe = Arc::new(FaultDevice::new(Arc::new(MockDevice::new())));
-        let opts = crate::ProbeOptions {
-            timeout_ms: 1000, // load_on_device_with_options
-            placement: Some(placement),
-            ..m1_probe_options()
-        };
-        let report = crate::pack_probe::probe_with_mock(&pack.0, &names, &opts, || {
-            (probe.inner.clone(), probe.clone())
-        })
-        .unwrap();
-        assert_eq!(report.stopped, None);
-        assert_eq!(report.records.len(), 4);
-        // For this Global8 fixture one input write, a BAR4 batch and its two fallback
-        // writes precede each blocking submit. Compare addresses, lengths, the entire
-        // CqBatchOp (including flags and timeout), and the following output read.
-        let waves = |dev: &FaultDevice| {
-            let events = dev.events.lock().unwrap();
-            events
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| matches!(e, DeviceEvent::Submit(_)))
-                .map(|(i, _)| json!(&events[i - 4..=i + 1]))
-                .collect::<Vec<_>>()
-        };
-        let issued = waves(&llm);
-        let observed = waves(&probe);
-        let mut observed = observed.iter();
-        for (index, record) in report.records.iter().enumerate() {
-            assert_eq!(record.name, names[index / 2]);
-            assert_eq!(record.repeat, index % 2);
-            assert!(record.exact);
-            assert_eq!((record.mismatches, record.raw_mismatches), (0, 0));
-            let decode: Vec<_> = lines
-                .iter()
-                .filter(|line| {
-                    line["phase"] == "decode"
-                        && line["name"].as_str().unwrap().starts_with(&record.name)
-                })
-                .collect();
-            assert_eq!(decode.len(), if index < 2 { 2 } else { 1 });
-            assert_eq!(record.dispatches.len(), decode.len());
-            for (probe, actual) in record.dispatches.iter().zip(decode) {
-                let seq = actual["seq"].as_u64().unwrap() as usize;
-                assert_eq!(observed.next(), Some(&issued[seq]));
-                assert!(probe.wall_us >= probe.npu_us && probe.npu_us >= 0.0);
-                let probe = json!(probe);
-                for key in [
-                    "name",
-                    "variant",
-                    "variant_id",
-                    "site",
-                    "mode",
-                    "core_mask",
-                    "m_rows",
-                    "in_bytes",
-                    "out_bytes",
-                ] {
-                    assert_eq!(probe[key], actual[key], "{key} in {probe}");
-                }
-                assert_eq!(probe["variant"], "decode_m1");
-                assert_eq!(probe["site"], if index < 2 { "m1" } else { "argmax" });
+        assert_eq!(lines[0]["kind"], "header");
+        let issued = global8_waves(post_load, lines.len() - 1, false);
+        assert_eq!(rows.len(), issued.len());
+        let decode: Vec<_> = lines.iter().filter(|l| l["phase"] == "decode").collect();
+        assert_eq!(decode.len(), if a16 { 10 } else { 9 });
+        let mut inputs = Vec::new();
+        let mut expected = Vec::new();
+        for line in &decode {
+            let seq = line["seq"].as_u64().unwrap() as usize;
+            expected.push(&issued[seq]);
+            let name = line["name"].as_str().unwrap().strip_suffix(".mxq").unwrap();
+            if name.ends_with("_s1") {
+                assert_eq!(rows[seq], rows[seq - 1]);
+            } else {
+                inputs.push((name.trim_end_matches("_s0").to_owned(), rows[seq].clone()));
             }
         }
-        assert!(observed.next().is_none());
+        assert_eq!(inputs.len(), 9);
+        assert_eq!(
+            text_arena_requirements(&MxqPackArchive::open(&pack.0).unwrap()).unwrap(),
+            placement.arena.map(|a| (a.max_in, a.max_out)).unwrap()
+        );
+        // Exercise both placement replay and the unplaced path used by reduced packs.
+        for trace in [Some(placement), None] {
+            let opts = crate::ProbeOptions {
+                timeout_ms: 1000,
+                placement: trace,
+                ..m1_probe_options()
+            };
+            let report = replay_m1(&pack, &opts, &inputs, uploads, &expected);
+            for record in &report.records {
+                assert_eq!(record.poison_bytes, record.n * if a16 { 2 } else { 1 });
+                for probe in &record.dispatches {
+                    assert!(probe.wall_us >= probe.npu_us && probe.npu_us >= 0.0);
+                    let actual = decode.iter().find(|l| l["name"] == probe.name).unwrap();
+                    let probe = json!(probe);
+                    for key in [
+                        "name",
+                        "variant",
+                        "variant_id",
+                        "site",
+                        "mode",
+                        "core_mask",
+                        "m_rows",
+                        "in_bytes",
+                        "out_bytes",
+                    ] {
+                        assert_eq!(probe[key], actual[key], "{key} in {probe}");
+                    }
+                    assert_eq!(probe["variant"], "decode_m1");
+                    assert_eq!(
+                        probe["site"],
+                        if record.name == "lm_head" {
+                            "argmax"
+                        } else {
+                            "m1"
+                        }
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn m1_probe_matches_greedy_decode_dispatches_and_cpu_sim_on_every_repeat() {
+        compare_greedy_decode(synthetic_mxqv8_qwen3_pack(&[2]), true);
+    }
+
+    #[test]
+    fn m1_probe_matches_llama_w8a8_decode() {
+        compare_greedy_decode(
+            synthetic_mxqv8_llm_pack_bits(ArchFamily::Llama3, &[2], (0, "decode_m1"), false, false),
+            false,
+        );
+    }
+
+    pub(crate) fn m1_vision_pack(block: usize, batched_ffn: bool) -> TempPack {
+        let cfg = json!({
+            "mm_kind": "gemma4_vision", "hidden_size": 512, "intermediate_size": 512,
+            "num_hidden_layers": 1, "num_attention_heads": 8, "num_key_value_heads": 8,
+            "head_dim": 64, "patch_size": 8, "pooling_kernel_size": 1,
+            "position_embedding_size": 2, "default_output_length": 2,
+            "rms_norm_eps": 1e-6, "rope_theta": 100.0, "text_hidden_size": 512
+        });
+        let mut entries = vec![
+            SynthEntry::tensor("vision_pos_embed", vec![4, 512], &vec![0.0; 2048]),
+            SynthEntry::tensor("vis_l00_clips", vec![28], &[-50.0, 50.0].repeat(14)),
+        ];
+        for norm in [
+            "in_ln",
+            "post_attn_ln",
+            "pre_ff_ln",
+            "post_ff_ln",
+            "q_norm",
+            "k_norm",
+        ] {
+            let n = if norm.ends_with("norm") { 64 } else { 512 };
+            entries.push(SynthEntry::tensor(
+                format!("vis_l00_{norm}"),
+                vec![n as u64],
+                &vec![1.0; n],
+            ));
+        }
+        let mut params = vec![0u8; 8 * 512];
+        for tile in params.as_chunks_mut::<512>().0 {
+            tile[192..256].fill(1);
+            tile[320..384].fill(1);
+            tile[496] = 15;
+        }
+        for name in [
+            "vision_patch_input_proj",
+            "vis_l00_q_proj",
+            "vis_l00_k_proj",
+            "vis_l00_v_proj",
+            "vis_l00_o_proj",
+            "vis_l00_gate_proj",
+            "vis_l00_up_proj",
+            "vis_l00_down_proj",
+            "vision_embed_proj",
+        ] {
+            let k = if name == "vision_patch_input_proj" {
+                8 * 8 * 3
+            } else {
+                512
+            };
+            let weights: Vec<_> = (0..k * 512).map(|i| (i % 251) as u8).collect();
+            let mxq = if batched_ffn && matches!(name, "vis_l00_gate_proj" | "vis_l00_down_proj") {
+                build_synthetic_gemm_variants_global8_mxq(
+                    k as u32,
+                    512,
+                    &weights,
+                    &params,
+                    &[0.01; 512],
+                    &[64],
+                    (0, "decode_m1", CoreMode::Global8),
+                    "planar_tile_major",
+                    0x10_0000,
+                    false,
+                )
+            } else {
+                build_synthetic_global8_4bank_mxq(&weights, &params, &[0.01; 512], false)
+            };
+            entries.push(SynthEntry::mxq(format!("{name}.mxq"), mxq));
+        }
+        if batched_ffn {
+            assert_eq!(block, 0);
+            crate::pack_qwen::tests::write_synthetic_pack_full(
+                ArchFamily::Gemma4,
+                cfg,
+                false,
+                None,
+                &entries,
+                &[FEATURE_BATCHED_GEMM_V1],
+                crate::archive::FLAG_HAS_BATCHED_PREFILL,
+            )
+        } else {
+            write_synthetic_pack(ArchFamily::Gemma4, cfg, block, &entries)
+        }
+    }
+
+    fn load_m1_vision(
+        pack: &TempPack,
+        mm: &Arc<FaultDevice>,
+    ) -> (crate::Gemma4MmEncoder, PlacementTrace) {
+        TEST_MOCK_DEVICE.with(|d| *d.borrow_mut() = Some(mm.clone()));
+        let (encoder, placement) = record_placement(|| {
+            crate::Gemma4MmEncoder::load(
+                &pack.0,
+                PackLlmOptions {
+                    backend: PackBackend::Mock,
+                    ..PackLlmOptions::default()
+                },
+            )
+        });
+        TEST_MOCK_DEVICE.with(|d| *d.borrow_mut() = None);
+        (encoder.unwrap(), placement)
+    }
+
+    #[test]
+    fn m1_probe_matches_gemma4_encode_image_file_per_row_with_and_without_fwht() {
+        // One patch takes run_sharded_proj directly. Multiple patches go through the
+        // batched dispatcher's per-row fallback. Four also exercise dot4 attention.
+        for (block, patches) in [(0, 2), (8, 2), (8, 1), (8, 4)] {
+            let pack = m1_vision_pack(block, false);
+            let image = TempPack(pack.0.with_extension("ppm"));
+            let ppm = if patches == 4 {
+                "P3\n2 2\n255\n255 32 64 0 128 48 22 64 16 11 252 93\n"
+            } else {
+                "P3\n2 1\n255\n255 32 64 0 128 48\n"
+            };
+            std::fs::write(&image.0, ppm).unwrap();
+            let mm = Arc::new(FaultDevice::new(Arc::new(MockDevice::new())));
+            let (mut encoder, placement) = load_m1_vision(&pack, &mm);
+            let arena = placement.arena.unwrap();
+            assert_eq!((arena.max_in, arena.max_out), (16_384, 16_384));
+            let load_end = mm.events.lock().unwrap().len();
+            // Vary every row, including the inputs to gate and down, so missing a
+            // rotation or selecting the other row changes the staged DMA digest.
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            mm.inner.set_compute_hook(Arc::new(move |_, _, mem| {
+                let step = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let out: Vec<_> = (0..512)
+                    .map(|i| ((i * 17 + step * 31) % 251) as u8)
+                    .collect();
+                mem.write(ARIES_DRAM_BASE + 65_536, &out);
+            }));
+            let rows = capture_m1_rows(|| {
+                let (embeddings, _) = encoder.encode_image_file(&image.0, Some(patches)).unwrap();
+                assert_eq!(embeddings.len(), patches);
+            });
+            drop(encoder);
+            assert_eq!(placement.loads.len(), 9);
+            assert_eq!(rows.len(), 9 * patches);
+            assert_eq!(placement.loads[5].base_name, "vis_l00_gate_proj");
+            assert_eq!(placement.loads[7].base_name, "vis_l00_down_proj");
+            let events = mm.events.lock().unwrap();
+            let (uploads, post_load) = events.split_at(load_end);
+            let issued = global8_waves(post_load, 9 * patches, false);
+            for i in [5, 7] {
+                for pair in issued[patches * i..patches * (i + 1)].windows(2) {
+                    assert_ne!(pair[0].input, pair[1].input);
+                }
+            }
+            for row in 0..patches {
+                let inputs: Vec<_> = placement
+                    .loads
+                    .iter()
+                    .enumerate()
+                    .map(|(i, load)| (load.base_name.clone(), rows[patches * i + row].clone()))
+                    .collect();
+                let expected: Vec<_> = issued.iter().skip(row).step_by(patches).collect();
+                let report = replay_m1(&pack, &m1_probe_options(), &inputs, uploads, &expected);
+                for record in report.records {
+                    let d = &record.dispatches[0];
+                    assert_eq!(d.name, format!("{}.mxq", record.name));
+                    assert_eq!(
+                        (d.mode, d.core_mask, d.m_rows),
+                        (CoreMode::Global8, 0x21, 1)
+                    );
+                    assert_eq!(
+                        (d.site, d.variant.as_str(), d.variant_id),
+                        ("m1", "decode_m1", None)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn m1_probe_refuses_vision_pack_that_batches_gate_and_down() {
+        let pack = m1_vision_pack(0, true);
+        let image = TempPack(pack.0.with_extension("ppm"));
+        std::fs::write(&image.0, b"P3\n2 1\n255\n255 32 64 0 128 48\n").unwrap();
+        let mm = Arc::new(FaultDevice::new(Arc::new(MockDevice::new())));
+        let (mut encoder, placement) = load_m1_vision(&pack, &mm);
+        let arena = placement.arena.unwrap();
+        assert_eq!((arena.max_in, arena.max_out), (64 * 512, 64 * 512));
+        let load_end = mm.events.lock().unwrap().len();
+        let (embeddings, _) = encoder.encode_image_file(&image.0, None).unwrap();
+        assert_eq!(embeddings.len(), 2);
+        drop(encoder);
+        // Seven v7 projections fall back to two M=1 calls each. Gate and down
+        // each stage one full M=64 variant with only two valid rows.
+        let events = mm.events.lock().unwrap();
+        let issued = global8_waves(&events[load_end..], 7 * 2 + 2, false);
+        for (i, wave) in issued.iter().enumerate() {
+            let bytes = if matches!(i, 10 | 13) { 64 * 512 } else { 512 };
+            assert_eq!(wave.read.1, bytes);
+            if i >= 2 {
+                assert_eq!(wave.input.1, bytes);
+            }
+        }
+        assert_m1_refused(&pack, "vis_l00_gate_proj", "batched_gemm_v1 vision");
+    }
+
+    #[test]
+    fn m1_probe_matches_gemma4_text_decode() {
+        compare_greedy_decode(
+            synthetic_mxqv8_llm_pack(ArchFamily::Gemma4, &[2], (0, "decode_m1"), true),
+            true,
+        );
+    }
+
+    fn assert_m1_refused(pack: &TempPack, name: &str, reason: &str) {
+        let err = crate::pack_probe::probe_with_mock(
+            &pack.0,
+            &[name.into()],
+            &m1_probe_options(),
+            || panic!("untested mode opened a device"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("--m1-stages") && err.contains(reason), "{err}");
+    }
+
+    #[test]
+    fn m1_probe_refuses_hybrid_global4_decode_on_global8_carrier() {
+        // A nonzero decode ID and a Global8 prefill rule out checking variant zero,
+        // the last variant or only the carrier's supported modes.
+        let hybrid = build_synthetic_gemm_variants_global8_mxq(
+            64,
+            512,
+            &[1; 8 * 4096],
+            &[0; 8 * 512],
+            &[1.0; 512],
+            &[2],
+            (7, "decode_m1", CoreMode::Global4),
+            "planar_tile_major",
+            0x10_0000,
+            false,
+        );
+        let pack = crate::pack_qwen::tests::write_synthetic_pack_full(
+            ArchFamily::Qwen3,
+            json!({}),
+            false,
+            None,
+            &[SynthEntry::mxq("p.mxq", hybrid)],
+            &[FEATURE_BATCHED_GEMM_V1],
+            crate::archive::FLAG_HAS_BATCHED_PREFILL,
+        );
+        // The normal batched probe must still load the one-boot decode program
+        // and dispatch the two-boot prefill program.
+        let opts = crate::ProbeOptions {
+            rows: 2,
+            m1_stages: false,
+            ..m1_probe_options()
+        };
+        let report = crate::probe_pack_projections(&pack.0, &["p".into()], &opts).unwrap();
+        assert_eq!(report.stopped, None);
+        assert_eq!(report.records.len(), 2);
+        assert_m1_refused(&pack, "p", "hybrid Global4 decode variant on Global8 MXQv8");
+    }
+
+    #[test]
+    fn m1_probe_refuses_untested_modes_before_device_work() {
+        let weights = [1; 8 * 4096];
+        let params = [0; 8 * 512];
+        let scales = [1.0; 512];
+        let local = build_synthetic_v8_inb_mxq(CoreMode::Single, 0x80, &weights, &params, &scales);
+        let global4 =
+            build_synthetic_v8_inb_mxq(CoreMode::Global4, 0x83, &weights, &params, &scales);
+        let v7 = build_synthetic_global8_4bank_mxq(&weights, &params, &scales, false);
+        for (reason, entries) in [
+            (
+                "Single MXQv8",
+                vec![SynthEntry::mxq("p.mxq", local.clone())],
+            ),
+            (
+                "Single MXQv8",
+                vec![
+                    SynthEntry::mxq("p_s0.mxq", local.clone()),
+                    SynthEntry::mxq("p_s1.mxq", local),
+                ],
+            ),
+            ("Global4 MXQv8", vec![SynthEntry::mxq("p.mxq", global4)]),
+            ("Global8 MXQv7", vec![SynthEntry::mxq("p.mxq", v7)]),
+        ] {
+            let pack = write_synthetic_pack(ArchFamily::Qwen3, json!({}), 0, &entries);
+            assert_m1_refused(&pack, "p", reason);
+        }
+    }
+
+    #[test]
+    fn m1_probe_unplaced_nonbatched_pack_uses_large_config_dimensions() {
+        let cfg = json!({
+            "hidden_size": 64, "intermediate_size": 70_001, "num_hidden_layers": 1,
+            "num_attention_heads": 1, "vocab_size": 600_001,
+        });
+        let mxq = build_synthetic_v8_inb_mxq(
+            CoreMode::Global8,
+            0x84,
+            &[1; 8 * 4096],
+            &[0; 8 * 512],
+            &[1.0; 512],
+        );
+        let pack =
+            write_synthetic_pack(ArchFamily::Qwen3, cfg, 0, &[SynthEntry::mxq("p.mxq", mxq)]);
+        let reader = MxqPackArchive::open(&pack.0).unwrap();
+        assert_eq!(text_arena_requirements(&reader).unwrap(), (70_016, 600_064));
+        let report =
+            crate::probe_pack_projections(&pack.0, &["p".into()], &m1_probe_options()).unwrap();
+        assert_eq!(report.stopped, None);
+        let placed = &report.records[0].placement[0];
+        assert_eq!(placed.output.addr - placed.input.addr, 2 * 65_536);
+        assert_eq!(placed.weights[0].addr - placed.output.addr, 10 * 65_536);
+    }
+
+    fn m1_test_shard(a16: bool) -> ResidentSubgraph {
+        let mxq =
+            build_synthetic_global8_4bank_mxq(&[1; 8 * 4096], &[0; 8 * 512], &[1.0; 512], a16);
+        let mut sh = load_subgraph(
+            "test",
+            &mxq,
+            a16,
+            &PackBackend::CpuSim,
+            None,
+            &mut BankAllocator::new(4),
+            None,
+        )
+        .unwrap();
+        sh.in_scale = 1.0;
+        sh.out_ddr_addr = ARIES_DRAM_BASE;
+        sh
+    }
+
+    #[test]
+    fn m1_probe_complements_a5_and_ignores_tile_padding() {
+        let dev = MockDevice::new();
+        for a16 in [false, true] {
+            let mut sh = m1_test_shard(a16);
+            sh.n = 65;
+            sh.out_bytes = if a16 { 256 } else { sh.n };
+            let input = vec![if a16 { 32639.0 } else { 127.0 }; sh.k];
+            let mut reference = vec![0.0; sh.n];
+            // -91 = 0xA5 as i8. Put it in both O16 lanes of the partial tile.
+            reference[64] = if a16 { -91.0 * 257.0 } else { -91.0 };
+            let mut capture = m1_probe::M1Capture {
+                reference: reference.clone(),
+                ..Default::default()
+            };
+            capture
+                .poison(&dev, &DdrKeepSwitch::new(), &sh, &input)
+                .unwrap();
+            let mut poison = vec![0; sh.out_bytes];
+            dev.dma_read(sh.out_ddr_addr, &mut poison).unwrap();
+            let offsets: &[usize] = if a16 { &[128, 192] } else { &[64] };
+            let mut raw = vec![0; sh.out_bytes];
+            for &at in offsets {
+                assert_eq!(poison[at], 0x5a);
+                raw[at] = 0xa5;
+            }
+            if a16 {
+                raw[129..192].fill(0x42);
+                raw[193..].fill(0x42);
+            }
+            capture.check(&sh, 0, 1.0, &raw, &reference).unwrap();
+            for &at in offsets {
+                capture.checked = 0;
+                capture.raw_mismatches = 0;
+                raw[at] = poison[at]; // skip just this byte
+                let mut got = vec![0.0; sh.n];
+                sh.dequant_m1(&raw, 1.0, &mut got);
+                assert!(capture.check(&sh, 0, 1.0, &raw, &got).is_err());
+                assert_eq!((capture.checked, capture.raw_mismatches), (65, 1));
+                raw[at] = 0xa5;
+            }
+        }
+    }
+
+    #[test]
+    fn m1_probe_invalid_scale_keeps_raw_count_with_checked_prefix() {
+        let mut sh = m1_test_shard(false);
+        let mut capture = m1_probe::M1Capture {
+            reference: vec![0.0; 2 * sh.n],
+            ..Default::default()
+        };
+        let mut raw = vec![0; sh.out_bytes];
+        let output = vec![0.0; sh.n];
+        capture.check(&sh, 0, 1.0, &raw, &output).unwrap();
+        raw[0] = 1;
+        sh.out_scales[1] = 0.0;
+        let err = capture.check(&sh, sh.n, 1.0, &raw, &output).unwrap_err();
+        assert!(err.to_string().contains("col 1"));
+        assert_eq!((capture.checked, capture.raw_mismatches), (sh.n, 0));
+    }
+
+    #[test]
+    #[should_panic(expected = "Global8 controller mask")]
+    fn m1_mock_hook_rejects_wrong_core_mask() {
+        let proj = || ShardedProj {
+            shards: vec![m1_test_shard(false)],
+            shared_io: true,
+        };
+        let hook = proj().m1_mock_hook(proj());
+        hook(
+            &CoreSelection::from_bitmask(1),
+            None,
+            &mut aries_ioctl::MockMemorySpace::default(),
+        );
+    }
+
+    #[test]
+    fn m1_probe_catches_skipped_second_store_at_reused_address() {
+        // These two synthetic shards have identical weights, input and reference.
+        let pack = synthetic_mxqv8_qwen3_pack(&[2]);
+        let mut fault = FaultDevice::new(Arc::new(MockDevice::new()));
+        fault.skip_compute_from_submit = Some(2);
+        let fault = Arc::new(fault);
+        let report = crate::pack_probe::probe_with_mock(
+            &pack.0,
+            &["layer_00_gate_up_proj".into()],
+            &m1_probe_options(),
+            || (fault.inner.clone(), fault.clone()),
+        )
+        .unwrap();
+        assert!(report.stopped.unwrap().contains("gate_up_proj_s1"));
+        assert_eq!(report.records.len(), 1);
+        let failed = &report.records[0];
+        assert_eq!(
+            failed.placement[0].output.addr,
+            failed.placement[1].output.addr
+        );
+        assert_eq!(failed.dispatches.len(), 2);
+        assert_eq!(failed.raw_mismatches, failed.placement[1].output.bytes);
+        assert_eq!(failed.poison_bytes, 2 * failed.raw_mismatches);
     }
 
     #[test]
@@ -18732,20 +19445,12 @@ pub(crate) mod tests {
         assert_eq!(report.records.len(), 2);
         let (cold, warm) = (&report.records[0], &report.records[1]);
         assert!(cold.exact, "{cold:?}");
-        assert!(cold.poison_bytes > 0 && cold.poison_bytes == warm.poison_bytes);
+        assert_eq!(cold.poison_bytes, cold.n * 2);
+        // The failed warm wave stops the run before the second poison.
+        assert_eq!(warm.poison_bytes, cold.poison_bytes / 2);
         assert!(!warm.exact);
-        assert!(warm.raw_mismatches > 0);
+        assert_eq!(warm.raw_mismatches, warm.poison_bytes);
         assert!(report.stopped.unwrap().contains("r1"));
-        // Each repeat writes the poison before its first submit.
-        let events = fault.events.lock().unwrap();
-        let first_submit = events
-            .iter()
-            .position(|e| matches!(e, DeviceEvent::Submit(_)))
-            .unwrap();
-        assert!(events[..first_submit].iter().any(|e| matches!(
-            e,
-            DeviceEvent::DmaWrite(_, len) if *len == cold.poison_bytes / 2
-        )));
         assert_eq!(fault.inner.active_ddr_allocations(), 0);
     }
 
@@ -21444,7 +22149,7 @@ pub(crate) mod tests {
             Some(&dev),
             &mut alloc,
             Some((io.in_phy, io.out_phy)),
-            false,
+            None,
             BankCap::Budget,
         )
         .unwrap();
@@ -21854,7 +22559,7 @@ pub(crate) mod tests {
                 Some(&dev),
                 &mut alloc,
                 Some((io.in_phy, io.out_phy)),
-                false,
+                None,
                 BankCap::Budget,
             )
             .unwrap();
@@ -22035,7 +22740,7 @@ pub(crate) mod tests {
                     Some(&dev),
                     &mut alloc,
                     Some((ARIES_DRAM_BASE, ARIES_DRAM_BASE + 0x10000)),
-                    false,
+                    None,
                     bank_cap,
                 );
                 if res.is_err() {
@@ -22275,7 +22980,7 @@ pub(crate) mod tests {
                     Some(&dev),
                     &mut alloc,
                     Some((ARIES_DRAM_BASE, ARIES_DRAM_BASE + 0x10000)),
-                    false,
+                    None,
                     BankCap::Budget,
                 );
                 if res.is_err() {

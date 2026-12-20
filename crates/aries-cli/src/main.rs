@@ -202,7 +202,7 @@ enum Command {
         rows: usize,
         /// With --rows 1, run all decode waves of each projection (seq only).
         /// MockDevice computes from the staged input using CpuSim in this mode.
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["dma_noise_bytes", "dma_noise_reps", "scratch_bank"])]
         m1_stages: bool,
         /// Sequential runs per projection and mode
         #[arg(long, default_value_t = 1)]
@@ -2461,6 +2461,29 @@ fn pack_probe_m1_uses_decode_timeout_unless_overridden() {
         (true, PackLlmOptions::default().timeout_ms)
     );
     assert_eq!(parse(&["--m1-stages", "--timeout-ms", "99"]), (true, 99));
+}
+
+#[test]
+fn pack_probe_m1_rejects_scratch_options_even_when_zero() {
+    for flag in ["--dma-noise-bytes", "--dma-noise-reps", "--scratch-bank"] {
+        let args = [
+            "aries-rt",
+            "pack-probe",
+            "p.mxqpack",
+            "--mock",
+            "--names",
+            "p",
+            "--rows",
+            "1",
+            "--m1-stages",
+            flag,
+            "0",
+        ];
+        let err = Cli::try_parse_from(args)
+            .err()
+            .expect("conflicting m1 option");
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
 }
 
 fn load_batch_prompts(path: &Path) -> Result<Vec<(String, String)>, String> {

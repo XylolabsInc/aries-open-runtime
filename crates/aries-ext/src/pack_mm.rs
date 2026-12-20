@@ -931,6 +931,10 @@ impl Gemma4MmEncoder {
             }
             PackBackend::Mock => {
                 let d: Arc<dyn AriesDevice> = Arc::new(MockDevice::new());
+                #[cfg(test)]
+                let d = crate::pack_llm::TEST_MOCK_DEVICE
+                    .with(|m| m.borrow().clone())
+                    .unwrap_or(d);
                 d.lock_cores(CoreSelection::all(), LockCoreMode::All)?;
                 Some(d)
             }
@@ -2103,6 +2107,10 @@ impl MmExec<'_> {
         out_dim: usize,
         npu_ns: &mut u64,
     ) -> Result<Vec<Vec<f32>>> {
+        #[cfg(test)]
+        for src in xs {
+            crate::pack_llm::tests::note_m1_row(src);
+        }
         if xs.is_empty() {
             return Ok(Vec::new());
         }
