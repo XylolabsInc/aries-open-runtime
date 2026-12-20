@@ -8,7 +8,7 @@
 use crate::profile::{ProfileArgs, ProfileSession, cmd_profile_report};
 use aries_ext::{
     AriesSubgraphRunner, DynParamValues, DynParamWriter, Gemma4MmEncoder, HybridGraphExecutor,
-    MxqPackArchive, PackBackend, PackLlmOptions, extract_xylo_ext_from_file,
+    MxqPackArchive, OnnxPackRunner, PackBackend, PackLlmOptions, extract_xylo_ext_from_file,
 };
 use aries_ioctl::{
     ARIES_DRAM_BASE_ADDR, ARIES_OPEN_OP_USE_CQ, ARIES_OPEN_OP_WAIT_DONE, CoreSelection, CqBatchOp,
@@ -65,6 +65,9 @@ enum Command {
         /// Optional input file (.npy f32/u8, raw .bin/.f32 float32, or binary P6 .ppm image)
         #[arg(long)]
         input: Option<PathBuf>,
+        /// Optional input tensor files for multi-input models (comma-separated or repeatable)
+        #[arg(long = "inputs", value_delimiter = ',')]
+        inputs: Vec<PathBuf>,
         #[arg(long, default_value_t = 1)]
         iters: usize,
         #[command(flatten)]
@@ -356,6 +359,48 @@ enum Command {
         #[arg(long)]
         verbose: bool,
     },
+    /// Run a compiled ONNX `.mxqpack` (`onnx_pack_v1`) multi-input graph on MLA100 silicon, --mock, or --cpu-sim
+    PackOnnx {
+        /// Path to the compiled ONNX `.mxqpack` bundle
+        pack: PathBuf,
+        /// Input tensor file(s) (.npy f32/u8, repeatable or comma-separated in model input order;
+        /// stacked `(N, ...)` files run all N frames in one pass)
+        #[arg(long = "inputs", value_delimiter = ',')]
+        inputs: Vec<PathBuf>,
+        /// Target ARIES device node
+        #[arg(long, default_value = "/dev/aries0")]
+        device: PathBuf,
+        /// Run on MockDevice instead of hardware
+        #[arg(long)]
+        mock: bool,
+        /// Run on exact host CPU simulator (matches device requantization)
+        #[arg(long)]
+        cpu_sim: bool,
+        /// Number of 4 GiB LPDDR4X banks to stripe across
+        #[arg(long, default_value_t = 4)]
+        banks: usize,
+        /// Per-dispatch timeout in milliseconds
+        #[arg(long, default_value_t = 10_000)]
+        timeout_ms: u32,
+        /// Disable BAR4 mmap IMEM uploads
+        #[arg(long)]
+        no_mmap_imem: bool,
+        /// Warmup passes before timing (uses frame 0)
+        #[arg(long, default_value_t = 1)]
+        warmup: usize,
+        /// Timed iterations per frame (for single-frame benchmarks; set 1 for multi-frame eval)
+        #[arg(long, default_value_t = 1)]
+        iters: usize,
+        /// Optional path to write output 0 as a float32 `.npy` array
+        #[arg(long)]
+        out_npy: Option<PathBuf>,
+        /// Optional directory to write every output tensor as `<idx>_<name>.npy`
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+        /// Print machine-readable JSON summary
+        #[arg(long)]
+        json: bool,
+    },
     /// Analyze a Perfetto / Chrome Trace JSON file and report per-subgraph roofline & bottlenecks
     ProfileReport {
         /// Path to Chrome Trace JSON produced by --profile
@@ -497,8 +542,21 @@ fn load_input_tensor(
             }
             return Ok(out);
         }
+        if hdr.contains("'|u1'") || hdr.contains("\"|u1\"") || hdr.contains("'u1'") {
+            if payload.len() < expected_elems {
+                return Err(format!(
+                    ".npy u8 payload too small: got {} bytes, need {}",
+                    payload.len(),
+                    expected_elems
+                ));
+            }
+            return Ok(payload[..expected_elems]
+                .iter()
+                .map(|&b| f32::from(b))
+                .collect());
+        }
         return Err(format!(
-            "unsupported .npy dtype in header (expected float32 '<f4'): {hdr}"
+            "unsupported .npy dtype in header (expected float32 '<f4' or uint8 '|u1'): {hdr}"
         ));
     }
 
@@ -676,6 +734,7 @@ fn cmd_run(
     mock: bool,
     mode: &Option<String>,
     input_path: Option<&Path>,
+    input_paths: &[PathBuf],
     iters: usize,
     profile: &ProfileArgs,
     json: bool,
@@ -686,17 +745,39 @@ fn cmd_run(
     let loaded = rt
         .load_mxq(model_path, core_mode)
         .map_err(|e| e.to_string())?;
-    let in_desc = loaded
-        .input_descs()
+    let in_descs = loaded.input_descs();
+    let in_desc = in_descs
         .first()
         .ok_or_else(|| "model has no input descriptors".to_owned())?;
-    let is_vision = in_desc.orig_shape[2] == 3 && in_desc.orig_shape[0] >= 16;
+    let mut all_paths: Vec<&Path> = input_paths.iter().map(PathBuf::as_path).collect();
+    if all_paths.is_empty()
+        && let Some(p) = input_path
+    {
+        all_paths.push(p);
+    }
+    if !all_paths.is_empty() && all_paths.len() != in_descs.len() {
+        return Err(format!(
+            "model expects {} input(s), got {}",
+            in_descs.len(),
+            all_paths.len()
+        ));
+    }
+    let is_vision =
+        in_descs.len() == 1 && in_desc.orig_shape[2] == 3 && in_desc.orig_shape[0] >= 16;
     let runner = is_vision.then(|| VisionRunner::new(loaded.clone()));
-    let input = if let Some(path) = input_path {
-        load_input_tensor(path, in_desc.logical_elements(), runner.as_ref())?
-    } else {
-        vec![0.25f32; in_desc.logical_elements()]
-    };
+    let mut inputs: Vec<Vec<f32>> = Vec::with_capacity(in_descs.len());
+    for (idx, desc) in in_descs.iter().enumerate() {
+        let data = if let Some(&p) = all_paths.get(idx) {
+            load_input_tensor(
+                p,
+                desc.logical_elements(),
+                if idx == 0 { runner.as_ref() } else { None },
+            )?
+        } else {
+            vec![0.25f32; desc.logical_elements()]
+        };
+        inputs.push(data);
+    }
 
     let mut total_us = 0u64;
     let mut last_out_len = 0usize;
@@ -704,13 +785,25 @@ fn cmd_run(
 
     for _ in 0..iters.max(1) {
         if let Some(ref vr) = runner {
-            let r = vr.classify_tensor(&input, 5).map_err(|e| e.to_string())?;
+            let r = vr
+                .classify_tensor(&inputs[0], 5)
+                .map_err(|e| e.to_string())?;
             total_us += r.elapsed_us;
             last_out_len = r.num_classes;
             top5 = r.top_k;
+        } else if inputs.len() > 1 {
+            let refs: Vec<&[f32]> = inputs.iter().map(Vec::as_slice).collect();
+            let r = loaded
+                .infer_multi_f32_with_regs(&refs, None, None, &[], None)
+                .map_err(|e| e.to_string())?;
+            if let Some(ref session) = prof_session {
+                session.record_frames(1);
+            }
+            total_us += r.elapsed_us;
+            last_out_len = r.outputs.first().map(Vec::len).unwrap_or(0);
         } else {
             let r = loaded
-                .infer_f32(&input, None, None)
+                .infer_f32(&inputs[0], None, None)
                 .map_err(|e| e.to_string())?;
             if let Some(ref session) = prof_session {
                 session.record_frames(1);
@@ -1477,6 +1570,7 @@ fn main() -> ExitCode {
             mock,
             mode,
             input,
+            inputs,
             iters,
             profile,
             json,
@@ -1486,6 +1580,7 @@ fn main() -> ExitCode {
             mock,
             &mode,
             input.as_deref(),
+            &inputs,
             iters,
             &profile,
             json,
@@ -1684,6 +1779,35 @@ fn main() -> ExitCode {
             max_seq_len,
             json,
             verbose,
+        ),
+        Command::PackOnnx {
+            pack,
+            inputs,
+            device,
+            mock,
+            cpu_sim,
+            banks,
+            timeout_ms,
+            no_mmap_imem,
+            warmup,
+            iters,
+            out_npy,
+            out_dir,
+            json,
+        } => cmd_pack_onnx(
+            &pack,
+            &inputs,
+            &device,
+            mock,
+            cpu_sim,
+            banks,
+            timeout_ms,
+            !no_mmap_imem,
+            warmup,
+            iters,
+            out_npy.as_deref(),
+            out_dir.as_deref(),
+            json,
         ),
         Command::ProfileReport {
             trace,
@@ -1922,12 +2046,15 @@ fn cmd_bundle_run(
         0
     };
 
-    let in_len = loaded
-        .input_descs()
-        .first()
-        .map(|d| d.logical_elements())
-        .unwrap_or(64);
-    let input = vec![0.25f32; in_len];
+    let inputs: Vec<Vec<f32>> = if loaded.input_descs().is_empty() {
+        vec![vec![0.25f32; 64]]
+    } else {
+        loaded
+            .input_descs()
+            .iter()
+            .map(|d| vec![0.25f32; d.logical_elements()])
+            .collect()
+    };
     let n_iters = iters.max(1);
 
     let mut total_us = 0u64;
@@ -1935,7 +2062,8 @@ fn cmd_bundle_run(
     let mut used_hybrid = false;
 
     if let Some(ref hybrid) = archive.xylo_ext().xylo_hybrid
-        && hybrid.inputs.len() == 1
+        && !hybrid.inputs.is_empty()
+        && hybrid.inputs.len() == inputs.len()
         && hybrid.nodes.iter().all(|n| match &n.node {
             aries_ext::HybridNodeKind::NpuSubgraph { component, .. } => component == &primary_name,
             aries_ext::HybridNodeKind::HostOp { .. } => true,
@@ -1944,12 +2072,13 @@ fn cmd_bundle_run(
         let mut runner = AriesSubgraphRunner::new();
         runner.register(primary_name.clone(), loaded.clone());
         let exec = HybridGraphExecutor::new(hybrid.clone());
-        let in_key = hybrid.inputs[0].clone();
         let prof_ref = prof_session.as_ref().map(|s| s.profiler().as_ref());
         for _ in 0..n_iters {
             let t0 = Instant::now();
             let mut init = std::collections::BTreeMap::new();
-            init.insert(in_key.clone(), input.clone());
+            for (k, v) in hybrid.inputs.iter().zip(inputs.iter()) {
+                init.insert(k.clone(), v.clone());
+            }
             let outs = exec
                 .execute_profiled(&runner, init, prof_ref)
                 .map_err(|e| e.to_string())?;
@@ -1960,10 +2089,22 @@ fn cmd_bundle_run(
             last_out_len = outs.values().next().map(Vec::len).unwrap_or(0);
         }
         used_hybrid = true;
+    } else if inputs.len() > 1 {
+        let refs: Vec<&[f32]> = inputs.iter().map(Vec::as_slice).collect();
+        for _ in 0..n_iters {
+            let r = loaded
+                .infer_multi_f32_with_regs(&refs, None, None, &[], None)
+                .map_err(|e| e.to_string())?;
+            if let Some(ref session) = prof_session {
+                session.record_frames(1);
+            }
+            total_us += r.elapsed_us;
+            last_out_len = r.outputs.first().map(Vec::len).unwrap_or(0);
+        }
     } else {
         for _ in 0..n_iters {
             let r = loaded
-                .infer_f32(&input, None, None)
+                .infer_f32(&inputs[0], None, None)
                 .map_err(|e| e.to_string())?;
             if let Some(ref session) = prof_session {
                 session.record_frames(1);
@@ -3274,6 +3415,347 @@ fn cmd_pack_llm(
         println!("Top-5 next: {:?}", rep.last_logits_top5);
         println!("Generated IDs: {:?}", rep.generated_ids);
         println!("Output: {}", rep.generated_text);
+    }
+    Ok(())
+}
+
+fn load_npy_f32_all(path: &Path) -> Result<Vec<f32>, String> {
+    let bytes =
+        std::fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    if bytes.len() < 10 || &bytes[0..6] != b"\x93NUMPY" {
+        return Err(format!("{}: invalid .npy magic", path.display()));
+    }
+    let major = bytes[6];
+    let (hdr_len, hdr_off) = if major == 1 {
+        (u16::from_le_bytes([bytes[8], bytes[9]]) as usize, 10usize)
+    } else {
+        if bytes.len() < 12 {
+            return Err(format!("{}: truncated .npy v2 header", path.display()));
+        }
+        (
+            u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize,
+            12usize,
+        )
+    };
+    let data_off = hdr_off + hdr_len;
+    if data_off > bytes.len() {
+        return Err(format!("{}: truncated .npy payload", path.display()));
+    }
+    let hdr = std::str::from_utf8(&bytes[hdr_off..data_off])
+        .map_err(|_| format!("{}: non-UTF8 .npy header", path.display()))?;
+    let payload = &bytes[data_off..];
+    if hdr.contains("'<f4'") || hdr.contains("\"<f4\"") || hdr.contains("'f4'") {
+        if !payload.len().is_multiple_of(4) {
+            return Err(format!(
+                "{}: f32 .npy payload length not multiple of 4",
+                path.display()
+            ));
+        }
+        Ok(payload
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect())
+    } else if hdr.contains("'|u1'") || hdr.contains("\"|u1\"") || hdr.contains("'u1'") {
+        Ok(payload.iter().map(|&b| f32::from(b)).collect())
+    } else {
+        Err(format!(
+            "{}: unsupported .npy dtype (expected '<f4' or '|u1'): {hdr}",
+            path.display()
+        ))
+    }
+}
+
+fn write_npy_f32_file(path: &Path, shape: &[usize], data: &[f32]) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("creating {}: {e}", parent.display()))?;
+    }
+    let shape_str = if shape.len() == 1 {
+        format!("({},)", shape[0])
+    } else {
+        let parts: Vec<String> = shape.iter().map(usize::to_string).collect();
+        format!("({})", parts.join(", "))
+    };
+    let mut header = format!("{{'descr': '<f4', 'fortran_order': False, 'shape': {shape_str}, }}");
+    // Pad header + 10-byte preamble to 64-byte alignment, ending in '\n'.
+    while !(10 + header.len() + 1).is_multiple_of(64) {
+        header.push(' ');
+    }
+    header.push('\n');
+    let hdr_bytes = header.as_bytes();
+    let hdr_len =
+        u16::try_from(hdr_bytes.len()).map_err(|_| "npy header exceeds v1 u16 limit".to_owned())?;
+    let file =
+        std::fs::File::create(path).map_err(|e| format!("creating {}: {e}", path.display()))?;
+    let mut w = BufWriter::new(file);
+    w.write_all(b"\x93NUMPY\x01\x00")
+        .map_err(|e| e.to_string())?;
+    w.write_all(&hdr_len.to_le_bytes())
+        .map_err(|e| e.to_string())?;
+    w.write_all(hdr_bytes).map_err(|e| e.to_string())?;
+    for &v in data {
+        w.write_all(&v.to_le_bytes()).map_err(|e| e.to_string())?;
+    }
+    w.flush().map_err(|e| e.to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_pack_onnx(
+    pack: &Path,
+    input_paths: &[PathBuf],
+    device: &Path,
+    mock: bool,
+    cpu_sim: bool,
+    banks: usize,
+    timeout_ms: u32,
+    use_mmap_imem: bool,
+    warmup: usize,
+    iters: usize,
+    out_npy: Option<&Path>,
+    out_dir: Option<&Path>,
+    json: bool,
+) -> Result<(), String> {
+    let backend = if cpu_sim {
+        PackBackend::CpuSim
+    } else if mock {
+        PackBackend::Mock
+    } else {
+        PackBackend::Device(device.to_path_buf())
+    };
+    let backend_name = match &backend {
+        PackBackend::CpuSim => "cpu-sim",
+        PackBackend::Mock => "mock",
+        PackBackend::Device(_) => "device",
+    };
+    let opts = PackLlmOptions {
+        backend,
+        num_banks: banks,
+        timeout_ms,
+        use_mmap_imem,
+        ..PackLlmOptions::default()
+    };
+    let mut runner = OnnxPackRunner::load(pack, opts).map_err(|e| e.to_string())?;
+    let in_infos = runner.input_infos().to_vec();
+    let out_infos = runner.output_infos().to_vec();
+
+    // Load inputs (or synthesize deterministic non-zero tensors if omitted).
+    let mut per_input_flat: Vec<Vec<f32>> = Vec::with_capacity(in_infos.len());
+    let mut num_frames = 1usize;
+    if input_paths.is_empty() {
+        for (idx, info) in in_infos.iter().enumerate() {
+            let n: usize = info.shape.iter().product();
+            let mut v = Vec::with_capacity(n);
+            let mut state = 0x9E37_79B9_7F4A_7C15u64 ^ ((idx as u64 + 1) * 0xBF58_476D_1CE4_E5B9);
+            for _ in 0..n {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let u = ((state >> 40) as f32) / ((1u32 << 24) as f32);
+                v.push((u - 0.5) * 2.0);
+            }
+            per_input_flat.push(v);
+        }
+    } else {
+        if input_paths.len() != in_infos.len() {
+            return Err(format!(
+                "pack expects {} input(s) ({:?}), got {}",
+                in_infos.len(),
+                in_infos.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(),
+                input_paths.len()
+            ));
+        }
+        let mut inferred_frames: Option<usize> = None;
+        for (p, info) in input_paths.iter().zip(in_infos.iter()) {
+            let expected: usize = info.shape.iter().product();
+            let all = load_npy_f32_all(p)?;
+            if expected == 0 || !all.len().is_multiple_of(expected) {
+                return Err(format!(
+                    "{}: element count {} is not a multiple of input {:?} shape {:?} ({})",
+                    p.display(),
+                    all.len(),
+                    info.name,
+                    info.shape,
+                    expected
+                ));
+            }
+            let f = all.len() / expected;
+            if let Some(prev) = inferred_frames {
+                if prev != f {
+                    return Err(format!(
+                        "{}: frame count {f} mismatches previous input frame count {prev}",
+                        p.display()
+                    ));
+                }
+            } else {
+                inferred_frames = Some(f);
+            }
+            per_input_flat.push(all);
+        }
+        num_frames = inferred_frames.unwrap_or(1).max(1);
+    }
+
+    let frame_slices = |f_idx: usize| -> Vec<&[f32]> {
+        in_infos
+            .iter()
+            .zip(per_input_flat.iter())
+            .map(|(info, buf)| {
+                let n: usize = info.shape.iter().product();
+                &buf[f_idx * n..(f_idx + 1) * n]
+            })
+            .collect()
+    };
+
+    // Warmup on frame 0
+    for _ in 0..warmup {
+        let refs = frame_slices(0);
+        let _ = runner.infer(&refs).map_err(|e| e.to_string())?;
+    }
+
+    let mut total_us_samples: Vec<f64> = Vec::new();
+    let mut npu_wait_us_sum = 0.0f64;
+    let mut npu_call_us_sum = 0.0f64;
+    let mut host_us_sum = 0.0f64;
+    let mut stacked_outs: Vec<Vec<f32>> = vec![Vec::new(); out_infos.len()];
+
+    let reps = iters.max(1);
+    for f_idx in 0..num_frames {
+        let refs = frame_slices(f_idx);
+        let mut last_res = None;
+        for _ in 0..reps {
+            let res = runner.infer(&refs).map_err(|e| e.to_string())?;
+            total_us_samples.push(res.total_us);
+            npu_wait_us_sum += res.npu_wait_us;
+            npu_call_us_sum += res.npu_call_us;
+            host_us_sum += res.host_us;
+            last_res = Some(res);
+        }
+        if let Some(res) = last_res
+            && (out_npy.is_some() || out_dir.is_some())
+        {
+            for (oi, out) in res.outputs.iter().enumerate() {
+                stacked_outs[oi].extend_from_slice(&out.data);
+            }
+        }
+    }
+
+    if let Some(p) = out_npy
+        && let Some(first_info) = out_infos.first()
+    {
+        let mut shape = Vec::new();
+        if num_frames > 1 {
+            shape.push(num_frames);
+        }
+        shape.extend_from_slice(&first_info.shape);
+        write_npy_f32_file(p, &shape, &stacked_outs[0])?;
+    }
+    if let Some(dir) = out_dir {
+        std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
+        for (oi, info) in out_infos.iter().enumerate() {
+            let clean: String = info
+                .name
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '_' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            let fname = format!("{oi}_{clean}.npy");
+            let mut shape = Vec::new();
+            if num_frames > 1 {
+                shape.push(num_frames);
+            }
+            shape.extend_from_slice(&info.shape);
+            write_npy_f32_file(&dir.join(fname), &shape, &stacked_outs[oi])?;
+        }
+    }
+
+    let n_runs = total_us_samples.len().max(1);
+    let mean_total_ms = (total_us_samples.iter().sum::<f64>() / n_runs as f64) * 1e-3;
+    let mut sorted = total_us_samples.clone();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let median_total_ms = sorted[sorted.len() / 2] * 1e-3;
+    let p95_total_ms = sorted[((sorted.len() * 95) / 100).min(sorted.len() - 1)] * 1e-3;
+    let fps = if mean_total_ms > 0.0 {
+        1000.0 / mean_total_ms
+    } else {
+        0.0
+    };
+    let mean_npu_wait_ms = (npu_wait_us_sum / n_runs as f64) * 1e-3;
+    let mean_npu_call_ms = (npu_call_us_sum / n_runs as f64) * 1e-3;
+    let mean_host_ms = (host_us_sum / n_runs as f64) * 1e-3;
+    let plan = runner.plan();
+    let npu_mac_pct = if plan.total_macs > 0 {
+        100.0 * (plan.npu_macs as f64) / (plan.total_macs as f64)
+    } else {
+        0.0
+    };
+    let ddr_mib = (runner.ddr_allocated_bytes() as f64) / (1024.0 * 1024.0);
+
+    if json {
+        let val = serde_json::json!({
+            "pack": pack.display().to_string(),
+            "model_name": plan.model_name,
+            "backend": backend_name,
+            "load_ms": runner.load_ms(),
+            "ddr_allocated_mib": ddr_mib,
+            "npu_subgraphs": plan.npu_subgraphs,
+            "host_ops": plan.host_ops,
+            "npu_macs": plan.npu_macs,
+            "total_macs": plan.total_macs,
+            "npu_mac_pct": npu_mac_pct,
+            "frames": num_frames,
+            "iters": reps,
+            "runs": n_runs,
+            "mean_total_ms": mean_total_ms,
+            "median_total_ms": median_total_ms,
+            "p95_total_ms": p95_total_ms,
+            "fps": fps,
+            "mean_npu_wait_ms": mean_npu_wait_ms,
+            "mean_npu_call_ms": mean_npu_call_ms,
+            "mean_host_ms": mean_host_ms,
+            "input_shapes": in_infos.iter().map(|i| &i.shape).collect::<Vec<_>>(),
+            "output_shapes": out_infos.iter().map(|i| &i.shape).collect::<Vec<_>>(),
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "PackOnnx {} (backend={}, load={:.1} ms, DDR={:.2} MiB)",
+            plan.model_name,
+            backend_name,
+            runner.load_ms(),
+            ddr_mib
+        );
+        println!(
+            "  NPU subgraphs: {} | Host ops: {} | NPU MACs: {:.2}M / {:.2}M ({:.2}%)",
+            plan.npu_subgraphs,
+            plan.host_ops,
+            plan.npu_macs as f64 / 1e6,
+            plan.total_macs as f64 / 1e6,
+            npu_mac_pct
+        );
+        println!(
+            "  Runs: {} ({} frame(s) x {} iters) | {:.2} FPS | mean={:.2} ms (med={:.2} ms, p95={:.2} ms) | npu_call={:.2} ms (wait={:.2} ms), host={:.2} ms",
+            n_runs,
+            num_frames,
+            reps,
+            fps,
+            mean_total_ms,
+            median_total_ms,
+            p95_total_ms,
+            mean_npu_call_ms,
+            mean_npu_wait_ms,
+            mean_host_ms,
+        );
     }
     Ok(())
 }

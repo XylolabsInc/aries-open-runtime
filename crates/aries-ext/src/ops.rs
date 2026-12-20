@@ -501,8 +501,12 @@ impl SubgraphRunner for AriesSubgraphRunner {
                 "NPU subgraph component '{component}' is not registered"
             ))
         })?;
-        let first_in = inputs.first().copied().unwrap_or(&[]);
-        let res = model.infer_f32(first_in, None, None)?;
+        let res = if model.input_descs().len() > 1 || inputs.len() > 1 {
+            model.infer_multi_f32_with_regs(inputs, None, None, &[], None)?
+        } else {
+            let first_in = inputs.first().copied().unwrap_or(&[]);
+            model.infer_f32(first_in, None, None)?
+        };
         Ok(res.outputs)
     }
 }

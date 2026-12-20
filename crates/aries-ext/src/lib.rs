@@ -23,6 +23,7 @@ pub mod multimodal_pack;
 pub mod ops;
 pub mod pack_llm;
 pub mod pack_mm;
+pub mod pack_onnx;
 pub mod pack_probe;
 pub mod pack_qwen;
 pub mod portable_math;
@@ -61,6 +62,10 @@ pub use pack_llm::{
     trace_pack_placement,
 };
 pub use pack_mm::Gemma4MmEncoder;
+pub use pack_onnx::{
+    ONNX_PACK_PLAN_ENTRY, ONNX_PACK_PLAN_VERSION, OnnxPackInferResult, OnnxPackOp, OnnxPackOpKind,
+    OnnxPackOutput, OnnxPackPlan, OnnxPackRunner, OnnxPackTensorInfo, PackFusedAct, PackPadMode,
+};
 pub use pack_probe::{ProbeOptions, ProbeRecord, ProbeReport, probe_pack_projections};
 pub use pack_qwen::{
     QwenLlamaPackRunner, current_llama3_chat_date, format_llama3_chat_prompt,
