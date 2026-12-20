@@ -251,9 +251,22 @@ fn bos_prefix(
     }
     match bpe_mode {
         BpeMode::SentencePieceBpe => {
-            // Gemma 4 checkpoints emit a top-level TemplateProcessing (`[A]` on -it, `[<bos>, A]` on base).
+            // Gemma 4 (`[A]` or `[<bos>, A]`) and Metaspace SentencePiece BPE (`[<|im_start|>, A]` / `[<s>, A]`).
             if post["type"] == "TemplateProcessing" {
-                return gemma4_template_bos_prefix(post, vocab, gemma4_special_bos);
+                if let Ok(bos) = gemma4_template_bos_prefix(post, vocab, gemma4_special_bos) {
+                    return Ok(bos);
+                }
+                if let Some([prefix, body]) = post["single"].as_array().map(Vec::as_slice)
+                    && matches!(
+                        prefix["SpecialToken"]["id"].as_str(),
+                        Some("<s>" | "<|im_start|>" | "<|begin_of_text|>")
+                    )
+                    && template_type_id_zero(&prefix["SpecialToken"])
+                    && body["Sequence"]["id"] == "A"
+                    && template_type_id_zero(&body["Sequence"])
+                {
+                    return llama_template_bos_prefix(post, vocab);
+                }
             }
         }
         BpeMode::ByteLevel => {
@@ -301,6 +314,8 @@ pub struct SimpleTokenizer {
     declared_bos: Option<u32>,
     bpe_mode: BpeMode,
     byte_fallback_ids: Option<[u32; 256]>,
+    sp_prepend_first: bool,
+    sp_strip_leading_space: bool,
 }
 
 impl SimpleTokenizer {
@@ -391,11 +406,19 @@ impl SimpleTokenizer {
         let norm_ok = raw.normalizer["type"] == "Replace"
             && raw.normalizer["pattern"]["String"] == " "
             && raw.normalizer["content"] == "\u{2581}";
+        let metaspace_ok = raw.normalizer.is_null()
+            && raw.pre_tokenizer["type"] == "Metaspace"
+            && raw.pre_tokenizer["replacement"] == "\u{2581}"
+            && raw.pre_tokenizer["split"].as_bool() == Some(false)
+            && matches!(
+                raw.pre_tokenizer["prepend_scheme"].as_str(),
+                Some("first" | "always" | "never")
+            );
         let dec_ok = raw.decoder["type"] == "Sequence"
             && raw.decoder["decoders"]
                 .as_array()
                 .is_some_and(|d| d.iter().any(|x| x["type"] == "ByteFallback"));
-        norm_ok && dec_ok
+        (norm_ok || metaspace_ok) && dec_ok
     }
 
     fn parse(data: &[u8]) -> Result<Self> {
@@ -518,6 +541,21 @@ impl SimpleTokenizer {
                 added.push((t.content, t.id));
             }
         }
+        let sp_prepend_first = sp_bpe
+            && raw.pre_tokenizer["type"] == "Metaspace"
+            && matches!(
+                raw.pre_tokenizer["prepend_scheme"].as_str(),
+                Some("first" | "always")
+            );
+        let sp_strip_leading_space = sp_bpe
+            && raw.decoder["decoders"].as_array().is_some_and(|d| {
+                d.iter().any(|x| {
+                    x["type"] == "Strip"
+                        && x["content"] == " "
+                        && x["start"].as_u64() == Some(1)
+                        && x["stop"].as_u64() == Some(0)
+                })
+            });
         let bos = bos_prefix(&raw.post_processor, &vocab, bpe_mode, gemma4_special_bos)?;
         let declared_bos = bos.or_else(|| special_bos.into_iter().flatten().next());
         Ok(Self {
@@ -533,6 +571,8 @@ impl SimpleTokenizer {
             declared_bos,
             bpe_mode,
             byte_fallback_ids,
+            sp_prepend_first,
+            sp_strip_leading_space,
         })
     }
 
@@ -571,6 +611,7 @@ impl SimpleTokenizer {
 
     fn encode_with_bos(&self, mut text: &str, mut bos_prefix: Option<u32>) -> Result<Vec<u32>> {
         let mut tokens = Vec::new();
+        let mut at_start = true;
         while !text.is_empty() {
             // Extract unnormalized added tokens before normalization and pre-tokenization.
             let next = self
@@ -598,7 +639,20 @@ impl SimpleTokenizer {
             if self.nfc && !nfc::is_nfc(plain) {
                 return Err(unsupported("input text requires NFC normalization"));
             }
-            self.encode_plain_with_split(plain, &mut tokens, true)?;
+            if at_start
+                && self.sp_prepend_first
+                && !plain.is_empty()
+                && !plain.starts_with(' ')
+                && !plain.starts_with('\u{2581}')
+            {
+                let mut prefixed = String::with_capacity(plain.len() + 1);
+                prefixed.push(' ');
+                prefixed.push_str(plain);
+                self.encode_plain_with_split(&prefixed, &mut tokens, true)?;
+            } else {
+                self.encode_plain_with_split(plain, &mut tokens, true)?;
+            }
+            at_start = false;
             if let Some((pos, std::cmp::Reverse(len), id)) = next {
                 tokens.push(id);
                 text = &text[pos + len..];
@@ -789,7 +843,11 @@ impl SimpleTokenizer {
                 })?,
             );
         }
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+        let s = String::from_utf8_lossy(&bytes);
+        if self.sp_strip_leading_space && let Some(stripped) = s.strip_prefix(' ') {
+            return Ok(stripped.to_owned());
+        }
+        Ok(s.into_owned())
     }
 
     /// Look up the token ID for an exact special/added token or vocabulary piece.
@@ -1893,5 +1951,60 @@ mod tests {
         let ids = tok.encode("ab").unwrap();
         assert_eq!(ids[0], 100);
         assert_eq!(tok.decode(&ids[1..]).unwrap(), "ab");
+    }
+
+    #[test]
+    fn nanbeige_metaspace_sentencepiece_bpe_roundtrip() {
+        let mut vocab = serde_json::Map::new();
+        vocab.insert("<unk>".into(), json!(0));
+        vocab.insert("a".into(), json!(1));
+        vocab.insert("b".into(), json!(2));
+        vocab.insert("\u{2581}".into(), json!(3));
+        vocab.insert("\u{2581}a".into(), json!(4));
+        vocab.insert("\u{2581}ab".into(), json!(5));
+        vocab.insert("<|im_start|>".into(), json!(10));
+        let f = json!({
+            "added_tokens": [
+                {"id": 10, "content": "<|im_start|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+            ],
+            "normalizer": null,
+            "pre_tokenizer": {
+                "type": "Metaspace",
+                "replacement": "\u{2581}",
+                "prepend_scheme": "first",
+                "split": false
+            },
+            "post_processor": {
+                "type": "TemplateProcessing",
+                "single": [
+                    {"SpecialToken": {"id": "<|im_start|>", "type_id": 0}},
+                    {"Sequence": {"id": "A", "type_id": 0}}
+                ],
+                "special_tokens": {
+                    "<|im_start|>": {"id": "<|im_start|>", "ids": [10], "tokens": ["<|im_start|>"]}
+                }
+            },
+            "decoder": {
+                "type": "Sequence",
+                "decoders": [
+                    {"type": "Replace", "pattern": {"String": "\u{2581}"}, "content": " "},
+                    {"type": "ByteFallback"},
+                    {"type": "Fuse"},
+                    {"type": "Strip", "content": " ", "start": 1, "stop": 0}
+                ]
+            },
+            "model": {
+                "type": "BPE",
+                "byte_fallback": true,
+                "vocab": vocab,
+                "merges": [["\u{2581}", "a"], ["\u{2581}a", "b"]]
+            }
+        });
+        let tok = SimpleTokenizer::parse(&serde_json::to_vec(&f).unwrap()).unwrap();
+        assert_eq!(tok.declared_bos_token_id(), Some(10));
+        assert_eq!(tok.encode("ab").unwrap(), vec![10, 5]);
+        assert_eq!(tok.encode(" ab").unwrap(), vec![10, 5]);
+        assert_eq!(tok.decode(&[5]).unwrap(), "ab");
+        assert_eq!(tok.encode("<|im_start|>a").unwrap(), vec![10, 1]);
     }
 }
