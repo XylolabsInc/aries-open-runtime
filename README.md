@@ -82,6 +82,10 @@ aries-rt pack-llm medgemma2_e4b_it_w8a16o16_global8.mxqpack \
   --vision-pack vision.mxqpack --image sample.ppm --chat --prompt "Describe this image."
 aries-rt pack-onnx model.mxqpack --inputs input.npy --cpu-sim
 
+# Teacher-forced f32 logits for fixed ids, and a one-row decode check of single projections
+aries-rt llm --model Qwen3-1.7B-aries-rb --prompt-ids ids.txt --eval-logits-out logits.f32
+aries-rt pack-probe qwen3_1p7b_w8a16o16_global8.mxqpack --names layer_00_qkv_proj --rows 1 --m1-stages
+
 # Multi-core benchmark, Perfetto trace export, and offline roofline report
 aries-rt bench alexnet_IMAGENET1K_V1.mxq --mock --mode multi --iters 50 --workers 4
 aries-rt run alexnet_IMAGENET1K_V1.mxq --mock --mode global4 --iters 10 --profile trace.json --profile-summary
