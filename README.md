@@ -10,11 +10,13 @@
 
 <h1 align="center">aries-open-runtime</h1>
 
-<p align="center"><b>Pure-Rust runtime for Mobilint ARIES (MLA100) NPUs</b></p>
+This Rust runtime runs MXQ models on Mobilint ARIES through [aries-open-driver](https://github.com/XylolabsInc/aries-open-driver). With the driver and a model bundle installed, generate text with `aries-rt`.
 
-<p align="center"><a href="https://github.com/XylolabsInc/aries-open-runtime/blob/main/docs/README.md">Docs</a> · <a href="docs/profiler.md">Profiler</a> · <a href="https://github.com/XylolabsInc/aries-open-suite">Suite</a> · <a href="https://github.com/XylolabsInc/aries-open-driver">Driver</a> · <a href="https://github.com/XylolabsInc/aries-open-compiler">Compiler</a></p>
+```sh
+aries-rt llm Qwen2.5-0.5B-Instruct-aries-rb/ --prompt "Hello" --max-tokens 24
+```
 
-Runs `.mxq` v7/v8 models, `.mxqpack` (`MXQP` v1/v2) bundles, and Hugging Face `mobilint/*-aries-rb` LLMs on Linux `/dev/aries*` through [aries-open-driver](https://github.com/XylolabsInc/aries-open-driver) with no vendor user-space libraries (Rust Edition 2024). Ships with an in-process mock device and pairs with [aries-open-compiler](https://github.com/XylolabsInc/aries-open-compiler).
+[Hugging Face collection](https://huggingface.co/collections/Xylolabs/mobilint-npu-6b21e5f45f42de7cebea5038) · [Xylolabs](https://xylolabs.com)
 
 ## Workspace crates
 
