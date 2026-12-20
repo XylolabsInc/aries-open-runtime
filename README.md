@@ -10,6 +10,13 @@
 
 <h1 align="center">aries-open-runtime</h1>
 
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-555555" alt="Apache-2.0 license"></a>
+  <img src="https://img.shields.io/badge/language-Rust-007ec6" alt="Language Rust">
+  <a href="https://huggingface.co/collections/Xylolabs/mobilint-npu-6b21e5f45f42de7cebea5038"><img src="https://img.shields.io/badge/Hugging%20Face-collection-ffbf00" alt="Hugging Face collection"></a>
+  <a href="https://github.com/XylolabsInc/aries-open-runtime/blob/main/docs/README.md"><img src="https://img.shields.io/badge/docs-read-007ec6" alt="Documentation"></a>
+</p>
+
 This Rust runtime runs MXQ models on Mobilint ARIES through [aries-open-driver](https://github.com/XylolabsInc/aries-open-driver). With the driver and a model bundle installed, generate text with `aries-rt`.
 
 ```sh
