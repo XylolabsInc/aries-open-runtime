@@ -796,8 +796,13 @@ pub struct Gemma4MmEncoder {
 
 impl Drop for Gemma4MmEncoder {
     fn drop(&mut self) {
-        if let Some(ref d) = self.dev {
-            let _ = d.unlock_cores(CoreSelection::all());
+        if let Some(dev) = &self.dev
+            && self
+                .io
+                .as_mut()
+                .is_none_or(|io| io.confirm_idle(dev.as_ref(), self.opts.timeout_ms))
+        {
+            let _ = dev.unlock_cores(CoreSelection::all());
         }
     }
 }

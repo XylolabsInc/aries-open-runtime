@@ -12,7 +12,8 @@ use aries_mxq::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -338,8 +339,8 @@ impl Drop for FaultGuardState {
         // Unquiesced teardown: hardware/DMA completion has NOT been confirmed (and any core unlock
         // could fail or leave an in-flight job referencing model DDR). Intentionally disarm both
         // retained leases and quarantined DDR allocations rather than unlocking cores or calling
-        // `free_ddr` on memory the device may still own; on Linux the kernel driver cleans up all
-        // per-fd resources when `/dev/aries0` closes or the device is reset.
+        // `free_ddr` on memory the device may still own. On Linux the driver takes over on fd
+        // close and holds quarantined resources until a verified reset.
         for lease in &mut self.leases {
             lease.disarm_keep_locked();
         }
@@ -379,8 +380,22 @@ impl DeviceFaultGuard {
         self.poison_inner(reason, lease, false);
     }
 
-    pub(crate) fn poison_dma(&self, reason: String, lease: Option<CoreLease>) {
-        self.poison_inner(reason, lease, true);
+    pub(crate) fn poison_dma(&self, err: &RuntimeError, lease: Option<CoreLease>) {
+        if let RuntimeError::Ioctl(e) = err
+            && e.dma_uncertain()
+        {
+            self.poison_inner(err.to_string(), lease, true);
+        }
+    }
+
+    /// A rejected transfer can release its lease. An ambiguous compute failure
+    /// still needs an explicit wait and unlock, regardless of its errno.
+    pub(crate) fn handle_lease_error(&self, err: &RuntimeError, lease: CoreLease, dma: bool) {
+        if dma {
+            self.poison_dma(err, Some(lease));
+        } else {
+            self.poison(err.to_string(), Some(lease));
+        }
     }
 
     fn poison_inner(&self, reason: String, lease: Option<CoreLease>, dma_uncertain: bool) {
@@ -487,6 +502,42 @@ impl DeviceFaultGuard {
     }
 }
 
+/// Arm only after local validation. An ioctl error or a panic during the transfer
+/// retires the buffer and holds any attached arena, including on a worker unwind.
+struct DmaTransferGuard<'a> {
+    leak_storage: &'a AtomicBool,
+    keep: Option<&'a DdrKeepSwitch>,
+    pending: bool,
+}
+
+impl<'a> DmaTransferGuard<'a> {
+    fn new(leak_storage: &'a AtomicBool, keep: Option<&'a DdrKeepSwitch>) -> Self {
+        Self {
+            leak_storage,
+            keep,
+            pending: true,
+        }
+    }
+
+    fn finish(mut self, result: Result<()>) -> Result<()> {
+        // Only an error that can leave a transfer running or its registration live
+        // holds the buffer; setup, argument and timeout errors confirm the stop.
+        self.pending = matches!(&result, Err(RuntimeError::Ioctl(e)) if e.dma_uncertain());
+        result
+    }
+}
+
+impl Drop for DmaTransferGuard<'_> {
+    fn drop(&mut self) {
+        if self.pending {
+            self.leak_storage.store(true, Ordering::Release);
+            if let Some(keep) = self.keep {
+                keep.keep_dma_buffers();
+            }
+        }
+    }
+}
+
 /// Reusable pre-pinned host DMA buffer (`ARIES_IOC_DMA_ALLOC` once, unpinned on drop).
 ///
 /// Backing storage is 4 KiB page-aligned in safe Rust. For mid-sized buffers exceeding the
@@ -501,26 +552,20 @@ pub struct PinnedHostBuffer {
     byte_len: usize,
     dir: DmaDirection,
     pinned_chunks: Vec<(usize, usize)>,
-    /// True when only a subset of planned chunks remain pinned (after partial pin rollback failure
-    /// or partial `try_unpin()` failure). Such buffers are cleanup-only: DMA reads/writes fail
-    /// closed until a subsequent `try_unpin()` releases every remaining registration cleanly.
-    incomplete_pin: bool,
+    /// A failed DMA_FREE can have consumed the registration. A cleanup retry cannot undo it.
+    leak_storage: AtomicBool,
+    keep_switch: Option<DdrKeepSwitch>,
 }
 
 impl PinnedHostBuffer {
     pub fn new(device: Arc<dyn AriesDevice>, byte_len: usize, dir: DmaDirection) -> Result<Self> {
-        match Self::new_or_retain(device, byte_len, dir) {
-            Ok(buf) => Ok(buf),
-            Err(boxed) => {
-                let (mut retained, err) = *boxed;
-                // Backing pages remain registered on the device: never return them to the heap
-                // allocator while the hardware/driver may still retain the registration.
-                let leaked_storage = std::mem::take(&mut retained.storage);
-                std::mem::forget(leaked_storage);
-                retained.pinned_chunks.clear();
-                Err(err)
-            }
-        }
+        Self::new_or_retain(device, byte_len, dir).map_err(|boxed| boxed.1)
+    }
+
+    /// Keep this backing allocation if any DMA in the same arena becomes unconfirmed.
+    pub fn with_keep_switch(mut self, switch: DdrKeepSwitch) -> Self {
+        self.keep_switch = Some(switch);
+        self
     }
 
     /// A zero-length buffer with no registration, returned with an error when nothing was pinned.
@@ -532,7 +577,8 @@ impl PinnedHostBuffer {
             byte_len: 0,
             dir,
             pinned_chunks: Vec::new(),
-            incomplete_pin: false,
+            leak_storage: AtomicBool::new(false),
+            keep_switch: None,
         }
     }
 
@@ -663,10 +709,10 @@ impl PinnedHostBuffer {
             byte_len,
             dir,
             pinned_chunks,
-            incomplete_pin: false,
+            leak_storage: AtomicBool::new(false),
+            keep_switch: None,
         };
         if !pin_ok && let Err(unpin_err) = buf.try_unpin() {
-            buf.incomplete_pin = !buf.pinned_chunks.is_empty();
             return Err(Box::new((buf, unpin_err)));
         }
         Ok(buf)
@@ -674,12 +720,19 @@ impl PinnedHostBuffer {
 
     /// Attempt to release every active DMA registration owned by this buffer.
     ///
-    /// Chunks whose `dma_unpin` succeeds are removed; any chunk whose `dma_unpin` fails remains
-    /// tracked in `pinned_chunks` and marks the buffer cleanup-only (`incomplete_pin = true`) so
-    /// DMA transfers fail closed until cleanup completes.
+    /// Failed chunks remain tracked for explicit cleanup. The buffer stays cleanup-only even
+    /// if a later attempt releases all the remaining registrations.
     pub fn try_unpin(&mut self) -> Result<()> {
+        if self
+            .keep_switch
+            .as_ref()
+            .is_some_and(DdrKeepSwitch::dma_uncertain)
+        {
+            return Err(RuntimeError::InvalidConfig(
+                "cannot unpin buffers after an unconfirmed arena DMA".into(),
+            ));
+        }
         if self.pinned_chunks.is_empty() {
-            self.incomplete_pin = false;
             return Ok(());
         }
         let base_ptr = self.as_slice().as_ptr() as u64;
@@ -701,23 +754,29 @@ impl PinnedHostBuffer {
         }
         self.pinned_chunks = remaining;
         if let Some(err) = first_err {
-            self.incomplete_pin = !self.pinned_chunks.is_empty();
+            *self.leak_storage.get_mut() = true;
             Err(err)
         } else {
-            self.incomplete_pin = false;
             Ok(())
         }
     }
 
+    fn cleanup_only(&self) -> bool {
+        self.leak_storage.load(Ordering::Acquire)
+            || self
+                .keep_switch
+                .as_ref()
+                .is_some_and(DdrKeepSwitch::dma_uncertain)
+    }
+
     pub fn is_pinned(&self) -> bool {
-        !self.incomplete_pin && !self.pinned_chunks.is_empty()
+        !self.pinned_chunks.is_empty() && !self.cleanup_only()
     }
 
     fn verify_dma_coverage(&self, req_len: usize) -> Result<usize> {
-        if self.incomplete_pin {
+        if self.cleanup_only() {
             return Err(RuntimeError::InvalidConfig(
-                "DMA buffer is partially unpinned (cleanup-only); retry try_unpin() before reuse"
-                    .into(),
+                "DMA buffer is cleanup-only after an unconfirmed transfer or failed unpin".into(),
             ));
         }
         if req_len > self.byte_len {
@@ -771,58 +830,56 @@ impl PinnedHostBuffer {
     pub fn write_to_npu(&self, npu_phy_addr: u64, len: usize) -> Result<()> {
         let n = self.verify_dma_coverage(len)?;
         check_npu_range(npu_phy_addr, n)?;
+        let dma = DmaTransferGuard::new(&self.leak_storage, self.keep_switch.as_ref());
         let slice = self.as_slice();
-        if !self.pinned_chunks.is_empty() {
+        let result = if !self.pinned_chunks.is_empty() {
             let base_ptr = slice.as_ptr() as u64;
-            for &(off, clen) in &self.pinned_chunks {
-                if off >= n {
-                    break;
-                }
-                let take = (n - off).min(clen);
-                self.device.dma_write_pinned(
-                    npu_phy_addr + off as u64,
-                    base_ptr + off as u64,
-                    0,
-                    &slice[off..off + take],
-                )?;
-            }
+            self.pinned_chunks
+                .iter()
+                .take_while(|&&(off, _)| off < n)
+                .try_for_each(|&(off, clen)| {
+                    let take = (n - off).min(clen);
+                    self.device.dma_write_pinned(
+                        npu_phy_addr + off as u64,
+                        base_ptr + off as u64,
+                        0,
+                        &slice[off..off + take],
+                    )
+                })
         } else if n <= 65_536 {
             self.device
-                .dma_write_fast(npu_phy_addr, &slice[..n], 20_000)?;
+                .dma_write_fast(npu_phy_addr, &slice[..n], 20_000)
         } else {
-            self.device.dma_write(npu_phy_addr, &slice[..n])?;
-        }
-        Ok(())
+            self.device.dma_write(npu_phy_addr, &slice[..n])
+        };
+        dma.finish(result.map_err(RuntimeError::Ioctl))
     }
 
     pub fn read_from_npu(&mut self, npu_phy_addr: u64, len: usize) -> Result<()> {
         let n = self.verify_dma_coverage(len)?;
         check_npu_range(npu_phy_addr, n)?;
+        let dma = DmaTransferGuard::new(&self.leak_storage, self.keep_switch.as_ref());
         let base_ptr = self.as_slice().as_ptr() as u64;
-        if !self.pinned_chunks.is_empty() {
-            for idx in 0..self.pinned_chunks.len() {
-                let (off, clen) = self.pinned_chunks[idx];
-                if off >= n {
-                    break;
-                }
-                let take = (n - off).min(clen);
-                let dst = &mut self.storage[self.align_off + off..self.align_off + off + take];
-                self.device.dma_read_pinned(
-                    npu_phy_addr + off as u64,
-                    base_ptr + off as u64,
-                    0,
-                    dst,
-                )?;
-            }
+        let slice = &mut self.storage[self.align_off..self.align_off + n];
+        let result = if !self.pinned_chunks.is_empty() {
+            self.pinned_chunks
+                .iter()
+                .take_while(|&&(off, _)| off < n)
+                .try_for_each(|&(off, clen)| {
+                    let take = (n - off).min(clen);
+                    self.device.dma_read_pinned(
+                        npu_phy_addr + off as u64,
+                        base_ptr + off as u64,
+                        0,
+                        &mut slice[off..off + take],
+                    )
+                })
+        } else if n <= 65_536 {
+            self.device.dma_read_fast(npu_phy_addr, slice, 20_000)
         } else {
-            let slice = &mut self.storage[self.align_off..self.align_off + n];
-            if n <= 65_536 {
-                self.device.dma_read_fast(npu_phy_addr, slice, 20_000)?;
-            } else {
-                self.device.dma_read(npu_phy_addr, slice)?;
-            }
-        }
-        Ok(())
+            self.device.dma_read(npu_phy_addr, slice)
+        };
+        dma.finish(result.map_err(RuntimeError::Ioctl))
     }
 
     /// The `(offset, length)` pieces of a `len`-byte transfer, one per pinned registration.
@@ -849,6 +906,7 @@ impl PinnedHostBuffer {
         if pieces.len() < 2 {
             return self.write_to_npu(npu_phy_addr, len);
         }
+        let dma = DmaTransferGuard::new(&self.leak_storage, self.keep_switch.as_ref());
         let slice = self.as_slice();
         let base_ptr = slice.as_ptr() as u64;
         let jobs = JobLedger::new(pieces.len());
@@ -870,7 +928,7 @@ impl PinnedHostBuffer {
                 ),
             );
         });
-        jobs.finish()
+        dma.finish(jobs.finish())
     }
 
     /// Same transfer as [`Self::read_from_npu`], with the per-registration DMA jobs handed to
@@ -887,6 +945,7 @@ impl PinnedHostBuffer {
         if pieces.len() < 2 {
             return self.read_from_npu(npu_phy_addr, len);
         }
+        let dma = DmaTransferGuard::new(&self.leak_storage, self.keep_switch.as_ref());
         let device = self.device.clone();
         let base_ptr = self.as_slice().as_ptr() as u64;
         let mut rest = &mut self.storage[self.align_off..self.align_off + n];
@@ -916,7 +975,7 @@ impl PinnedHostBuffer {
                 ),
             );
         });
-        jobs.finish()
+        dma.finish(jobs.finish())
     }
 }
 
@@ -1016,12 +1075,17 @@ pub type ChunkRunner<'a> = &'a (dyn Fn(usize, &(dyn Fn(usize) + Sync)) + Sync);
 
 impl Drop for PinnedHostBuffer {
     fn drop(&mut self) {
-        if self.try_unpin().is_err() && !self.pinned_chunks.is_empty() {
-            // Never return backing memory to the allocator while a device registration remains
-            // active; leak the boxed slice until process exit / device teardown instead.
-            let leaked_storage = std::mem::take(&mut self.storage);
-            std::mem::forget(leaked_storage);
-            self.pinned_chunks.clear();
+        if *self.leak_storage.get_mut() || self.try_unpin().is_err() {
+            std::mem::forget(std::mem::take(&mut self.storage));
+            let _ = writeln!(
+                std::io::stderr(),
+                "aries-rt: leaking {}-byte host buffer after unconfirmed DMA or DMA_FREE failure",
+                self.byte_len
+            );
+        }
+        if !self.storage.is_empty() {
+            self.device
+                .dma_host_release(self.as_slice().as_ptr() as u64, self.byte_len);
         }
     }
 }
@@ -1297,9 +1361,13 @@ impl PinnedBufferGuard {
 
 impl Drop for PinnedBufferGuard {
     fn drop(&mut self) {
-        if let Some(buf) = self.buf.take() {
+        if let Some(mut buf) = self.buf.take() {
             let mut st = self.pool.state.lock().expect("pinned pool lock");
-            st.free.push(buf);
+            if *buf.leak_storage.get_mut() {
+                st.allocated -= 1;
+            } else {
+                st.free.push(buf);
+            }
         }
     }
 }
@@ -1308,22 +1376,35 @@ impl Drop for PinnedBufferGuard {
 ///
 /// Once [`DdrKeepSwitch::keep_allocated`] is called, every attached allocation skips `free_ddr`
 /// when it drops but still releases its device reference, so the region stays allocated until the
-/// device fd closes or the device is reset, and the driver reclaims it then.
+/// driver can safely reclaim it. Unconfirmed DMA also keeps the attached host buffers.
 #[derive(Clone, Default)]
-pub struct DdrKeepSwitch(Arc<AtomicBool>);
+pub struct DdrKeepSwitch(Arc<AtomicU8>);
 
 impl DdrKeepSwitch {
+    const KEEP_DDR: u8 = 1;
+    const KEEP_DMA: u8 = 2;
+
     pub fn new() -> Self {
         Self::default()
     }
 
     /// Keep every attached allocation allocated when it drops.
     pub fn keep_allocated(&self) {
-        self.0.store(true, Ordering::SeqCst);
+        self.0.fetch_or(Self::KEEP_DDR, Ordering::SeqCst);
+    }
+
+    /// A core wait cannot confirm a DMA stop. Keep both sides of the transfer until reset.
+    pub fn keep_dma_buffers(&self) {
+        self.0
+            .fetch_or(Self::KEEP_DDR | Self::KEEP_DMA, Ordering::SeqCst);
+    }
+
+    pub fn dma_uncertain(&self) -> bool {
+        self.0.load(Ordering::SeqCst) & Self::KEEP_DMA != 0
     }
 
     pub fn is_set(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
+        self.0.load(Ordering::SeqCst) & Self::KEEP_DDR != 0
     }
 }
 
@@ -3597,6 +3678,82 @@ fn apply_reloc_group(blob: &mut [u8], rg: &RelocGroup, addr_map: &AddressMap) ->
 mod keep_switch_tests {
     use super::*;
     use aries_ioctl::MockDevice;
+
+    #[test]
+    fn validation_errors_return_the_same_registration_to_the_pool() {
+        let mock = Arc::new(MockDevice::with_strict_dma());
+        let addr = mock.alloc_ddr(4096, 12, None).unwrap();
+        let pool =
+            PinnedBufferPool::new(mock.clone(), 4096, DmaDirection::Bidirectional, 1).unwrap();
+        let mut buf = pool.acquire().unwrap();
+        let ptr = buf.as_slice().as_ptr();
+        assert!(matches!(
+            buf.write_to_npu(addr, 4097),
+            Err(RuntimeError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            buf.read_from_npu(u64::MAX, 2),
+            Err(RuntimeError::InvalidConfig(_))
+        ));
+        drop(buf);
+        assert_eq!(mock.stats().dma_writes + mock.stats().dma_reads, 0);
+        let mut buf = pool.acquire().unwrap();
+        assert_eq!(buf.as_slice().as_ptr(), ptr);
+        buf.as_mut_slice()[0] = 42;
+        buf.write_to_npu(addr, 1).unwrap();
+        buf.as_mut_slice()[0] = 0;
+        buf.read_from_npu(addr, 1).unwrap();
+        assert_eq!(buf.as_slice()[0], 42);
+        drop(buf);
+        drop(pool);
+        mock.free_ddr(addr).unwrap();
+        let stats = mock.stats();
+        assert_eq!(stats.dma_pin_count, 1);
+        assert_eq!(stats.dma_unpin_count, 1);
+        assert_eq!(stats.dma_host_releases, 1);
+    }
+
+    #[test]
+    fn failed_dma_free_keeps_the_failed_and_peer_host_buffers() {
+        let mock = Arc::new(MockDevice::with_strict_dma());
+        let mut failed =
+            PinnedHostBuffer::new(mock.clone(), 8192, DmaDirection::FromDevice).unwrap();
+        let peer = PinnedHostBuffer::new(mock.clone(), 4096, DmaDirection::ToDevice).unwrap();
+        let addr = mock.alloc_ddr(8192, 12, None).unwrap();
+        mock.fail_next_dma_stop();
+        assert!(failed.read_from_npu(addr, 42).is_err());
+        assert!(failed.try_unpin().is_err());
+        drop(failed);
+        drop(peer);
+        let stats = mock.stats();
+        assert_eq!(stats.dma_free_errors, 2);
+        assert_eq!(stats.dma_unpin_count, 0);
+        assert_eq!(stats.dma_host_releases, 0);
+        assert_eq!(Arc::strong_count(&mock), 1);
+    }
+
+    #[test]
+    fn only_dma_uncertainty_keeps_host_storage_even_when_unpin_would_succeed() {
+        for dma in [false, true] {
+            let mock = Arc::new(MockDevice::with_strict_dma());
+            let switch = DdrKeepSwitch::new();
+            let mut buf = PinnedHostBuffer::new(mock.clone(), 8192, DmaDirection::FromDevice)
+                .unwrap()
+                .with_keep_switch(switch.clone());
+            if dma {
+                switch.keep_dma_buffers();
+                assert!(buf.read_from_npu(0, 64).is_err());
+                assert_eq!(mock.stats().dma_reads, 0);
+            }
+            switch.keep_allocated();
+            assert_eq!(buf.try_unpin().is_err(), dma);
+            drop(buf);
+            let stats = mock.stats();
+            assert_eq!(stats.dma_host_releases, u64::from(!dma));
+            assert_eq!(stats.dma_unpin_count, u64::from(!dma));
+            assert_eq!(stats.dma_free_errors, 0);
+        }
+    }
 
     #[test]
     fn set_keep_switch_skips_free_and_releases_the_device() {

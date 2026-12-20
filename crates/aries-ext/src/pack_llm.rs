@@ -1578,6 +1578,7 @@ type PinResult =
 /// above the polled-DMA threshold, otherwise [`PinnedHostBuffer::new_or_retain`]'s policy.
 fn pin_exact(
     dev: &Arc<dyn AriesDevice>,
+    keep: &DdrKeepSwitch,
     len: usize,
     dir: DmaDirection,
     parts: Option<usize>,
@@ -1589,6 +1590,7 @@ fn pin_exact(
         }
         _ => PinnedHostBuffer::new_or_retain(dev.clone(), len, dir),
     }
+    .map(|buf| buf.with_keep_switch(keep.clone()))
 }
 
 /// Failure of one arena transfer: a DMA error, or a panic raised while its jobs ran. The host
@@ -1687,6 +1689,7 @@ struct ArenaDispatchTrace {
 
 pub(crate) struct SharedIoArena {
     dev: Arc<dyn AriesDevice>,
+    keep: DdrKeepSwitch,
     _in_ddr: DdrAllocation,
     _out_ddr: DdrAllocation,
     in_phy: u64,
@@ -1791,12 +1794,17 @@ impl SharedIoArena {
                 "shared_io Bank-0 base unaligned (in=0x{in_phy:x}, out=0x{out_phy:x})"
             )));
         }
-        let in_pin = PinnedHostBuffer::new(dev.clone(), in_cap, DmaDirection::ToDevice)?;
-        let out_pin = PinnedHostBuffer::new(dev.clone(), out_cap, DmaDirection::FromDevice)?;
-        let imem_pin = PinnedHostBuffer::new(dev.clone(), 4096, DmaDirection::ToDevice)?;
+        let keep = alloc.keep_switch();
+        let in_pin = PinnedHostBuffer::new(dev.clone(), in_cap, DmaDirection::ToDevice)?
+            .with_keep_switch(keep.clone());
+        let out_pin = PinnedHostBuffer::new(dev.clone(), out_cap, DmaDirection::FromDevice)?
+            .with_keep_switch(keep.clone());
+        let imem_pin = PinnedHostBuffer::new(dev.clone(), 4096, DmaDirection::ToDevice)?
+            .with_keep_switch(keep.clone());
         clear_all_cores_static_rmi(dev.as_ref())?;
         Ok(Self {
             dev: dev.clone(),
+            keep,
             _in_ddr: in_ddr,
             _out_ddr: out_ddr,
             in_phy,
@@ -2020,25 +2028,26 @@ impl SharedIoArena {
         Err(ExtRuntimeError::Validation(msg))
     }
 
-    /// Wait for any dispatch whose completion is still unconfirmed and report whether the cores
-    /// are idle. Teardown may unlock cores and free DDR only when this returns `true`.
+    /// A core wait cannot clear a DMA fault. Teardown may unlock cores and free DDR only
+    /// when both the dispatch and all DMA jobs are confirmed.
     pub(crate) fn confirm_idle(&mut self, dev: &dyn AriesDevice, timeout_ms: u32) -> bool {
-        if self.inflight == 0 {
-            return true;
+        if self.inflight != 0 {
+            // A wait that panics counts as unconfirmed, so the DDR is kept below.
+            let idle = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                dev.wait_done(
+                    CoreSelection::from_bitmask(self.inflight),
+                    wait_timeout_ms(timeout_ms),
+                )
+                .is_ok()
+            }))
+            .unwrap_or(false);
+            if idle {
+                self.end_dispatch();
+            } else {
+                self.keep.keep_allocated();
+            }
         }
-        if dev
-            .wait_done(
-                CoreSelection::from_bitmask(self.inflight),
-                wait_timeout_ms(timeout_ms),
-            )
-            .is_ok()
-        {
-            self.inflight = 0;
-            self.clear_ledger();
-            true
-        } else {
-            false
-        }
+        !self.keep.is_set()
     }
 
     pub(crate) fn counters(&self) -> Arc<DispatchCounters> {
@@ -2093,6 +2102,7 @@ impl SharedIoArena {
         {
             match pin_exact(
                 &self.dev,
+                &self.keep,
                 len,
                 DmaDirection::ToDevice,
                 self.pin_parts,
@@ -2134,6 +2144,7 @@ impl SharedIoArena {
         {
             match pin_exact(
                 &self.dev,
+                &self.keep,
                 len,
                 DmaDirection::FromDevice,
                 self.pin_parts,
@@ -2303,9 +2314,10 @@ impl SharedIoArena {
                 ExtRuntimeError::Validation("IMEM upload destination address overflow".into())
             })?;
             self.imem_pin.as_mut_slice()[..chunk.len()].copy_from_slice(chunk);
-            if let Err(e) = self.imem_pin.write_to_npu(dst, chunk.len()) {
+            if let Err(e) = arena_write(&self.imem_pin, dst, chunk.len(), 1) {
                 let msg = format!("IMEM DMA upload at 0x{dst:010x} failed: {e}");
                 self.mark_aborted(msg.clone());
+                e.resume_panic();
                 return Err(ExtRuntimeError::Validation(msg));
             }
             offset = offset
@@ -6088,6 +6100,7 @@ fn stage_batched_rows_into(
 /// transfers, and the runner then marks its arena aborted.
 pub(crate) struct SlotDma {
     dev: Arc<dyn AriesDevice>,
+    keep: DdrKeepSwitch,
     ledger: Arc<Mutex<DispatchLedger>>,
     counters: Arc<DispatchCounters>,
     pin_parts: Option<usize>,
@@ -6110,6 +6123,7 @@ impl SlotDma {
     pub(crate) fn new(io: &SharedIoArena) -> Option<Self> {
         Some(Self {
             dev: io.dev.clone(),
+            keep: io.keep.clone(),
             ledger: io.ledger.clone()?,
             counters: io.counters(),
             pin_parts: io.pin_parts,
@@ -6212,7 +6226,14 @@ impl SlotDma {
             } else {
                 DmaDirection::FromDevice
             };
-            match pin_exact(&self.dev, len, dir, self.pin_parts, self.poll_threshold) {
+            match pin_exact(
+                &self.dev,
+                &self.keep,
+                len,
+                dir,
+                self.pin_parts,
+                self.poll_threshold,
+            ) {
                 Ok(buf) => {
                     self.pins.insert((to_device, len), (buf, 0));
                 }
@@ -6220,7 +6241,7 @@ impl SlotDma {
                     let (quarantined, err) = *boxed;
                     // A buffer the driver may still hold is kept and stops the slot; a clean
                     // failure registered nothing, so it fails only this transfer.
-                    if quarantined.is_pinned() {
+                    if quarantined.pinned_chunk_count() != 0 {
                         self.quarantined.push(quarantined);
                         return Err(self.fail(format!("slot DMA pin of {len} B failed: {err}")));
                     }
@@ -9227,33 +9248,20 @@ pub struct Gemma4PackRunner {
     kv_caches: HashMap<usize, FlatKvCache>,
     scratch: Gemma4Scratch,
     ddr_allocated_bytes: u64,
-    /// Set at teardown when a dispatch is unconfirmed: the DDR stays allocated (see `Drop`).
-    ddr_keep: DdrKeepSwitch,
     load_ms: f64,
     pack_compiler: String,
 }
 
 impl Drop for Gemma4PackRunner {
     fn drop(&mut self) {
-        let Some(dev) = self.dev.clone() else {
-            return;
-        };
-        let timeout_ms = self.opts.timeout_ms;
-        // A wait that panics counts as unconfirmed, so the DDR is kept below.
-        let idle = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.io
+        if let Some(dev) = &self.dev
+            && self
+                .io
                 .as_mut()
-                .is_none_or(|io| io.confirm_idle(dev.as_ref(), timeout_ms))
-        }))
-        .unwrap_or(false);
-        if idle {
+                .is_none_or(|io| io.confirm_idle(dev.as_ref(), self.opts.timeout_ms))
+        {
             let _ = dev.unlock_cores(CoreSelection::all());
-            return;
         }
-        // A dispatch may still be running: skip the core unlock and every `free_ddr`, but drop
-        // the device references, so the device closes once its last user is gone and the driver
-        // releases the locked cores and the DDR then (or at a device reset).
-        self.ddr_keep.keep_allocated();
     }
 }
 
@@ -9733,7 +9741,6 @@ impl Gemma4PackRunner {
             kv_caches,
             scratch,
             ddr_allocated_bytes: alloc.total_allocated,
-            ddr_keep: alloc.keep_switch(),
             load_ms,
             pack_compiler,
         })
@@ -14319,6 +14326,7 @@ pub(crate) mod tests {
         })
         .unwrap_err();
         assert!(matches!(err, ArenaDmaError::Panic(_)));
+        assert!(!buf.is_pinned());
         assert!(err.to_string().contains("job 0 panicked"), "{err}");
         let resumed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| err.resume_panic()));
         assert!(resumed.is_err());
@@ -14496,8 +14504,113 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn arena_validation_errors_allow_normal_teardown() {
+        let mock = Arc::new(MockDevice::with_strict_dma());
+        let dev: Arc<dyn AriesDevice> = mock.clone();
+        let mut alloc = BankAllocator::new(4);
+        let mut io = SharedIoArena::new(&dev, &mut alloc, 4096, 4096, false, true).unwrap();
+        let too_long = io.in_pin.len() + 1;
+        assert!(arena_write(&io.in_pin, io.in_phy, too_long, 1).is_err());
+        assert!(arena_read(&mut io.out_pin, u64::MAX, 2, 2).is_err());
+        assert_eq!(mock.stats().dma_writes + mock.stats().dma_reads, 0);
+        assert!(io.in_pin.is_pinned() && io.out_pin.is_pinned());
+        arena_write(&io.in_pin, io.in_phy, 64, 1).unwrap();
+        arena_read(&mut io.out_pin, io.out_phy, 64, 2).unwrap();
+        assert!(io.confirm_idle(dev.as_ref(), 100));
+        io.shutdown().unwrap();
+        drop(io);
+        let stats = mock.stats();
+        assert_eq!(stats.dma_unpin_count, stats.dma_pin_count);
+        assert_eq!(stats.dma_host_releases, 3);
+        assert_eq!(mock.active_ddr_allocations(), 0);
+    }
+
+    #[test]
+    fn strict_arena_teardown_with_two_dma_threads() {
+        // Isolate both the environment and the host pool. Pool contention runs jobs inline.
+        const CHILD: &str = "ARIES_TEST_TWO_DMA_THREADS";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .env(CHILD, "1")
+                .env("ARIES_IO_DMA_THREADS", "2")
+                .env("ARIES_IO_PIN_PARTS", "2")
+                .env("ARIES_HOST_THREADS", "2")
+                .args(["--exact", "--nocapture"])
+                .arg(std::thread::current().name().unwrap())
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{stderr}");
+            assert_eq!(stderr.matches("aries-rt: leaking ").count(), 4, "{stderr}");
+            assert_eq!(stderr.matches("leaking 131072-byte host buffer").count(), 1);
+            return;
+        }
+        for fail in [false, true] {
+            let mock = Arc::new(MockDevice::with_strict_dma());
+            let dev: Arc<dyn AriesDevice> = mock.clone();
+            let mut alloc = BankAllocator::new(4);
+            let mut io =
+                SharedIoArena::new(&dev, &mut alloc, 65_536, 524_288, false, true).unwrap();
+            assert_eq!(io.dma_threads, 2);
+            mock.require_concurrent_dma(2);
+            if fail {
+                mock.fail_next_dma_stop();
+            }
+            let read = io.read_at(io.out_phy, 131_072, &mut ());
+            if fail {
+                assert!(read.is_err());
+                assert!(io.ensure_usable().is_err());
+            } else {
+                assert_eq!(read.unwrap(), vec![0; 131_072]);
+            }
+            assert_eq!(io.confirm_idle(dev.as_ref(), 100), !fail);
+            assert_eq!(io.shutdown().is_ok(), !fail);
+            drop(io);
+            drop(dev);
+            let stats = mock.stats();
+            assert_eq!(stats.dma_peak_inflight, 2);
+            assert_eq!(stats.dma_inflight, usize::from(fail));
+            assert_eq!(stats.dma_reads, if fail { 1 } else { 2 });
+            assert_eq!(
+                stats.dma_unpin_count,
+                if fail { 0 } else { stats.dma_pin_count }
+            );
+            assert_eq!(stats.dma_host_releases, if fail { 0 } else { 4 });
+            assert_eq!(mock.active_ddr_allocations(), if fail { 2 } else { 0 });
+            assert_eq!(Arc::strong_count(&mock), 1);
+        }
+    }
+
+    #[test]
+    fn slot_dma_stop_failure_survives_a_successful_core_wait() {
+        let mock = Arc::new(MockDevice::with_strict_dma());
+        let dev: Arc<dyn AriesDevice> = mock.clone();
+        let mut alloc = BankAllocator::new(4);
+        let mut io = SharedIoArena::new(&dev, &mut alloc, 4096, 4096, false, true).unwrap();
+        let (addr, _) = io.add_second_slot(&dev, &mut alloc).unwrap();
+        let mut slot = SlotDma::new(&io).unwrap();
+        io.begin_dispatch(1);
+        io.note_dispatch_ranges(
+            1,
+            [(io.in_phy, io.in_phy + 64), (io.out_phy, io.out_phy + 64)],
+        );
+        mock.fail_next_dma_stop();
+        assert!(slot.upload(addr, &[1; 64]).is_err());
+        assert!(io.ensure_usable().is_err());
+        assert!(!io.confirm_idle(dev.as_ref(), 100));
+        assert_eq!(io.inflight, 0);
+        assert!(slot.shutdown().is_err());
+        assert!(io.shutdown().is_err());
+        drop(slot);
+        drop(io);
+        assert_eq!(mock.active_ddr_allocations(), 4);
+        assert_eq!(mock.stats().dma_host_releases, 0);
+        assert_eq!(mock.stats().dma_free_errors, 0);
+    }
+
+    #[test]
     fn split_arena_pins_with_dma_threads_round_trip_the_same_bytes() {
-        let mock = Arc::new(MockDevice::new());
+        let mock = Arc::new(MockDevice::with_strict_dma());
         let dev: Arc<dyn AriesDevice> = mock.clone();
         let mut alloc = BankAllocator::new(4);
         let len = 786_432usize;
@@ -19336,6 +19449,28 @@ pub(crate) mod tests {
         assert!(report.dispatch.is_none());
         let json = serde_json::to_value(&report).unwrap();
         assert!(json.get("dispatch").is_none());
+    }
+
+    #[test]
+    fn unconfirmed_dma_keeps_runner_cores_and_all_ddr_at_teardown() {
+        let pack = synthetic_mxqv8_qwen3_pack(&[4, 8]);
+        let mock = Arc::new(MockDevice::with_strict_dma());
+        let mut runner = load_on_device(&pack, &mock, mock.clone(), false, 0);
+        let before = mock.stats();
+        mock.fail_next_dma_stop();
+        let err = runner.generate_ids(&[1, 2, 3, 4], 2, false).unwrap_err();
+        assert!(err.to_string().contains("DMA"), "{err}");
+        assert!(runner.shutdown().is_err());
+        drop(runner);
+        let after = mock.stats();
+        assert_eq!(after.dma_inflight, 1);
+        assert_eq!(after.ddr_free_count, before.ddr_free_count);
+        assert_eq!(after.dma_host_releases, before.dma_host_releases);
+        assert_eq!(Arc::strong_count(&mock), 1);
+        assert!(matches!(
+            mock.lock_cores(CoreSelection::all(), LockCoreMode::All),
+            Err(aries_ioctl::IoctlError::CoreBusy)
+        ));
     }
 
     /// A dispatch whose completion cannot be confirmed keeps its cores locked and its DDR

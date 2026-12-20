@@ -3,8 +3,9 @@
 
 //! Shared chunking and staging logic for the real and mock DMA backends.
 
-use crate::device::DmaDirection;
+use crate::device::{AriesDevice, DmaDirection};
 use crate::error::{IoctlError, Result};
+use std::io::Write;
 use std::time::Duration;
 
 pub(crate) const DEFAULT_CHUNK_BYTES: usize = 64 * 1024 * 1024;
@@ -37,7 +38,7 @@ impl Limits {
     }
 }
 
-pub(crate) trait TransferBackend {
+pub(crate) trait TransferBackend: AriesDevice {
     fn limits(&self) -> Result<Limits>;
     fn register(&self, buf: &mut [u8], direction: DmaDirection) -> Result<()>;
     fn unregister(&self, ptr: u64, size: usize, direction: DmaDirection) -> Result<()>;
@@ -113,6 +114,7 @@ fn retry<T>(mut f: impl FnMut() -> Result<T>) -> Result<T> {
 
 struct Registration<'a, B: TransferBackend> {
     backend: &'a B,
+    storage: &'a mut Vec<u8>,
     ptr: u64,
     size: usize,
     direction: DmaDirection,
@@ -120,23 +122,34 @@ struct Registration<'a, B: TransferBackend> {
 }
 
 impl<B: TransferBackend> Registration<'_, B> {
-    fn release(mut self) -> Result<()> {
-        self.backend
-            .unregister(self.ptr, self.size, self.direction)?;
+    fn release(&mut self, uncertain: bool) -> Result<()> {
+        // DMA_FREE can consume the registration even on error. Never retry it in Drop.
         self.active = false;
-        Ok(())
+        let result = self.backend.unregister(self.ptr, self.size, self.direction);
+        if uncertain || result.is_err() {
+            let bytes = self.storage.len();
+            std::mem::forget(std::mem::take(self.storage));
+            let _ = writeln!(
+                std::io::stderr(),
+                "aries-ioctl: leaking {bytes}-byte staging allocation after unconfirmed DMA or DMA_FREE failure"
+            );
+        }
+        result
     }
 }
 
 impl<B: TransferBackend> Drop for Registration<'_, B> {
     fn drop(&mut self) {
         if self.active {
-            let _ = self.backend.unregister(self.ptr, self.size, self.direction);
+            let _ = self.release(true);
+        }
+        if !self.storage.is_empty() {
+            self.backend.dma_host_release(self.ptr, self.size);
         }
     }
 }
 
-enum HostBuffer<'a> {
+pub(crate) enum HostBuffer<'a> {
     Upload(&'a [u8]),
     Download(&'a mut [u8]),
 }
@@ -228,7 +241,6 @@ fn transfer<B: TransferBackend>(
         })?;
     storage.resize(allocation_size, 0);
     let alignment = storage.as_ptr().align_offset(page);
-    let stage = &mut storage[alignment..alignment + capacity];
     let direction = match host {
         HostBuffer::Upload(_) => DmaDirection::ToDevice,
         HostBuffer::Download(_) => DmaDirection::FromDevice,
@@ -237,12 +249,14 @@ fn transfer<B: TransferBackend>(
 
     while offset < total {
         let mut size = chunk.min(total - offset);
-        let registration = loop {
-            match retry(|| backend.register(&mut stage[..size], direction)) {
+        let mut registration = loop {
+            let stage = &mut storage[alignment..alignment + size];
+            match retry(|| backend.register(stage, direction)) {
                 Ok(()) => {
                     break Registration {
                         backend,
                         ptr: stage.as_ptr() as u64,
+                        storage: &mut storage,
                         size,
                         direction,
                         active: true,
@@ -271,7 +285,7 @@ fn transfer<B: TransferBackend>(
         // registration and transaction sizes identical; re-register the tail below.
         let mut outcome = Ok(());
         while total - offset >= size {
-            let buf = &mut stage[..size];
+            let buf = &mut registration.storage[alignment..alignment + size];
             if let HostBuffer::Upload(src) = &host {
                 buf.copy_from_slice(&src[offset..offset + size]);
             }
@@ -294,7 +308,9 @@ fn transfer<B: TransferBackend>(
             }
             offset += size;
         }
-        let released = registration.release();
+        // Older drivers could report successful DMA_FREE after an unconfirmed stop.
+        let uncertain = outcome.as_ref().is_err_and(IoctlError::dma_uncertain);
+        let released = registration.release(uncertain);
         match (outcome, released) {
             (Err(transfer), Err(release)) => {
                 return Err(IoctlError::DmaCleanup {

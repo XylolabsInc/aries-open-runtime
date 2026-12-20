@@ -6,7 +6,7 @@
 
 use crate::engine::{LoadedModel, PendingInfer};
 use crate::error::{Result, RuntimeError};
-use crate::memory::{DdrAllocation, PinnedHostBuffer};
+use crate::memory::{DdrAllocation, DdrKeepSwitch, PinnedHostBuffer};
 use crate::quant::{
     argmax_i8_min_max, dequantize_i8_to_f32_into, quantize_f32_to_i8, quantize_f32_to_i8_dynamic,
 };
@@ -19,6 +19,7 @@ use std::thread::{self, JoinHandle};
 /// churn, `PinnedBufferPool` mutex locks, and heap allocations across repeated subgraph calls.
 pub struct SharedIoArena {
     device: Arc<dyn AriesDevice>,
+    keep: DdrKeepSwitch,
     in_ddr: [DdrAllocation; 2],
     out_ddr: [DdrAllocation; 2],
     in_pin: [PinnedHostBuffer; 2],
@@ -39,25 +40,29 @@ impl SharedIoArena {
     ) -> Result<Self> {
         let in_cap = max_in_bytes.max(4096);
         let out_cap = max_out_bytes.max(4096);
-        let in_ddr = [
-            DdrAllocation::alloc(device.clone(), in_cap as u64, 16, None)?,
-            DdrAllocation::alloc(device.clone(), in_cap as u64, 16, None)?,
-        ];
-        let out_ddr = [
-            DdrAllocation::alloc(device.clone(), out_cap as u64, 16, None)?,
-            DdrAllocation::alloc(device.clone(), out_cap as u64, 16, None)?,
-        ];
+        let keep = DdrKeepSwitch::new();
+        let alloc = |cap| -> Result<_> {
+            let mut ddr = DdrAllocation::alloc(device.clone(), cap as u64, 16, None)?;
+            ddr.attach_keep_switch(keep.clone());
+            Ok(ddr)
+        };
+        let pin = |cap, dir| -> Result<_> {
+            Ok(PinnedHostBuffer::new(device.clone(), cap, dir)?.with_keep_switch(keep.clone()))
+        };
+        let in_ddr = [alloc(in_cap)?, alloc(in_cap)?];
+        let out_ddr = [alloc(out_cap)?, alloc(out_cap)?];
         let in_pin = [
-            PinnedHostBuffer::new(device.clone(), in_cap, DmaDirection::ToDevice)?,
-            PinnedHostBuffer::new(device.clone(), in_cap, DmaDirection::ToDevice)?,
+            pin(in_cap, DmaDirection::ToDevice)?,
+            pin(in_cap, DmaDirection::ToDevice)?,
         ];
         let out_pin = [
-            PinnedHostBuffer::new(device.clone(), out_cap, DmaDirection::FromDevice)?,
-            PinnedHostBuffer::new(device.clone(), out_cap, DmaDirection::FromDevice)?,
+            pin(out_cap, DmaDirection::FromDevice)?,
+            pin(out_cap, DmaDirection::FromDevice)?,
         ];
-        let imem_pin = PinnedHostBuffer::new(device.clone(), 4096, DmaDirection::ToDevice)?;
+        let imem_pin = pin(4096, DmaDirection::ToDevice)?;
         Ok(Self {
             device,
+            keep,
             in_ddr,
             out_ddr,
             in_pin,
@@ -89,6 +94,15 @@ impl SharedIoArena {
         self.in_pin[0].is_pinned() && self.out_pin[0].is_pinned()
     }
 
+    fn ensure_usable(&self) -> Result<()> {
+        if self.keep.dma_uncertain() {
+            return Err(RuntimeError::InvalidConfig(
+                "SharedIoArena poisoned by a failed DMA transfer".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// SIMD-quantize `input` directly into pinned slot `slot & 1` and DMA-upload to `dst_ddr`
     /// (defaults to this slot's own DDR buffer when `dst_ddr` is `None`).
     pub fn quantize_and_upload(
@@ -99,6 +113,7 @@ impl SharedIoArena {
         zero_point: i32,
         dst_ddr: Option<u64>,
     ) -> Result<()> {
+        self.ensure_usable()?;
         let s = slot & 1;
         let len = input.len();
         if len > self.max_in_bytes {
@@ -126,6 +141,7 @@ impl SharedIoArena {
         in_scale: f32,
         dst_ddr: Option<u64>,
     ) -> Result<f32> {
+        self.ensure_usable()?;
         let s = slot & 1;
         let len = input.len();
         if len > self.max_in_bytes {
@@ -151,6 +167,7 @@ impl SharedIoArena {
         zero_point: i32,
         out: &mut [f32],
     ) -> Result<()> {
+        self.ensure_usable()?;
         let s = slot & 1;
         let len = out.len();
         if len > self.max_out_bytes {
@@ -172,6 +189,7 @@ impl SharedIoArena {
         src_ddr: Option<u64>,
         len: usize,
     ) -> Result<(usize, i8, i8)> {
+        self.ensure_usable()?;
         let s = slot & 1;
         if len > self.max_out_bytes {
             return Err(RuntimeError::InvalidConfig(format!(
@@ -188,6 +206,7 @@ impl SharedIoArena {
     /// Upload an IMEM bootstrap blob via 64-bit BAR4 WC burst writes when available, falling back
     /// transparently to the pre-pinned IMEM DMA buffer.
     pub fn upload_imem(&mut self, imem_addr: u64, bytes: &[u8]) -> Result<()> {
+        self.ensure_usable()?;
         if self.use_bar4_wc_imem && self.device.bar4_write_cached(imem_addr, bytes)? {
             return Ok(());
         }
@@ -355,7 +374,7 @@ impl Drop for DoubleBufferedPipeline {
 mod tests {
     use super::*;
     use crate::engine::AriesRuntime;
-    use aries_ioctl::{ARIES_DRAM_BASE_ADDR, MockDevice};
+    use aries_ioctl::{ARIES_DRAM_BASE_ADDR, IoctlError, MockDevice};
     use aries_mxq::{MXQ_MAGIC, MXQ_SENTINEL, mxq_byte_sum};
 
     fn write_all_modes_mxq(path: &std::path::Path) {
@@ -484,6 +503,23 @@ mod tests {
     }
 
     #[test]
+    fn failed_stop_keeps_both_io_slots_and_blocks_reuse() {
+        let mock = Arc::new(MockDevice::with_strict_dma());
+        let mut arena = SharedIoArena::new(mock.clone(), 4096, 4096, false).unwrap();
+        mock.fail_next_dma_stop();
+        assert!(arena.download_and_argmax_i8(0, None, 128).is_err());
+        let err = arena
+            .quantize_dynamic_and_upload(1, &[0.0], 1.0, None)
+            .unwrap_err();
+        assert!(err.to_string().contains("poisoned"));
+        drop(arena);
+        assert_eq!(mock.active_ddr_allocations(), 4);
+        assert_eq!(mock.stats().dma_host_releases, 0);
+        assert_eq!(mock.stats().dma_free_errors, 0);
+        assert_eq!(Arc::strong_count(&mock), 1);
+    }
+
+    #[test]
     fn shared_io_arena_double_buffer_roundtrip_and_argmax() {
         let mock = Arc::new(MockDevice::new());
         let mut arena = SharedIoArena::new(mock.clone(), 4096, 4096, true).unwrap();
@@ -511,6 +547,84 @@ mod tests {
         arena.upload_imem(0x1_0880_0000, &imem_blob).unwrap();
         drop(arena);
         assert_eq!(mock.active_ddr_allocations(), 0);
+    }
+
+    #[test]
+    fn arena_can_retry_staging_after_validation_and_memlock_failures() {
+        let mock = Arc::new(MockDevice::with_strict_dma());
+        // Force the arena to use the staging fallback for all five buffers.
+        mock.set_dma_limits(65_536, 65_536, Some(0), 0).unwrap();
+        let mut arena = SharedIoArena::new(mock.clone(), 4096, 4096, false).unwrap();
+        assert!(!arena.is_pinned());
+        assert!(matches!(
+            arena.download_and_argmax_i8(0, Some(u64::MAX), 2),
+            Err(RuntimeError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            arena.download_and_argmax_i8(0, None, 2),
+            Err(RuntimeError::Ioctl(IoctlError::DmaResource { .. }))
+        ));
+        mock.set_dma_limits(65_536, 65_536, None, 0).unwrap();
+        arena.download_and_argmax_i8(0, None, 2).unwrap();
+        assert_eq!(mock.stats().dma_reads, 1);
+        let released = mock.stats().dma_host_releases;
+        drop(arena);
+        assert_eq!(mock.stats().dma_host_releases, released + 5);
+        assert_eq!(mock.active_ddr_allocations(), 0);
+    }
+
+    #[test]
+    fn staging_enomem_allows_immediate_model_retry() {
+        let tmp = std::env::temp_dir().join(format!("aries_staging_{}.mxq", std::process::id()));
+        write_all_modes_mxq(&tmp);
+        let mock = Arc::new(MockDevice::new());
+        let rt = AriesRuntime::from_device(mock.clone());
+        let model = rt.load_mxq(&tmp, Some(CoreMode::Single)).unwrap();
+        std::fs::remove_file(tmp).unwrap();
+
+        // The default mock stages even pinned transfers. Exhaust its memlock budget.
+        let before = mock.stats();
+        mock.set_dma_limits(65_536, 65_536, Some(0), 0).unwrap();
+        let input = [1.0; 16];
+        for variant in [None, Some(0)] {
+            let err = model.infer_f32(&input, variant, None).unwrap_err();
+            assert!(matches!(
+                err,
+                RuntimeError::Ioctl(IoctlError::DmaResource { .. })
+            ));
+        }
+        assert!(matches!(
+            model.infer_raw(&[1; 16]),
+            Err(RuntimeError::Ioctl(IoctlError::DmaResource { .. }))
+        ));
+        assert_eq!(mock.stats().dma_writes, before.dma_writes);
+        assert_eq!(mock.stats().dma_pin_count, before.dma_pin_count);
+        mock.set_dma_limits(65_536, 65_536, None, 0).unwrap();
+        model.infer_raw(&[1; 16]).unwrap();
+        model.infer_f32(&input, Some(0), None).unwrap();
+        drop(model);
+        assert_eq!(mock.active_ddr_allocations(), 0);
+    }
+
+    #[test]
+    fn failed_model_dma_cannot_be_cleared_by_a_core_wait() {
+        let tmp = std::env::temp_dir().join(format!("aries_pool_stop_{}.mxq", std::process::id()));
+        write_all_modes_mxq(&tmp);
+        let mock = Arc::new(MockDevice::with_strict_dma());
+        let rt = AriesRuntime::from_device(mock.clone());
+        let model = rt.load_mxq(&tmp, Some(CoreMode::Single)).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        let before = mock.stats();
+        mock.fail_next_dma_stop();
+        assert!(model.infer_f32(&[1.0; 16], None, None).is_err());
+        assert!(rt.try_quiesce_quarantine(100).is_err());
+        assert!(model.infer_f32(&[1.0; 16], None, None).is_err());
+        drop(model);
+        drop(rt);
+        assert_eq!(mock.stats().dma_inflight, 1);
+        assert_eq!(mock.stats().ddr_free_count, before.ddr_free_count);
+        assert_eq!(mock.stats().dma_host_releases, before.dma_host_releases);
+        assert_eq!(Arc::strong_count(&mock), 1);
     }
 
     #[test]

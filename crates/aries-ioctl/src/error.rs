@@ -56,4 +56,29 @@ pub enum IoctlError {
     DeviceRemoved,
 }
 
+impl IoctlError {
+    /// Staging and argument checks can fail before a DMA job is submitted.
+    pub fn is_dma_setup_error(&self) -> bool {
+        matches!(self, Self::DmaResource { .. } | Self::InvalidArgument(_))
+    }
+
+    /// A failed stop returns EIO or ENODEV. A timeout alone means the stop succeeded.
+    /// Any DMA_FREE failure leaves reuse unconfirmed, even after a successful transfer.
+    pub fn dma_uncertain(&self) -> bool {
+        matches!(
+            self,
+            Self::DeviceRemoved
+                | Self::DmaCleanup { .. }
+                | Self::Sys {
+                    errno: libc::EIO | libc::ENODEV,
+                    ..
+                }
+                | Self::Sys {
+                    op: "ARIES_IOC_DMA_FREE" | "DMA_FREE",
+                    ..
+                }
+        )
+    }
+}
+
 pub type Result<T> = std::result::Result<T, IoctlError>;

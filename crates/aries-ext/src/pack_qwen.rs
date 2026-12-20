@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use aries_ioctl::{AriesDevice, CoreSelection, LockCoreMode};
-use aries_rt::{AriesRuntime, DdrKeepSwitch, SimpleTokenizer};
+use aries_rt::{AriesRuntime, SimpleTokenizer};
 use serde_json::Value;
 
 use crate::archive::{FEATURE_A16_S8S8_V1, MxqPackArchive};
@@ -1100,33 +1100,20 @@ pub struct QwenLlamaPackRunner {
     rope: PartialRopeTable,
     scratch: QwenLlamaScratch,
     ddr_allocated_bytes: u64,
-    /// Set at teardown when a dispatch is unconfirmed: the DDR stays allocated (see `Drop`).
-    ddr_keep: DdrKeepSwitch,
     load_ms: f64,
     pack_compiler: String,
 }
 
 impl Drop for QwenLlamaPackRunner {
     fn drop(&mut self) {
-        let Some(dev) = self.dev.clone() else {
-            return;
-        };
-        let timeout_ms = self.opts.timeout_ms;
-        // A wait that panics counts as unconfirmed, so the DDR is kept below.
-        let idle = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.io
+        if let Some(dev) = &self.dev
+            && self
+                .io
                 .as_mut()
-                .is_none_or(|io| io.confirm_idle(dev.as_ref(), timeout_ms))
-        }))
-        .unwrap_or(false);
-        if idle {
+                .is_none_or(|io| io.confirm_idle(dev.as_ref(), self.opts.timeout_ms))
+        {
             let _ = dev.unlock_cores(CoreSelection::all());
-            return;
         }
-        // A dispatch may still be running: skip the core unlock and every `free_ddr`, but drop
-        // the device references, so the device closes once its last user is gone and the driver
-        // releases the locked cores and the DDR then (or at a device reset).
-        self.ddr_keep.keep_allocated();
     }
 }
 
@@ -1495,7 +1482,6 @@ impl QwenLlamaPackRunner {
             rope,
             scratch,
             ddr_allocated_bytes: alloc.total_allocated,
-            ddr_keep: alloc.keep_switch(),
             load_ms,
             pack_compiler,
         })

@@ -741,12 +741,14 @@ pub fn probe_pack_projections(
         }
         ddr.attach_keep_switch(td.keep.clone());
         let mut buf =
-            PinnedHostBuffer::new(dev.clone(), opts.dma_noise_bytes, DmaDirection::ToDevice)?;
+            PinnedHostBuffer::new(dev.clone(), opts.dma_noise_bytes, DmaDirection::ToDevice)?
+                .with_keep_switch(td.keep.clone());
         buf.as_mut_slice().fill(0x5A);
         // Known contents before any dispatch, for split_dma_read to check against.
         buf.write_to_npu(ddr.phy_addr(), buf.len())?;
         let rx =
-            PinnedHostBuffer::new(dev.clone(), opts.dma_noise_bytes, DmaDirection::FromDevice)?;
+            PinnedHostBuffer::new(dev.clone(), opts.dma_noise_bytes, DmaDirection::FromDevice)?
+                .with_keep_switch(td.keep.clone());
         report.scratch = Some((ddr.phy_addr(), opts.dma_noise_bytes));
         td.noise = Some((ddr, buf, rx));
     }
@@ -786,7 +788,9 @@ pub fn probe_pack_projections(
                 };
                 // Every record starts from the complement fill, so a dispatch that reports
                 // completion but misses a store cannot pass on an earlier record's bytes.
-                if let Err(e) = proj.write_output_region(&dev, opts.rows, &fill) {
+                if let Err(e) = probe_output_dma(&td.keep, || {
+                    proj.write_output_region(&dev, opts.rows, &fill)
+                }) {
                     report.stopped = Some(format!("{name} {mode} r{repeat}: output fill: {e}"));
                     break 'outer;
                 }
@@ -854,7 +858,9 @@ pub fn probe_pack_projections(
                     report.stopped = Some(format!("{name} {mode} r{repeat}: {e}"));
                     break 'outer;
                 }
-                let raw = match proj.read_output_region(&dev, opts.rows) {
+                let raw = match probe_output_dma(&td.keep, || {
+                    proj.read_output_region(&dev, opts.rows)
+                }) {
                     Ok(r) => r,
                     Err(e) => {
                         report.stopped = Some(format!("{name} {mode} r{repeat}: output read: {e}"));
@@ -915,6 +921,25 @@ pub fn probe_pack_projections(
     Ok(report)
 }
 
+/// Output regions use staged DMA directly. Region validation and host allocation
+/// can fail before the device call, while a panic leaves completion unknown.
+fn probe_output_dma<T>(keep: &DdrKeepSwitch, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(result) => {
+            if let Err(ExtRuntimeError::Ioctl(e)) = &result
+                && e.dma_uncertain()
+            {
+                keep.keep_dma_buffers();
+            }
+            result
+        }
+        Err(panic) => {
+            keep.keep_dma_buffers();
+            std::panic::resume_unwind(panic)
+        }
+    }
+}
+
 /// Everything a probe put on the device. Teardown first confirms the cores idle; only then does
 /// it shut the arena down and unlock the cores, and the projections and scratch region are freed
 /// after it. When idle is not confirmed, every DDR allocation is kept and the cores stay locked
@@ -931,7 +956,7 @@ struct ProbeTeardown {
 }
 
 impl ProbeTeardown {
-    /// Run teardown once and return whether the cores were confirmed idle. After idle is
+    /// Run teardown once and return whether the cores and DMA were confirmed idle. After idle is
     /// confirmed the scratch buffers are unpinned, every DDR region (scratch, projections,
     /// arena) freed, the arena shut down and the cores unlocked, each attempted; the first of
     /// their errors is returned.
@@ -965,9 +990,6 @@ impl ProbeTeardown {
                 .unlock_cores(CoreSelection::all())
                 .map_err(ExtRuntimeError::from);
             scratch.and(arena).and(freed).and(arena_ddr).and(unlock)?;
-        } else {
-            // A dispatch may still run: keep its DDR and the cores locked until the device closes.
-            self.keep.keep_allocated();
         }
         Ok(idle)
     }
@@ -975,8 +997,6 @@ impl ProbeTeardown {
 
 impl Drop for ProbeTeardown {
     fn drop(&mut self) {
-        // A panic inside confirm_idle while already unwinding aborts the process, which leaves
-        // DDR and the cores held until the device closes, the same as a failed confirmation.
         let _ = self.finish();
     }
 }
@@ -984,6 +1004,79 @@ impl Drop for ProbeTeardown {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_output_holds_the_arena_on_device_loss_or_panic() {
+        let keep = DdrKeepSwitch::new();
+        let result =
+            probe_output_dma::<()>(&keep, || Err(aries_ioctl::IoctlError::DeviceRemoved.into()));
+        assert!(result.is_err());
+        assert!(keep.dma_uncertain());
+
+        let keep = DdrKeepSwitch::new();
+        let panic = std::panic::catch_unwind(|| {
+            probe_output_dma::<()>(&keep, || panic!("output DMA panicked"))
+        });
+        assert!(panic.is_err());
+        assert!(keep.dma_uncertain());
+    }
+
+    #[test]
+    fn output_validation_still_unlocks_cores_and_frees_probe_ddr() {
+        let pack = crate::pack_llm::tests::synthetic_mxqv8_qwen3_pack(&[8]);
+        let reader = MxqPackArchive::open(&pack.0).unwrap();
+        let mock = Arc::new(aries_ioctl::MockDevice::with_strict_dma());
+        let dev: Arc<dyn AriesDevice> = mock.clone();
+        dev.lock_cores(CoreSelection::all(), LockCoreMode::All)
+            .unwrap();
+        let mut alloc = BankAllocator::new(4);
+        let (input, output) = pack_batched_arena_requirements(&reader, 4096, 4096).unwrap();
+        let io = SharedIoArena::new(&dev, &mut alloc, input, output, false, true).unwrap();
+        let proj = load_sharded_proj(
+            &reader,
+            "layer_00_o_proj",
+            &PackBackend::Mock,
+            Some(&dev),
+            &mut alloc,
+            Some(&io),
+            true,
+        )
+        .unwrap();
+        let mut td = ProbeTeardown {
+            dev: dev.clone(),
+            io,
+            keep: alloc.keep_switch(),
+            loaded: vec![proj],
+            noise: None,
+            timeout_ms: 100,
+            finished: None,
+        };
+        let before = mock.stats();
+        let proj = &td.loaded[0];
+        assert!(matches!(
+            probe_output_dma(&td.keep, || proj.write_output_region(&dev, 8, &[])),
+            Err(ExtRuntimeError::Validation(_))
+        ));
+        assert!(matches!(
+            probe_output_dma(&td.keep, || proj.read_output_region(&dev, 1)),
+            Err(ExtRuntimeError::Validation(_))
+        ));
+        assert_eq!(mock.stats().dma_pin_attempts, before.dma_pin_attempts);
+        mock.set_dma_limits(65_536, 65_536, Some(0), 0).unwrap();
+        assert!(matches!(
+            probe_output_dma(&td.keep, || proj.read_output_region(&dev, 8)),
+            Err(ExtRuntimeError::Ioctl(
+                aries_ioctl::IoctlError::DmaResource { .. }
+            ))
+        ));
+        assert_eq!(mock.stats().dma_reads, before.dma_reads);
+        assert!(td.finish().unwrap());
+        assert_eq!(mock.active_ddr_allocations(), 0);
+        assert_eq!(mock.stats().dma_unpin_count, before.dma_pin_count);
+        dev.lock_cores(CoreSelection::all(), LockCoreMode::All)
+            .unwrap();
+        dev.unlock_cores(CoreSelection::all()).unwrap();
+    }
 
     #[test]
     fn reference_names_must_be_plain_files() {

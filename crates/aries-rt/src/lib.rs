@@ -1274,7 +1274,7 @@ mod tests {
     }
 
     #[test]
-    fn raw_infer_quarantines_lease_across_ambiguous_post_and_dma_timeouts() {
+    fn raw_infer_quarantines_ambiguous_post_or_device_loss_but_releases_stopped_dma() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         #[derive(Clone, Copy)]
@@ -1282,6 +1282,8 @@ mod tests {
             PostErrorAfterAccept,
             InputDmaTimeout,
             OutputDmaTimeout,
+            InputDeviceRemoved,
+            OutputDeviceRemoved,
         }
 
         struct RawFaultDevice {
@@ -1352,38 +1354,27 @@ mod tests {
                 self.inner.process_snapshots()
             }
             fn dma_write(&self, addr: u64, data: &[u8]) -> aries_ioctl::Result<()> {
-                if matches!(self.mode, FaultMode::InputDmaTimeout) && data.len() == 8 * 8 * 3 {
-                    return Err(aries_ioctl::IoctlError::Timeout { timeout_ms: 50 });
+                if data.len() == 8 * 8 * 3 {
+                    match self.mode {
+                        FaultMode::InputDmaTimeout => {
+                            return Err(aries_ioctl::IoctlError::Timeout { timeout_ms: 50 });
+                        }
+                        FaultMode::InputDeviceRemoved => {
+                            return Err(aries_ioctl::IoctlError::DeviceRemoved);
+                        }
+                        _ => {}
+                    }
                 }
                 self.inner.dma_write(addr, data)
             }
-            fn dma_write_fast(
-                &self,
-                addr: u64,
-                data: &[u8],
-                timeout_us: u32,
-            ) -> aries_ioctl::Result<()> {
-                if matches!(self.mode, FaultMode::InputDmaTimeout) && data.len() == 8 * 8 * 3 {
-                    return Err(aries_ioctl::IoctlError::Timeout { timeout_ms: 50 });
-                }
-                self.inner.dma_write_fast(addr, data, timeout_us)
-            }
             fn dma_read(&self, addr: u64, data: &mut [u8]) -> aries_ioctl::Result<()> {
-                if matches!(self.mode, FaultMode::OutputDmaTimeout) {
-                    return Err(aries_ioctl::IoctlError::Timeout { timeout_ms: 50 });
+                match self.mode {
+                    FaultMode::OutputDmaTimeout => {
+                        Err(aries_ioctl::IoctlError::Timeout { timeout_ms: 50 })
+                    }
+                    FaultMode::OutputDeviceRemoved => Err(aries_ioctl::IoctlError::DeviceRemoved),
+                    _ => self.inner.dma_read(addr, data),
                 }
-                self.inner.dma_read(addr, data)
-            }
-            fn dma_read_fast(
-                &self,
-                addr: u64,
-                data: &mut [u8],
-                timeout_us: u32,
-            ) -> aries_ioctl::Result<()> {
-                if matches!(self.mode, FaultMode::OutputDmaTimeout) {
-                    return Err(aries_ioctl::IoctlError::Timeout { timeout_ms: 50 });
-                }
-                self.inner.dma_read_fast(addr, data, timeout_us)
             }
         }
 
@@ -1398,6 +1389,8 @@ mod tests {
             FaultMode::PostErrorAfterAccept,
             FaultMode::InputDmaTimeout,
             FaultMode::OutputDmaTimeout,
+            FaultMode::InputDeviceRemoved,
+            FaultMode::OutputDeviceRemoved,
         ] {
             let mock = Arc::new(MockDevice::new());
             let dev = Arc::new(RawFaultDevice {
@@ -1410,6 +1403,21 @@ mod tests {
             let model = rt.load_mxq(&tmp, Some(CoreMode::Single)).unwrap();
             let active_ddr = mock.active_ddr_allocations();
             assert_eq!(active_ddr, 1);
+            if matches!(
+                mode,
+                FaultMode::InputDmaTimeout | FaultMode::OutputDmaTimeout
+            ) {
+                for attempt in 1..=2 {
+                    assert!(matches!(
+                        model.infer_raw_with_timeout(&input, 50),
+                        Err(RuntimeError::Ioctl(aries_ioctl::IoctlError::Timeout { .. }))
+                    ));
+                    assert_eq!(dev.unlocks.load(Ordering::SeqCst), attempt);
+                }
+                drop(model);
+                assert_eq!(mock.active_ddr_allocations(), 0);
+                continue;
+            }
             assert!(model.infer_raw_with_timeout(&input, 50).is_err());
             assert_eq!(dev.unlocks.load(Ordering::SeqCst), 0);
             assert_eq!(mock.active_ddr_allocations(), active_ddr);
@@ -1530,7 +1538,7 @@ mod tests {
             }
             fn dma_write(&self, addr: u64, data: &[u8]) -> aries_ioctl::Result<()> {
                 if self.fail_input_dma.load(Ordering::SeqCst) && data.len() == 8 * 8 * 3 {
-                    return Err(aries_ioctl::IoctlError::Timeout { timeout_ms: 50 });
+                    return Err(aries_ioctl::IoctlError::DeviceRemoved);
                 }
                 self.inner.dma_write(addr, data)
             }
@@ -1541,7 +1549,7 @@ mod tests {
                 timeout_us: u32,
             ) -> aries_ioctl::Result<()> {
                 if self.fail_input_dma.load(Ordering::SeqCst) && data.len() == 8 * 8 * 3 {
-                    return Err(aries_ioctl::IoctlError::Timeout { timeout_ms: 50 });
+                    return Err(aries_ioctl::IoctlError::DeviceRemoved);
                 }
                 self.inner.dma_write_fast(addr, data, timeout_us)
             }
@@ -1672,7 +1680,7 @@ mod tests {
             assert_eq!(mock.active_ddr_allocations(), 0);
         }
 
-        // 4. DMA timeout fault cannot be quiesced in userspace (no DMA-drain ioctl): keeps DDR
+        // 4. Device loss during DMA cannot be quiesced in userspace. Keep DDR
         // allocated across both try_quiesce_quarantine and runtime drop.
         {
             let mock = Arc::new(MockDevice::new());

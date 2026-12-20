@@ -91,6 +91,10 @@ pub trait AriesDevice: Send + Sync {
         Ok(())
     }
 
+    /// Notify backends that check host lifetimes before returning DMA storage to the allocator
+    /// or reusing it for another registration. An attempted DMA_FREE alone does not imply this.
+    fn dma_host_release(&self, _user_ptr: u64, _byte_size: usize) {}
+
     /// Transfer from a pre-pinned host buffer to NPU DDR without per-transfer pinning.
     fn dma_write_pinned(
         &self,

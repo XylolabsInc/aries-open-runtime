@@ -375,40 +375,37 @@ impl IoBuffer {
         }
     }
 
-    fn write_to_npu(&self, device: &dyn AriesDevice, npu_phy_addr: u64, len: usize) -> Result<()> {
+    fn write_to_npu(&self, model: &LoadedModel, npu_phy_addr: u64, len: usize) -> Result<()> {
         match self {
             Self::Pinned(g) => g.write_to_npu(npu_phy_addr, len),
             Self::Pooled(v) => {
                 let slice = &v[..len.min(v.len())];
                 if slice.len() <= 65_536 {
-                    device.dma_write_fast(npu_phy_addr, slice, 20_000)?;
+                    model.device.dma_write_fast(npu_phy_addr, slice, 20_000)
                 } else {
-                    device.dma_write(npu_phy_addr, slice)?;
+                    model.device.dma_write(npu_phy_addr, slice)
                 }
-                Ok(())
+                .map_err(RuntimeError::Ioctl)
             }
         }
+        .inspect_err(|e| model.fault_guard.poison_dma(e, None))
     }
 
-    fn read_from_npu(
-        &mut self,
-        device: &dyn AriesDevice,
-        npu_phy_addr: u64,
-        len: usize,
-    ) -> Result<()> {
+    fn read_from_npu(&mut self, model: &LoadedModel, npu_phy_addr: u64, len: usize) -> Result<()> {
         match self {
             Self::Pinned(g) => g.read_from_npu(npu_phy_addr, len),
             Self::Pooled(v) => {
                 let n = len.min(v.len());
                 let slice = &mut v[..n];
                 if slice.len() <= 65_536 {
-                    device.dma_read_fast(npu_phy_addr, slice, 20_000)?;
+                    model.device.dma_read_fast(npu_phy_addr, slice, 20_000)
                 } else {
-                    device.dma_read(npu_phy_addr, slice)?;
+                    model.device.dma_read(npu_phy_addr, slice)
                 }
-                Ok(())
+                .map_err(RuntimeError::Ioctl)
             }
         }
+        .inspect_err(|e| model.fault_guard.poison_dma(e, None))
     }
 
     fn release(self, pool: &DmaBufferPool) {
@@ -473,7 +470,7 @@ impl PendingInfer {
                 out_dma_len,
                 out_buf.dma_kind(out_dma_len),
             );
-            out_buf.read_from_npu(self.model.device.as_ref(), self.out_addr, out_dma_len)
+            out_buf.read_from_npu(&self.model, self.out_addr, out_dma_len)
         };
         if let Some(ts) = tr {
             self.model
@@ -917,7 +914,7 @@ impl LoadedModel {
                 in_dma_len,
                 in_buf.dma_kind(in_dma_len),
             );
-            in_buf.write_to_npu(self.device.as_ref(), in_addr, in_dma_len)
+            in_buf.write_to_npu(self, in_addr, in_dma_len)
         };
         if let Some(ts) = tw {
             self.stage_profile
@@ -1025,7 +1022,7 @@ impl LoadedModel {
                     in_dma_len,
                     in_buf.dma_kind(in_dma_len),
                 );
-                in_buf.write_to_npu(self.device.as_ref(), in_addr, in_dma_len)
+                in_buf.write_to_npu(self, in_addr, in_dma_len)
             };
             if let Some(ts) = tw {
                 self.stage_profile
@@ -1053,7 +1050,7 @@ impl LoadedModel {
                     out_dma_len,
                     out_buf.dma_kind(out_dma_len),
                 );
-                out_buf.read_from_npu(self.device.as_ref(), out_addr, out_dma_len)
+                out_buf.read_from_npu(self, out_addr, out_dma_len)
             };
             if let Some(ts) = tr {
                 self.stage_profile
@@ -1076,6 +1073,7 @@ impl LoadedModel {
             let in_addr = self.resolve_tensor_addr(in_desc, core_seq);
             let out_addr = self.resolve_tensor_addr(out_desc, core_seq);
 
+            let mut io_error = false;
             let device_res: Result<()> = (|| {
                 {
                     let _pg = TraceGuard::scheduler(self.prof(), &self.model_name, "imem_switch");
@@ -1096,7 +1094,7 @@ impl LoadedModel {
                         in_dma_len,
                         in_buf.dma_kind(in_dma_len),
                     );
-                    in_buf.write_to_npu(self.device.as_ref(), in_addr, in_dma_len)
+                    in_buf.write_to_npu(self, in_addr, in_dma_len)
                 };
                 if let Some(ts) = tw {
                     self.stage_profile
@@ -1104,7 +1102,7 @@ impl LoadedModel {
                         .fetch_add(ts.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 }
                 in_buf.release(&self.dma_pool);
-                write_res?;
+                write_res.inspect_err(|_| io_error = true)?;
 
                 self.prepare_bar4_regs_for_lease(&lease, &[])?;
 
@@ -1123,7 +1121,9 @@ impl LoadedModel {
                         out_dma_len,
                         out_buf.dma_kind(out_dma_len),
                     );
-                    out_buf.read_from_npu(self.device.as_ref(), out_addr, out_dma_len)?;
+                    out_buf
+                        .read_from_npu(self, out_addr, out_dma_len)
+                        .inspect_err(|_| io_error = true)?;
                 }
                 if let Some(ts) = tr {
                     self.stage_profile
@@ -1133,7 +1133,7 @@ impl LoadedModel {
                 Ok(())
             })();
             if let Err(err) = device_res {
-                self.fault_guard.poison(err.to_string(), Some(lease));
+                self.fault_guard.handle_lease_error(&err, lease, io_error);
                 return Err(err);
             }
             drop(lease);
@@ -1255,7 +1255,7 @@ impl LoadedModel {
                 in_dma_len,
                 in_buf.dma_kind(in_dma_len),
             );
-            in_buf.write_to_npu(self.device.as_ref(), in_addr, in_dma_len)
+            in_buf.write_to_npu(self, in_addr, in_dma_len)
         };
         in_buf.release(&self.dma_pool);
         write_res?;
@@ -1270,7 +1270,7 @@ impl LoadedModel {
                 out_dma_len,
                 out_buf.dma_kind(out_dma_len),
             );
-            out_buf.read_from_npu(self.device.as_ref(), out_addr, out_dma_len)?;
+            out_buf.read_from_npu(self, out_addr, out_dma_len)?;
         }
 
         {
@@ -1343,7 +1343,7 @@ impl LoadedModel {
                 in_dma_len,
                 in_buf.dma_kind(in_dma_len),
             );
-            in_buf.write_to_npu(self.device.as_ref(), in_addr, in_dma_len)
+            in_buf.write_to_npu(self, in_addr, in_dma_len)
         };
         in_buf.release(&self.dma_pool);
         write_res?;
@@ -1358,7 +1358,7 @@ impl LoadedModel {
                 out_dma_len,
                 out_buf.dma_kind(out_dma_len),
             );
-            out_buf.read_from_npu(self.device.as_ref(), out_addr, out_dma_len)?;
+            out_buf.read_from_npu(self, out_addr, out_dma_len)?;
         }
 
         let raw = &out_buf.as_slice()[..out_dma_len];
@@ -1441,7 +1441,7 @@ impl LoadedModel {
                     in_dma_len,
                     in_buf.dma_kind(in_dma_len),
                 );
-                in_buf.write_to_npu(self.device.as_ref(), in_addr, in_dma_len)
+                in_buf.write_to_npu(self, in_addr, in_dma_len)
             };
             in_buf.release(&self.dma_pool);
             write_res?;
@@ -1457,7 +1457,7 @@ impl LoadedModel {
                 out_dma_len,
                 out_buf.dma_kind(out_dma_len),
             );
-            out_buf.read_from_npu(self.device.as_ref(), out_addr, out_dma_len)?;
+            out_buf.read_from_npu(self, out_addr, out_dma_len)?;
         }
 
         let raw = &out_buf.as_slice()[..out_dma_len];
@@ -1546,7 +1546,7 @@ impl LoadedModel {
                     in_dma_len,
                     in_buf.dma_kind(in_dma_len),
                 );
-                in_buf.write_to_npu(self.device.as_ref(), in_addr, in_dma_len)
+                in_buf.write_to_npu(self, in_addr, in_dma_len)
             };
             in_buf.release(&self.dma_pool);
             write_res?;
@@ -1562,7 +1562,7 @@ impl LoadedModel {
                 out_dma_len,
                 out_buf.dma_kind(out_dma_len),
             );
-            out_buf.read_from_npu(self.device.as_ref(), out_addr, out_dma_len)?;
+            out_buf.read_from_npu(self, out_addr, out_dma_len)?;
         }
 
         {
@@ -1637,7 +1637,7 @@ impl LoadedModel {
                     in_dma_len,
                     in_buf.dma_kind(in_dma_len),
                 );
-                in_buf.write_to_npu(self.device.as_ref(), in_addr, in_dma_len)
+                in_buf.write_to_npu(self, in_addr, in_dma_len)
             };
             in_buf.release(&self.dma_pool);
             write_res?;
@@ -1664,7 +1664,7 @@ impl LoadedModel {
                     dma_len,
                     buf.dma_kind(dma_len),
                 );
-                buf.read_from_npu(self.device.as_ref(), out_addr, dma_len)?;
+                buf.read_from_npu(self, out_addr, dma_len)?;
             }
             drop(arena);
         } else {
@@ -1674,6 +1674,7 @@ impl LoadedModel {
             let core_seq = lease.primary_core();
             let in_addr = self.resolve_tensor_addr(in_desc, core_seq);
 
+            let mut io_error = false;
             let device_res: Result<()> = (|| {
                 {
                     let _pg = TraceGuard::scheduler(self.prof(), &self.model_name, "imem_switch");
@@ -1693,10 +1694,10 @@ impl LoadedModel {
                         in_dma_len,
                         in_buf.dma_kind(in_dma_len),
                     );
-                    in_buf.write_to_npu(self.device.as_ref(), in_addr, in_dma_len)
+                    in_buf.write_to_npu(self, in_addr, in_dma_len)
                 };
                 in_buf.release(&self.dma_pool);
-                write_res?;
+                write_res.inspect_err(|_| io_error = true)?;
 
                 self.prepare_bar4_regs_for_lease(&lease, reg_writes)?;
                 self.submit_lease_and_wait(&lease, variant_name.as_deref())?;
@@ -1710,12 +1711,13 @@ impl LoadedModel {
                         dma_len,
                         buf.dma_kind(dma_len),
                     );
-                    buf.read_from_npu(self.device.as_ref(), out_addr, dma_len)?;
+                    buf.read_from_npu(self, out_addr, dma_len)
+                        .inspect_err(|_| io_error = true)?;
                 }
                 Ok(())
             })();
             if let Err(err) = device_res {
-                self.fault_guard.poison(err.to_string(), Some(lease));
+                self.fault_guard.handle_lease_error(&err, lease, io_error);
                 return Err(err);
             }
 
@@ -1807,6 +1809,7 @@ impl LoadedModel {
             .acquire_topology(self.mode, &self.memory_plan.topology)?;
         let core_seq = lease.primary_core();
 
+        let mut io_error = false;
         let device_res: Result<()> = (|| {
             {
                 let _pg = TraceGuard::scheduler(self.prof(), &self.model_name, "imem_switch");
@@ -1828,10 +1831,10 @@ impl LoadedModel {
                         in_dma_len,
                         in_buf.dma_kind(in_dma_len),
                     );
-                    in_buf.write_to_npu(self.device.as_ref(), in_addr, in_dma_len)
+                    in_buf.write_to_npu(self, in_addr, in_dma_len)
                 };
                 in_buf.release(&self.dma_pool);
-                write_res?;
+                write_res.inspect_err(|_| io_error = true)?;
             }
 
             self.prepare_bar4_regs_for_lease(&lease, reg_writes)?;
@@ -1846,12 +1849,13 @@ impl LoadedModel {
                     dma_len,
                     buf.dma_kind(dma_len),
                 );
-                buf.read_from_npu(self.device.as_ref(), out_addr, dma_len)?;
+                buf.read_from_npu(self, out_addr, dma_len)
+                    .inspect_err(|_| io_error = true)?;
             }
             Ok(())
         })();
         if let Err(err) = device_res {
-            self.fault_guard.poison(err.to_string(), Some(lease));
+            self.fault_guard.handle_lease_error(&err, lease, io_error);
             return Err(err);
         }
         drop(lease);
@@ -1922,10 +1926,9 @@ impl LoadedModel {
     /// Execute a raw byte buffer directly against the primary input/output DDR slots with a
     /// caller-specified `wait_done` timeout in milliseconds.
     ///
-    /// If any device-touching step after acquiring a `CoreLease` fails (DMA timeout/error, BAR4
-    /// write error, ambiguous `post_infer` error, or `wait_done` timeout/error), the runtime-scoped
-    /// fault guard is poisoned and retains the `CoreLease` locked even across `LoadedModel` drop
-    /// and reload until the `AriesRuntime` is torn down or reset.
+    /// Unconfirmed DMA, BAR4 write errors, ambiguous `post_infer` errors and `wait_done`
+    /// failures retain the `CoreLease` across model drop and reload. Staging failures and
+    /// DMA timeouts with a confirmed stop release the lease normally.
     pub fn infer_raw_with_timeout(&self, input_bytes: &[u8], timeout_ms: u64) -> Result<Vec<u8>> {
         self.fault_guard.check("infer_raw_with_timeout")?;
         let in_desc = self
@@ -2059,11 +2062,7 @@ impl LoadedModel {
             Ok(out) => Ok(out),
             Err(err) => {
                 self.imem_tracker.invalidate_rmi_for_selection(leased_cores);
-                if dma_fault {
-                    self.fault_guard.poison_dma(err.to_string(), Some(lease));
-                } else {
-                    self.fault_guard.poison(err.to_string(), Some(lease));
-                }
+                self.fault_guard.handle_lease_error(&err, lease, dma_fault);
                 Err(err)
             }
         }
