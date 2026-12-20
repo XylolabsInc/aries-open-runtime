@@ -130,7 +130,20 @@ pub struct ProbeRecord {
     /// Decode waves only. Batched reports retain their original JSON shape.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub dispatches: Vec<ProbeDispatch>,
+    /// `--m1-stages` only: bytes of the 0xA5 poison written over the shard output regions by
+    /// host DMA before this repeat (one transfer per shard, before input staging and submit).
+    /// A production decode does not make these transfers.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub poison_bytes: usize,
 }
+
+fn is_zero(v: &usize) -> bool {
+    *v == 0
+}
+
+/// Byte written over every shard output region before each `--m1-stages` repeat, so a store
+/// the card skips cannot pass on the previous repeat's correct bytes.
+pub const M1_POISON: u8 = 0xA5;
 
 /// Report of [`probe_pack_projections`].
 #[derive(Debug, Clone, Serialize)]
@@ -482,6 +495,8 @@ fn probe_m1_repeats(
     for repeat in 0..opts.repeats {
         let mut got = try_zeroed(n, name)?;
         let mut npu_ns = 0;
+        // Poison every output region the shards' stores cover, cold and warm alike.
+        let poison_bytes = proj.poison_outputs(dev.as_ref(), M1_POISON)?;
         let t_call = Instant::now();
         let result = if name == "lm_head" {
             run_sharded_argmax::<true>(
@@ -529,6 +544,7 @@ fn probe_m1_repeats(
             max_abs,
             raw_mismatches,
             dispatches: std::mem::take(&mut trace.dispatches),
+            poison_bytes,
         });
         if !exact {
             let why = result.err().map_or_else(
@@ -1096,6 +1112,7 @@ pub(crate) fn probe_with_mock(
                     max_abs,
                     raw_mismatches,
                     dispatches: Vec::new(),
+                    poison_bytes: 0,
                 });
                 if mismatches != 0 || raw_mismatches != 0 {
                     report.stopped = Some(format!(

@@ -1,12 +1,13 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Synchronous observations of the decode loop. No submits or device transfers live here.
+//! Synchronous observations of the decode loop, and the probe's output poison write. No
+//! submits live here.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use aries_ioctl::MockComputeHook;
+use aries_ioctl::{AriesDevice, MockComputeHook};
 
 use super::{
     ARIES_A16_MAX, ARIES_A16_MIN, ARIES_TILE_OC, ArenaDispatchTrace, DispatchPhase, DispatchTrace,
@@ -106,6 +107,21 @@ impl M1Capture {
 }
 
 impl ShardedProj {
+    /// Write `byte` over every shard's output region with one host DMA per shard. The probe
+    /// calls this before each repeat, so output bytes the card does not store keep the poison
+    /// and fail the raw check. Returns the bytes written.
+    pub(crate) fn poison_outputs(&self, dev: &dyn AriesDevice, byte: u8) -> Result<usize> {
+        let mut total = 0;
+        for sh in &self.shards {
+            dev.dma_write(sh.out_ddr_addr, &vec![byte; sh.out_bytes])
+                .map_err(|e| {
+                    ExtRuntimeError::Validation(format!("{}: poison write: {e}", sh.name))
+                })?;
+            total += sh.out_bytes;
+        }
+        Ok(total)
+    }
+
     /// MockDevice invokes this at submit. Read the bytes staged by the real wave, run the
     /// simulator with unit scales to get integer codes, and populate mock DDR. The hook
     /// never sees the reference floats. The ordinary DMA and dequantization follow.

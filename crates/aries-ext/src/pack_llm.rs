@@ -16861,6 +16861,9 @@ pub(crate) mod tests {
         fail_submit_timeout: std::sync::atomic::AtomicBool,
         /// Flip one output byte on the read after the specified submit (1-based).
         corrupt_after_submit: Option<usize>,
+        /// Accept submits from this count on (1-based) without computing, like a card that
+        /// silently skips its stores.
+        skip_compute_from_submit: Option<usize>,
         fail_unpin: std::sync::atomic::AtomicBool,
         submit_count_override: Option<u32>,
         bar4_block_delay_ms: u64,
@@ -16890,6 +16893,7 @@ pub(crate) mod tests {
                 fail_reg_write_at: None,
                 fail_submit_timeout: std::sync::atomic::AtomicBool::new(false),
                 corrupt_after_submit: None,
+                skip_compute_from_submit: None,
                 fail_unpin: std::sync::atomic::AtomicBool::new(false),
                 submit_count_override: None,
                 bar4_block_delay_ms: 0,
@@ -17037,6 +17041,12 @@ pub(crate) mod tests {
             }
             if let Some(count) = self.submit_count_override {
                 return Ok(count);
+            }
+            if self
+                .skip_compute_from_submit
+                .is_some_and(|n| Self::count(&self.submit_calls) >= n)
+            {
+                return Ok(ops.len() as u32);
             }
             let posted = self.inner.submit_batch(ops);
             if self
@@ -18703,6 +18713,40 @@ pub(crate) mod tests {
             let shard = format!("layer_00_gate_up_proj_s{}.mxq", bad % 2);
             assert!(report.stopped.unwrap().contains(&shard));
         }
+    }
+
+    #[test]
+    fn m1_probe_poison_catches_a_warm_repeat_whose_stores_were_skipped() {
+        let pack = synthetic_mxqv8_qwen3_pack(&[2]);
+        let names = ["layer_00_gate_up_proj".to_string()];
+        let mut fault = FaultDevice::new(Arc::new(MockDevice::new()));
+        // The cold repeat's two waves compute; the warm repeat's waves store nothing, so the
+        // output regions would still hold the cold repeat's correct bytes without the poison.
+        fault.skip_compute_from_submit = Some(3);
+        let fault = Arc::new(fault);
+        let report =
+            crate::pack_probe::probe_with_mock(&pack.0, &names, &m1_probe_options(), || {
+                (fault.inner.clone(), fault.clone())
+            })
+            .unwrap();
+        assert_eq!(report.records.len(), 2);
+        let (cold, warm) = (&report.records[0], &report.records[1]);
+        assert!(cold.exact, "{cold:?}");
+        assert!(cold.poison_bytes > 0 && cold.poison_bytes == warm.poison_bytes);
+        assert!(!warm.exact);
+        assert!(warm.raw_mismatches > 0);
+        assert!(report.stopped.unwrap().contains("r1"));
+        // Each repeat writes the poison before its first submit.
+        let events = fault.events.lock().unwrap();
+        let first_submit = events
+            .iter()
+            .position(|e| matches!(e, DeviceEvent::Submit(_)))
+            .unwrap();
+        assert!(events[..first_submit].iter().any(|e| matches!(
+            e,
+            DeviceEvent::DmaWrite(_, len) if *len == cold.poison_bytes / 2
+        )));
+        assert_eq!(fault.inner.active_ddr_allocations(), 0);
     }
 
     #[test]
