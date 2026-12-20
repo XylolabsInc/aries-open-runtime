@@ -278,7 +278,10 @@ fn bos_prefix(
                     return Ok(None);
                 }
                 if let Some([prefix, body]) = post["single"].as_array().map(Vec::as_slice)
-                    && matches!(prefix["SpecialToken"]["id"].as_str(), Some("<s>" | "<|begin_of_text|>"))
+                    && matches!(
+                        prefix["SpecialToken"]["id"].as_str(),
+                        Some("<s>" | "<|begin_of_text|>" | "<|startoftext|>")
+                    )
                     && template_type_id_zero(&prefix["SpecialToken"])
                     && body["Sequence"]["id"] == "A"
                     && template_type_id_zero(&body["Sequence"])
@@ -470,7 +473,13 @@ impl SimpleTokenizer {
             };
             (BpeMode::SentencePieceBpe, SplitMode::None, false, fb)
         } else {
-            if model.byte_fallback.unwrap_or(false) || raw.decoder["type"] != "ByteLevel" {
+            let byte_level_decoder = raw.decoder["type"] == "ByteLevel"
+                || (raw.decoder["type"] == "Sequence"
+                    && matches!(
+                        raw.decoder["decoders"].as_array().map(Vec::as_slice),
+                        Some([only]) if only["type"] == "ByteLevel"
+                    ));
+            if model.byte_fallback.unwrap_or(false) || !byte_level_decoder {
                 return Err(unsupported("expected deterministic ByteLevel BPE"));
             }
             let nfc = !raw.normalizer.is_null();
