@@ -34,7 +34,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::archive::{
     EntryKind, FEATURE_A16_S8S8_V1, FEATURE_BATCHED_GEMM_V1, FEATURE_HADAMARD_BLOCK_V1,
-    HostTensorDtype, MxqPackArchive, validate_subgraph_activations,
+    FEATURE_W6_PLANES_V1, HostTensorDtype, MxqPackArchive, W6_A16_CODE_MAX, W6_PLANE_FACTOR,
+    validate_subgraph_activations,
 };
 use crate::error::{ExtRuntimeError, Result};
 use crate::schema::ArchFamily;
@@ -639,8 +640,13 @@ fn max_weight_row_l2_from_archive(
     mode: CoreMode,
     oc: usize,
     ic: usize,
+    w6: bool,
 ) -> Result<f32> {
     let weg = collect_weight_bytes_for_mode(archive, mode)?;
+    if w6 {
+        let (h, l) = unpack_aries_w6_planes(&weg, oc, ic)?;
+        return Ok(w6_guard_row_l2(&h, &l, oc, ic));
+    }
     let oc_blocks = oc.div_ceil(ARIES_TILE_OC);
     let ic_blocks = ic.div_ceil(ARIES_TILE_IC);
     let unit = checked_dimension(
@@ -804,6 +810,58 @@ fn unpack_aries_w2_fc(packed: &[u8], oc: usize, ic: usize, bank_interleave: bool
     unpack_aries_i8_fc(&i8_tiled, oc, ic, bank_interleave)
 }
 
+/// Split a W6 `@WEG` blob into its two planes' packed layouts. Per 64-output block the blob
+/// holds the W4 plane of the K-wide block (`K/64 * 2048` B, packed and bank-interleaved like a
+/// W4 projection) immediately followed by its W2 plane (`K/64 * 1024` B).
+fn split_w6_weg(weg: &[u8], oc: usize, ic: usize) -> Result<(Vec<u8>, Vec<u8>)> {
+    let oc_blocks = oc.div_ceil(ARIES_TILE_OC);
+    let ic_blocks = ic.div_ceil(ARIES_TILE_IC);
+    let (hb, lb) = (ic_blocks * 2048, ic_blocks * 1024);
+    let expected = oc_blocks.checked_mul(hb + lb);
+    if expected != Some(weg.len()) {
+        return Err(ExtRuntimeError::Validation(format!(
+            "unexpected W6 @WEG size {} for oc={oc}, ic={ic} (expected {expected:?})",
+            weg.len()
+        )));
+    }
+    let mut hp = Vec::with_capacity(oc_blocks * hb);
+    let mut lp = Vec::with_capacity(oc_blocks * lb);
+    for blk in weg.chunks_exact(hb + lb) {
+        hp.extend_from_slice(&blk[..hb]);
+        lp.extend_from_slice(&blk[hb..]);
+    }
+    Ok((hp, lp))
+}
+
+/// Decode a W6 `@WEG` blob into its row-major `[oc, ic]` W4 plane `h` and W2 plane `l`
+/// (codes `c = 4h + l`).
+fn unpack_aries_w6_planes(weg: &[u8], oc: usize, ic: usize) -> Result<(Vec<i8>, Vec<i8>)> {
+    let (hp, lp) = split_w6_weg(weg, oc, ic)?;
+    let bank_interleave = ic.div_ceil(ARIES_TILE_IC) * ARIES_TILE_IC >= 128;
+    Ok((
+        unpack_aries_w4_fc(&hp, oc, ic, bank_interleave),
+        unpack_aries_w2_fc(&lp, oc, ic, bank_interleave),
+    ))
+}
+
+/// `i30` guard norm of a W6 projection: `max_o sqrt(sum_k max(c^2, 16 h^2))` with `c = 4h + l`.
+/// With `||q||_2` times this under the guard, every partial sum the MAC forms over
+/// `[H | L] . [4q ; q]` stays inside `i30`: any subset of the W4-plane terms `4 h_k q_k`, and
+/// the whole W4 plane plus any subset of the W2-plane terms (Cauchy-Schwarz).
+fn w6_guard_row_l2(h: &[i8], l: &[i8], oc: usize, ic: usize) -> f32 {
+    let mut max_sq = 0u64;
+    for (hr, lr) in h.chunks_exact(ic).zip(l.chunks_exact(ic)).take(oc) {
+        let mut sq = 0u64;
+        for (&hv, &lv) in hr.iter().zip(lr) {
+            let h4 = i64::from(W6_PLANE_FACTOR) * i64::from(hv);
+            let c = h4 + i64::from(lv);
+            sq += (c * c).max(h4 * h4) as u64;
+        }
+        max_sq = max_sq.max(sq);
+    }
+    (max_sq as f64).sqrt() as f32
+}
+
 struct CpuSimLinear {
     w_q: Vec<i8>,
     params: Vec<PostMacParam>,
@@ -813,12 +871,16 @@ struct CpuSimLinear {
 }
 
 impl CpuSimLinear {
+    /// Decode the subgraph's `@WEG` and `@PRM`. A W6 subgraph (`w6`, from its
+    /// `w6_planes_v1` record) keeps rows `[h | l]` of `2 * ic` codes, matching the
+    /// `[4q ; q]` input the MAC sees, in the same order.
     fn from_archive(
         archive: &MxqArchive,
         mode: CoreMode,
         oc: usize,
         ic: usize,
         out_is_16: bool,
+        w6: bool,
     ) -> Result<Self> {
         let bundle = archive
             .bundles
@@ -854,10 +916,25 @@ impl CpuSimLinear {
         }
         let bits = weg.len() / unit;
         let bank_interleave = ic_blocks * ARIES_TILE_IC >= 128;
-        let w_q = match bits {
-            8 => unpack_aries_i8_fc(&weg, oc, ic, bank_interleave),
-            4 => unpack_aries_w4_fc(&weg, oc, ic, bank_interleave),
-            2 => unpack_aries_w2_fc(&weg, oc, ic, bank_interleave),
+        let (w_q, row_ic) = match bits {
+            6 if w6 => {
+                let (h, l) = unpack_aries_w6_planes(&weg, oc, ic)?;
+                let mut rows = Vec::with_capacity(2 * oc * ic);
+                for (hr, lr) in h.chunks_exact(ic).zip(l.chunks_exact(ic)) {
+                    rows.extend_from_slice(hr);
+                    rows.extend_from_slice(lr);
+                }
+                (rows, 2 * ic)
+            }
+            _ if w6 => {
+                return Err(ExtRuntimeError::Validation(format!(
+                    "W6-plane subgraph has a {bits}-bit sized @WEG ({} B for oc={oc}, ic={ic})",
+                    weg.len()
+                )));
+            }
+            8 => (unpack_aries_i8_fc(&weg, oc, ic, bank_interleave), ic),
+            4 => (unpack_aries_w4_fc(&weg, oc, ic, bank_interleave), ic),
+            2 => (unpack_aries_w2_fc(&weg, oc, ic, bank_interleave), ic),
             other => {
                 return Err(ExtRuntimeError::Validation(format!(
                     "unsupported ARIES weight bits={other}"
@@ -889,7 +966,7 @@ impl CpuSimLinear {
             w_q,
             params,
             oc,
-            ic,
+            ic: row_ic,
             out_is_16,
         })
     }
@@ -2509,7 +2586,14 @@ impl SharedIoArena {
                     let in_buf = self.in_buf_for_len(shard.in_bytes)?;
                     let dst = &mut in_buf.as_mut_slice()[..shard.in_bytes];
                     let t_quant = Instant::now();
-                    let inv_ratio = if shard.in_is_16 {
+                    let inv_ratio = if shard.w6 {
+                        quantize_input_dynamic_a16_w6(
+                            &input[..shard.k],
+                            shard.in_scale,
+                            max_w_l2,
+                            dst,
+                        )
+                    } else if shard.in_is_16 {
                         // Use one input and one accumulator guard for every shard reading this address.
                         quantize_input_dynamic_a16(&input[..shard.k], shard.in_scale, max_w_l2, dst)
                     } else {
@@ -2949,7 +3033,10 @@ struct ResidentSubgraph {
     exec_mode: CoreMode,
     /// The selected M=1 program can use fewer cores than its MXQv8 carrier.
     decode_exec_mode: CoreMode,
+    /// Logical input width; a W6 subgraph's device input holds `2k` channels `[4q ; q]`.
     k: usize,
+    /// W6 planes (`@MMA.mxcc_sim.w6_planes_v1`): A16 codes `|q| <= 8159`, input `[4q ; q]`.
+    w6: bool,
     n: usize,
     in_is_16: bool,
     out_is_16: bool,
@@ -3009,6 +3096,7 @@ fn validate_shared_inputs(shards: &[ResidentSubgraph]) -> Result<()> {
             shard.in_ddr_addr != 0
                 && shard.in_ddr_addr == other.in_ddr_addr
                 && (shard.in_is_16 != other.in_is_16
+                    || shard.w6 != other.w6
                     || shard.k != other.k
                     || shard.in_bytes != other.in_bytes
                     || shard.in_scale.to_bits() != other.in_scale.to_bits())
@@ -3054,7 +3142,7 @@ impl ShardedProj {
     fn validate_input_dimensions(&self) -> Result<()> {
         if let Some((first, rest)) = self.shards.split_first() {
             for shard in rest {
-                if shard.in_is_16 != first.in_is_16 {
+                if shard.in_is_16 != first.in_is_16 || shard.w6 != first.w6 {
                     return Err(ExtRuntimeError::Validation(format!(
                         "{}: input activation width differs from {}",
                         shard.name, first.name,
@@ -4406,6 +4494,7 @@ fn load_subgraph_archive(
     archive: &MxqArchive,
     allow_a16: bool,
     allow_batched: bool,
+    allow_w6: bool,
     backend: &PackBackend,
     dev: Option<&Arc<dyn AriesDevice>>,
     alloc: &mut BankAllocator,
@@ -4414,8 +4503,10 @@ fn load_subgraph_archive(
     bank_cap: BankCap,
 ) -> Result<ResidentSubgraph> {
     let tracing = trace.is_some();
-    validate_subgraph_activations(name, archive, allow_a16, allow_batched)?;
+    validate_subgraph_activations(name, archive, allow_a16, allow_batched, allow_w6)?;
     let exec_mode = select_pack_exec_mode(archive);
+    let w6_meta = archive.graph.w6_planes;
+    let w6 = w6_meta.is_some();
     let bundle = archive
         .bundles
         .first()
@@ -4451,10 +4542,22 @@ fn load_subgraph_archive(
     };
     let in_is_16 = archive.graph.in_act_bits == 16;
     let out_is_16 = archive.graph.out_act_bits == 16;
-    let (k, in_row_padded, in_bytes) = activation_size(in_desc, in_is_16, "input")?;
+    let (k_dev, in_row_padded, in_bytes) = activation_size(in_desc, in_is_16, "input")?;
     let (n, out_row_padded, out_bytes) = activation_size(out_desc, out_is_16, "output")?;
+    // A W6 subgraph's input holds `2K` channels `[4q ; q]`; `k` stays the logical width.
+    let k = match w6_meta {
+        Some(meta) if k_dev != 2 * meta.k || in_row_padded != 2 * k_dev => {
+            return Err(ExtRuntimeError::Validation(format!(
+                "{name}: W6 planes with K={} need a {}-channel A16 input, got {k_dev} channels ({in_row_padded} B)",
+                meta.k,
+                2 * meta.k
+            )));
+        }
+        Some(meta) => meta.k,
+        None => k_dev,
+    };
     let max_w_l2 = if in_is_16 {
-        max_weight_row_l2_from_archive(archive, exec_mode, n, k)?
+        max_weight_row_l2_from_archive(archive, exec_mode, n, k, w6)?
     } else {
         0.0
     };
@@ -4474,6 +4577,11 @@ fn load_subgraph_archive(
         if input_layout == GemmInputLayout::TileMajor {
             return Err(ExtRuntimeError::Validation(format!(
                 "{name}: unsupported batched input_layout TileMajor (rows={rows})"
+            )));
+        }
+        if w6 && input_layout != GemmInputLayout::PlanarTileMajor {
+            return Err(ExtRuntimeError::Validation(format!(
+                "{name}: W6 planes need the PlanarTileMajor batched input layout, got {input_layout:?} (rows={rows})"
             )));
         }
         let in_tile_bytes = if in_is_16 {
@@ -4564,7 +4672,7 @@ fn load_subgraph_archive(
     )?;
 
     if matches!(backend, PackBackend::CpuSim) {
-        let sim = CpuSimLinear::from_archive(archive, exec_mode, n, k, out_is_16)?;
+        let sim = CpuSimLinear::from_archive(archive, exec_mode, n, k, out_is_16, w6)?;
         let mut prefill_variants = Vec::new();
         if let Some(ref gv) = archive.graph.gemm_variants {
             for v in &gv.variants {
@@ -4586,6 +4694,7 @@ fn load_subgraph_archive(
             exec_mode,
             decode_exec_mode,
             k,
+            w6,
             n,
             in_is_16,
             out_is_16,
@@ -4869,6 +4978,7 @@ fn load_subgraph_archive(
         exec_mode,
         decode_exec_mode,
         k,
+        w6,
         n,
         in_is_16,
         out_is_16,
@@ -5487,6 +5597,7 @@ fn load_subgraph(
         &archive,
         allow_a16,
         false,
+        allow_a16,
         backend,
         dev,
         alloc,
@@ -5614,6 +5725,7 @@ fn load_sharded_proj_inner(
 ) -> Result<ShardedProj> {
     let allow_a16 = reader.has_required_feature(FEATURE_A16_S8S8_V1);
     let allow_batched = reader.has_required_feature(FEATURE_BATCHED_GEMM_V1);
+    let allow_w6 = reader.has_required_feature(FEATURE_W6_PLANES_V1);
     let bank_cap = bank_resident_cap(reader);
     let active_arena = io.filter(|a| a.shared_io_enabled);
     let effective_shared_io = io.map_or(shared_io, |a| a.shared_io_enabled);
@@ -5628,6 +5740,7 @@ fn load_sharded_proj_inner(
             &archive,
             allow_a16,
             allow_batched,
+            allow_w6,
             backend,
             dev,
             alloc,
@@ -5654,6 +5767,7 @@ fn load_sharded_proj_inner(
                 )));
             }
         }
+        check_w6_layer_meta(reader, base_name, std::slice::from_ref(&sg))?;
         return Ok(ShardedProj {
             shards: vec![sg],
             shared_io: effective_shared_io,
@@ -5692,6 +5806,7 @@ fn load_sharded_proj_inner(
             &archive,
             allow_a16,
             allow_batched,
+            allow_w6,
             backend,
             dev,
             alloc,
@@ -5727,6 +5842,7 @@ fn load_sharded_proj_inner(
     if shards.is_empty() {
         return Err(ExtRuntimeError::EntryNotFound(format!("{base_name}.mxq")));
     }
+    check_w6_layer_meta(reader, base_name, &shards)?;
     let proj = ShardedProj {
         shards,
         shared_io: effective_shared_io,
@@ -5734,6 +5850,51 @@ fn load_sharded_proj_inner(
     proj.validate_input_dimensions()?;
     validate_shared_inputs(&proj.shards)?;
     Ok(proj)
+}
+
+/// Cross-check the projection's `xylo_quant.layers[]` entry (when the pack has one) against its
+/// subgraphs: a W6 projection (`weight_bits = 6` with `w6_planes`) must consist of W6 subgraphs
+/// with the same `K`, and any other projection of none.
+fn check_w6_layer_meta(
+    reader: &MxqPackArchive,
+    base_name: &str,
+    shards: &[ResidentSubgraph],
+) -> Result<()> {
+    let Some(layer) = reader
+        .xylo_ext()
+        .xylo_quant
+        .as_ref()
+        .and_then(|q| q.layers.iter().find(|l| l.name == base_name))
+    else {
+        return Ok(());
+    };
+    let meta = layer.w6_planes;
+    if (layer.weight_bits == 6) != meta.is_some() {
+        return Err(ExtRuntimeError::Validation(format!(
+            "{base_name}: xylo_quant weight_bits={} disagrees with its w6_planes record",
+            layer.weight_bits
+        )));
+    }
+    for shard in shards {
+        let ok = match meta {
+            Some(m) => {
+                shard.w6
+                    && shard.k == m.k as usize
+                    && m.factor == W6_PLANE_FACTOR
+                    && m.a16_code_max == W6_A16_CODE_MAX
+            }
+            None => !shard.w6,
+        };
+        if !ok {
+            return Err(ExtRuntimeError::Validation(format!(
+                "{}: W6 planes record ({}, K={}) disagrees with xylo_quant layer {base_name} ({meta:?})",
+                shard.name,
+                if shard.w6 { "W6" } else { "not W6" },
+                shard.k
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[inline]
@@ -5785,6 +5946,74 @@ fn quantize_input_dynamic_a16(
     let inv_dyn = 1.0 / dyn_in;
     crate::host_simd::quantize_a16_tiles_into(x_f32, inv_dyn, dst_u8);
     dyn_in / in_scale.max(1e-12)
+}
+
+/// Quantize the `K` logical inputs of a W6 projection to A16 codes `|q| <= 8159` with the A16
+/// dynamic peak scaling, `max_w_l2` being the W6 guard norm ([`w6_guard_row_l2`]) so every
+/// partial sum over `[H | L] . [4q ; q]` stays inside `i30`. Returns `dyn_in`.
+fn quantize_w6_codes(x_f32: &[f32], max_w_l2: f32, dst_q: &mut [i32]) -> f32 {
+    let (amax, sum_sq) = crate::host_simd::amax_and_sum_sq_f64(x_f32);
+    let l2 = sum_sq.sqrt() as f32;
+    let guard_min = if max_w_l2 > 0.0 {
+        (l2 * max_w_l2) / ARIES_ACC_I30_GUARD_MAX
+    } else {
+        0.0
+    };
+    let code_max = W6_A16_CODE_MAX as f32;
+    let dyn_in = (amax / code_max).max(guard_min).max(1e-9);
+    let inv_dyn = 1.0 / dyn_in;
+    for (d, &v) in dst_q.iter_mut().zip(x_f32.iter()) {
+        *d = (v * inv_dyn).round().clamp(-code_max, code_max) as i32;
+    }
+    dyn_in
+}
+
+/// One A16 `PL_HL_S8S8` lane (`V = 256 * hi + lo`, `hi = (V + 128) >> 8`).
+#[inline]
+fn a16_lane_bytes(v: i32) -> (u8, u8) {
+    let vc = v.clamp(ARIES_A16_MIN, ARIES_A16_MAX);
+    let hi = (vc + 128) >> 8;
+    ((hi as i8) as u8, ((vc - 256 * hi) as i8) as u8)
+}
+
+/// Write the W6 subgraph input for `K = x_f32.len()` logical values: `2K` A16 channels in 128 B
+/// tiles, the first `K` holding `4q`, the last `K` holding `q` (`|q| <= 8159`). Returns
+/// `dyn_in / in_scale` like [`quantize_input_dynamic_a16`]. The host only quantizes and shifts
+/// the codes; the NPU adds both planes in one accumulator.
+fn quantize_input_dynamic_a16_w6(
+    x_f32: &[f32],
+    in_scale: f32,
+    max_w_l2: f32,
+    dst_u8: &mut [u8],
+) -> f32 {
+    let k = x_f32.len();
+    let mut q = vec![0i32; k];
+    let dyn_in = quantize_w6_codes(x_f32, max_w_l2, &mut q);
+    let k_tiles = k.div_ceil(ARIES_TILE_IC);
+    assert!(dst_u8.len() >= 2 * k_tiles * 128);
+    dst_u8[..2 * k_tiles * 128].fill(0);
+    for (i, &qv) in q.iter().enumerate() {
+        let (t, lane) = (i / ARIES_TILE_IC, i % ARIES_TILE_IC);
+        let (hi, lo) = a16_lane_bytes(W6_PLANE_FACTOR as i32 * qv);
+        dst_u8[t * 128 + lane] = hi;
+        dst_u8[t * 128 + 64 + lane] = lo;
+        let (hi, lo) = a16_lane_bytes(qv);
+        let tl = k_tiles + t;
+        dst_u8[tl * 128 + lane] = hi;
+        dst_u8[tl * 128 + 64 + lane] = lo;
+    }
+    dyn_in / in_scale.max(1e-12)
+}
+
+/// CPU-simulator form of [`quantize_input_dynamic_a16_w6`]: `dst_i32 = [4q ; q]` (`2K` codes).
+fn quantize_input_dynamic_a16_w6_i32(x_f32: &[f32], max_w_l2: f32, dst_i32: &mut [i32]) -> f32 {
+    let k = x_f32.len();
+    let (h4, q) = dst_i32[..2 * k].split_at_mut(k);
+    let dyn_in = quantize_w6_codes(x_f32, max_w_l2, q);
+    for (d, &qv) in h4.iter_mut().zip(q.iter()) {
+        *d = W6_PLANE_FACTOR as i32 * qv;
+    }
+    dyn_in
 }
 
 thread_local! {
@@ -5924,6 +6153,7 @@ fn run_sharded_proj_at_offset<const TRACE: bool>(
                             .iter()
                             .filter(|p| {
                                 p.in_is_16
+                                    && p.w6 == sh.w6
                                     && p.k == sh.k
                                     && p.in_bytes == sh.in_bytes
                                     && p.in_scale.to_bits() == sh.in_scale.to_bits()
@@ -5933,9 +6163,13 @@ fn run_sharded_proj_at_offset<const TRACE: bool>(
                     } else {
                         sh.max_w_l2
                     };
-                    x_q16.resize(sh.k, 0);
-                    let dyn_in =
-                        quantize_input_dynamic_a16_i32(&x_f32[..sh.k], guard_w_l2, &mut x_q16);
+                    let dyn_in = if sh.w6 {
+                        x_q16.resize(2 * sh.k, 0);
+                        quantize_input_dynamic_a16_w6_i32(&x_f32[..sh.k], guard_w_l2, &mut x_q16)
+                    } else {
+                        x_q16.resize(sh.k, 0);
+                        quantize_input_dynamic_a16_i32(&x_f32[..sh.k], guard_w_l2, &mut x_q16)
+                    };
                     let inv_ratio = dyn_in / sh.in_scale.max(1e-12);
                     sim.run_a16_into(&x_q16, &sh.out_scales, inv_ratio, &mut dst[off..off + sh.n]);
                 } else {
@@ -6231,13 +6465,16 @@ fn stage_batched_rows_into(
             dst
         };
         let in_is_16 = shard.in_is_16;
+        let w6 = shard.w6;
         let in_scale = shard.in_scale;
         let quant_chunk = |r_start: usize, dst_chunk: &mut [u8], ratio_chunk: &mut [f32]| {
             for (local_r, ratio_out) in ratio_chunk.iter_mut().enumerate() {
                 let r = r_start + local_r;
                 let x_row = &x_rows[r * k..(r + 1) * k];
                 let row_dst = &mut dst_chunk[local_r * row_bytes..(local_r + 1) * row_bytes];
-                *ratio_out = if in_is_16 {
+                *ratio_out = if w6 {
+                    quantize_input_dynamic_a16_w6(x_row, in_scale, max_w_l2, row_dst)
+                } else if in_is_16 {
                     quantize_input_dynamic_a16(x_row, in_scale, max_w_l2, row_dst)
                 } else {
                     let ratio = quantize_input_dynamic(x_row, in_scale, &mut row_dst[..k]);
@@ -9421,7 +9658,13 @@ fn gemma4_dimensions(reader: &MxqPackArchive) -> Result<Gemma4Dimensions> {
     let h = cfg.hidden_size;
     let base_max_in = checked_arena_bytes(
         h.max(max_inter).max(max_q),
-        a16_scale,
+        // W6 planes double the input channels (`[4q ; q]`).
+        a16_scale
+            * if reader.has_required_feature(FEATURE_W6_PLANES_V1) {
+                2
+            } else {
+                1
+            },
         "Gemma 4 input arena",
     )?;
     let base_max_out = checked_arena_bytes(
@@ -14578,6 +14821,21 @@ pub(crate) mod tests {
         entries: &[(&str, Vec<u8>)],
         declare_a16: bool,
     ) -> MxqPackArchive {
+        let features: &[&str] = if declare_a16 {
+            &[FEATURE_A16_S8S8_V1]
+        } else {
+            &[]
+        };
+        build_synthetic_mxqpack_with(entries, features, None)
+    }
+
+    /// [`build_synthetic_mxqpack_entries`] with explicit `required_features` (and their header
+    /// flags) and an optional `xylo_quant` section.
+    fn build_synthetic_mxqpack_with(
+        entries: &[(&str, Vec<u8>)],
+        features: &[&str],
+        xylo_quant: Option<crate::schema::XyloQuant>,
+    ) -> MxqPackArchive {
         use crate::archive::{
             BundleEntryMeta, CompressionKind, EntryKind, FLAG_HAS_A16_ACTIVATIONS,
             FLAG_HAS_XYLO_EXT, MXQP_MAGIC, MXQP_VERSION, MXQP_VERSION_EXTENDED, MxqPackManifest,
@@ -14633,14 +14891,21 @@ pub(crate) mod tests {
             "compiler_commit".into(),
             serde_json::Value::String("6061089".into()),
         );
-        let (version, flags, required_features) = if declare_a16 {
+        let (version, flags, required_features) = if features.is_empty() {
+            (MXQP_VERSION, FLAG_HAS_XYLO_EXT, Vec::new())
+        } else {
+            let mut flags = FLAG_HAS_XYLO_EXT;
+            if features.contains(&FEATURE_A16_S8S8_V1) {
+                flags |= FLAG_HAS_A16_ACTIVATIONS;
+            }
+            if features.contains(&FEATURE_BATCHED_GEMM_V1) {
+                flags |= crate::archive::FLAG_HAS_BATCHED_PREFILL;
+            }
             (
                 MXQP_VERSION_EXTENDED,
-                FLAG_HAS_XYLO_EXT | FLAG_HAS_A16_ACTIVATIONS,
-                vec![FEATURE_A16_S8S8_V1.into()],
+                flags,
+                features.iter().map(|f| (*f).to_string()).collect(),
             )
-        } else {
-            (MXQP_VERSION, FLAG_HAS_XYLO_EXT, Vec::new())
         };
         let manifest = MxqPackManifest {
             format_version: version,
@@ -14648,6 +14913,7 @@ pub(crate) mod tests {
             default_chunk_bytes: 64 * 1024 * 1024,
             xylo_ext: XyloExt {
                 xylo_arch: Some(arch),
+                xylo_quant,
                 ..XyloExt::default()
             },
             entries: entry_metas,
@@ -22144,6 +22410,7 @@ pub(crate) mod tests {
             &archive,
             false,
             true,
+            false,
             &PackBackend::Mock,
             Some(&dev),
             &mut alloc,
@@ -22554,6 +22821,7 @@ pub(crate) mod tests {
                 &archive,
                 false,
                 true,
+                false,
                 &PackBackend::Mock,
                 Some(&dev),
                 &mut alloc,
@@ -22735,6 +23003,7 @@ pub(crate) mod tests {
                     &archive,
                     false,
                     true,
+                    false,
                     &PackBackend::Mock,
                     Some(&dev),
                     &mut alloc,
@@ -22975,6 +23244,7 @@ pub(crate) mod tests {
                     &archive,
                     false,
                     true,
+                    false,
                     &PackBackend::Mock,
                     Some(&dev),
                     &mut alloc,
@@ -23320,6 +23590,426 @@ pub(crate) mod tests {
                 .build_multimodal_prompt_ids("a", 0, 0, Some(false))
                 .is_err()
         );
+    }
+
+    /// W6 fixture written by the compiler (`aries-open-compiler`, `mxcc-sim` test
+    /// `write_runtime_cpu_sim_fixture`): a Single A16/O16 W6 GEMM with `K = 256`, `N = 128` and an
+    /// M=4 prefill variant, the f32 inputs, the planar M=4 input bytes and the `AriesVm` O16 codes.
+    const W6_FIXTURE_MXQ: &[u8] = include_bytes!("../tests/fixtures/w6_k256_n128.mxq");
+    const W6_FIXTURE_IO: &[u8] = include_bytes!("../tests/fixtures/w6_k256_n128.io");
+
+    struct W6Fixture {
+        k: usize,
+        n: usize,
+        rows: usize,
+        m: usize,
+        x_dec: Vec<f32>,
+        codes_dec: Vec<i32>,
+        x_pre: Vec<f32>,
+        planar: Vec<u8>,
+        codes_pre: Vec<i32>,
+    }
+
+    fn w6_fixture() -> W6Fixture {
+        let io = W6_FIXTURE_IO;
+        assert_eq!(&io[..4], b"W6FX");
+        let u =
+            |i: usize| u32::from_le_bytes(io[4 + 4 * i..8 + 4 * i].try_into().unwrap()) as usize;
+        let (k, n, rows, m) = (u(0), u(1), u(2), u(3));
+        let mut off = 20usize;
+        let mut take = |len: usize| {
+            let s = &io[off..off + len];
+            off += len;
+            s
+        };
+        let f32s = |b: &[u8]| -> Vec<f32> {
+            b.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c))
+                .collect()
+        };
+        let i32s = |b: &[u8]| -> Vec<i32> {
+            b.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| i32::from_le_bytes(c))
+                .collect()
+        };
+        let x_dec = f32s(take(rows * k * 4));
+        let codes_dec = i32s(take(rows * n * 4));
+        let x_pre = f32s(take(m * k * 4));
+        let planar = take(m * 2 * k * 2).to_vec();
+        let codes_pre = i32s(take(m * n * 4));
+        assert_eq!(off, io.len());
+        W6Fixture {
+            k,
+            n,
+            rows,
+            m,
+            x_dec,
+            codes_dec,
+            x_pre,
+            planar,
+            codes_pre,
+        }
+    }
+
+    fn load_w6_fixture(allow_w6: bool) -> Result<ResidentSubgraph> {
+        let archive = MxqArchive::parse(W6_FIXTURE_MXQ)?;
+        let mut alloc = BankAllocator::new(4);
+        load_subgraph_archive(
+            "w6",
+            &archive,
+            true,
+            true,
+            allow_w6,
+            &PackBackend::CpuSim,
+            None,
+            &mut alloc,
+            None,
+            None,
+            BankCap::Budget,
+        )
+    }
+
+    fn decode_a16_tiles(raw: &[u8], channels: usize) -> Vec<i32> {
+        (0..channels)
+            .map(|i| {
+                decode_a16_s8s8_lane(
+                    raw[i / 64 * 128 + i % 64] as i8,
+                    raw[i / 64 * 128 + 64 + i % 64] as i8,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn w6_metadata_is_required_and_marks_the_subgraph() {
+        let archive = MxqArchive::parse(W6_FIXTURE_MXQ).unwrap();
+        assert_eq!(
+            archive.graph.w6_planes,
+            Some(aries_mxq::W6PlanesMeta {
+                k: 256,
+                factor: 4,
+                a16_code_max: 8159
+            })
+        );
+        let err = load_w6_fixture(false)
+            .err()
+            .expect("needs the feature")
+            .to_string();
+        assert!(err.contains(FEATURE_W6_PLANES_V1), "{err}");
+        let sg = load_w6_fixture(true).unwrap();
+        assert!(sg.w6 && sg.in_is_16 && sg.out_is_16);
+        assert_eq!((sg.k, sg.n, sg.in_bytes), (256, 128, 1024));
+        assert_eq!(sg.in_scale, 1.0 / 8159.0);
+        let var = sg.variant_for_rows(4).expect("prefill variant");
+        assert_eq!((var.in_row_bytes, var.in_bytes), (1024, 4096));
+        // The guard norm covers the W4-plane partial sums and the composite codes.
+        let weg = collect_weight_bytes_for_mode(&archive, sg.exec_mode).unwrap();
+        let (h, l) = unpack_aries_w6_planes(&weg, 128, 256).unwrap();
+        assert_eq!(sg.max_w_l2, w6_guard_row_l2(&h, &l, 128, 256));
+        assert!(h.iter().all(|v| (-8..=7).contains(v)) && l.iter().all(|v| (-2..=1).contains(v)));
+        // A plain W6-sized blob is never taken for W6 without the record.
+        assert!(max_weight_row_l2_from_archive(&archive, sg.exec_mode, 128, 256, false).is_err());
+        assert!(CpuSimLinear::from_archive(&archive, sg.exec_mode, 128, 256, true, false).is_err());
+    }
+
+    #[test]
+    fn w6_cpu_sim_matches_aries_vm_bit_exact() {
+        let fx = w6_fixture();
+        let sg = load_w6_fixture(true).unwrap();
+        let sim = sg.cpu_sim.as_ref().unwrap();
+        let ones = vec![1.0f32; fx.n];
+        let mut xq = vec![0i32; 2 * fx.k];
+        let mut dst = vec![0.0f32; fx.n];
+        for (x, codes) in [(&fx.x_dec, &fx.codes_dec), (&fx.x_pre, &fx.codes_pre)] {
+            for (r, row) in x.chunks_exact(fx.k).enumerate() {
+                quantize_input_dynamic_a16_w6_i32(row, sg.max_w_l2, &mut xq);
+                sim.run_a16_into(&xq, &ones, 1.0, &mut dst);
+                let want: Vec<f32> = codes[r * fx.n..(r + 1) * fx.n]
+                    .iter()
+                    .map(|&c| c as f32)
+                    .collect();
+                assert_eq!(dst, want, "row {r}");
+            }
+        }
+        // The projection-level CPU simulator dequantizes the same codes.
+        let proj = ShardedProj {
+            shards: vec![load_w6_fixture(true).unwrap()],
+            shared_io: false,
+        };
+        let mut out = vec![0.0f32; fx.rows * fx.n];
+        let mut npu_ns = 0u64;
+        run_sharded_proj_batched::<false>(
+            &proj,
+            fx.rows,
+            &fx.x_dec,
+            &PackBackend::CpuSim,
+            None,
+            None,
+            1000,
+            &mut out,
+            &mut npu_ns,
+        )
+        .unwrap();
+        for r in 0..fx.rows {
+            let row = &fx.x_dec[r * fx.k..(r + 1) * fx.k];
+            let amax = row.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+            let inv_ratio = (amax / 8159.0) / sg.in_scale;
+            for o in 0..fx.n {
+                let want = (fx.codes_dec[r * fx.n + o] as f32) * (sg.out_scales[o] * inv_ratio);
+                assert_eq!(
+                    out[r * fx.n + o].to_bits(),
+                    want.to_bits(),
+                    "row {r} ch {o}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn w6_input_prep_writes_both_planes_for_decode_and_prefill() {
+        let fx = w6_fixture();
+        let sg = load_w6_fixture(true).unwrap();
+        // M=1: 2K A16 channels, `4q` then `q`, with the A16 code limit 8159.
+        for row in fx.x_dec.chunks_exact(fx.k) {
+            let mut dst = vec![0xa5u8; sg.in_bytes];
+            let ratio = quantize_input_dynamic_a16_w6(row, sg.in_scale, sg.max_w_l2, &mut dst);
+            let mut xq = vec![0i32; 2 * fx.k];
+            let dyn_in = quantize_input_dynamic_a16_w6_i32(row, sg.max_w_l2, &mut xq);
+            assert_eq!(ratio, dyn_in / sg.in_scale.max(1e-12));
+            assert_eq!(decode_a16_tiles(&dst, 2 * fx.k), xq);
+            let (h4, q) = xq.split_at(fx.k);
+            assert!(q.iter().all(|v| v.abs() <= 8159));
+            assert_eq!(q.iter().map(|v| v.abs()).max(), Some(8159));
+            assert!(h4.iter().zip(q).all(|(&a, &b)| a == 4 * b));
+        }
+        // Prefill: the staged planar bytes are exactly what the compiler fed AriesVm.
+        let var = sg.variant_for_rows(fx.m).unwrap();
+        let mut dst = vec![0u8; var.in_bytes];
+        let mut scratch = Vec::new();
+        let ratios = stage_batched_rows_into(
+            &sg,
+            var,
+            fx.m,
+            &fx.x_pre,
+            sg.max_w_l2,
+            &mut dst,
+            &mut scratch,
+        );
+        assert_eq!(dst, fx.planar);
+        assert_eq!(ratios.len(), fx.m);
+        // The i30 guard binds when the weight norm is large: ||q||_2 * norm <= guard.
+        let heavy = 1.0e6f32;
+        let mut xq = vec![0i32; 2 * fx.k];
+        let dyn_in = quantize_input_dynamic_a16_w6_i32(&fx.x_dec[..fx.k], heavy, &mut xq);
+        let l2: f64 = fx.x_dec[..fx.k]
+            .iter()
+            .map(|&v| f64::from(v / dyn_in).powi(2))
+            .sum();
+        assert!(l2.sqrt() as f32 * heavy <= ARIES_ACC_I30_GUARD_MAX * 1.001);
+        assert!(xq[fx.k..].iter().all(|v| v.abs() < 8159));
+    }
+
+    #[test]
+    fn w6_planar_layout_matches_the_per_plane_chunk_list() {
+        // K = 3072: each plane has a 32-tile and a 16-tile chunk, so the compiler's chunks are
+        // [32, 16 | 32, 16] while the runtime repacks in super_lim = 32 steps. Both are even, so
+        // the parity-major layout (all even tiles ascending, then all odd) is the same.
+        let (m, kp) = (4usize, 96usize);
+        let row_major: Vec<u8> = (0..m * kp * 128).map(|i| (i * 7 + i / 128) as u8).collect();
+        let mut got = vec![0u8; row_major.len()];
+        pack_batched_planar_tile_major_into(&row_major, m, kp, true, 32, &mut got);
+        let mut want = Vec::with_capacity(row_major.len());
+        for parity in 0..2 {
+            let mut s = 0usize;
+            for c in [32usize, 16, 32, 16] {
+                for j in 0..c / 2 {
+                    let kt = s + parity + 2 * j;
+                    for half in [0usize, 64] {
+                        for r in 0..m {
+                            let o = (r * kp + kt) * 128 + half;
+                            want.extend_from_slice(&row_major[o..o + 64]);
+                        }
+                    }
+                }
+                s += c;
+            }
+        }
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn w6_pack_feature_and_layer_record_are_cross_checked_on_mock() {
+        use crate::schema::{LayerQuantMeta, QuantMethodTag, QuantScheme, W6PlanesMeta, XyloQuant};
+        let fx = w6_fixture();
+        let layer = |bits: u8, w6: bool| XyloQuant {
+            scheme: QuantScheme::MixedBit,
+            default_weight_bits: 8,
+            default_act_bits: 16,
+            default_group_size: 0,
+            layers: vec![LayerQuantMeta {
+                name: "layer_00_o_proj".into(),
+                weight_bits: bits,
+                act_bits: 16,
+                group_size: 0,
+                method: QuantMethodTag::Gptq,
+                scales: Vec::new(),
+                zero_points: Vec::new(),
+                smooth_scales: Vec::new(),
+                outlier_channels: Vec::new(),
+                w6_planes: w6.then_some(W6PlanesMeta {
+                    k: 256,
+                    factor: 4,
+                    a16_code_max: 8159,
+                }),
+            }],
+        };
+        let entries = [("layer_00_o_proj.mxq", W6_FIXTURE_MXQ.to_vec())];
+        let all = [
+            FEATURE_A16_S8S8_V1,
+            FEATURE_BATCHED_GEMM_V1,
+            FEATURE_W6_PLANES_V1,
+        ];
+        let load = |reader: &MxqPackArchive| {
+            let mut alloc = BankAllocator::new(4);
+            load_sharded_proj(
+                reader,
+                "layer_00_o_proj",
+                &PackBackend::CpuSim,
+                None,
+                &mut alloc,
+                None,
+                false,
+            )
+        };
+        let good = build_synthetic_mxqpack_with(&entries, &all, Some(layer(6, true)));
+        assert!(load(&good).is_ok());
+        assert!(good.read_mxq_subgraph("layer_00_o_proj.mxq").is_ok());
+        let no_feature = build_synthetic_mxqpack_with(
+            &entries,
+            &[FEATURE_A16_S8S8_V1, FEATURE_BATCHED_GEMM_V1],
+            None,
+        );
+        assert!(
+            load(&no_feature)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains(FEATURE_W6_PLANES_V1)
+        );
+        assert!(no_feature.read_mxq_subgraph("layer_00_o_proj.mxq").is_err());
+        let wrong_layer = build_synthetic_mxqpack_with(&entries, &all, Some(layer(8, false)));
+        assert!(load(&wrong_layer).err().unwrap().to_string().contains("W6"));
+        let half_record = build_synthetic_mxqpack_with(&entries, &all, Some(layer(6, false)));
+        assert!(load(&half_record).is_err());
+
+        // Mock device: the staged inputs and the dequantized outputs follow the compiler layout.
+        let mock = Arc::new(MockDevice::new());
+        let dev: Arc<dyn AriesDevice> = mock.clone();
+        dev.lock_cores(CoreSelection::all(), LockCoreMode::All)
+            .unwrap();
+        let mut alloc = BankAllocator::new(4);
+        let mut io = SharedIoArena::new(&dev, &mut alloc, 4096, 4096, false, true).unwrap();
+        let proj = load_sharded_proj(
+            &good,
+            "layer_00_o_proj",
+            &PackBackend::Mock,
+            Some(&dev),
+            &mut alloc,
+            Some(&io),
+            true,
+        )
+        .unwrap();
+        let sg = load_w6_fixture(true).unwrap();
+        let (in_addr, out_addr) = (proj.shards[0].in_ddr_addr, proj.shards[0].out_ddr_addr);
+        // Decode: check the 2K-channel input, answer with the VM codes of that row.
+        for r in 0..fx.rows {
+            let row = fx.x_dec[r * fx.k..(r + 1) * fx.k].to_vec();
+            let mut xq = vec![0i32; 2 * fx.k];
+            quantize_input_dynamic_a16_w6_i32(&row, sg.max_w_l2, &mut xq);
+            let codes = fx.codes_dec[r * fx.n..(r + 1) * fx.n].to_vec();
+            mock.set_compute_hook(Arc::new(move |_sel, _cq, mem| {
+                let mut input = vec![0u8; 1024];
+                mem.read(in_addr, &mut input);
+                assert_eq!(decode_a16_tiles(&input, 512), xq, "staged W6 input");
+                let mut output = vec![0u8; 256];
+                for (o, &c) in codes.iter().enumerate() {
+                    let (hi, lo) = encode_a16_s8s8_lane(c);
+                    output[o / 64 * 128 + o % 64] = hi as u8;
+                    output[o / 64 * 128 + 64 + o % 64] = lo as u8;
+                }
+                mem.write(out_addr, &output);
+            }));
+            let mut out = vec![0.0f32; fx.n];
+            let mut npu_ns = 0u64;
+            run_sharded_proj::<false>(
+                &proj,
+                &row,
+                &PackBackend::Mock,
+                Some(&dev),
+                Some(&mut io),
+                1000,
+                &mut out,
+                &mut npu_ns,
+            )
+            .unwrap();
+            let amax = row.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+            let inv_ratio = (amax / 8159.0) / sg.in_scale;
+            for o in 0..fx.n {
+                let want = (fx.codes_dec[r * fx.n + o] as f32) * (sg.out_scales[o] * inv_ratio);
+                assert_eq!(out[o].to_bits(), want.to_bits(), "decode row {r} ch {o}");
+            }
+        }
+        // Prefill M=4: the planar input equals the compiler's bytes; outputs are the VM codes.
+        let planar = fx.planar.clone();
+        let codes_pre = fx.codes_pre.clone();
+        let (m, n) = (fx.m, fx.n);
+        mock.set_compute_hook(Arc::new(move |_sel, _cq, mem| {
+            let mut input = vec![0u8; planar.len()];
+            mem.read(in_addr, &mut input);
+            assert_eq!(input, planar, "staged W6 prefill input");
+            // PlanarPerOcTile: [oc_tile][HI: M x 64][LO: M x 64].
+            let mut output = vec![0u8; m * n * 2];
+            for r in 0..m {
+                for o in 0..n {
+                    let (hi, lo) = encode_a16_s8s8_lane(codes_pre[r * n + o]);
+                    let base = o / 64 * (m * 128);
+                    output[base + r * 64 + o % 64] = hi as u8;
+                    output[base + m * 64 + r * 64 + o % 64] = lo as u8;
+                }
+            }
+            mem.write(out_addr, &output);
+        }));
+        let mut out = vec![0.0f32; fx.m * fx.n];
+        let mut npu_ns = 0u64;
+        run_sharded_proj_batched::<false>(
+            &proj,
+            fx.m,
+            &fx.x_pre,
+            &PackBackend::Mock,
+            Some(&dev),
+            Some(&mut io),
+            1000,
+            &mut out,
+            &mut npu_ns,
+        )
+        .unwrap();
+        for r in 0..fx.m {
+            let row = &fx.x_pre[r * fx.k..(r + 1) * fx.k];
+            let amax = row.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+            let inv_ratio = (amax / 8159.0) / sg.in_scale;
+            for o in 0..fx.n {
+                let want = (fx.codes_pre[r * fx.n + o] as f32) * (sg.out_scales[o] * inv_ratio);
+                assert_eq!(
+                    out[r * fx.n + o].to_bits(),
+                    want.to_bits(),
+                    "prefill row {r} ch {o}"
+                );
+            }
+        }
     }
 }
 

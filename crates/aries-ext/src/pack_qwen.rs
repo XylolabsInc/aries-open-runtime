@@ -15,7 +15,7 @@ use aries_ioctl::{AriesDevice, CoreSelection, LockCoreMode};
 use aries_rt::{AriesRuntime, SimpleTokenizer};
 use serde_json::Value;
 
-use crate::archive::{FEATURE_A16_S8S8_V1, MxqPackArchive};
+use crate::archive::{FEATURE_A16_S8S8_V1, FEATURE_W6_PLANES_V1, MxqPackArchive};
 use crate::error::{ExtRuntimeError, Result};
 use crate::pack_llm::{
     BankAllocator, DispatchCounters, DispatchPhase, DispatchReport, DispatchTraceFile, FlatKvCache,
@@ -570,7 +570,13 @@ impl QwenLlamaPackConfig {
                 .max(self.intermediate_size)
                 .max(self.q_dim)
                 .max(gdn.val_dim),
-            a16_scale,
+            // W6 planes double the input channels (`[4q ; q]`).
+            a16_scale
+                * if reader.has_required_feature(FEATURE_W6_PLANES_V1) {
+                    2
+                } else {
+                    1
+                },
             "Qwen/Llama input arena",
         )?;
         let base_max_out = checked_arena_bytes(

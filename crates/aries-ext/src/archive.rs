@@ -42,12 +42,65 @@ pub const FEATURE_HADAMARD_BLOCK_V1: &str = "hadamard_block_v1";
 pub const FEATURE_A16_S8S8_V1: &str = "a16_s8s8_v1";
 /// Manifest `required_features` token for dual-variant MXQv8 batched prefill GEMM subgraphs.
 pub const FEATURE_BATCHED_GEMM_V1: &str = "batched_gemm_v1";
+/// Manifest `required_features` token for W6-plane projections: a W4 and a W2 weight plane
+/// concatenated along `K`, fed host-written A16 input `[4q ; q]` with `|q| <= 8159`.
+pub const FEATURE_W6_PLANES_V1: &str = "w6_planes_v1";
+/// W4-plane weight of a W6 projection this runtime executes.
+pub(crate) const W6_PLANE_FACTOR: u32 = 4;
+/// A16 input code limit of a W6 projection this runtime executes (`4 * 8159 <= 32639`).
+pub(crate) const W6_A16_CODE_MAX: u32 = 8159;
+
+/// Check a subgraph's `@MMA.mxcc_sim.w6_planes_v1` record against what this runtime executes:
+/// the W6 feature, A16 input, factor 4, code limit 8159, `K` a multiple of 128 and an input of
+/// exactly `2K` channels. The record, never the blob sizes, marks a W6 subgraph.
+fn validate_w6_planes(name: &str, archive: &MxqArchive<'_>, allow_w6: bool) -> Result<()> {
+    let Some(w6) = archive.graph.w6_planes else {
+        return Ok(());
+    };
+    if !allow_w6 {
+        return Err(ExtRuntimeError::Validation(format!(
+            "{name}: W6-plane subgraphs require MXQP v2 feature {FEATURE_W6_PLANES_V1}"
+        )));
+    }
+    if archive.graph.in_act_bits != 16 {
+        return Err(ExtRuntimeError::Validation(format!(
+            "{name}: W6-plane subgraphs need in_act_bits=16"
+        )));
+    }
+    if w6.factor != W6_PLANE_FACTOR || w6.a16_code_max != W6_A16_CODE_MAX {
+        return Err(ExtRuntimeError::Validation(format!(
+            "{name}: unsupported W6 planes factor={} a16_code_max={} (this runtime executes factor={W6_PLANE_FACTOR}, a16_code_max={W6_A16_CODE_MAX})",
+            w6.factor, w6.a16_code_max
+        )));
+    }
+    if !w6.k.is_multiple_of(128) {
+        return Err(ExtRuntimeError::Validation(format!(
+            "{name}: W6 planes need K to be a multiple of 128, got {}",
+            w6.k
+        )));
+    }
+    for bundle in &archive.bundles {
+        for tensor in &bundle.inputs {
+            if tensor.checked_logical_elements() != Some(2 * w6.k) {
+                return Err(ExtRuntimeError::Validation(format!(
+                    "{name}: W6 planes with K={} need a {}-channel input, tensor '{}' has {:?}",
+                    w6.k,
+                    2 * w6.k,
+                    tensor.name,
+                    tensor.logical_shape
+                )));
+            }
+        }
+    }
+    Ok(())
+}
 
 pub(crate) fn validate_subgraph_activations(
     name: &str,
     archive: &MxqArchive<'_>,
     allow_a16: bool,
     allow_batched: bool,
+    allow_w6: bool,
 ) -> Result<()> {
     let in_bits = archive.graph.in_act_bits;
     let out_bits = archive.graph.out_act_bits;
@@ -56,6 +109,7 @@ pub(crate) fn validate_subgraph_activations(
             "{name}: A16/O16 subgraphs require MXQP v2 feature {FEATURE_A16_S8S8_V1}"
         )));
     }
+    validate_w6_planes(name, archive, allow_w6)?;
     if let Some(ref gv) = archive.graph.gemm_variants {
         if !allow_batched {
             return Err(ExtRuntimeError::Validation(format!(
@@ -595,6 +649,7 @@ impl MxqPackArchive {
                 if feat != FEATURE_HADAMARD_BLOCK_V1
                     && feat != FEATURE_A16_S8S8_V1
                     && feat != FEATURE_BATCHED_GEMM_V1
+                    && feat != FEATURE_W6_PLANES_V1
                 {
                     return Err(ExtRuntimeError::Validation(format!(
                         "unsupported MXQP required_feature '{feat}'"
@@ -829,6 +884,7 @@ impl MxqPackArchive {
             &MxqArchive::parse(&data)?,
             self.has_required_feature(FEATURE_A16_S8S8_V1),
             self.has_required_feature(FEATURE_BATCHED_GEMM_V1),
+            self.has_required_feature(FEATURE_W6_PLANES_V1),
         )?;
         Ok(data)
     }
@@ -951,6 +1007,7 @@ impl MxqPackArchive {
 
         let allow_a16 = self.has_required_feature(FEATURE_A16_S8S8_V1);
         let allow_batched = self.has_required_feature(FEATURE_BATCHED_GEMM_V1);
+        let allow_w6 = self.has_required_feature(FEATURE_W6_PLANES_V1);
         for ent in &self.manifest.entries {
             let data = self.read_entry(&ent.name)?;
             let sha = hex_encode(&sha256_bytes(&data));
@@ -967,6 +1024,7 @@ impl MxqPackArchive {
                     &MxqArchive::parse(&data)?,
                     allow_a16,
                     allow_batched,
+                    allow_w6,
                 )?;
             }
         }
