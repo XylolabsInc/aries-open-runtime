@@ -23770,6 +23770,57 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn w6_m1_probe_poison_and_mock_hook_read_both_planes() {
+        let fx = w6_fixture();
+        let mut sh = load_w6_fixture(true).unwrap();
+        sh.in_ddr_addr = ARIES_DRAM_BASE;
+        sh.out_ddr_addr = ARIES_DRAM_BASE + 0x10_0000;
+        let row = &fx.x_dec[..fx.k];
+        let want = &fx.codes_dec[..fx.n];
+        // Stage the row as the decode wave does: `4q` then `q`, A16 code limit 8159.
+        let mut staged = vec![0u8; sh.in_bytes];
+        let inv_ratio = quantize_input_dynamic_a16_w6(row, sh.in_scale, sh.max_w_l2, &mut staged);
+        let reference: Vec<f32> = want
+            .iter()
+            .zip(&sh.out_scales)
+            .map(|(&c, &s)| c as f32 * (s * inv_ratio))
+            .collect();
+        // The poison write recovers every code at the W6 staging scale and complements it.
+        let dev = MockDevice::new();
+        let mut capture = m1_probe::M1Capture {
+            reference: reference.clone(),
+            ..Default::default()
+        };
+        capture
+            .poison(&dev, &DdrKeepSwitch::new(), &sh, row)
+            .unwrap();
+        let mut poison = vec![0; sh.out_bytes];
+        dev.dma_read(sh.out_ddr_addr, &mut poison).unwrap();
+        let complement: Vec<u8> = poison.iter().map(|b| !b).collect();
+        assert_eq!(decode_a16_tiles(&complement, fx.n), want);
+        // The mock hook simulates both staged planes, and the probe check accepts its bytes.
+        let cpu = ShardedProj {
+            shards: vec![load_w6_fixture(true).unwrap()],
+            shared_io: false,
+        };
+        let proj = ShardedProj {
+            shards: vec![sh],
+            shared_io: false,
+        };
+        let sh = &proj.shards[0];
+        let mut mem = aries_ioctl::MockMemorySpace::default();
+        mem.write(sh.in_ddr_addr, &staged);
+        proj.m1_mock_hook(cpu)(&CoreSelection::from_bitmask(0x21), None, &mut mem);
+        let mut raw = vec![0; sh.out_bytes];
+        mem.read(sh.out_ddr_addr, &mut raw);
+        assert_eq!(decode_a16_tiles(&raw, fx.n), want);
+        let mut got = vec![0.0; fx.n];
+        sh.dequant_m1(&raw, inv_ratio, &mut got);
+        assert_eq!(got, reference);
+        capture.check(sh, 0, inv_ratio, &raw, &got).unwrap();
+    }
+
+    #[test]
     fn w6_input_prep_writes_both_planes_for_decode_and_prefill() {
         let fx = w6_fixture();
         let sg = load_w6_fixture(true).unwrap();

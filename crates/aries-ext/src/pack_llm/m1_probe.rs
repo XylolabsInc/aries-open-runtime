@@ -15,7 +15,7 @@ use super::{
     ARIES_A16_MAX, ARIES_A16_MIN, ARIES_TILE_OC, ArenaDispatchTrace, BANK_STRIDE, DispatchPhase,
     DispatchTrace, ResidentSubgraph, ShardedProj, SharedIoArena, TraceContext,
     core_seq_to_imem_addr, decode_a16_s8s8_lane, encode_a16_s8s8_lane, quantize_input_dynamic,
-    quantize_input_dynamic_a16_i32,
+    quantize_input_dynamic_a16_i32, quantize_w6_codes,
 };
 use crate::error::{ExtRuntimeError, Result};
 use crate::pack_probe::{
@@ -145,7 +145,10 @@ impl M1Capture {
         sh: &ResidentSubgraph,
         input: &[f32],
     ) -> Result<()> {
-        let inv_ratio = if sh.in_is_16 {
+        let inv_ratio = if sh.w6 {
+            // W6 planes stage `[4q ; q]` with the A16 code limit 8159.
+            quantize_w6_codes(&input[..sh.k], sh.max_w_l2, &mut []) / sh.in_scale.max(1e-12)
+        } else if sh.in_is_16 {
             quantize_input_dynamic_a16_i32(&input[..sh.k], sh.max_w_l2, &mut [])
                 / sh.in_scale.max(1e-12)
         } else {
@@ -230,7 +233,8 @@ impl ShardedProj {
 
     /// MockDevice invokes this at submit. Read the bytes staged by the real wave, run the
     /// simulator with unit scales to get integer codes, and populate mock DDR. The hook
-    /// never sees the reference floats. The ordinary DMA and dequantization follow.
+    /// never sees the reference floats. The ordinary DMA and dequantization follow. A W6
+    /// shard's staged input holds both planes (`2k` A16 channels), which its simulator reads.
     pub(crate) fn m1_mock_hook(&self, cpu: ShardedProj) -> MockComputeHook {
         let addresses: Vec<_> = self
             .shards
@@ -256,7 +260,7 @@ impl ShardedProj {
                     .flat_map(|tile| {
                         (0..64).map(|i| decode_a16_s8s8_lane(tile[i] as i8, tile[64 + i] as i8))
                     })
-                    .take(sh.k)
+                    .take(if sh.w6 { 2 * sh.k } else { sh.k })
                     .collect();
                 sim.run_a16_into(&x, &[], 1.0, &mut codes);
             } else {
