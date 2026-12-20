@@ -17,44 +17,56 @@
   <a href="https://github.com/XylolabsInc/aries-open-runtime/blob/main/docs/README.md"><img src="https://img.shields.io/badge/docs-read-007ec6" alt="Documentation"></a>
 </p>
 
-Pure-Rust runtime (`aries-rt` and `libaries_open_rt`) for Mobilint ARIES (MLA100) over [aries-open-driver](https://github.com/XylolabsInc/aries-open-driver). Install the prebuilt Linux `x86_64` binary in one command (no Rust toolchain needed):
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/XylolabsInc/aries-open-runtime/main/scripts/install.sh | bash -s -- --prebuilt
-```
-
-Or build from source and run a published `.mxqpack` LLM:
-
-```sh
-git clone https://github.com/XylolabsInc/aries-open-runtime.git && cd aries-open-runtime
-./scripts/install.sh
-./scripts/run-hf.sh --prompt "Hello" --max-tokens 64
-```
-
-Pass `--mock` or `--cpu-sim` to `scripts/run-hf.sh` (or `aries-rt`) to run without hardware.
-
-[Hugging Face collection](https://huggingface.co/collections/Xylolabs/mobilint-npu-6b21e5f45f42de7cebea5038) · [Xylolabs](https://xylolabs.com)
+`aries-rt` runs MXQ models and MXQP bundles on Mobilint ARIES (MLA100).
+The mock backend exercises DMA, scheduling and text generation with built-in fixtures.
 
 ## Install and start
 
-Prebuilt Linux `x86_64` binaries need no Rust toolchain (`--prebuilt`); building from source requires Rust 1.98+ (Edition 2024). On Linux hardware, install [aries-open-driver](https://github.com/XylolabsInc/aries-open-driver) first (`sudo ./install.sh`).
+On Linux x86-64, use Git, Bash, curl, tar and `sha256sum` or `shasum`. The
+installer verifies the release archive, installs to `~/.local/bin` by default
+and runs `aries-rt selftest --mock`.
 
 ```sh
-./scripts/install.sh --prebuilt      # downloads verified Linux x86_64 release tarball to ~/.local/bin
-./scripts/install.sh                 # builds release aries-rt, installs to ~/.local/bin, runs selftest --mock
-./scripts/install.sh --with-ffi      # also installs libaries_open_rt and aries_open_rt.h
-
-aries-rt info                        # check /dev/aries0 identity, FAST_ABI, and hwmon (add --mock offline)
-aries-rt selftest                    # hardware DDR/DMA/scheduler self-test (add --mock offline)
+git clone --depth 1 https://github.com/XylolabsInc/aries-open-runtime.git && cd aries-open-runtime &&
+./scripts/install.sh --prebuilt &&
+"${PREFIX:-$HOME/.local}/bin/aries-rt" info --mock --json
 ```
 
-To run a published Hugging Face `.mxqpack` directly (`Xylolabs/Qwen3-1.7B-Mobilint-ARIES` by default):
+For the CLI examples below, run `export PATH="${PREFIX:-$HOME/.local}/bin:$PATH"`.
+To install the C library and header, build from source with `./scripts/install.sh --with-ffi`.
+
+## Quickstart for agents
+
+From the checkout, use Bash, Rust 1.98+ (Cargo), a C compiler and Make.
+The source installer runs the same mock self-test as the release installer.
+
+```sh
+prefix=$(mktemp -d "${TMPDIR:-/tmp}/aries-open-runtime.XXXXXX") &&
+CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$prefix/target}" ./scripts/install.sh --prefix "$prefix" >&2 &&
+"$prefix/bin/aries-rt" info --mock --json
+```
+
+Expect exit 0 and JSON with `"backend": "mock-aries-mla100"` on stdout.
+Stop on a nonzero exit. No card or model download is needed.
+Use `test -c /dev/aries0` to detect the first Linux device node (0 present,
+1 absent). See [AGENTS.md](AGENTS.md) for workspace tests.
+
+## Run a model
+
+Install [aries-open-driver](https://github.com/XylolabsInc/aries-open-driver)
+for hardware runs. Check `fuser /dev/aries0` (psmisc) before starting a client. If the
+card is idle, `aries-rt info` shows its identity and `aries-rt selftest` checks
+the device. To simulate on the host, add `--cpu-sim` to either command below.
 
 ```sh
 ./scripts/run-hf.sh --prompt "Explain SIMD in two sentences." --max-tokens 64
 ./scripts/run-hf.sh --repo Xylolabs/gemma-4-E2B-it-Mobilint-ARIES \
   --file gemma4_e2b_w8a16o16_global8.mxqpack --prompt "Hello"
 ```
+
+The helper uses `hf` or curl to fetch a pack from the
+[model collection](https://huggingface.co/collections/Xylolabs/mobilint-npu-6b21e5f45f42de7cebea5038).
+Its default is `Xylolabs/Qwen3-1.7B-Mobilint-ARIES`.
 
 ## Workspace crates
 
@@ -79,7 +91,8 @@ aries-rt bundle-inspect qwen3_1p7b_w8a16o16_s8.mxqpack --verify
 aries-rt run alexnet_IMAGENET1K_V1.mxq --mock --mode global4 --iters 10
 aries-rt pack-llm qwen3_1p7b_w8a16o16_s8.mxqpack --chat --prompt "Hello" --max-tokens 32
 aries-rt pack-llm medgemma2_e4b_it_w8a16o16_global8.mxqpack \
-  --vision-pack vision.mxqpack --image sample.ppm --chat --prompt "Describe this image."
+  --audio-pack medgemma2_e4b_it_audio_global8_m64.mxqpack \
+  --audio sample.wav --chat --prompt "Transcribe this audio."
 aries-rt pack-onnx model.mxqpack --inputs input.npy --cpu-sim
 
 # Teacher-forced f32 logits for fixed ids, and a one-row decode check of single projections
@@ -100,29 +113,6 @@ Linux DMA reads and writes stage through a page-aligned buffer capped at 64 MiB 
 ARIES_DMA_CHUNK_BYTES=67108864 cargo run --release -p aries-ioctl \
   --example dma_roundtrip -- /dev/aries0 1073741824
 ```
-
-## Quickstart for Agents
-
-Copy-pasteable non-interactive workflow for coding agents (see [AGENTS.md](AGENTS.md)):
-
-```sh
-# Build, install, and run full hardware-free verification
-./scripts/install.sh
-cargo test --workspace --release
-cargo clippy --workspace --all-targets -- -D warnings
-
-# Machine-readable device check (omit --mock on /dev/aries0)
-aries-rt info --mock --json
-aries-rt selftest --mock
-
-# Hardware-free bundle check and exact host simulation
-aries-rt bundle-inspect model.mxqpack --verify
-aries-rt pack-llm model.mxqpack --cpu-sim --prompt "2+2=" --max-tokens 8 --json
-```
-
-- Always run `cargo test --workspace --release` and `cargo clippy --workspace --all-targets -- -D warnings` after edits; `aries-rt` enforces `#![forbid(unsafe_code)]`.
-- Use `--mock` for ioctl/DDR layout checks and `--cpu-sim` for bit-exact numeric parity when no card is attached.
-- Only one process may hold `/dev/aries0` at a time; check `fuser /dev/aries0` before launching a hardware run.
 
 ## Documentation
 

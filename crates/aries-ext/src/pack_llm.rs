@@ -1622,10 +1622,9 @@ struct WaveRead {
 }
 
 /// Registrations per exact-size arena pin above the polled-DMA threshold, from
-/// `ARIES_IO_PIN_PARTS`. Unset means 1: one DMA job per transfer, which measured 9-13 GB/s
-/// host-to-device on the MLA100 against 5.7 GB/s for 64 KiB polled chunks. `0` restores the
-/// polled chunks of [`PinnedHostBuffer::new_or_retain`] (`None`); `2..=16` registers that many
-/// page-aligned pieces. Any other value warns and uses 1.
+/// `ARIES_IO_PIN_PARTS`. The default of 1 gives one DMA job per transfer.
+/// `0` restores the polled chunks of [`PinnedHostBuffer::new_or_retain`] (`None`).
+/// `2..=16` registers that many page-aligned pieces. Any other value warns and uses 1.
 fn io_pin_parts_from(raw: Option<&str>) -> Option<usize> {
     match raw.map(str::trim) {
         None | Some("") => Some(1),
@@ -3497,8 +3496,8 @@ fn traced_ddr_extent(
             "DDR bank {b} operand comes from an unknown register"
         ));
     };
-    let bank_base = ARIES_DRAM_BASE + b as u64 * BANK_STRIDE;
-    let start = bank_base + u64::from(base);
+    let ddr_bank_start = ARIES_DRAM_BASE + b as u64 * BANK_STRIDE;
+    let start = ddr_bank_start + u64::from(base);
     if len == 0 || lines == 0 {
         return Ok(Some((start, start)));
     }
@@ -3508,7 +3507,7 @@ fn traced_ddr_extent(
         .and_then(|x| x.checked_add(u64::from(len)))
         .filter(|&x| x <= BANK_STRIDE)
         .ok_or_else(|| format!("DDR bank {b} extent leaves the bank"))?;
-    Ok(Some((start, bank_base + end)))
+    Ok(Some((start, ddr_bank_start + end)))
 }
 
 /// Compare the DMAs a slot-0 stream and its second-slot copy execute. They must be the same

@@ -50,9 +50,11 @@ done
 if [[ -z $ARIES_RT ]]; then
     if command -v aries-rt >/dev/null 2>&1; then
         ARIES_RT=$(command -v aries-rt)
+    elif [[ -x "${PREFIX:-$HOME/.local}/bin/aries-rt" ]]; then
+        ARIES_RT="${PREFIX:-$HOME/.local}/bin/aries-rt"
     elif [[ -x "$HERE/target/release/aries-rt" ]]; then
         ARIES_RT="$HERE/target/release/aries-rt"
-    elif [[ -x "${CARGO_TARGET_DIR:-}/release/aries-rt" ]]; then
+    elif [[ -n ${CARGO_TARGET_DIR:-} && -x "$CARGO_TARGET_DIR/release/aries-rt" ]]; then
         ARIES_RT="${CARGO_TARGET_DIR}/release/aries-rt"
     else
         echo "aries-rt not found. Run ./scripts/install.sh first." >&2
@@ -72,9 +74,9 @@ mkdir -p "$(dirname "$LOCAL_FILE")"
 if [[ ! -f $LOCAL_FILE ]]; then
     echo "Downloading $REPO/$FILE -> $LOCAL_FILE" >&2
     if command -v hf >/dev/null 2>&1; then
-        hf download "$REPO" "$FILE" --local-dir "$MODEL_DIR"
+        hf download "$REPO" "$FILE" --local-dir "$MODEL_DIR" >&2
     elif command -v huggingface-cli >/dev/null 2>&1; then
-        huggingface-cli download "$REPO" "$FILE" --local-dir "$MODEL_DIR"
+        huggingface-cli download "$REPO" "$FILE" --local-dir "$MODEL_DIR" >&2
     elif command -v curl >/dev/null 2>&1; then
         curl -fL --retry 3 -o "$LOCAL_FILE.part" "https://huggingface.co/$REPO/resolve/main/$FILE"
         mv "$LOCAL_FILE.part" "$LOCAL_FILE"
