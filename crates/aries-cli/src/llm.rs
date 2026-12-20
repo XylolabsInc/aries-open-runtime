@@ -38,6 +38,13 @@ pub(super) struct LlmArgs {
     /// Raw text without chat formatting
     #[arg(long, default_value = "Hello from ARIES open runtime")]
     prompt: String,
+    /// Text-only: feed these prompt IDs instead of tokenizing --prompt. A file holding either
+    /// whitespace- or comma-separated integers, or JSON with an "ids" array.
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["vision_pack", "audio_pack"])]
+    prompt_ids: Option<PathBuf>,
+    /// Keep decoding past end-of-sequence IDs until --max-new (fixed-length benchmarks)
+    #[arg(long)]
+    ignore_eos: bool,
     /// Optional multimodal vision sidecar .mxqpack (Qwen3-VL, Qwen2.5-VL, Qwen2-VL)
     #[arg(long)]
     vision_pack: Option<PathBuf>,
@@ -127,6 +134,38 @@ fn probe_cache(rt: &AriesRuntime, runner: &LlmRunner) -> Result<Vec<CacheProbe>,
     Ok(probes)
 }
 
+/// Prompt IDs from a file: JSON with an "ids" array, or integers separated by commas or whitespace.
+pub(super) fn read_prompt_ids(path: &std::path::Path) -> Result<Vec<u32>, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("reading prompt ids {}: {e}", path.display()))?;
+    let ids: Vec<u32> = if text.trim_start().starts_with('{') {
+        let v: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| format!("prompt ids {}: {e}", path.display()))?;
+        v.get("ids")
+            .and_then(|a| a.as_array())
+            .ok_or_else(|| format!("prompt ids {}: no \"ids\" array", path.display()))?
+            .iter()
+            .map(|x| {
+                x.as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or_else(|| format!("prompt ids {}: bad id {x}", path.display()))
+            })
+            .collect::<Result<_, _>>()?
+    } else {
+        text.split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|t| !t.is_empty())
+            .map(|t| {
+                t.parse::<u32>()
+                    .map_err(|e| format!("prompt ids {}: bad id {t:?}: {e}", path.display()))
+            })
+            .collect::<Result<_, _>>()?
+    };
+    if ids.is_empty() {
+        return Err(format!("prompt ids {}: empty", path.display()));
+    }
+    Ok(ids)
+}
+
 impl LlmArgs {
     pub(super) fn execute(&self) -> Result<Report, String> {
         let dir = self
@@ -176,11 +215,20 @@ impl LlmArgs {
         } else {
             None
         };
+        let prompt_ids = self
+            .prompt_ids
+            .as_deref()
+            .map(read_prompt_ids)
+            .transpose()?;
         let mut runner = LlmRunner::load(&rt, dir, mode).map_err(|e| e.to_string())?;
+        runner.set_ignore_eos(self.ignore_eos);
         if let Some(dev) = mock {
-            let ids = runner
-                .encode_prompt(&self.prompt)
-                .map_err(|e| e.to_string())?;
+            let ids = match &prompt_ids {
+                Some(ids) => ids.clone(),
+                None => runner
+                    .encode_prompt(&self.prompt)
+                    .map_err(|e| e.to_string())?,
+            };
             let id = *ids.last().ok_or("empty prompt")? as usize;
             let model = runner.model();
             let desc = &model.output_descs()[0];
@@ -244,6 +292,16 @@ impl LlmArgs {
                     &splice.embeddings,
                     &params,
                 )
+                .map_err(|e| {
+                    format!(
+                        "{} after {} cached tokens, {e}",
+                        runner.model().mode(),
+                        runner.kv_cache().seen_tokens
+                    )
+                })?
+        } else if let Some(ids) = prompt_ids {
+            runner
+                .generate_ids(&self.prompt, ids, &params)
                 .map_err(|e| {
                     format!(
                         "{} after {} cached tokens, {e}",

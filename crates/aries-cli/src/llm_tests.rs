@@ -1051,3 +1051,44 @@ fn pack_llm_mmlu_continuation_scoring_and_pinned_manifest_provenance() {
         resolve_mmlu_prompt_and_options(&q_mismatch_opts, Some(&tok), None, &manifest).is_err()
     );
 }
+
+#[test]
+fn prompt_ids_and_ignore_eos_give_a_fixed_length() {
+    let dir = Fixture::new();
+    let mock = Arc::new(MockDevice::new());
+    let rt = AriesRuntime::from_device(mock.clone());
+    let mut llm = LlmRunner::load(&rt, &dir.0, None).unwrap();
+    let base = llm.model().memory_stats().ddr_base_addr;
+    // Every step predicts '!' (33), the fixture's end-of-sequence id.
+    mock.set_compute_hook(Arc::new(move |_, _, mem| {
+        let mut logits = [0; 128];
+        logits[b'!' as usize] = 100;
+        mem.write(base + 0x4000, &logits);
+    }));
+    let stop = llm.generate_ids("ab", vec![97, 98], &settings(4)).unwrap();
+    assert_eq!(stop.prompt_tokens, [97, 98]);
+    assert_eq!(stop.generated_tokens, [33]);
+    llm.set_ignore_eos(true);
+    let fixed = llm.generate_ids("ab", vec![97, 98], &settings(4)).unwrap();
+    assert_eq!(fixed.prompt_tokens, [97, 98]);
+    assert_eq!(fixed.generated_tokens, [33, 33, 33, 33]);
+    assert!(llm.generate_ids("", Vec::new(), &settings(1)).is_err());
+    assert!(llm.generate_ids("x", vec![128], &settings(1)).is_err());
+}
+
+#[test]
+fn prompt_ids_file_formats() {
+    let dir = std::env::temp_dir().join(format!("aries-ids-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let plain = dir.join("ids.txt");
+    fs::write(&plain, "1, 2 3\n4").unwrap();
+    assert_eq!(super::llm::read_prompt_ids(&plain).unwrap(), [1, 2, 3, 4]);
+    let json = dir.join("ids.json");
+    fs::write(&json, r#"{"ids":[5,6],"ids_sha256":"x"}"#).unwrap();
+    assert_eq!(super::llm::read_prompt_ids(&json).unwrap(), [5, 6]);
+    fs::write(&plain, "").unwrap();
+    assert!(super::llm::read_prompt_ids(&plain).is_err());
+    fs::write(&plain, "1 -2").unwrap();
+    assert!(super::llm::read_prompt_ids(&plain).is_err());
+    fs::remove_dir_all(&dir).unwrap();
+}

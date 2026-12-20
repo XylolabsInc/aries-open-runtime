@@ -230,6 +230,8 @@ pub struct LlmRunner {
     embedding_name: String,
     tokenizer: SimpleTokenizer,
     eos_ids: Vec<u32>,
+    /// Keep decoding past an end-of-sequence id until `max_new_tokens` (benchmarks with a fixed length).
+    ignore_eos: bool,
     plan: DecoderPlan,
     dyn_regs: DynRegPlan,
     reg_scratch: Vec<(u64, u32)>,
@@ -347,6 +349,7 @@ impl LlmRunner {
             embedding_name,
             tokenizer,
             eos_ids,
+            ignore_eos: false,
             plan,
             dyn_regs,
             reg_scratch,
@@ -694,7 +697,9 @@ impl LlmRunner {
         result.ttft_ms = first.duration_since(start).as_secs_f64() * 1000.0;
 
         // 2. Autoregressive decode loop (zero heap allocation, zero LOCK/UNLOCK per token)
-        while result.generated_tokens.len() < limit && !self.eos_ids.contains(&next) {
+        while result.generated_tokens.len() < limit
+            && (self.ignore_eos || !self.eos_ids.contains(&next))
+        {
             let (trace, tok) =
                 self.dispatch_step_leased(&session_lease, "decode", &[next], greedy_fast)?;
             result.steps.push(trace);
@@ -744,6 +749,44 @@ impl LlmRunner {
     ) -> Result<LlmGenerationResult> {
         let start = Instant::now();
         let prompt_tokens = self.encode_prompt(prompt)?;
+        self.generate_tokens_since(start, prompt, prompt_tokens, params)
+    }
+
+    /// Generate from prompt ids the caller already tokenized (no tokenizer pass). `prompt` is
+    /// only recorded in the result. TTFT starts at this call.
+    pub fn generate_ids(
+        &mut self,
+        prompt: &str,
+        prompt_tokens: Vec<u32>,
+        params: &GenerationParams,
+    ) -> Result<LlmGenerationResult> {
+        if prompt_tokens.is_empty() {
+            return Err(invalid("empty prompt ids"));
+        }
+        let vocab = self.config.vocab_size.map(|v| v as u64);
+        if let Some(bad) = prompt_tokens
+            .iter()
+            .find(|&&t| vocab.is_some_and(|v| u64::from(t) >= v))
+        {
+            return Err(invalid(format!(
+                "prompt id {bad} is outside the vocabulary"
+            )));
+        }
+        self.generate_tokens_since(Instant::now(), prompt, prompt_tokens, params)
+    }
+
+    /// Decode past end-of-sequence ids until `max_new_tokens` (fixed-length benchmarks).
+    pub fn set_ignore_eos(&mut self, on: bool) {
+        self.ignore_eos = on;
+    }
+
+    fn generate_tokens_since(
+        &mut self,
+        start: Instant,
+        prompt: &str,
+        prompt_tokens: Vec<u32>,
+        params: &GenerationParams,
+    ) -> Result<LlmGenerationResult> {
         let limit = params.max_new_tokens;
         if prompt_tokens
             .len()
@@ -824,7 +867,9 @@ impl LlmRunner {
         result.ttft_ms = first.duration_since(start).as_secs_f64() * 1000.0;
 
         // 2. Autoregressive decode loop (zero heap allocation, zero LOCK/UNLOCK per token)
-        while result.generated_tokens.len() < limit && !self.eos_ids.contains(&next) {
+        while result.generated_tokens.len() < limit
+            && (self.ignore_eos || !self.eos_ids.contains(&next))
+        {
             let (trace, tok) =
                 self.dispatch_step_leased(&session_lease, "decode", &[next], greedy_fast)?;
             result.steps.push(trace);
