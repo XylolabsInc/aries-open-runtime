@@ -17,13 +17,37 @@
   <a href="https://github.com/XylolabsInc/aries-open-runtime/blob/main/docs/README.md"><img src="https://img.shields.io/badge/docs-read-007ec6" alt="Documentation"></a>
 </p>
 
-This Rust runtime runs MXQ models on Mobilint ARIES through [aries-open-driver](https://github.com/XylolabsInc/aries-open-driver). With the driver and a model bundle installed, generate text with `aries-rt`.
+Pure-Rust runtime (`aries-rt` and `libaries_open_rt`) for Mobilint ARIES (MLA100) over [aries-open-driver](https://github.com/XylolabsInc/aries-open-driver). Build, install, verify on the mock device, and run a published `.mxqpack` LLM in three commands:
 
 ```sh
-aries-rt llm Qwen2.5-0.5B-Instruct-aries-rb/ --prompt "Hello" --max-tokens 24
+git clone https://github.com/XylolabsInc/aries-open-runtime.git && cd aries-open-runtime
+./scripts/install.sh
+./scripts/run-hf.sh --prompt "Hello" --max-tokens 64
 ```
 
+Pass `--mock` or `--cpu-sim` to `scripts/run-hf.sh` (or `aries-rt`) to run without hardware.
+
 [Hugging Face collection](https://huggingface.co/collections/Xylolabs/mobilint-npu-6b21e5f45f42de7cebea5038) · [Xylolabs](https://xylolabs.com)
+
+## Install and start
+
+Requires Rust 1.98+ (Edition 2024). On Linux hardware, install [aries-open-driver](https://github.com/XylolabsInc/aries-open-driver) first (`sudo ./install.sh`).
+
+```sh
+./scripts/install.sh                 # builds release aries-rt, installs to ~/.local/bin, runs selftest --mock
+./scripts/install.sh --with-ffi      # also installs libaries_open_rt and aries_open_rt.h
+
+aries-rt info                        # check /dev/aries0 identity, FAST_ABI, and hwmon (add --mock offline)
+aries-rt selftest                    # hardware DDR/DMA/scheduler self-test (add --mock offline)
+```
+
+To run a published Hugging Face `.mxqpack` directly (`Xylolabs/Qwen3-1.7B-Mobilint-ARIES` by default):
+
+```sh
+./scripts/run-hf.sh --prompt "Explain SIMD in two sentences." --max-tokens 64
+./scripts/run-hf.sh --repo Xylolabs/gemma-4-E2B-it-Mobilint-ARIES \
+  --file gemma4_e2b_w8a16o16_global8.mxqpack --prompt "Hello"
+```
 
 ## Workspace crates
 
@@ -33,43 +57,26 @@ aries-rt llm Qwen2.5-0.5B-Instruct-aries-rb/ --prompt "Hello" --max-tokens 24
 | `crates/aries-ioctl` | Safe ioctl/mmap bindings for `/dev/aries*` (`1.15` ABI + `FAST_ABI v1` polled DMA and batched CQ) and `MockDevice` |
 | `crates/aries-rt` | Multi-cluster engine (`SingleCore`, `MultiCore`, `Global4`, `Global8`), DMA pool, DDR planner, telemetry, vision, and LLM/VLM/ASR runners (`#![forbid(unsafe_code)]`) |
 | `crates/aries-ext` | `xylo_ext` extractor, zero-copy `.mxqpack` (`MXQP` v1/v2: Hadamard, A16/O16, batched prefill) reader, 64 MiB streaming uploader, MoE LRU cache, BAR4 writer, host SIMD ops, and multi-card mesh |
-| `crates/aries-cli` | `aries-rt` CLI (`info`, `inspect`, `run`, `llm`, `vlm`, `asr`, `pack-llm`, `bench`, `selftest`, `ext-inspect`, `bundle-inspect`, `bundle-run`, `profile-report`) |
+| `crates/aries-cli` | `aries-rt` CLI (`info`, `inspect`, `run`, `llm`, `vlm`, `asr`, `pack-llm`, `pack-onnx`, `pack-probe`, `bench`, `selftest`, `ext-inspect`, `bundle-inspect`, `bundle-run`, `profile-report`) |
 | `crates/aries-ffi` | C ABI library (`libaries_open_rt`) and header (`include/aries_open_rt.h`) |
 | `crates/aries-prof` | Perfetto / Chrome Trace profiler, telemetry poller, and per-subgraph roofline analyzer ([docs/profiler.md](docs/profiler.md)) |
-
-## Build and test
-
-```sh
-cargo build --release -p aries-cli
-export PATH="$PWD/target/release:$PATH"
-cargo test --workspace --release
-cargo clippy --workspace --all-targets -- -D warnings
-```
 
 ## CLI usage
 
 ```sh
 # Inspect models/bundles and check checksums
 aries-rt inspect alexnet_IMAGENET1K_V1.mxq --verify-checksums
-aries-rt inspect Qwen2.5-0.5B-Instruct-aries-rb/ --verify-checksums
+aries-rt bundle-inspect qwen3_1p7b_w8a16o16_s8.mxqpack --verify
 
-# Device telemetry and mock self-test (drop --mock on /dev/aries0)
-aries-rt info --mock
-aries-rt selftest --mock
-
-# Vision, LLM, multimodal sidecars, and compiled .mxqpack bundles
+# Vision, compiled .mxqpack LLMs, multimodal sidecars, and compiled ONNX packs
 aries-rt run alexnet_IMAGENET1K_V1.mxq --mock --mode global4 --iters 10
-aries-rt llm Qwen2.5-0.5B-Instruct-aries-rb/ --mock --prompt "Hello" --max-tokens 16
-aries-rt llm Qwen3-VL-2B-Instruct-aries-rb/ --vision-pack vision.mxqpack --audio-pack audio.mxqpack --mock --max-new 16
-aries-rt pack-llm llama32_1b.mxqpack --chat --prompt "Hello" --max-tokens 32
+aries-rt pack-llm qwen3_1p7b_w8a16o16_s8.mxqpack --chat --prompt "Hello" --max-tokens 32
+aries-rt pack-llm medgemma2_e4b_it_w8a16o16_global8.mxqpack \
+  --vision-pack vision.mxqpack --image sample.ppm --chat --prompt "Describe this image."
+aries-rt pack-onnx model.mxqpack --inputs input.npy --cpu-sim
 
-# Multi-core benchmark, xylo_ext, and .mxqpack inspection/run
+# Multi-core benchmark, Perfetto trace export, and offline roofline report
 aries-rt bench alexnet_IMAGENET1K_V1.mxq --mock --mode multi --iters 50 --workers 4
-aries-rt ext-inspect model_ext.mxq
-aries-rt bundle-inspect qwen3.mxqpack --verify
-aries-rt bundle-run qwen3.mxqpack --mock --mode global8 --iters 5
-
-# Perfetto trace export and offline roofline report
 aries-rt run alexnet_IMAGENET1K_V1.mxq --mock --mode global4 --iters 10 --profile trace.json --profile-summary
 aries-rt profile-report trace.json --top 10
 ```
@@ -82,6 +89,29 @@ Linux DMA reads and writes stage through a page-aligned buffer capped at 64 MiB 
 ARIES_DMA_CHUNK_BYTES=67108864 cargo run --release -p aries-ioctl \
   --example dma_roundtrip -- /dev/aries0 1073741824
 ```
+
+## Quickstart for Agents
+
+Copy-pasteable non-interactive workflow for coding agents (see [AGENTS.md](AGENTS.md)):
+
+```sh
+# Build, install, and run full hardware-free verification
+./scripts/install.sh
+cargo test --workspace --release
+cargo clippy --workspace --all-targets -- -D warnings
+
+# Machine-readable device check (omit --mock on /dev/aries0)
+aries-rt info --mock --json
+aries-rt selftest --mock
+
+# Hardware-free bundle check and exact host simulation
+aries-rt bundle-inspect model.mxqpack --verify
+aries-rt pack-llm model.mxqpack --cpu-sim --prompt "2+2=" --max-tokens 8 --json
+```
+
+- Always run `cargo test --workspace --release` and `cargo clippy --workspace --all-targets -- -D warnings` after edits; `aries-rt` enforces `#![forbid(unsafe_code)]`.
+- Use `--mock` for ioctl/DDR layout checks and `--cpu-sim` for bit-exact numeric parity when no card is attached.
+- Only one process may hold `/dev/aries0` at a time; check `fuser /dev/aries0` before launching a hardware run.
 
 ## Documentation
 
