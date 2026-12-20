@@ -1092,3 +1092,92 @@ fn prompt_ids_file_formats() {
     assert!(super::llm::read_prompt_ids(&plain).is_err());
     fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn score_ids_feeds_one_id_per_step_and_writes_every_row() {
+    let dir = Fixture::new();
+    let mock = Arc::new(MockDevice::new());
+    let rt = AriesRuntime::from_device(mock.clone());
+    let mut llm = LlmRunner::load(&rt, &dir.0, None).unwrap();
+    let base = llm.model().memory_stats().ddr_base_addr;
+    // Step n predicts id 40 + n, so each row's argmax names its step.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    mock.set_compute_hook(Arc::new(move |_, _, mem| {
+        let n = seen.fetch_add(1, Ordering::Relaxed);
+        let mut logits = [0; 128];
+        logits[40 + n % 64] = 100;
+        mem.write(base + 0x4000, &logits);
+    }));
+    let mut rows = Vec::new();
+    let steps = llm
+        .score_ids(&[97, 98, 99], |i, logits| {
+            assert_eq!(logits.len(), 128);
+            let argmax = (0..logits.len())
+                .max_by(|&a, &b| logits[a].total_cmp(&logits[b]))
+                .unwrap();
+            rows.push((i, argmax));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(rows, [(0, 40), (1, 41), (2, 42)]);
+    assert_eq!(
+        steps
+            .iter()
+            .map(|s| (s.phase.as_str(), s.seq_len, s.cache_pos))
+            .collect::<Vec<_>>(),
+        [("score", 1, 0), ("score", 1, 1), ("score", 1, 2)]
+    );
+    assert_eq!(llm.kv_cache().seen_tokens, 3);
+    // A second call starts from an empty cache again.
+    let again = llm.score_ids(&[97], |_, _| Ok(())).unwrap();
+    assert_eq!(again[0].cache_pos, 0);
+    assert!(llm.score_ids(&[], |_, _| Ok(())).is_err());
+    assert!(llm.score_ids(&[128], |_, _| Ok(())).is_err());
+}
+
+#[test]
+fn cli_eval_logits_out_writes_t_rows_once() {
+    let dir = Fixture::new();
+    let ids = dir.0.join("ids.txt");
+    fs::write(&ids, "65 66 67").unwrap();
+    let out = dir.0.join("logits.f32");
+    let run = || {
+        let cli = Cli::try_parse_from([
+            "aries-rt",
+            "llm",
+            "--mock",
+            "--model",
+            dir.0.to_str().unwrap(),
+            "--prompt-ids",
+            ids.to_str().unwrap(),
+            "--eval-logits-out",
+            out.to_str().unwrap(),
+        ])
+        .unwrap();
+        let Command::Llm(args) = cli.cmd else {
+            unreachable!()
+        };
+        args.execute()
+    };
+    let report = serde_json::to_value(run().unwrap()).unwrap();
+    assert_eq!(report["prompt_tokens"], serde_json::json!([65, 66, 67]));
+    assert_eq!(report["generated_tokens"], serde_json::json!([]));
+    assert_eq!(report["steps"].as_array().unwrap().len(), 3);
+    let bytes = fs::read(&out).unwrap();
+    assert_eq!(bytes.len(), 3 * 128 * 4);
+    // The mock echoes the last prompt id (67) on every step.
+    for row in bytes.chunks(128 * 4) {
+        let v: Vec<f32> = row
+            .chunks(4)
+            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .collect();
+        let argmax = (0..v.len()).max_by(|&a, &b| v[a].total_cmp(&v[b])).unwrap();
+        assert_eq!(argmax, 67);
+    }
+    assert!(
+        run().is_err(),
+        "an existing logits file is never overwritten"
+    );
+    assert!(Cli::try_parse_from(["aries-rt", "llm", "--mock", "--eval-logits-out", "x"]).is_err());
+}

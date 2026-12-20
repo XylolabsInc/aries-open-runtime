@@ -780,6 +780,46 @@ impl LlmRunner {
         self.ignore_eos = on;
     }
 
+    /// Teacher-forced scoring: feed `ids` one per decode step from an empty cache and hand each
+    /// step's f32 logits (the distribution over the id at the next position) to `sink`, in order.
+    /// The greedy i8 output path is never used, so every row is the full dequantized logits.
+    pub fn score_ids(
+        &mut self,
+        ids: &[u32],
+        mut sink: impl FnMut(usize, &[f32]) -> Result<()>,
+    ) -> Result<Vec<LlmStepTrace>> {
+        if ids.is_empty() {
+            return Err(invalid("empty ids to score"));
+        }
+        if ids.len() > self.plan.cache.max_seq_len {
+            return Err(invalid(format!(
+                "{} ids exceed {} KV positions",
+                ids.len(),
+                self.plan.cache.max_seq_len
+            )));
+        }
+        let vocab = self.config.vocab_size.map(|v| v as u64);
+        if let Some(bad) = ids
+            .iter()
+            .find(|&&t| vocab.is_some_and(|v| u64::from(t) >= v))
+        {
+            return Err(invalid(format!("id {bad} is outside the vocabulary")));
+        }
+        if self.cache_dirty {
+            self.reset_cache()?;
+        }
+        let lease = self.model.acquire_session_lease()?;
+        let mut steps = Vec::with_capacity(ids.len());
+        for (i, id) in ids.iter().enumerate() {
+            let (trace, _) =
+                self.dispatch_step_leased(&lease, "score", std::slice::from_ref(id), false)?;
+            steps.push(trace);
+            sink(i, &self.logits_buf)?;
+        }
+        drop(lease);
+        Ok(steps)
+    }
+
     fn generate_tokens_since(
         &mut self,
         start: Instant,

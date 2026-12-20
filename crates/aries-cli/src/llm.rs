@@ -45,6 +45,10 @@ pub(super) struct LlmArgs {
     /// Keep decoding past end-of-sequence IDs until --max-new (fixed-length benchmarks)
     #[arg(long)]
     ignore_eos: bool,
+    /// Text-only scoring instead of generation: feed --prompt-ids one per step from an empty
+    /// cache and write each step's logits to this new file as little-endian f32 rows [T, vocab]
+    #[arg(long, value_name = "FILE", requires = "prompt_ids", conflicts_with_all = ["vision_pack", "audio_pack"])]
+    eval_logits_out: Option<PathBuf>,
     /// Optional multimodal vision sidecar .mxqpack (Qwen3-VL, Qwen2.5-VL, Qwen2-VL)
     #[arg(long)]
     vision_pack: Option<PathBuf>,
@@ -166,6 +170,53 @@ pub(super) fn read_prompt_ids(path: &std::path::Path) -> Result<Vec<u32>, String
     Ok(ids)
 }
 
+/// Score `ids` teacher-forced and write the logits rows to `out` (created new, never overwritten).
+/// The report carries the ids as prompt tokens, no generated tokens, and one "score" step per id.
+fn score_ids_to_file(
+    runner: &mut LlmRunner,
+    prompt: &str,
+    ids: Vec<u32>,
+    out: &std::path::Path,
+) -> Result<LlmGenerationResult, String> {
+    use std::io::Write;
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(out)
+        .map_err(|e| format!("eval logits {}: {e}", out.display()))?;
+    let mut w = std::io::BufWriter::with_capacity(1 << 22, file);
+    let start = std::time::Instant::now();
+    let mut bytes = Vec::new();
+    let steps = runner
+        .score_ids(&ids, |_, logits| {
+            bytes.clear();
+            bytes.extend(logits.iter().flat_map(|v| v.to_le_bytes()));
+            w.write_all(&bytes).map_err(aries_rt::RuntimeError::from)
+        })
+        .map_err(|e| {
+            format!(
+                "{} scoring after {} cached tokens, {e}",
+                runner.model().mode(),
+                runner.kv_cache().seen_tokens
+            )
+        })?;
+    w.flush()
+        .map_err(|e| format!("eval logits {}: {e}", out.display()))?;
+    Ok(LlmGenerationResult {
+        prompt: prompt.into(),
+        prompt_tokens: ids,
+        generated_tokens: Vec::new(),
+        generated_text: String::new(),
+        ttft_ms: 0.0,
+        prefill_ms: start.elapsed().as_secs_f64() * 1000.0,
+        decode_ms: 0.0,
+        decode_tok_per_sec: 0.0,
+        core_mode: runner.model().mode(),
+        kv_cache_buffers: runner.kv_cache().num_buffers,
+        steps,
+    })
+}
+
 impl LlmArgs {
     pub(super) fn execute(&self) -> Result<Report, String> {
         let dir = self
@@ -254,7 +305,10 @@ impl LlmArgs {
         if self.probe_kv {
             eprintln!("Loaded {memory:?}");
         }
-        let generation = if encoded_vision.is_some() || encoded_audio.is_some() {
+        let generation = if let Some(out) = &self.eval_logits_out {
+            let ids = prompt_ids.ok_or("--eval-logits-out requires --prompt-ids")?;
+            score_ids_to_file(&mut runner, &self.prompt, ids, out)?
+        } else if encoded_vision.is_some() || encoded_audio.is_some() {
             let prompt_ids = runner
                 .encode_prompt(&self.prompt)
                 .map_err(|e| e.to_string())?;
