@@ -507,6 +507,8 @@ struct QwenLlamaPackConfig {
     hidden_size: usize,
     intermediate_size: usize,
     num_hidden_layers: usize,
+    num_loops: usize,
+    skip_loop_final_norm: bool,
     num_attention_heads: usize,
     num_key_value_heads: usize,
     head_dim: usize,
@@ -611,6 +613,29 @@ impl QwenLlamaPackConfig {
         let hidden_size = get_usize("hidden_size", arch.hidden_size)?;
         let intermediate_size = get_usize("intermediate_size", arch.intermediate_size)?;
         let num_hidden_layers = get_usize("num_hidden_layers", arch.num_hidden_layers)?;
+        let loop_loss_weights_len = match v.get("loop_loss_weights") {
+            None | Some(Value::Null) => 0,
+            Some(Value::Array(arr)) => arr.len(),
+            Some(_) => {
+                return Err(ExtRuntimeError::Validation(
+                    "config field 'loop_loss_weights' must be an array".into(),
+                ));
+            }
+        };
+        let num_loops = if loop_loss_weights_len > 0 {
+            loop_loss_weights_len + 1
+        } else {
+            config_usize(v, "num_loops")?.unwrap_or(1)
+        };
+        if num_loops == 0 {
+            return Err(ExtRuntimeError::Validation(
+                "num_loops must be positive".into(),
+            ));
+        }
+        let skip_loop_final_norm = v
+            .get("skip_loop_final_norm")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let num_attention_heads = get_usize("num_attention_heads", arch.num_attention_heads)?;
         let num_key_value_heads = config_usize(v, "num_key_value_heads")?
             .or_else(|| arch.num_key_value_heads.map(|x| x as usize))
@@ -880,6 +905,8 @@ impl QwenLlamaPackConfig {
             hidden_size,
             intermediate_size,
             num_hidden_layers,
+            num_loops,
+            skip_loop_final_norm,
             num_attention_heads,
             num_key_value_heads,
             head_dim,
@@ -1578,6 +1605,7 @@ pub struct QwenLlamaPackRunner {
     layers: Vec<QwenLlamaLayer>,
     states: Vec<LayerState>,
     final_norm: Vec<f32>,
+    loop_final_norm: Option<Vec<f32>>,
     lm_head: ShardedProj,
     rope: PartialRopeTable,
     rope_sliding: Option<PartialRopeTable>,
@@ -1691,6 +1719,7 @@ impl QwenLlamaPackRunner {
             }
         };
         let final_norm = tensor("final_norm", h)?;
+        let loop_final_norm = optional_tensor("loop_final_norm", h)?;
 
         let dev: Option<Arc<dyn AriesDevice>> = match &opts.backend {
             PackBackend::Device(path) => {
@@ -1739,17 +1768,12 @@ impl QwenLlamaPackRunner {
         };
 
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
-        let mut states = Vec::with_capacity(cfg.num_hidden_layers);
         for l in 0..cfg.num_hidden_layers {
             let prefix = format!("layer_{l:02}");
             let name = |suffix: &str| format!("{prefix}_{suffix}");
             let in_ln = tensor(&name("input_layernorm"), h)?;
             let post_ln = tensor(&name("post_attention_layernorm"), h)?;
             let mixer = if let Some(gdn) = cfg.gdn.filter(|_| cfg.is_linear_attn_layer(l)) {
-                states.push(LayerState::Gdn(GdnRecurrent {
-                    conv_hist: zeroed_f32(gdn.conv_hist_len, "GDN convolution history")?,
-                    state: zeroed_f32(gdn.state_len, "GDN state")?,
-                }));
                 let gdn_in_name = name("gdn_in_proj");
                 let in_proj = if has_proj_entry(&reader, &gdn_in_name) {
                     GdnInProj::Fused(proj(&gdn_in_name, h, gdn.in_proj_dim)?)
@@ -1772,15 +1796,6 @@ impl QwenLlamaPackRunner {
                     o_smooth_inv: optional_tensor(&name("o_in_smooth_inv"), gdn.val_dim)?,
                 })
             } else {
-                states.push(LayerState::Attn(if opts.kv_compact {
-                    FlatKvCache::new_compact(
-                        opts.max_seq_len,
-                        cfg.num_key_value_heads,
-                        cfg.head_dim,
-                    )?
-                } else {
-                    FlatKvCache::new(opts.max_seq_len, cfg.num_key_value_heads, cfg.head_dim)?
-                }));
                 let qkv_name = name("qkv_proj");
                 let qkv = if has_proj_entry(&reader, &qkv_name) {
                     QkvProj::Fused(proj(&qkv_name, h, cfg.qkv_proj_dim)?)
@@ -1820,6 +1835,32 @@ impl QwenLlamaPackRunner {
                 down_proj: proj(&name("down_proj"), inter, h)?,
                 down_smooth_inv: optional_tensor(&name("down_in_smooth_inv"), inter)?,
             });
+        }
+
+        let total_states = checked_dimension(
+            cfg.num_hidden_layers.checked_mul(cfg.num_loops),
+            "loop layer states",
+        )?;
+        let mut states = Vec::with_capacity(total_states);
+        for _loop_idx in 0..cfg.num_loops {
+            for l in 0..cfg.num_hidden_layers {
+                if let Some(gdn) = cfg.gdn.filter(|_| cfg.is_linear_attn_layer(l)) {
+                    states.push(LayerState::Gdn(GdnRecurrent {
+                        conv_hist: zeroed_f32(gdn.conv_hist_len, "GDN convolution history")?,
+                        state: zeroed_f32(gdn.state_len, "GDN state")?,
+                    }));
+                } else {
+                    states.push(LayerState::Attn(if opts.kv_compact {
+                        FlatKvCache::new_compact(
+                            opts.max_seq_len,
+                            cfg.num_key_value_heads,
+                            cfg.head_dim,
+                        )?
+                    } else {
+                        FlatKvCache::new(opts.max_seq_len, cfg.num_key_value_heads, cfg.head_dim)?
+                    }));
+                }
+            }
         }
 
         let lm_head = proj("lm_head", h, cfg.vocab_size)?;
@@ -1956,6 +1997,7 @@ impl QwenLlamaPackRunner {
             layers,
             states,
             final_norm,
+            loop_final_norm,
             lm_head,
             rope,
             rope_sliding,
@@ -2136,7 +2178,12 @@ impl QwenLlamaPackRunner {
         self.embed_tokens
             .decode_row_scaled(token_id, 1.0, &mut sc.hidden);
 
-        for (l, (layer, state)) in self.layers.iter_mut().zip(self.states.iter_mut()).enumerate() {
+        let n_layers = self.layers.len();
+        let num_loops = self.cfg.num_loops.max(1);
+        for loop_idx in 0..num_loops {
+            for l in 0..n_layers {
+                let layer = &mut self.layers[l];
+                let state = &mut self.states[loop_idx * n_layers + l];
             rms_norm_into(&sc.hidden, &layer.in_ln, eps, &mut sc.xn_raw);
             sc.xn_rot.copy_from_slice(&sc.xn_raw);
             if hblk > 1 {
@@ -2392,6 +2439,12 @@ impl QwenLlamaPackRunner {
                 npu_ns,
             )?;
             crate::host_simd::add_inplace(&mut sc.hidden[..h], &sc.down_buf[..h]);
+            }
+            if loop_idx + 1 < num_loops && !self.cfg.skip_loop_final_norm {
+                let lnorm = self.loop_final_norm.as_deref().unwrap_or(&self.final_norm);
+                rms_norm_into(&sc.hidden, lnorm, eps, &mut sc.xn_raw);
+                sc.hidden.copy_from_slice(&sc.xn_raw);
+            }
         }
 
         rms_norm_into(&sc.hidden, &self.final_norm, eps, &mut sc.xn_rot);
@@ -2600,7 +2653,12 @@ impl QwenLlamaPackRunner {
             }
 
             let _sc = &mut self.scratch;
-            for (l, (layer, state)) in self.layers.iter_mut().zip(self.states.iter_mut()).enumerate() {
+            let n_layers = self.layers.len();
+            let num_loops = self.cfg.num_loops.max(1);
+            for loop_idx in 0..num_loops {
+                for l in 0..n_layers {
+                    let layer = &mut self.layers[l];
+                    let state = &mut self.states[loop_idx * n_layers + l];
                 for r in 0..c {
                     let h_r = &h_rows[r * h..(r + 1) * h];
                     let raw_r = &mut xn_raw_rows[r * h..(r + 1) * h];
@@ -3032,6 +3090,16 @@ impl QwenLlamaPackRunner {
                     npu_ns,
                 )?;
                 crate::host_simd::add_inplace(&mut h_rows, &down_rows);
+                }
+                if loop_idx + 1 < num_loops && !self.cfg.skip_loop_final_norm {
+                    let lnorm = self.loop_final_norm.as_deref().unwrap_or(&self.final_norm);
+                    for r in 0..c {
+                        let h_r = &h_rows[r * h..(r + 1) * h];
+                        let tmp_r = &mut xn_raw_rows[r * h..(r + 1) * h];
+                        rms_norm_into(h_r, lnorm, eps, tmp_r);
+                    }
+                    h_rows.copy_from_slice(&xn_raw_rows);
+                }
             }
 
             if collect_all_xn {
@@ -3078,7 +3146,7 @@ impl QwenLlamaPackRunner {
     ) -> Result<Vec<Vec<f32>>> {
         validate_prompt_ids(prompt_ids, self.opts.max_seq_len, self.cfg.vocab_size)?;
         let bounds = prefill_chunk_bounds(prompt_ids.len(), chunk_cap);
-        let n_npu = QWEN_PREFILL_NPU_PHASES * self.layers.len();
+        let n_npu = QWEN_PREFILL_NPU_PHASES * self.layers.len() * self.cfg.num_loops.max(1);
         let mut all_xns = if collect_all_xn {
             Vec::with_capacity(prompt_ids.len())
         } else {
@@ -3097,6 +3165,7 @@ impl QwenLlamaPackRunner {
             layers,
             states,
             final_norm,
+            loop_final_norm,
             rope,
             rope_sliding,
             scratch,
@@ -3196,6 +3265,7 @@ impl QwenLlamaPackRunner {
             rope,
             rope_sliding: rope_sliding.as_ref(),
             final_norm,
+            loop_final_norm: loop_final_norm.as_deref(),
             prompt_len: prompt_ids.len(),
             collect_all_xn,
         };
@@ -3706,6 +3776,7 @@ struct QwenPrefillHost<'a> {
     rope: &'a PartialRopeTable,
     rope_sliding: Option<&'a PartialRopeTable>,
     final_norm: &'a [f32],
+    loop_final_norm: Option<&'a [f32]>,
     prompt_len: usize,
     collect_all_xn: bool,
 }
@@ -3738,11 +3809,12 @@ impl QwenPrefillHost<'_> {
         }
         let done = k - 1;
         prefill_finish(&qwen_prefill_jobs(self.layers, done), st, self.counters)?;
-        let l = done / QWEN_PREFILL_NPU_PHASES;
-        let layer = &self.layers[l];
+        let log_l = done / QWEN_PREFILL_NPU_PHASES;
+        let phys_l = log_l % self.layers.len();
+        let layer = &self.layers[phys_l];
         let t_phase = self.phase_stats.then(Instant::now);
         let kind = done % QWEN_PREFILL_NPU_PHASES;
-        let res = self.phase_body(st, kind, l, layer, states, sc, all_xns);
+        let res = self.phase_body(st, kind, log_l, phys_l, layer, states, sc, all_xns);
         if let (Some(c), Some(t)) = (self.counters, t_phase) {
             c.host_phase_since(kind, t);
         }
@@ -3754,7 +3826,8 @@ impl QwenPrefillHost<'_> {
         &self,
         st: &mut QwenPrefillChunk,
         kind: usize,
-        l: usize,
+        log_l: usize,
+        phys_l: usize,
         layer: &QwenLlamaLayer,
         states: &mut [LayerState],
         sc: &mut QwenLlamaScratch,
@@ -3763,7 +3836,7 @@ impl QwenPrefillHost<'_> {
         let h = self.cfg.hidden_size;
         let c = st.rows;
         match kind {
-            0 => self.mixer(st, l, layer, &mut states[l], sc),
+            0 => self.mixer(st, phys_l, layer, &mut states[log_l], sc),
             1 => {
                 let eps = self.cfg.rms_norm_eps;
                 crate::host_simd::add_inplace(&mut st.h_rows, &st.o_rows);
@@ -3779,8 +3852,21 @@ impl QwenPrefillHost<'_> {
             2 => self.mlp_act(st, layer),
             _ => {
                 crate::host_simd::add_inplace(&mut st.h_rows, &st.down_rows);
-                if l + 1 < self.layers.len() {
-                    self.pre_layer(st, l + 1);
+                let total_log = self.layers.len() * self.cfg.num_loops.max(1);
+                let next_log = log_l + 1;
+                if next_log < total_log {
+                    let next_phys = next_log % self.layers.len();
+                    if next_phys == 0 && !self.cfg.skip_loop_final_norm {
+                        let lnorm = self.loop_final_norm.unwrap_or(self.final_norm);
+                        zeroed_rows(&mut st.xn_raw_rows, c * h);
+                        for r in 0..c {
+                            let h_r = &st.h_rows[r * h..(r + 1) * h];
+                            let tmp_r = &mut st.xn_raw_rows[r * h..(r + 1) * h];
+                            rms_norm_into(h_r, lnorm, self.cfg.rms_norm_eps, tmp_r);
+                        }
+                        st.h_rows.copy_from_slice(&st.xn_raw_rows);
+                    }
+                    self.pre_layer(st, next_phys);
                 } else {
                     self.finish(st, sc, all_xns);
                 }
@@ -4077,7 +4163,7 @@ impl QwenPrefillHost<'_> {
 /// Projections of NPU phase `k`: phase `k % 4` (mixer input, mixer output, gate/up, down) of
 /// layer `k / 4`, in dispatch order.
 fn qwen_prefill_jobs(layers: &[QwenLlamaLayer], k: usize) -> Vec<PrefillJob<'_, QwenBuf>> {
-    let layer = &layers[k / QWEN_PREFILL_NPU_PHASES];
+    let layer = &layers[(k / QWEN_PREFILL_NPU_PHASES) % layers.len()];
     let job = |proj, input, output| PrefillJob {
         proj,
         input,
@@ -6150,5 +6236,192 @@ pub(crate) mod tests {
             fnv, 0xbdec_7b2f_d96e_fd06,
             "1024-token Qwen3.5 GDN logits drifted (nonzero={nonzero}, range=[{min_v:.3}, {max_v:.3}], fnv={fnv:#018x})"
         );
+    }
+
+    #[test]
+    fn nanbeige_looped_llama_step_chunked_and_overlap_match() {
+        let h = 64usize;
+        let inter = 64usize;
+        let vocab = 64usize;
+        let n_heads = 2usize;
+        let n_kv = 1usize;
+        let hd = 32usize;
+        let q_dim = n_heads * hd;
+        let kv_dim = n_kv * hd;
+        let ones_h = vec![1.0f32; h];
+        let loop_norm_h: Vec<f32> = (0..h).map(|i| 0.8 + 0.01 * (i as f32)).collect();
+        let embed: Vec<f32> = (0..vocab * h)
+            .map(|i| (((i * 31 + 7) % 97) as f32 - 48.0) * 0.02)
+            .collect();
+        let build_varied_i8_mxq = |ic: usize, oc: usize, seed: u64| -> Vec<u8> {
+            let n_oc_blocks = oc.div_ceil(64);
+            let n_ic_blocks = ic.div_ceil(64);
+            let mut s = seed ^ 0x517c_c1b7_2722_0a95;
+            let mut weg_bytes = vec![0u8; n_oc_blocks * n_ic_blocks * 64 * 64];
+            for b in &mut weg_bytes {
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let v = (((s >> 48) as i32 % 127) - 63) as i8;
+                *b = v as u8;
+            }
+            let mut prm_bytes = vec![0u8; n_oc_blocks * 512];
+            for blk in 0..n_oc_blocks {
+                let base = blk * 512;
+                for lane in 0..64 {
+                    prm_bytes[base + 192 + lane] = 1;
+                    prm_bytes[base + 320 + lane] = 1;
+                }
+                prm_bytes[base + 496] = 15;
+            }
+            build_synthetic_i8_mxq(ic, oc, &weg_bytes, &prm_bytes, &[0.05])
+        };
+
+        let make_pack = |num_loops: usize, skip_norm: bool| {
+            let cfg = json!({
+                "model_type": "nanbeige",
+                "hidden_size": h,
+                "intermediate_size": inter,
+                "num_hidden_layers": 2,
+                "num_attention_heads": n_heads,
+                "num_key_value_heads": n_kv,
+                "head_dim": hd,
+                "vocab_size": vocab,
+                "rope_theta": 500000.0,
+                "rms_norm_eps": 1e-5,
+                "num_loops": num_loops,
+                "skip_loop_final_norm": skip_norm,
+            });
+            let mut entries = vec![
+                SynthEntry::tensor("embed_tokens", vec![vocab as u64, h as u64], &embed),
+                SynthEntry::tensor("layer_00_input_layernorm", vec![h as u64], &ones_h),
+                SynthEntry::mxq(
+                    "layer_00_qkv_proj.mxq",
+                    build_varied_i8_mxq(h, q_dim + 2 * kv_dim, 0x2001),
+                ),
+                SynthEntry::mxq("layer_00_o_proj.mxq", build_varied_i8_mxq(q_dim, h, 0x2002)),
+                SynthEntry::tensor("layer_00_post_attention_layernorm", vec![h as u64], &ones_h),
+                SynthEntry::mxq(
+                    "layer_00_gate_up_proj.mxq",
+                    build_varied_i8_mxq(h, 2 * inter, 0x2003),
+                ),
+                SynthEntry::mxq(
+                    "layer_00_down_proj.mxq",
+                    build_varied_i8_mxq(inter, h, 0x2004),
+                ),
+                SynthEntry::tensor("layer_01_input_layernorm", vec![h as u64], &ones_h),
+                SynthEntry::mxq(
+                    "layer_01_qkv_proj.mxq",
+                    build_varied_i8_mxq(h, q_dim + 2 * kv_dim, 0x2005),
+                ),
+                SynthEntry::mxq("layer_01_o_proj.mxq", build_varied_i8_mxq(q_dim, h, 0x2006)),
+                SynthEntry::tensor("layer_01_post_attention_layernorm", vec![h as u64], &ones_h),
+                SynthEntry::mxq(
+                    "layer_01_gate_up_proj.mxq",
+                    build_varied_i8_mxq(h, 2 * inter, 0x2007),
+                ),
+                SynthEntry::mxq(
+                    "layer_01_down_proj.mxq",
+                    build_varied_i8_mxq(inter, h, 0x2008),
+                ),
+                SynthEntry::tensor("final_norm", vec![h as u64], &ones_h),
+                SynthEntry::mxq("lm_head.mxq", build_varied_i8_mxq(h, vocab, 0x2009)),
+            ];
+            if num_loops > 1 && !skip_norm {
+                entries.push(SynthEntry::tensor(
+                    "loop_final_norm",
+                    vec![h as u64],
+                    &loop_norm_h,
+                ));
+            }
+            write_synthetic_pack(ArchFamily::Llama3, cfg, 64, &entries)
+        };
+
+        let prompt_ids: Vec<u32> = vec![1, 5, 11, 17, 23, 29];
+        let p1 = make_pack(1, false);
+        let mut r1 = QwenLlamaPackRunner::load(
+            &p1.0,
+            PackLlmOptions {
+                backend: PackBackend::CpuSim,
+                max_seq_len: 32,
+                ..PackLlmOptions::default()
+            },
+        )
+        .unwrap();
+        let logits_1 = r1.eval_prompt_logits(&prompt_ids).unwrap();
+
+        for skip_norm in [false, true] {
+            let p2 = make_pack(2, skip_norm);
+            let mut r_step = QwenLlamaPackRunner::load(
+                &p2.0,
+                PackLlmOptions {
+                    backend: PackBackend::CpuSim,
+                    max_seq_len: 32,
+                    ..PackLlmOptions::default()
+                },
+            )
+            .unwrap();
+            let mut step_logits = Vec::with_capacity(prompt_ids.len() * vocab);
+            let mut ns = 0u64;
+            for (pos, &tid) in prompt_ids.iter().enumerate() {
+                let row = r_step
+                    .step_token(tid as usize, pos, true, &mut ns)
+                    .unwrap()
+                    .unwrap();
+                step_logits.extend_from_slice(&row);
+            }
+            assert_ne!(
+                step_logits, logits_1,
+                "2-loop logits must differ from 1-loop (skip_norm={skip_norm})"
+            );
+
+            let mut r_chunk = QwenLlamaPackRunner::load(
+                &p2.0,
+                PackLlmOptions {
+                    backend: PackBackend::CpuSim,
+                    max_seq_len: 32,
+                    prefill_overlap: false,
+                    ..PackLlmOptions::default()
+                },
+            )
+            .unwrap();
+            let chunk_xns = r_chunk
+                .forward_prompt_batched_chunked::<false>(&prompt_ids, true, &mut ns, 2)
+                .unwrap();
+            let mut chunk_logits = Vec::with_capacity(prompt_ids.len() * vocab);
+            for xn in chunk_xns {
+                r_chunk.scratch.xn_rot.copy_from_slice(&xn);
+                r_chunk.compute_logits::<false>(&mut ns).unwrap();
+                chunk_logits.extend_from_slice(&r_chunk.scratch.logits);
+            }
+            assert_eq!(
+                chunk_logits, step_logits,
+                "batched chunked prefill must match step_token bit-exact (skip_norm={skip_norm})"
+            );
+
+            let mut r_ov = QwenLlamaPackRunner::load(
+                &p2.0,
+                PackLlmOptions {
+                    backend: PackBackend::CpuSim,
+                    max_seq_len: 32,
+                    prefill_overlap: true,
+                    ..PackLlmOptions::default()
+                },
+            )
+            .unwrap();
+            let ov_xns = r_ov
+                .forward_prompt_batched_overlap::<false>(&prompt_ids, true, &mut ns, 2)
+                .unwrap();
+            let mut ov_logits = Vec::with_capacity(prompt_ids.len() * vocab);
+            for xn in ov_xns {
+                r_ov.scratch.xn_rot.copy_from_slice(&xn);
+                r_ov.compute_logits::<false>(&mut ns).unwrap();
+                ov_logits.extend_from_slice(&r_ov.scratch.logits);
+            }
+            assert_eq!(
+                ov_logits, step_logits,
+                "overlapped prefill must match step_token bit-exact (skip_norm={skip_norm})"
+            );
+        }
     }
 }
