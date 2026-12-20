@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 use aries_mxq::CoreMode;
 use serde::Serialize;
 
-use super::{ResidentSubgraph, runtime_build_info};
+use super::{ResidentSubgraph, m1_probe::M1Capture, runtime_build_info};
+use crate::pack_probe::ProbeDispatch;
 
 /// The phase recorded for a token step in the dispatch trace.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
@@ -230,8 +231,14 @@ fn warn(path: &Path, message: impl std::fmt::Display) {
     );
 }
 
+enum Sink {
+    Jsonl(DispatchTraceFile),
+    // A probe must observe every submit, even on an error or a full writer queue.
+    Probe(Arc<Mutex<M1Capture>>),
+}
+
 pub(super) struct DispatchTrace {
-    file: DispatchTraceFile,
+    sink: Sink,
     load_start: Instant,
     modes: AtomicU32,
     next_seq: AtomicU64,
@@ -239,8 +246,16 @@ pub(super) struct DispatchTrace {
 
 impl DispatchTrace {
     pub(super) fn new(file: DispatchTraceFile, load_start: Instant) -> Self {
+        Self::with_sink(Sink::Jsonl(file), load_start)
+    }
+
+    pub(super) fn probe(capture: Arc<Mutex<M1Capture>>) -> Self {
+        Self::with_sink(Sink::Probe(capture), Instant::now())
+    }
+
+    fn with_sink(sink: Sink, load_start: Instant) -> Self {
         Self {
-            file,
+            sink,
             load_start,
             modes: AtomicU32::new(0),
             next_seq: AtomicU64::new(0),
@@ -252,14 +267,17 @@ impl DispatchTrace {
     }
 
     pub(super) fn write_header(&self, pack: &Path) {
+        let Sink::Jsonl(file) = &self.sink else {
+            return;
+        };
         let modes = self.modes.load(Relaxed);
         let mode = if modes.is_power_of_two() {
             CoreMode::from_mode_nibble(modes.trailing_zeros()).map(|mode| mode.to_string())
         } else {
             Some("mixed".to_owned())
         };
-        self.file.state.enabled.store(true, Relaxed);
-        self.file.enqueue(&serde_json::json!({
+        file.state.enabled.store(true, Relaxed);
+        file.enqueue(&serde_json::json!({
             "kind": "header",
             "runtime_commit": runtime_build_info().1,
             "pack": pack.to_string_lossy(),
@@ -269,7 +287,16 @@ impl DispatchTrace {
     }
 
     pub(super) fn is_enabled(&self) -> bool {
-        self.file.state.enabled.load(Relaxed)
+        match &self.sink {
+            Sink::Jsonl(file) => file.state.enabled.load(Relaxed),
+            Sink::Probe(_) => true,
+        }
+    }
+
+    fn enqueue(&self, line: &impl Serialize) {
+        if let Sink::Jsonl(file) = &self.sink {
+            file.enqueue(line);
+        }
     }
 
     fn us(&self, time: Instant) -> f64 {
@@ -279,7 +306,7 @@ impl DispatchTrace {
     /// Record a transfer that a second prefill slot made outside any dispatch record.
     pub(super) fn slot_transfer(&self, context: TraceContext, transfer: SlotTransfer<'_>) {
         let [start, end] = transfer.span;
-        self.file.enqueue(&SlotDmaLine {
+        self.enqueue(&SlotDmaLine {
             kind: "slot_dma",
             phase: context.phase,
             token: context.token,
@@ -331,6 +358,10 @@ struct SlotDmaLine<'a> {
 
 /// The disabled implementation compiles out timing bookkeeping at every I/O hook.
 pub(super) trait DispatchRecorder {
+    #[inline(always)]
+    fn m1_probe(&self) -> Option<&Mutex<M1Capture>> {
+        None
+    }
     #[inline(always)]
     fn dma_in(&mut self, _start: Instant, _end: Instant, _bytes: usize) {}
     #[inline(always)]
@@ -415,6 +446,7 @@ struct DispatchLine<'a> {
 /// the actual DMA bytes and intervals for the whole wave.
 pub(super) struct TracedDispatch<'a> {
     trace: &'a DispatchTrace,
+    probe_start: Option<Instant>,
     context: TraceContext,
     site: &'static str,
     shard: &'a ResidentSubgraph,
@@ -439,6 +471,7 @@ impl<'a> TracedDispatch<'a> {
     ) -> Self {
         Self {
             trace,
+            probe_start: matches!(trace.sink, Sink::Probe(_)).then(Instant::now),
             context,
             site,
             shard,
@@ -456,6 +489,13 @@ impl<'a> TracedDispatch<'a> {
 }
 
 impl DispatchRecorder for TracedDispatch<'_> {
+    fn m1_probe(&self) -> Option<&Mutex<M1Capture>> {
+        match &self.trace.sink {
+            Sink::Probe(capture) => Some(capture),
+            Sink::Jsonl(_) => None,
+        }
+    }
+
     fn dma_in(&mut self, start: Instant, end: Instant, bytes: usize) {
         self.input.record(self.trace, start, end, bytes);
     }
@@ -533,7 +573,25 @@ impl Drop for TracedDispatch<'_> {
             dma_out_intervals: self.output.split_intervals(),
             host_copy_us: self.host_copy_us,
         };
-        self.trace.file.enqueue(&record);
+        if let (Some(capture), Some(start)) = (self.m1_probe(), self.probe_start) {
+            let dispatch = ProbeDispatch {
+                name: record.name.to_owned(),
+                // Legacy MXQv7 has only the one-row program and no @IVG variant name.
+                variant: record.variant.unwrap_or("decode_m1").to_owned(),
+                variant_id: record.variant_id,
+                site: record.site,
+                mode: record.mode,
+                core_mask: record.core_mask,
+                m_rows: record.m_rows,
+                in_bytes: record.in_bytes,
+                out_bytes: record.out_bytes,
+                npu_us: ((record.t_submit_ret - record.t_submit) * 1e3).round() / 1e3,
+                wall_us: start.elapsed().as_nanos() as f64 / 1e3,
+            };
+            capture.lock().unwrap().dispatches.push(dispatch);
+        } else {
+            self.trace.enqueue(&record);
+        }
     }
 }
 
@@ -589,7 +647,7 @@ pub(super) mod tests {
         let (filled, done) = mpsc::channel();
         let producer = thread::spawn(move || {
             for seq in 0..QUEUE_CAPACITY + 3 {
-                trace.file.enqueue(&serde_json::json!({ "seq": seq }));
+                trace.enqueue(&serde_json::json!({ "seq": seq }));
             }
             filled.send(()).unwrap();
             trace
@@ -790,7 +848,7 @@ pub(super) mod tests {
         );
         trace.write_header(Path::new("test.mxqpack"));
         let record = serde_json::json!({ "kind": "dispatch", "seq": 0 });
-        trace.file.enqueue(&record);
+        trace.enqueue(&record);
         drop(trace);
 
         let lines = lines(&bytes.lock().unwrap());

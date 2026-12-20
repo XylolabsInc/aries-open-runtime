@@ -188,9 +188,8 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Run named projections of a .mxqpack LLM bundle on the device, one batched dispatch at a
-    /// time, and compare each output with the CPU simulator bit for bit (stops at the first
-    /// mismatch or error)
+    /// Check named .mxqpack projections against CpuSim, stopping at the first mismatch or
+    /// error. Each run uses one batched dispatch by default.
     PackProbe {
         /// Path to the .mxqpack bundle
         pack: PathBuf,
@@ -198,10 +197,14 @@ enum Command {
         /// needed with --write-placement
         #[arg(long, required_unless_present = "write_placement", default_value = "")]
         names: String,
-        /// Input rows per dispatch (selects the batched variant)
+        /// Input rows per projection (selects the batched variant by default)
         #[arg(long, default_value_t = 128)]
         rows: usize,
-        /// Sequential dispatches per projection and mode
+        /// With --rows 1, run all decode waves of each projection (seq only).
+        /// MockDevice computes from the staged input using CpuSim in this mode.
+        #[arg(long)]
+        m1_stages: bool,
+        /// Sequential runs per projection and mode
         #[arg(long, default_value_t = 1)]
         repeats: usize,
         /// Bytes of each scratch-region DMA transfer issued while a dispatch runs (0 = none):
@@ -236,12 +239,17 @@ enum Command {
         seed: u64,
         #[arg(long, default_value = "/dev/aries0")]
         device: PathBuf,
-        /// Use MockDevice instead of hardware (plumbing check; outputs will not match)
+        /// Use MockDevice (batched runs check repeatability, m1 runs compare with CpuSim)
         #[arg(long)]
         mock: bool,
         #[arg(long, default_value_t = 4)]
         banks: usize,
-        #[arg(long, default_value_t = 10_000)]
+        /// Dispatch timeout in milliseconds (5000 with --m1-stages, as in pack-llm)
+        #[arg(
+            long,
+            default_value_t = 10_000,
+            default_value_if("m1_stages", "true", "5000")
+        )]
         timeout_ms: u32,
         #[arg(long)]
         json: bool,
@@ -1672,6 +1680,7 @@ fn main() -> ExitCode {
             pack,
             names,
             rows,
+            m1_stages,
             repeats,
             dma_noise_bytes,
             dma_noise_reps,
@@ -1700,6 +1709,7 @@ fn main() -> ExitCode {
                     aries_ext::PackBackend::Device(device)
                 },
                 rows,
+                m1_stages,
                 timeout_ms,
                 num_banks: banks,
                 seed,
@@ -2421,6 +2431,37 @@ fn cmd_asr(
 
 #[cfg(test)]
 mod llm_tests;
+
+#[test]
+fn pack_probe_m1_uses_decode_timeout_unless_overridden() {
+    let parse = |extra: &[&str]| {
+        let args = [
+            "aries-rt",
+            "pack-probe",
+            "p.mxqpack",
+            "--names",
+            "proj",
+            "--mock",
+            "--rows",
+            "1",
+        ];
+        let Command::PackProbe {
+            m1_stages,
+            timeout_ms,
+            ..
+        } = Cli::parse_from(args.into_iter().chain(extra.iter().copied())).cmd
+        else {
+            unreachable!()
+        };
+        (m1_stages, timeout_ms)
+    };
+    assert_eq!(parse(&[]), (false, 10_000));
+    assert_eq!(
+        parse(&["--m1-stages"]),
+        (true, PackLlmOptions::default().timeout_ms)
+    );
+    assert_eq!(parse(&["--m1-stages", "--timeout-ms", "99"]), (true, 99));
+}
 
 fn load_batch_prompts(path: &Path) -> Result<Vec<(String, String)>, String> {
     let raw = std::fs::read_to_string(path)

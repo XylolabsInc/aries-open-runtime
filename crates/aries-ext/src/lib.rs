@@ -66,7 +66,9 @@ pub use pack_onnx::{
     ONNX_PACK_PLAN_ENTRY, ONNX_PACK_PLAN_VERSION, OnnxPackInferResult, OnnxPackOp, OnnxPackOpKind,
     OnnxPackOutput, OnnxPackPlan, OnnxPackRunner, OnnxPackTensorInfo, PackFusedAct, PackPadMode,
 };
-pub use pack_probe::{ProbeOptions, ProbeRecord, ProbeReport, probe_pack_projections};
+pub use pack_probe::{
+    ProbeDispatch, ProbeOptions, ProbeRecord, ProbeReport, probe_pack_projections,
+};
 pub use pack_qwen::{
     QwenLlamaPackRunner, current_llama3_chat_date, format_llama3_chat_prompt,
     format_llama3_chat_prompt_with_date, format_qwen_chat_prompt, format_qwen25_chat_prompt,

@@ -897,6 +897,17 @@ fn vision_2d_rope_inplace(x: &mut [f32], head_dim: usize, px: i32, py: i32, rope
     }
 }
 
+/// Shared by the encoder and the one-row vision probe.
+pub(crate) fn mm_arena_requirements(reader: &MxqPackArchive) -> Result<(usize, usize)> {
+    let a16_scale = if reader.has_required_feature(crate::archive::FEATURE_A16_S8S8_V1) {
+        2
+    } else {
+        1
+    };
+    let base_arena = checked_arena_bytes(16_384, a16_scale, "Gemma 4 multimodal arena")?;
+    pack_batched_arena_requirements(reader, base_arena, base_arena)
+}
+
 impl Gemma4MmEncoder {
     /// Load any Gemma 4 multimodal sidecar bundle (`gemma4_vision`, `gemma4_audio`, or `gemma4_unified_mm`).
     pub fn load(pack_path: &Path, opts: PackLlmOptions) -> Result<Self> {
@@ -927,15 +938,8 @@ impl Gemma4MmEncoder {
         };
 
         let mut alloc = BankAllocator::new(opts.num_banks);
-        let a16_scale = if reader.has_required_feature(crate::archive::FEATURE_A16_S8S8_V1) {
-            2
-        } else {
-            1
-        };
         let io = if let Some(ref d) = dev {
-            let base_arena = checked_arena_bytes(16_384, a16_scale, "Gemma 4 multimodal arena")?;
-            let (max_in, max_out) =
-                pack_batched_arena_requirements(&reader, base_arena, base_arena)?;
+            let (max_in, max_out) = mm_arena_requirements(&reader)?;
             Some(SharedIoArena::new(
                 d,
                 &mut alloc,

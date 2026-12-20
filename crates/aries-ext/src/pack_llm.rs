@@ -40,6 +40,7 @@ use crate::error::{ExtRuntimeError, Result};
 use crate::schema::ArchFamily;
 
 mod dispatch_trace;
+pub(crate) mod m1_probe;
 pub use dispatch_trace::DispatchPhase;
 pub(crate) use dispatch_trace::DispatchTraceFile;
 use dispatch_trace::{
@@ -513,7 +514,6 @@ fn decode_post_mac_params(bytes: &[u8], oc: usize) -> Vec<PostMacParam> {
     out
 }
 
-#[cfg(test)]
 #[inline]
 fn encode_a16_s8s8_lane(v: i32) -> (i8, i8) {
     let vc = v.clamp(ARIES_A16_MIN, ARIES_A16_MAX);
@@ -522,7 +522,6 @@ fn encode_a16_s8s8_lane(v: i32) -> (i8, i8) {
     (hi, lo)
 }
 
-#[cfg(test)]
 #[inline]
 fn decode_a16_s8s8_lane(hi: i8, lo: i8) -> i32 {
     256 * i32::from(hi) + i32::from(lo)
@@ -2963,6 +2962,15 @@ struct ResidentSubgraph {
 }
 
 impl ResidentSubgraph {
+    #[inline]
+    fn dequant_m1(&self, raw: &[u8], inv_ratio: f32, output: &mut [f32]) {
+        if self.out_is_16 {
+            dequant_o16_into(raw, self.n, &self.out_scales, inv_ratio, output);
+        } else {
+            dequant_into(raw, &self.out_scales, inv_ratio, output);
+        }
+    }
+
     fn max_in_bytes(&self) -> usize {
         self.prefill_variants
             .iter()
@@ -5965,12 +5973,14 @@ fn run_sharded_proj_at_offset<const TRACE: bool>(
                 })?;
                 let raw = io.read_shard_output(p, wave_start, &mut trace)?;
                 let t_dequant = Instant::now();
-                if p.out_is_16 {
-                    dequant_o16_into(raw, p.n, &p.out_scales, inv_ratios[idx], output);
-                } else {
-                    dequant_into(raw, &p.out_scales, inv_ratios[idx], output);
-                }
+                p.dequant_m1(raw, inv_ratios[idx], output);
                 counters.dequant_since(t_dequant);
+                if let Some(probe) = trace.m1_probe() {
+                    probe
+                        .lock()
+                        .unwrap()
+                        .check(p, global_off, inv_ratios[idx], raw, output)?;
+                }
                 global_off = end;
             }
         });
@@ -8043,6 +8053,16 @@ pub(crate) fn run_sharded_argmax<const TRACE: bool>(
                     argmax_raw_bytes(raw, p.n, &p.out_scales, inv_ratios[idx])
                 };
                 counters.dequant_since(t_dequant);
+                if let Some(probe) = trace.m1_probe() {
+                    // Greedy decode only needs the winner. The probe also checks every logit
+                    // from that same readback before the next wave reuses the output region.
+                    let output = &mut scratch_logits[global_off..global_off + p.n];
+                    p.dequant_m1(raw, inv_ratios[idx], output);
+                    probe
+                        .lock()
+                        .unwrap()
+                        .check(p, global_off, inv_ratios[idx], raw, output)?;
+                }
                 if lv > best.1 {
                     best = (global_off + li, lv);
                 }
@@ -16839,6 +16859,8 @@ pub(crate) mod tests {
         fail_bar4_regs_batch: std::sync::atomic::AtomicBool,
         fail_reg_write_at: Option<u64>,
         fail_submit_timeout: std::sync::atomic::AtomicBool,
+        /// Flip one output byte on the read after the specified submit (1-based).
+        corrupt_after_submit: Option<usize>,
         fail_unpin: std::sync::atomic::AtomicBool,
         submit_count_override: Option<u32>,
         bar4_block_delay_ms: u64,
@@ -16867,6 +16889,7 @@ pub(crate) mod tests {
                 fail_bar4_regs_batch: std::sync::atomic::AtomicBool::new(false),
                 fail_reg_write_at: None,
                 fail_submit_timeout: std::sync::atomic::AtomicBool::new(false),
+                corrupt_after_submit: None,
                 fail_unpin: std::sync::atomic::AtomicBool::new(false),
                 submit_count_override: None,
                 bar4_block_delay_ms: 0,
@@ -16951,7 +16974,11 @@ pub(crate) mod tests {
         fn dma_read(&self, npu_phy_addr: u64, dst: &mut [u8]) -> aries_ioctl::Result<()> {
             self.log(DeviceEvent::DmaRead(npu_phy_addr, dst.len()));
             self.ddr_transfer(&self.ddr_reads);
-            self.inner.dma_read(npu_phy_addr, dst)
+            self.inner.dma_read(npu_phy_addr, dst)?;
+            if self.corrupt_after_submit == Some(Self::count(&self.submit_calls)) {
+                dst[64] ^= 1;
+            }
+            Ok(())
         }
         fn dma_unpin(&self, addr: u64, len: u64, dir: DmaDirection) -> aries_ioctl::Result<()> {
             if self.fail_unpin.load(std::sync::atomic::Ordering::SeqCst) {
@@ -18541,6 +18568,167 @@ pub(crate) mod tests {
             json!({ "kind": "summary", "dropped_records": 0 })
         );
         lines
+    }
+
+    fn m1_probe_options() -> crate::ProbeOptions {
+        crate::ProbeOptions {
+            backend: PackBackend::Mock,
+            rows: 1,
+            m1_stages: true,
+            timeout_ms: PackLlmOptions::default().timeout_ms,
+            num_banks: 4,
+            seed: 1,
+            repeats: 2,
+            dma_noise_bytes: 0,
+            dma_noise_reps: 0,
+            scratch_bank: None,
+            modes: vec!["seq".into()],
+            reference_dir: None,
+            write_reference: false,
+            placement: None,
+        }
+    }
+
+    #[test]
+    fn m1_probe_matches_greedy_decode_dispatches_and_cpu_sim_on_every_repeat() {
+        let pack = synthetic_mxqv8_qwen3_pack(&[2]);
+        let trace = TempPack(pack.0.with_extension("decode.jsonl"));
+        let llm = Arc::new(FaultDevice::new(Arc::new(MockDevice::new())));
+        let (mut runner, placement) = record_placement(|| {
+            load_on_device_with_options(
+                &pack,
+                &llm.inner,
+                llm.clone(),
+                PackLlmOptions {
+                    dispatch_trace: Some(trace.0.clone()),
+                    ..PackLlmOptions::default()
+                },
+            )
+        });
+        // Two prompt tokens and two generated tokens give exactly one greedy decode step.
+        runner.generate_ids(&[1, 2], 2, false).unwrap();
+        drop(runner);
+        let lines = read_complete_dispatch_trace(&trace.0);
+        let names = ["layer_00_gate_up_proj".to_string(), "lm_head".to_string()];
+        let probe = Arc::new(FaultDevice::new(Arc::new(MockDevice::new())));
+        let opts = crate::ProbeOptions {
+            timeout_ms: 1000, // load_on_device_with_options
+            placement: Some(placement),
+            ..m1_probe_options()
+        };
+        let report = crate::pack_probe::probe_with_mock(&pack.0, &names, &opts, || {
+            (probe.inner.clone(), probe.clone())
+        })
+        .unwrap();
+        assert_eq!(report.stopped, None);
+        assert_eq!(report.records.len(), 4);
+        // For this Global8 fixture one input write, a BAR4 batch and its two fallback
+        // writes precede each blocking submit. Compare addresses, lengths, the entire
+        // CqBatchOp (including flags and timeout), and the following output read.
+        let waves = |dev: &FaultDevice| {
+            let events = dev.events.lock().unwrap();
+            events
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| matches!(e, DeviceEvent::Submit(_)))
+                .map(|(i, _)| json!(&events[i - 4..=i + 1]))
+                .collect::<Vec<_>>()
+        };
+        let issued = waves(&llm);
+        let observed = waves(&probe);
+        let mut observed = observed.iter();
+        for (index, record) in report.records.iter().enumerate() {
+            assert_eq!(record.name, names[index / 2]);
+            assert_eq!(record.repeat, index % 2);
+            assert!(record.exact);
+            assert_eq!((record.mismatches, record.raw_mismatches), (0, 0));
+            let decode: Vec<_> = lines
+                .iter()
+                .filter(|line| {
+                    line["phase"] == "decode"
+                        && line["name"].as_str().unwrap().starts_with(&record.name)
+                })
+                .collect();
+            assert_eq!(decode.len(), if index < 2 { 2 } else { 1 });
+            assert_eq!(record.dispatches.len(), decode.len());
+            for (probe, actual) in record.dispatches.iter().zip(decode) {
+                let seq = actual["seq"].as_u64().unwrap() as usize;
+                assert_eq!(observed.next(), Some(&issued[seq]));
+                assert!(probe.wall_us >= probe.npu_us && probe.npu_us >= 0.0);
+                let probe = json!(probe);
+                for key in [
+                    "name",
+                    "variant",
+                    "variant_id",
+                    "site",
+                    "mode",
+                    "core_mask",
+                    "m_rows",
+                    "in_bytes",
+                    "out_bytes",
+                ] {
+                    assert_eq!(probe[key], actual[key], "{key} in {probe}");
+                }
+                assert_eq!(probe["variant"], "decode_m1");
+                assert_eq!(probe["site"], if index < 2 { "m1" } else { "argmax" });
+            }
+        }
+        assert!(observed.next().is_none());
+    }
+
+    #[test]
+    fn m1_probe_stops_at_a_single_corrupt_byte_before_another_submit() {
+        let pack = synthetic_mxqv8_qwen3_pack(&[2]);
+        let names = [
+            "layer_00_gate_up_proj".to_string(),
+            "layer_00_down_proj".to_string(),
+        ];
+        // Break each of the two cold and two warm waves in turn. They reuse the same DDR.
+        for bad in 0..4 {
+            let mut fault = FaultDevice::new(Arc::new(MockDevice::new()));
+            fault.corrupt_after_submit = Some(bad + 1);
+            let fault = Arc::new(fault);
+            let report =
+                crate::pack_probe::probe_with_mock(&pack.0, &names, &m1_probe_options(), || {
+                    (fault.inner.clone(), fault.clone())
+                })
+                .unwrap();
+            assert_eq!(FaultDevice::count(&fault.submit_calls), bad + 1);
+            assert_eq!(fault.inner.active_ddr_allocations(), 0);
+            assert_eq!(report.records.len(), bad / 2 + 1);
+            let failed = report.records.last().unwrap();
+            assert_eq!(failed.dispatches.len(), bad % 2 + 1);
+            assert!(!failed.exact);
+            assert_eq!((failed.mismatches, failed.raw_mismatches), (1, 1));
+            let shard = format!("layer_00_gate_up_proj_s{}.mxq", bad % 2);
+            assert!(report.stopped.unwrap().contains(&shard));
+        }
+    }
+
+    #[test]
+    fn m1_probe_records_failed_submit_then_confirms_idle_before_freeing() {
+        let pack = synthetic_mxqv8_qwen3_pack(&[2]);
+        let names = ["layer_00_gate_up_proj".to_string()];
+        let fault = Arc::new(FaultDevice::new(Arc::new(MockDevice::new())));
+        fault
+            .fail_submit_after_post
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let report =
+            crate::pack_probe::probe_with_mock(&pack.0, &names, &m1_probe_options(), || {
+                (fault.inner.clone(), fault.clone())
+            })
+            .unwrap();
+        assert!(report.stopped.unwrap().contains("submit_batch"));
+        assert_eq!(report.records.len(), 1);
+        assert!(!report.records[0].exact);
+        assert_eq!(report.records[0].dispatches.len(), 1);
+        assert_eq!(FaultDevice::count(&fault.submit_calls), 1);
+        assert!(matches!(
+            fault.events.lock().unwrap().last(),
+            Some(DeviceEvent::Wait(0x21, _))
+        ));
+        assert_eq!(fault.inner.active_ddr_allocations(), 0);
+        assert_eq!(FaultDevice::count(&fault.unlock_calls), 1);
     }
 
     #[test]

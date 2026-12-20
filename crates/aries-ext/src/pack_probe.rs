@@ -10,22 +10,28 @@
 //! those codes, so a byte the dispatch does not store fails the check. It stops at the first
 //! mismatch or device error. Every dispatch is sequential (input DMA, submit, wait, output DMA)
 //! unless [`ProbeOptions::dma_noise_bytes`] asks for host DMA into a separate scratch region
-//! while the dispatch runs. Under [`PackBackend::Mock`], which does not compute, the first
-//! dispatch of each projection is the reference instead, so a mock run checks the plumbing only.
+//! while the dispatch runs. For batched probes under [`PackBackend::Mock`] the first dispatch
+//! is the reference, so a mock run checks the plumbing only.
+//!
+//! [`ProbeOptions::m1_stages`] runs the production one-row projection instead. It checks each
+//! wave's own readback before the arena is reused, with no extra device transfers. In this
+//! mode MockDevice runs CpuSim on the staged input bytes, including on the first repeat.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use aries_ioctl::{AriesDevice, CoreSelection, DmaDirection, LockCoreMode};
+use aries_ioctl::{AriesDevice, CoreSelection, DmaDirection, LockCoreMode, MockDevice};
 use aries_rt::{AriesRuntime, DdrAllocation, DdrKeepSwitch, PinnedHostBuffer};
 use serde::Serialize;
 
 use crate::archive::MxqPackArchive;
 use crate::error::{ExtRuntimeError, Result};
+use crate::pack_llm::m1_probe::M1Capture;
 use crate::pack_llm::{
-    BankAllocator, PackBackend, PlacementTrace, ShardedProj, SharedIoArena, load_sharded_proj,
-    pack_batched_arena_requirements, record_placement, run_sharded_proj_batched,
+    BankAllocator, PackBackend, PlacementTrace, ShardedProj, SharedIoArena, fwht_blocks_inplace,
+    load_sharded_proj, pack_batched_arena_requirements, parse_hadamard_max_block, record_placement,
+    run_sharded_argmax, run_sharded_proj, run_sharded_proj_batched,
     run_sharded_proj_batched_overlap, with_cpu_sim_device_order,
 };
 
@@ -34,15 +40,17 @@ use crate::pack_llm::{
 pub struct ProbeOptions {
     /// `Device(path)` or `Mock`; `CpuSim` is the reference and cannot be probed.
     pub backend: PackBackend,
-    /// Input rows per dispatch; selects the smallest batched variant with at least this many rows.
+    /// Input rows per projection. The default path selects the smallest covering batched variant.
     pub rows: usize,
+    /// Run the complete one-row decode projection, including all its shards (`seq` only).
+    pub m1_stages: bool,
     /// Dispatch timeout in milliseconds (`0` = driver default).
     pub timeout_ms: u32,
     /// DDR banks for weight placement (as `pack-llm --banks`).
     pub num_banks: usize,
     /// Seed of the input rows.
     pub seed: u64,
-    /// Sequential dispatches per projection, each compared with the reference.
+    /// Sequential runs per projection, each compared with the reference.
     pub repeats: usize,
     /// Bytes of each scratch-region DMA transfer issued while a dispatch runs (`0` = none):
     /// host-to-device in `split_dma`, device-to-host in `split_dma_read`. Each such dispatch is
@@ -73,7 +81,24 @@ pub struct ProbeOptions {
     pub placement: Option<PlacementTrace>,
 }
 
-/// Result of one probed dispatch.
+/// One actual decode submit, in the same order and with the same names as the dispatch trace.
+#[derive(Debug, Clone, Serialize)]
+pub struct ProbeDispatch {
+    /// First shard for a multi-core local wave.
+    pub name: String,
+    pub variant: String,
+    pub variant_id: Option<u32>,
+    pub site: &'static str,
+    pub mode: aries_mxq::CoreMode,
+    pub core_mask: u32,
+    pub m_rows: usize,
+    pub in_bytes: usize,
+    pub out_bytes: usize,
+    pub npu_us: f64,
+    pub wall_us: f64,
+}
+
+/// Result of one projection in one repeat and mode.
 #[derive(Debug, Clone, Serialize)]
 pub struct ProbeRecord {
     pub name: String,
@@ -102,6 +127,9 @@ pub struct ProbeRecord {
     /// Raw output bytes, at the offsets the readback reads, that differ from the codes giving
     /// the reference.
     pub raw_mismatches: usize,
+    /// Decode waves only. Batched reports retain their original JSON shape.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub dispatches: Vec<ProbeDispatch>,
 }
 
 /// Report of [`probe_pack_projections`].
@@ -428,12 +456,112 @@ fn compare(reference: &[f32], got: &[f32]) -> (usize, f32) {
     (mismatches, max_abs)
 }
 
+struct ProbeInput {
+    k: usize,
+    n: usize,
+    x: Vec<f32>,
+    cpu_ref: Vec<f32>,
+    // Retain the simulator weights only for MockDevice's compute hook.
+    mock_proj: Option<ShardedProj>,
+}
+
+/// One complete production projection per repeat. The trace checks raw bytes in the
+/// readback loop. Compare the assembled row here, or just the checked prefix on failure.
+#[allow(clippy::too_many_arguments)]
+fn probe_m1_repeats(
+    name: &str,
+    proj: &ShardedProj,
+    x: &[f32],
+    opts: &ProbeOptions,
+    dev: &Arc<dyn AriesDevice>,
+    io: &mut SharedIoArena,
+    capture: &Mutex<M1Capture>,
+    report: &mut ProbeReport,
+) -> Result<()> {
+    let n = proj.output_n();
+    for repeat in 0..opts.repeats {
+        let mut got = try_zeroed(n, name)?;
+        let mut npu_ns = 0;
+        let t_call = Instant::now();
+        let result = if name == "lm_head" {
+            run_sharded_argmax::<true>(
+                proj,
+                x,
+                &opts.backend,
+                Some(dev),
+                Some(io),
+                opts.timeout_ms,
+                &mut got,
+                &mut npu_ns,
+            )
+            .map(|_| ())
+        } else {
+            run_sharded_proj::<true>(
+                proj,
+                x,
+                &opts.backend,
+                Some(dev),
+                Some(io),
+                opts.timeout_ms,
+                &mut got,
+                &mut npu_ns,
+            )
+        };
+        let wall_us = t_call.elapsed().as_nanos() as f64 / 1e3;
+        let mut trace = capture.lock().unwrap();
+        let checked = std::mem::take(&mut trace.checked);
+        let (mismatches, max_abs) = compare(&trace.reference[..checked], &got[..checked]);
+        let raw_mismatches = std::mem::take(&mut trace.raw_mismatches);
+        let exact = result.is_ok() && checked == n && mismatches == 0 && raw_mismatches == 0;
+        report.records.push(ProbeRecord {
+            name: name.to_owned(),
+            mode: "seq".into(),
+            repeat,
+            rows: 1,
+            k: x.len(),
+            n,
+            npu_us: npu_ns as f64 / 1e3,
+            host_work_us: 0.0,
+            wall_us,
+            dma_noise_bytes: 0,
+            exact,
+            mismatches,
+            max_abs,
+            raw_mismatches,
+            dispatches: std::mem::take(&mut trace.dispatches),
+        });
+        if !exact {
+            let why = result.err().map_or_else(
+                || format!("checked {checked}/{n} outputs, {mismatches} differ from CpuSim"),
+                |e| e.to_string(),
+            );
+            report.stopped = Some(format!("{name} seq r{repeat}: {why}"));
+            break;
+        }
+    }
+    Ok(())
+}
+
 /// Probe `names` (projection base names, e.g. `layer_00_qkv_proj`) of `pack`. See the module
 /// docs.
 pub fn probe_pack_projections(
     pack: &Path,
     names: &[String],
     opts: &ProbeOptions,
+) -> Result<ProbeReport> {
+    probe_with_mock(pack, names, opts, || {
+        let mock = Arc::new(MockDevice::new());
+        (mock.clone(), mock)
+    })
+}
+
+// Keep the mock's compute hook on its actual memory, even when a test wraps the device
+// to log transfers or fail a submit.
+pub(crate) fn probe_with_mock(
+    pack: &Path,
+    names: &[String],
+    opts: &ProbeOptions,
+    open_mock: impl FnOnce() -> (Arc<MockDevice>, Arc<dyn AriesDevice>),
 ) -> Result<ProbeReport> {
     if matches!(opts.backend, PackBackend::CpuSim) {
         return Err(ExtRuntimeError::Validation(
@@ -443,6 +571,11 @@ pub fn probe_pack_projections(
     if opts.rows == 0 || opts.repeats == 0 || opts.modes.is_empty() {
         return Err(ExtRuntimeError::Validation(
             "rows, repeats and modes must be non-empty".into(),
+        ));
+    }
+    if opts.m1_stages && (opts.rows != 1 || opts.modes != ["seq"]) {
+        return Err(ExtRuntimeError::Validation(
+            "--m1-stages requires --rows 1 and --modes seq".into(),
         ));
     }
     for m in &opts.modes {
@@ -508,6 +641,25 @@ pub fn probe_pack_projections(
         .collect::<Result<Vec<_>>>()?;
     let reader = MxqPackArchive::open(pack)?;
     let digest = pack_digest(&reader);
+    // MmExec::run_batch applies the optional block rotation to each incoming row.
+    let (mm_block, mm_arena) = if opts.m1_stages
+        && reader
+            .manifest()
+            .find_entry("gemma4_mm_config.json")
+            .is_some()
+    {
+        if reader.has_required_feature(crate::archive::FEATURE_BATCHED_GEMM_V1) {
+            return Err(ExtRuntimeError::Validation(
+                "--m1-stages: batched_gemm_v1 vision packs can dispatch multiple rows together; only decode-only vision packs are supported".into(),
+            ));
+        }
+        (
+            parse_hadamard_max_block(&reader)?,
+            Some(crate::pack_mm::mm_arena_requirements(&reader)?),
+        )
+    } else {
+        (0, None)
+    };
     // References use the same input-sharing policy as the device run, which sets the A16 guard
     // of shards that share an input.
     let shared_io = opts
@@ -517,10 +669,17 @@ pub fn probe_pack_projections(
         .is_none_or(|a| a.shared_io);
 
     // The device is opened, and the scratch bank checked against it, before any other work.
+    let mut m1_mock = None;
     let dev: Option<Arc<dyn AriesDevice>> = match &opts.backend {
         _ if opts.write_reference => None,
         PackBackend::Device(path) => Some(AriesRuntime::open_device(path)?.device().clone()),
-        PackBackend::Mock => Some(Arc::new(aries_ioctl::MockDevice::new())),
+        PackBackend::Mock => {
+            let (mock, dev) = open_mock();
+            if opts.m1_stages {
+                m1_mock = Some(mock);
+            }
+            Some(dev)
+        }
         PackBackend::CpuSim => unreachable!("rejected above"),
     };
     if let (Some(dev), Some(b)) = (dev.as_ref(), opts.scratch_bank) {
@@ -555,9 +714,8 @@ pub fn probe_pack_projections(
                 None,
                 shared_io,
             )?;
-            // One record must be one hardware dispatch: a projection that needs several waves
-            // (more than one shard) is refused before any device work.
-            if !proj.stages_rows(opts.rows) {
+            // The default probe requires one batched dispatch of one shard.
+            if !opts.m1_stages && !proj.stages_rows(opts.rows) {
                 return Err(ExtRuntimeError::Validation(format!(
                     "{name}: {} rows do not run as one dispatch of one shard; pack-probe checks single dispatches",
                     opts.rows
@@ -573,7 +731,10 @@ pub fn probe_pack_projections(
                 .ok_or_else(|| {
                     ExtRuntimeError::Validation(format!("{name}: rows x width overflows"))
                 })?;
-            let x = input_rows(opts.rows, k, opts.seed)?;
+            let mut x = input_rows(opts.rows, k, opts.seed)?;
+            if mm_block > 1 {
+                fwht_blocks_inplace(&mut x, mm_block);
+            }
             let header = reference_header(opts.rows, n, opts.seed, &digest);
             let file = ref_dir.as_ref().zip(files.as_ref());
             let dst = match file {
@@ -592,24 +753,43 @@ pub fn probe_pack_projections(
                 _ => {
                     let mut dst = try_zeroed(rows_n, name)?;
                     let mut ns = 0u64;
-                    run_sharded_proj_batched::<false>(
-                        &proj,
-                        opts.rows,
-                        &x,
-                        &PackBackend::CpuSim,
-                        None,
-                        None,
-                        opts.timeout_ms,
-                        &mut dst,
-                        &mut ns,
-                    )?;
+                    if opts.m1_stages {
+                        run_sharded_proj::<false>(
+                            &proj,
+                            &x,
+                            &PackBackend::CpuSim,
+                            None,
+                            None,
+                            opts.timeout_ms,
+                            &mut dst,
+                            &mut ns,
+                        )?;
+                    } else {
+                        run_sharded_proj_batched::<false>(
+                            &proj,
+                            opts.rows,
+                            &x,
+                            &PackBackend::CpuSim,
+                            None,
+                            None,
+                            opts.timeout_ms,
+                            &mut dst,
+                            &mut ns,
+                        )?;
+                    }
                     if let Some((d, (f, _))) = file.filter(|_| opts.write_reference) {
                         d.write_f32(f, &header, &dst)?;
                     }
                     dst
                 }
             };
-            reference.push((k, n, x, dst));
+            reference.push(ProbeInput {
+                k,
+                n,
+                x,
+                cpu_ref: dst,
+                mock_proj: m1_mock.is_some().then_some(proj),
+            });
         }
         Ok(reference)
     })?;
@@ -626,7 +806,7 @@ pub fn probe_pack_projections(
     // Set at teardown if a dispatch stays unconfirmed: every DDR allocation is then kept (not
     // freed on drop) until the device closes, as `pack-llm` does.
     let keep = alloc.keep_switch();
-    let io = match opts.placement.as_ref() {
+    let mut io = match opts.placement.as_ref() {
         Some(trace) => {
             let a = trace.arena.ok_or_else(|| {
                 ExtRuntimeError::Validation("placement trace has no arena".into())
@@ -641,10 +821,14 @@ pub fn probe_pack_projections(
             )?
         }
         None => {
-            let (max_in, max_out) = pack_batched_arena_requirements(&reader, 65_536, 524_288)?;
+            let (max_in, max_out) = match mm_arena {
+                Some(sizes) => sizes,
+                None => pack_batched_arena_requirements(&reader, 65_536, 524_288)?,
+            };
             SharedIoArena::new(&dev, &mut alloc, max_in, max_out, true, true)?
         }
     };
+    let m1 = opts.m1_stages.then(|| io.trace_m1_probes());
     let mut td = ProbeTeardown {
         dev: dev.clone(),
         io,
@@ -718,7 +902,7 @@ pub fn probe_pack_projections(
             ));
             break;
         }
-        if !batched {
+        if !opts.m1_stages && !batched {
             report.stopped = Some(format!(
                 "{name}: no batched variant covers {} rows; nothing dispatched",
                 opts.rows
@@ -757,12 +941,30 @@ pub fn probe_pack_projections(
     } else {
         0
     };
-    'outer: for ((name, (k, n, x, cpu_ref)), proj) in names
-        .iter()
-        .zip(&reference)
-        .zip(td.loaded.iter())
-        .take(to_run)
-    {
+    'outer: for ((name, input), proj) in names.iter().zip(reference).zip(&td.loaded).take(to_run) {
+        if let Some(capture) = &m1 {
+            if let (Some(mock), Some(cpu)) = (&m1_mock, input.mock_proj) {
+                mock.set_compute_hook(proj.m1_mock_hook(cpu));
+            }
+            capture.lock().unwrap().reference = input.cpu_ref;
+            probe_m1_repeats(
+                name,
+                proj,
+                &input.x,
+                opts,
+                &dev,
+                &mut td.io,
+                capture,
+                &mut report,
+            )?;
+            if report.stopped.is_some() {
+                break;
+            }
+            continue;
+        }
+        let ProbeInput {
+            k, n, x, cpu_ref, ..
+        } = &input;
         // The codes that give the reference, at the offsets the readback reads. Before every
         // record the output region holds their bytewise complement, so each read byte differs
         // from its expected value until the dispatch stores it.
@@ -893,6 +1095,7 @@ pub fn probe_pack_projections(
                     mismatches,
                     max_abs,
                     raw_mismatches,
+                    dispatches: Vec::new(),
                 });
                 if mismatches != 0 || raw_mismatches != 0 {
                     report.stopped = Some(format!(
@@ -1138,6 +1341,7 @@ mod tests {
         ProbeOptions {
             backend: PackBackend::Mock,
             rows: 8,
+            m1_stages: false,
             timeout_ms: 1000,
             num_banks: 4,
             seed: 1,
@@ -1259,10 +1463,46 @@ mod tests {
     }
 
     #[test]
+    fn m1_is_opt_in_and_requires_one_row_and_blocking_submit() {
+        let pack = crate::pack_llm::tests::synthetic_mxqv8_qwen3_pack(&[8]);
+        let names = ["layer_00_o_proj".to_string()];
+        let mut opts = mock_options(None, false);
+        opts.rows = 1;
+        opts.modes = vec!["seq".into()];
+        let err = probe_pack_projections(&pack.0, &names, &opts).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "validation error: layer_00_o_proj: 1 rows do not run as one dispatch of one shard; pack-probe checks single dispatches"
+        );
+        opts.rows = 8;
+        let report = probe_pack_projections(&pack.0, &names, &opts).unwrap();
+        assert!(
+            report
+                .records
+                .iter()
+                .all(|r| serde_json::to_value(r).unwrap().get("dispatches").is_none())
+        );
+        opts.m1_stages = true;
+        for (rows, mode) in [
+            (8, "seq"),
+            (1, "split"),
+            (1, "split_dma"),
+            (1, "split_dma_read"),
+        ] {
+            opts.rows = rows;
+            opts.modes = vec![mode.into()];
+            let err = probe_pack_projections(Path::new("/nonexistent.mxqpack"), &names, &opts)
+                .unwrap_err();
+            assert!(err.to_string().contains("--m1-stages requires"));
+        }
+    }
+
+    #[test]
     fn options_are_validated_before_any_work() {
         let opts = ProbeOptions {
             backend: PackBackend::Mock,
             rows: 128,
+            m1_stages: false,
             timeout_ms: 1000,
             num_banks: 4,
             seed: 1,
