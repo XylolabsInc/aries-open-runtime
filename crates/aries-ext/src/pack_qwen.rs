@@ -27,7 +27,7 @@ use crate::pack_llm::{
     prefill_flush, prefill_stage_slots, prefill_upload, prompt_logits_buffer, read_host_f32,
     read_host_table, rms_norm_heads_inplace, rms_norm_into, run_prefill_pair, run_sharded_argmax,
     run_sharded_proj, run_sharded_proj_batched, run_with_dispatch_trace, runtime_build_info,
-    split_rows, validate_length, zeroed_f32, zeroed_rows,
+    split_rows, top5_logits, validate_length, zeroed_f32, zeroed_rows,
 };
 use crate::schema::{ArchFamily, XyloArch};
 
@@ -3938,7 +3938,6 @@ impl QwenLlamaPackRunner {
         };
         let mut prefill_npu_ns = 0u64;
         let t_prefill = Instant::now();
-        let mut last_logits = Vec::new();
         // Like main, a one-token prompt never asks for the batched chunk size.
         let chunk_cap = if prompt_ids.len() > 1 {
             self.batched_prefill_chunk_size()
@@ -3951,31 +3950,20 @@ impl QwenLlamaPackRunner {
             if TRACE && let Some(io) = &mut self.io {
                 io.set_dispatch_token(prompt_ids.len() - 1);
             }
-            self.compute_logits::<TRACE>(&mut prefill_npu_ns)?;
-            last_logits = self.scratch.logits.clone();
         } else {
             for (pos, &tid) in prompt_ids.iter().enumerate() {
                 if TRACE && let Some(io) = &mut self.io {
                     io.set_dispatch_token(pos);
                 }
-                let need_logits = pos + 1 == prompt_ids.len();
-                if let Some(logits) = self.step_token_impl::<TRACE>(
-                    tid as usize,
-                    pos,
-                    need_logits,
-                    &mut prefill_npu_ns,
-                )? {
-                    last_logits = logits;
-                }
+                self.forward_to_final_xn::<TRACE>(tid as usize, pos, &mut prefill_npu_ns, false)?;
             }
         }
+        self.compute_logits::<TRACE>(&mut prefill_npu_ns)?;
         let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
         let prefill_npu_ms = prefill_npu_ns as f64 / 1e6;
         let prefill_host_ms = (prefill_ms - prefill_npu_ms).max(0.0);
 
-        let mut ranked: Vec<(usize, f32)> = last_logits.iter().copied().enumerate().collect();
-        ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
-        let last_logits_top5: Vec<(usize, f32)> = ranked.into_iter().take(5).collect();
+        let last_logits_top5 = top5_logits(&self.scratch.logits);
 
         let mut next_tok = last_logits_top5.first().map(|x| x.0 as u32).unwrap_or(0);
         let mut gen_ids = Vec::with_capacity(max_new_tokens);

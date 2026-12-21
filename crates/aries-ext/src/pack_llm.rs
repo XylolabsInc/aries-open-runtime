@@ -8348,6 +8348,22 @@ pub(crate) fn zeroed_f32(len: usize, name: &str) -> Result<Vec<f32>> {
     Ok(data)
 }
 
+/// Same order as a stable descending total_cmp sort, including equal scores and signed zero.
+pub(crate) fn top5_logits(logits: &[f32]) -> Vec<(usize, f32)> {
+    let mut top: Vec<(usize, f32)> = Vec::with_capacity(5);
+    for (id, &score) in logits.iter().enumerate() {
+        if top.len() == 5 {
+            if !score.total_cmp(&top[4].1).is_gt() {
+                continue;
+            }
+            top.pop();
+        }
+        let at = top.partition_point(|&(_, prev)| prev.total_cmp(&score).is_ge());
+        top.insert(at, (id, score));
+    }
+    top
+}
+
 pub(crate) fn prompt_logits_buffer(
     prompt_len: usize,
     vocab_size: usize,
@@ -12382,7 +12398,7 @@ impl Gemma4PackRunner {
         };
         let mut prefill_npu_ns = 0u64;
         let t_prefill = Instant::now();
-        let mut last_logits = Vec::new();
+        let mut have_logits = false;
         let mut img_cursor = 0usize;
         let mut aud_cursor = 0usize;
         let use_bidir_vision = !self.cfg.has_ple();
@@ -12398,7 +12414,7 @@ impl Gemma4PackRunner {
                 io.set_dispatch_token(prompt_ids.len() - 1);
             }
             self.compute_logits::<TRACE>(&mut prefill_npu_ns)?;
-            last_logits = self.scratch.logits.clone();
+            have_logits = true;
             pos = prompt_ids.len();
         }
 
@@ -12469,7 +12485,7 @@ impl Gemma4PackRunner {
 
             if need_logits {
                 self.compute_logits::<TRACE>(&mut prefill_npu_ns)?;
-                last_logits = self.scratch.logits.clone();
+                have_logits = true;
             }
             pos += 1;
         }
@@ -12477,9 +12493,12 @@ impl Gemma4PackRunner {
         let prefill_npu_ms = prefill_npu_ns as f64 / 1e6;
         let prefill_host_ms = (prefill_ms - prefill_npu_ms).max(0.0);
 
-        let mut ranked: Vec<(usize, f32)> = last_logits.iter().copied().enumerate().collect();
-        ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
-        let last_logits_top5: Vec<(usize, f32)> = ranked.into_iter().take(5).collect();
+        // A prompt ending in a bidirectional image span never ran the head.
+        let last_logits_top5 = if have_logits {
+            top5_logits(&self.scratch.logits)
+        } else {
+            Vec::new()
+        };
 
         let mut next_tok = last_logits_top5.first().map(|x| x.0 as u32).unwrap_or(0);
         let mut gen_ids = Vec::with_capacity(max_new_tokens);
@@ -13424,6 +13443,30 @@ pub(crate) mod tests {
         SynthEntry, TempPack, build_synthetic_i8_mxq, write_synthetic_pack,
     };
     use serde_json::json;
+
+    #[test]
+    fn top5_logits_matches_stable_sort_bit_for_bit() {
+        let check = |xs: &[f32]| {
+            let mut expected: Vec<_> = xs.iter().copied().enumerate().collect();
+            expected.sort_by(|a, b| b.1.total_cmp(&a.1));
+            expected.truncate(5);
+            let top = top5_logits(xs);
+            assert_eq!(top.len(), expected.len());
+            for ((id, x), (want_id, y)) in top.into_iter().zip(expected) {
+                assert_eq!((id, x.to_bits()), (want_id, y.to_bits()));
+            }
+        };
+        let special = [
+            -0.0, 0.0, -f32::NAN, f32::NEG_INFINITY, 0.0, -0.0, f32::INFINITY,
+            f32::from_bits(0x7fc0_0042), f32::NAN, f32::INFINITY,
+        ];
+        for n in 0..=special.len() {
+            check(&special[..n]);
+        }
+        check(&[1.0; 32]);
+        let scores: Vec<_> = (0..131_072).map(|i| ((i * 79) % 997) as f32).collect();
+        check(&scores);
+    }
 
     #[test]
     fn run_i8_into_a8_o8_matches_main_mul_order_bit_exact() {
