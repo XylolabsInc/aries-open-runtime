@@ -60,7 +60,7 @@ pub use ops::{
 pub use pack_llm::{
     ArenaArgs, DispatchPhase, Gemma4PackRunner, LoadPoint, PackBackend, PackGenReport,
     PackLlmOptions, PackLlmRunner, PlacementTrace, format_gemma4_chat_prompt, runtime_build_info,
-    trace_pack_placement,
+    trace_pack_placement, with_cpu_sim_device_order,
 };
 pub use pack_mm::Gemma4MmEncoder;
 pub use pack_onnx::{

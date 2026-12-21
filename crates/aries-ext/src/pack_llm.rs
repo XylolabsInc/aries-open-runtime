@@ -6020,15 +6020,15 @@ thread_local! {
     /// Make this thread's CPU-simulator A8/O8 projections round like the device path
     /// ([`dequant_o8`]) instead of in the simulator's historical order `(q * scale) *
     /// inv_ratio`, which its saved references were made with. Set through
-    /// [`with_cpu_sim_device_order`] by `pack-probe`, whose references are compared bit for
-    /// bit with device output.
+    /// [`with_cpu_sim_device_order`] by `pack-probe`, `pack-mm`, and `aries-rt pack-llm --cpu-sim`,
+    /// whose references are compared bit for bit with device output.
     static CPU_SIM_DEVICE_ORDER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Run `f` with this thread's CPU-simulator A8/O8 outputs in the device path's multiply order,
 /// then restore the previous setting, also when `f` panics. The setting cannot outlive the call
 /// or reach another thread.
-pub(crate) fn with_cpu_sim_device_order<T>(f: impl FnOnce() -> T) -> T {
+pub fn with_cpu_sim_device_order<T>(f: impl FnOnce() -> T) -> T {
     /// Restores the previous setting when dropped. It lives only on this function's stack, so
     /// it is dropped on this thread, after `f`, in call order.
     struct Restore(bool);
