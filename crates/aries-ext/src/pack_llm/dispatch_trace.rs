@@ -384,6 +384,8 @@ pub(super) trait DispatchRecorder {
     #[inline(always)]
     fn waited(&mut self, _start: Instant, _end: Instant, _done: bool) {}
     #[inline(always)]
+    fn done_seen(&mut self, _at: Instant) {}
+    #[inline(always)]
     fn slot(&mut self, _slot: usize) {}
 }
 
@@ -438,6 +440,10 @@ struct DispatchLine<'a> {
     t_submit_ret: f64,
     t_wait_start: Option<f64>,
     t_done: Option<f64>,
+    /// `ARIES_DONE_POLL=1`: when the host saw every started core's done bit flip. `t_done` is
+    /// then the end of the confirming wait, after the output read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    t_done_seen: Option<f64>,
     t_dma_out_start: Option<f64>,
     t_dma_out_end: Option<f64>,
     // A wave can use separate transfers.
@@ -466,6 +472,7 @@ pub(super) struct TracedDispatch<'a> {
     submit: Option<(u32, f64, f64)>,
     wait_start: Option<f64>,
     done: Option<f64>,
+    done_seen: Option<f64>,
 }
 
 impl<'a> TracedDispatch<'a> {
@@ -491,6 +498,7 @@ impl<'a> TracedDispatch<'a> {
             submit: None,
             wait_start: None,
             done: None,
+            done_seen: None,
         }
     }
 }
@@ -529,6 +537,10 @@ impl DispatchRecorder for TracedDispatch<'_> {
     fn waited(&mut self, start: Instant, end: Instant, done: bool) {
         self.wait_start = Some(self.trace.us(start));
         self.done = done.then(|| self.trace.us(end));
+    }
+
+    fn done_seen(&mut self, at: Instant) {
+        self.done_seen = Some(self.trace.us(at));
     }
 
     fn slot(&mut self, slot: usize) {
@@ -571,6 +583,7 @@ impl Drop for TracedDispatch<'_> {
             t_submit_ret,
             t_wait_start: self.wait_start,
             t_done: self.done,
+            t_done_seen: self.done_seen,
             t_dma_out_start: self.output.start(),
             t_dma_out_end: self.output.end(),
             dma_in_intervals: self.input.split_intervals(),

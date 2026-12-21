@@ -64,8 +64,8 @@ mod imp {
         transfer_lock: Mutex<()>,
         bar4_fast_pages: [AtomicPtr<u8>; BAR4_FAST_SLOTS],
         bar4_pages: RwLock<BTreeMap<u64, MappedBarWindow>>,
-        /// Uncached mapping of the register page that holds the completion toggle, made on the
-        /// first [`AriesDevice::read_done_toggle`] (`None` if the driver refused the mapping).
+        /// Read-only uncached mapping of the register page that holds the completion toggle, made
+        /// on the first [`AriesDevice::read_done_toggle`] (`None` if the driver refused it).
         done_toggle_page: std::sync::OnceLock<Option<MappedBarWindow>>,
     }
 
@@ -137,12 +137,22 @@ mod imp {
 
         /// Map a device register or internal BAR window safely via `mmap(2)`.
         pub fn mmap_window(&self, phys_base: u64, len: usize) -> Result<MappedBarWindow> {
+            self.mmap_window_prot(phys_base, len, libc::PROT_READ | libc::PROT_WRITE)
+        }
+
+        /// [`Self::mmap_window`] with protection `prot` (`PROT_READ` maps a window read-only).
+        fn mmap_window_prot(
+            &self,
+            phys_base: u64,
+            len: usize,
+            prot: libc::c_int,
+        ) -> Result<MappedBarWindow> {
             // SAFETY: File descriptor is valid; kernel validates `phys_base` and `len`.
             let ptr = unsafe {
                 libc::mmap(
                     std::ptr::null_mut(),
                     len,
-                    libc::PROT_READ | libc::PROT_WRITE,
+                    prot,
                     libc::MAP_SHARED,
                     self.file.as_raw_fd(),
                     phys_base as libc::off_t,
@@ -830,9 +840,11 @@ mod imp {
 
         fn read_done_toggle(&self) -> Result<Option<u32>> {
             const PAGE: u64 = ARIES_REG_NPU_DONE_TOGGLE & !(BAR4_PAGE_SIZE - 1);
-            let win = self
-                .done_toggle_page
-                .get_or_init(|| self.mmap_window(PAGE, BAR4_PAGE_SIZE as usize).ok());
+            // Read-only: the page also holds clock and monitor registers.
+            let win = self.done_toggle_page.get_or_init(|| {
+                self.mmap_window_prot(PAGE, BAR4_PAGE_SIZE as usize, libc::PROT_READ)
+                    .ok()
+            });
             match win {
                 Some(win) => win
                     .read32((ARIES_REG_NPU_DONE_TOGGLE - PAGE) as usize)

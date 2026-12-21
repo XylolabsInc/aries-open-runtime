@@ -1817,6 +1817,9 @@ fn done_poll_budget(last_span: Option<Duration>) -> Duration {
     }
 }
 
+/// Done-poll dispatches in a row that may fall back before the arena stops polling.
+const DONE_POLL_MAX_MISSES: u32 = 8;
+
 type PinResult =
     std::result::Result<PinnedHostBuffer, Box<(PinnedHostBuffer, aries_rt::RuntimeError)>>;
 
@@ -1977,6 +1980,9 @@ pub(crate) struct SharedIoArena {
     /// Shortest submit-to-flip span of each decode wave seen in done-poll mode, keyed by the
     /// address of the wave's first shard (stable while the projections are loaded).
     done_poll_spans: HashMap<usize, Duration>,
+    /// Done-poll dispatches in a row that fell back to a plain wait; at
+    /// [`DONE_POLL_MAX_MISSES`] the arena turns the mode off.
+    done_poll_misses: u32,
 }
 
 /// Lock `ledger`, recovering it if a panic poisoned the mutex: the fields stay meaningful, and
@@ -2087,6 +2093,7 @@ impl SharedIoArena {
             trace: None,
             done_poll: done_poll_from(std::env::var("ARIES_DONE_POLL").ok().as_deref()),
             done_poll_spans: HashMap::new(),
+            done_poll_misses: 0,
         })
     }
 
@@ -2094,6 +2101,12 @@ impl SharedIoArena {
     #[cfg(test)]
     pub(crate) fn set_done_poll(&mut self, on: bool) {
         self.done_poll = on;
+    }
+
+    /// Whether done-poll mode is still on (tests).
+    #[cfg(test)]
+    pub(crate) fn done_poll_on(&self) -> bool {
+        self.done_poll
     }
 
     /// Whether the arena's shared I/O redirect is on.
@@ -2828,8 +2841,20 @@ impl SharedIoArena {
         if !flipped {
             counters.done_poll_fallback(reads);
             wait_dispatch(dev, self, core_mask, timeout_ms, label, npu_ns, trace)?;
+            // Forget the wave's span, so its next dispatch polls from the submit (a wave that
+            // got slower finds its new span), and stop polling if the toggle keeps failing.
+            self.done_poll_spans.remove(&key);
+            self.done_poll_misses += 1;
+            if self.done_poll_misses >= DONE_POLL_MAX_MISSES {
+                self.done_poll = false;
+                eprintln!(
+                    "aries-ext: ARIES_DONE_POLL off after {DONE_POLL_MAX_MISSES} fallbacks in a row; waiting as without it"
+                );
+            }
             return read(self, trace);
         }
+        self.done_poll_misses = 0;
+        trace.done_seen(t_seen);
         // Keep the shortest span: a slow outlier must not delay the next dispatch's first read.
         let span = t_seen.duration_since(t_submit);
         self.done_poll_spans
@@ -21693,16 +21718,25 @@ pub(crate) mod tests {
         );
     }
 
+    struct DonePollRun {
+        logits: Vec<f32>,
+        report: PackGenReport,
+        toggle_reads: u64,
+        still_polling: bool,
+    }
+
     /// Run prefill logits and a short greedy decode of `pack` on a mock whose dispatches take
-    /// 300 us and whose DMA refuses to run beside a dispatch, with done-poll `poll` and toggle
-    /// `mode`. Returns the logits, the report and the toggle reads.
-    fn done_poll_run(
+    /// 300 us, whose interrupt path confirms them `irq_lag` after the done bit flips, and whose
+    /// DMA refuses to run beside a dispatch, with done-poll `poll` and toggle `mode`.
+    fn done_poll_run_with(
         pack: &TempPack,
         poll: bool,
         mode: aries_ioctl::mock::MockDoneToggle,
-    ) -> (Vec<f32>, PackGenReport, u64) {
+        irq_lag: Duration,
+    ) -> DonePollRun {
         let mock = Arc::new(MockDevice::new());
         mock.set_exec_model(Duration::from_micros(300), true);
+        mock.set_irq_lag(irq_lag);
         mock.set_done_toggle(mode);
         let mut runner =
             load_on_device_with_options(pack, &mock, mock.clone(), PackLlmOptions::default());
@@ -21710,8 +21744,23 @@ pub(crate) mod tests {
         let prompt = [1, 2, 3, 4, 5];
         let logits = runner.eval_prompt_logits(&prompt).unwrap();
         let report = runner.generate_ids(&prompt, 3, false).unwrap();
+        let still_polling = runner.arena_mut().unwrap().done_poll_on();
         drop(runner);
-        (logits, report, mock.done_toggle_reads())
+        DonePollRun {
+            logits,
+            report,
+            toggle_reads: mock.done_toggle_reads(),
+            still_polling,
+        }
+    }
+
+    fn done_poll_run(
+        pack: &TempPack,
+        poll: bool,
+        mode: aries_ioctl::mock::MockDoneToggle,
+    ) -> (Vec<f32>, PackGenReport, u64) {
+        let run = done_poll_run_with(pack, poll, mode, Duration::ZERO);
+        (run.logits, run.report, run.toggle_reads)
     }
 
     /// With the toggle flipping at the end of each simulated dispatch, done-poll reads every
@@ -21744,6 +21793,60 @@ pub(crate) mod tests {
         assert!(reads > decode_reads);
     }
 
+    /// With the driver's interrupt path 200 us behind the flip (cores stay busy for submits and
+    /// `wait_done`), done-poll still reads each output right after the flip, waits out the rest
+    /// in the confirm, never submits before it, and gives the blocking path's outputs.
+    #[test]
+    fn done_poll_confirms_before_the_next_submit_when_the_interrupt_path_lags() {
+        use aries_ioctl::mock::MockDoneToggle;
+        let pack = synthetic_mxqv8_qwen3_pack(&[2]);
+        let lag = Duration::from_micros(200);
+        let base = done_poll_run_with(&pack, false, MockDoneToggle::Flip, lag);
+        let polled = done_poll_run_with(&pack, true, MockDoneToggle::Flip, lag);
+        assert_f32_bits(&polled.logits, &base.logits);
+        assert_eq!(polled.report.generated_ids, base.report.generated_ids);
+        assert!(polled.still_polling);
+        let decode = polled.report.dispatch.clone().unwrap().decode;
+        assert_eq!(decode.done_polls, Some(decode.dispatches));
+        assert_eq!(decode.done_poll_fallbacks, Some(0));
+        // The output read hides part of the lag; the confirm waits for the rest.
+        assert!(decode.confirm_ms.unwrap() > 0.0);
+    }
+
+    /// A panic in the output read of a dispatch seen done on the toggle still confirms the
+    /// dispatch, then poisons the arena and resumes the panic.
+    #[test]
+    fn done_poll_panic_in_the_read_confirms_then_poisons() {
+        let pack = synthetic_mxqv8_qwen3_pack(&[2]);
+        let mock = Arc::new(MockDevice::new());
+        let fault = Arc::new(FaultDevice::new(mock.clone()));
+        let mut runner =
+            load_on_device_with_options(&pack, &mock, fault.clone(), PackLlmOptions::default());
+        let io = runner.arena_mut().unwrap();
+        io.set_done_poll(true);
+        io.ensure_usable().unwrap();
+        fault.events.lock().unwrap().clear();
+        let dev: Arc<dyn AriesDevice> = fault.clone();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut npu_ns = 0;
+            let _: Result<()> = io.submit_wave_then(
+                dev.as_ref(),
+                1,
+                1 << 1,
+                1000,
+                "panic-probe",
+                &mut npu_ns,
+                &mut (),
+                |_, _| panic!("read panicked"),
+            );
+        }));
+        assert!(res.is_err());
+        assert!(io.ensure_usable().is_err());
+        let events = fault.events.lock().unwrap();
+        assert!(matches!(events.first(), Some(DeviceEvent::Submit(ops)) if ops[0].flags == 0));
+        assert!(matches!(events.last(), Some(DeviceEvent::Wait(0b10, _))));
+    }
+
     /// A toggle that never moves costs one polling budget per dispatch and then the plain wait;
     /// a toggle the backend does not map, or one that reads all ones, keeps the blocking submit.
     /// The outputs never change.
@@ -21753,12 +21856,15 @@ pub(crate) mod tests {
         let pack = synthetic_mxqv8_qwen3_pack(&[2]);
         let (base_logits, base, _) = done_poll_run(&pack, false, MockDoneToggle::Flip);
 
-        let (logits, stuck, _) = done_poll_run(&pack, true, MockDoneToggle::Stuck);
-        assert_f32_bits(&logits, &base_logits);
-        assert_eq!(stuck.generated_ids, base.generated_ids);
-        let decode = stuck.dispatch.clone().unwrap().decode;
-        assert_eq!(decode.done_polls, Some(0));
-        assert_eq!(decode.done_poll_fallbacks, Some(decode.dispatches));
+        // A stuck toggle falls back DONE_POLL_MAX_MISSES times in a row, then the arena stops
+        // polling (the prompt logits alone run more one-row dispatches than that).
+        let stuck = done_poll_run_with(&pack, true, MockDoneToggle::Stuck, Duration::ZERO);
+        assert_f32_bits(&stuck.logits, &base_logits);
+        assert_eq!(stuck.report.generated_ids, base.generated_ids);
+        assert!(!stuck.still_polling);
+        let decode = stuck.report.dispatch.clone().unwrap().decode;
+        assert_eq!(decode.done_polls, None);
+        assert_eq!(decode.done_poll_fallbacks, None);
 
         for mode in [MockDoneToggle::Unmapped, MockDoneToggle::AllOnes] {
             let (logits, report, _) = done_poll_run(&pack, true, mode);

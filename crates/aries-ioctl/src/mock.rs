@@ -151,8 +151,15 @@ struct MockState {
     exec_time: Duration,
     /// Reject DMA transfers while any simulated dispatch is still executing.
     strict_busy_dma: bool,
-    /// Per-core instant at which the last simulated dispatch completes.
+    /// Per-core instant at which the driver would mark the last simulated dispatch done: its
+    /// completion plus `irq_lag`. A submit to the core fails with `EBUSY` before it, and
+    /// `wait_done` blocks until it.
     busy_until: [Option<Instant>; ARIES_NUM_ALL_CORES],
+    /// Per-core instant at which the last simulated dispatch's program halts (its toggle bit
+    /// flips); `strict_busy_dma` refuses DMA before it.
+    exec_until: [Option<Instant>; ARIES_NUM_ALL_CORES],
+    /// Time from a dispatch's completion to the driver's interrupt path marking it done.
+    irq_lag: Duration,
     /// Simulated [`ARIES_REG_NPU_DONE_TOGGLE`] word and how it behaves.
     done_toggle: u32,
     done_toggle_mode: MockDoneToggle,
@@ -239,6 +246,8 @@ impl MockDevice {
                 exec_time: Duration::ZERO,
                 strict_busy_dma: false,
                 busy_until: [None; ARIES_NUM_ALL_CORES],
+                exec_until: [None; ARIES_NUM_ALL_CORES],
+                irq_lag: Duration::ZERO,
                 done_toggle: 0,
                 done_toggle_mode: MockDoneToggle::Flip,
                 toggle_due: [None; ARIES_NUM_ALL_CORES],
@@ -306,6 +315,7 @@ impl MockDevice {
         st.exec_time = exec_time;
         st.strict_busy_dma = strict_busy_dma && !exec_time.is_zero();
         st.busy_until = [None; ARIES_NUM_ALL_CORES];
+        st.exec_until = [None; ARIES_NUM_ALL_CORES];
     }
 
     /// Choose how the completion toggle behaves (see [`MockDoneToggle`]).
@@ -316,6 +326,13 @@ impl MockDevice {
     /// Reads of the completion toggle so far.
     pub fn done_toggle_reads(&self) -> u64 {
         self.state.lock().expect("mock lock").toggle_reads
+    }
+
+    /// Model the driver's interrupt path with an exec model: each dispatch's toggle bit flips
+    /// when it completes, DMA is allowed from then on, and the cores stay busy for submits and
+    /// `wait_done` for `lag` more.
+    pub fn set_irq_lag(&self, lag: Duration) {
+        self.state.lock().expect("mock lock").irq_lag = lag;
     }
 
     pub fn set_compute_hook(&self, hook: MockComputeHook) {
@@ -340,7 +357,7 @@ impl Default for MockDevice {
 
 impl MockState {
     fn any_core_busy(&self, now: Instant) -> bool {
-        self.busy_until.iter().flatten().any(|&t| t > now)
+        self.exec_until.iter().flatten().any(|&t| t > now)
     }
 
     /// Mark `selection` busy for one simulated dispatch, rejecting cores still executing.
@@ -358,7 +375,8 @@ impl MockState {
         let done = now + self.exec_time;
         for i in 0..ARIES_NUM_ALL_CORES {
             if selection.cores[i] {
-                self.busy_until[i] = Some(done);
+                self.exec_until[i] = Some(done);
+                self.busy_until[i] = Some(done + self.irq_lag);
             }
         }
         self.schedule_toggle(selection, done);
