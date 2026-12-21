@@ -20,6 +20,7 @@ pub(crate) mod host_simd;
 pub mod mesh;
 pub mod mma;
 pub mod multimodal_pack;
+pub mod npu_offload;
 pub mod ops;
 pub mod pack_llm;
 pub mod pack_mm;
@@ -52,6 +53,10 @@ pub use multimodal_pack::{
     AudioPackEncoder, EncodedAudioOutput, EncodedVisionOutput, MultimodalPackFamily,
     MultimodalPromptSplice, MultimodalSpecialTokens, VisionPackEncoder,
     detect_multimodal_pack_family, splice_multimodal_prompt,
+};
+pub use npu_offload::{
+    ExecPlacement, NPU_OFFLOAD_FEATURE, OffloadRefusal, ResidentKvLayout, TokenStep,
+    require_offload_streams,
 };
 pub use ops::{
     AriesSubgraphRunner, HybridGraphExecutor, PrePostProcessor, RoutedExpert, SubgraphRunner,

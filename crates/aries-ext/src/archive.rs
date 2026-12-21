@@ -45,6 +45,13 @@ pub const FEATURE_BATCHED_GEMM_V1: &str = "batched_gemm_v1";
 /// Manifest `required_features` token for W6-plane projections: a W4 and a W2 weight plane
 /// concatenated along `K`, fed host-written A16 input `[4q ; q]` with `|q| <= 8159`.
 pub const FEATURE_W6_PLANES_V1: &str = "w6_planes_v1";
+/// The `required_features` tokens an archive open accepts. Any other token is refused.
+pub(crate) const KNOWN_REQUIRED_FEATURES: [&str; 4] = [
+    FEATURE_HADAMARD_BLOCK_V1,
+    FEATURE_A16_S8S8_V1,
+    FEATURE_BATCHED_GEMM_V1,
+    FEATURE_W6_PLANES_V1,
+];
 /// W4-plane weight of a W6 projection this runtime executes.
 pub(crate) const W6_PLANE_FACTOR: u32 = 4;
 /// A16 input code limit of a W6 projection this runtime executes (`4 * 8159 <= 32639`).
@@ -646,11 +653,7 @@ impl MxqPackArchive {
                 )));
             }
             for feat in &manifest.required_features {
-                if feat != FEATURE_HADAMARD_BLOCK_V1
-                    && feat != FEATURE_A16_S8S8_V1
-                    && feat != FEATURE_BATCHED_GEMM_V1
-                    && feat != FEATURE_W6_PLANES_V1
-                {
+                if !KNOWN_REQUIRED_FEATURES.contains(&feat.as_str()) {
                     return Err(ExtRuntimeError::Validation(format!(
                         "unsupported MXQP required_feature '{feat}'"
                     )));
