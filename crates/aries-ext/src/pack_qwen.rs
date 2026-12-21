@@ -1770,6 +1770,29 @@ impl QwenLlamaPackRunner {
 }
 
 impl QwenLlamaLayer {
+    /// Only GDN and the attention head gate read the unrotated RMSNorm output.
+    fn prepare_mixer_input(
+        &self,
+        hidden: &[f32],
+        eps: f32,
+        hblk: usize,
+        raw: &mut [f32],
+        rotated: &mut [f32],
+    ) {
+        rms_norm_into(hidden, &self.in_ln, eps, rotated);
+        let keep_raw = match &self.mixer {
+            MixerBlock::Gdn(_) => true,
+            MixerBlock::FullAttn(attn) => attn.head_gate.is_some(),
+            MixerBlock::ShortConv(_) => false,
+        };
+        if keep_raw {
+            raw.copy_from_slice(rotated);
+        }
+        if hblk > 1 {
+            fwht_blocks_inplace(rotated, hblk);
+        }
+    }
+
     /// Every projection a batched prefill phase of this layer dispatches.
     fn prefill_projs_mut(&mut self) -> Vec<&mut ShardedProj> {
         let mut v: Vec<&mut ShardedProj> = Vec::new();
@@ -2475,11 +2498,7 @@ impl QwenLlamaPackRunner {
             for l in 0..n_layers {
                 let layer = &mut self.layers[l];
                 let state = &mut self.states[loop_idx * n_layers + l];
-            rms_norm_into(&sc.hidden, &layer.in_ln, eps, &mut sc.xn_raw);
-            sc.xn_rot.copy_from_slice(&sc.xn_raw);
-            if hblk > 1 {
-                fwht_blocks_inplace(&mut sc.xn_rot, hblk);
-            }
+            layer.prepare_mixer_input(&sc.hidden, eps, hblk, &mut sc.xn_raw, &mut sc.xn_rot);
 
             match &mut layer.mixer {
                 MixerBlock::ShortConv(conv) => {
@@ -3010,11 +3029,7 @@ impl QwenLlamaPackRunner {
                     let h_r = &h_rows[r * h..(r + 1) * h];
                     let raw_r = &mut xn_raw_rows[r * h..(r + 1) * h];
                     let rot_r = &mut xn_rot_rows[r * h..(r + 1) * h];
-                    rms_norm_into(h_r, &layer.in_ln, eps, raw_r);
-                    rot_r.copy_from_slice(raw_r);
-                    if hblk > 1 {
-                        fwht_blocks_inplace(rot_r, hblk);
-                    }
+                    layer.prepare_mixer_input(h_r, eps, hblk, raw_r, rot_r);
                 }
 
                 match &mut layer.mixer {
@@ -4286,18 +4301,14 @@ impl QwenPrefillHost<'_> {
     fn pre_layer(&self, st: &mut QwenPrefillChunk, l: usize) {
         let h = self.cfg.hidden_size;
         let c = st.rows;
-        let in_ln = &self.layers[l].in_ln;
-        zeroed_rows(&mut st.xn_raw_rows, c * h);
-        zeroed_rows(&mut st.xn_rot_rows, c * h);
+        let layer = &self.layers[l];
+        st.xn_raw_rows.resize(c * h, 0.0);
+        st.xn_rot_rows.resize(c * h, 0.0);
         for r in 0..c {
             let h_r = &st.h_rows[r * h..(r + 1) * h];
             let raw_r = &mut st.xn_raw_rows[r * h..(r + 1) * h];
             let rot_r = &mut st.xn_rot_rows[r * h..(r + 1) * h];
-            rms_norm_into(h_r, in_ln, self.cfg.rms_norm_eps, raw_r);
-            rot_r.copy_from_slice(raw_r);
-            if self.hblk > 1 {
-                fwht_blocks_inplace(rot_r, self.hblk);
-            }
+            layer.prepare_mixer_input(h_r, self.cfg.rms_norm_eps, self.hblk, raw_r, rot_r);
         }
     }
 
