@@ -1823,21 +1823,30 @@ fn main() -> ExitCode {
             out_npy,
             out_dir,
             json,
-        } => cmd_pack_onnx(
-            &pack,
-            &inputs,
-            &device,
-            mock,
-            cpu_sim,
-            banks,
-            timeout_ms,
-            !no_mmap_imem,
-            warmup,
-            iters,
-            out_npy.as_deref(),
-            out_dir.as_deref(),
-            json,
-        ),
+        } => {
+            let run = || {
+                cmd_pack_onnx(
+                    &pack,
+                    &inputs,
+                    &device,
+                    mock,
+                    cpu_sim,
+                    banks,
+                    timeout_ms,
+                    !no_mmap_imem,
+                    warmup,
+                    iters,
+                    out_npy.as_deref(),
+                    out_dir.as_deref(),
+                    json,
+                )
+            };
+            if cpu_sim {
+                aries_ext::with_cpu_sim_device_order(run)
+            } else {
+                run()
+            }
+        }
         Command::ProfileReport {
             trace,
             top,

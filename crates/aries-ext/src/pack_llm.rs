@@ -6032,8 +6032,8 @@ thread_local! {
     /// Make this thread's CPU-simulator A8/O8 projections round like the device path
     /// ([`dequant_o8`]) instead of in the simulator's historical order `(q * scale) *
     /// inv_ratio`, which its saved references were made with. Set through
-    /// [`with_cpu_sim_device_order`] by `pack-probe`, `pack-mm`, and `aries-rt pack-llm --cpu-sim`,
-    /// whose references are compared bit for bit with device output.
+    /// [`with_cpu_sim_device_order`] by `pack-probe`, `pack-mm`, `aries-rt pack-llm --cpu-sim` and
+    /// `aries-rt pack-onnx --cpu-sim`, whose references are compared bit for bit with device output.
     static CPU_SIM_DEVICE_ORDER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
