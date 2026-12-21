@@ -87,7 +87,7 @@ if [[ $PREBUILT -eq 1 ]]; then
     else
         BASE_URL="https://github.com/$REPO_SLUG/releases/latest/download"
     fi
-    TMP_DL=$(mktemp -d /tmp/aries-rt-install.XXXXXX)
+    TMP_DL=$(mktemp -d "${TMPDIR:-/tmp}/aries-rt-install.XXXXXX")
     trap 'rm -rf "$TMP_DL"' EXIT
     echo "Downloading $BASE_URL/$ARCHIVE..."
     curl -fsSL "$BASE_URL/$ARCHIVE" -o "$TMP_DL/$ARCHIVE"
@@ -106,9 +106,9 @@ else
 
     TARGET_DIR="${CARGO_TARGET_DIR:-$HERE/target}"
     if [[ $WITH_FFI -eq 1 ]]; then
-        cargo build --release --manifest-path "$HERE/Cargo.toml" -p aries-cli -p aries-ffi
+        cargo build --locked --release --manifest-path "$HERE/Cargo.toml" -p aries-cli -p aries-ffi
     else
-        cargo build --release --manifest-path "$HERE/Cargo.toml" -p aries-cli
+        cargo build --locked --release --manifest-path "$HERE/Cargo.toml" -p aries-cli
     fi
 
     mkdir -p "$BIN_DIR"
