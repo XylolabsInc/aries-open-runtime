@@ -8502,6 +8502,19 @@ fn argmax_raw_bytes(raw: &[u8], n: usize, out_scales: &[f32], inv_ratio: f32) ->
 }
 
 #[inline]
+/// Index of the first maximum of `logits` (0 when none is above minus infinity). The device
+/// path's argmax keeps the first maximum within a shard (`v > best`) and across shards, so an
+/// exact tie picks the lower token id on both backends.
+fn first_max_index(logits: &[f32]) -> u32 {
+    let mut best = (0usize, f32::NEG_INFINITY);
+    for (i, &v) in logits.iter().enumerate() {
+        if v > best.1 {
+            best = (i, v);
+        }
+    }
+    best.0 as u32
+}
+
 fn argmax_raw_o16_bytes(raw: &[u8], n: usize, out_scales: &[f32], inv_ratio: f32) -> (usize, f32) {
     crate::host_simd::argmax_o16_into(raw, n, out_scales, inv_ratio)
 }
@@ -8530,13 +8543,7 @@ pub(crate) fn run_sharded_argmax<const TRACE: bool>(
             scratch_logits,
             npu_ns,
         )?;
-        let best = scratch_logits
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .map(|x| x.0 as u32)
-            .unwrap_or(0);
-        return Ok(best);
+        return Ok(first_max_index(scratch_logits));
     }
 
     let dev = dev.ok_or_else(|| ExtRuntimeError::Validation("no device".into()))?;
@@ -22009,6 +22016,42 @@ pub(crate) mod tests {
             ));
             assert_eq!(Arc::strong_count(&fault), 1);
         }
+    }
+
+    #[test]
+    fn first_max_index_keeps_the_first_of_equal_maxima() {
+        assert_eq!(first_max_index(&[1.0, 3.0, 3.0, 2.0]), 1);
+        assert_eq!(first_max_index(&[2.0, 2.0, 2.0]), 0);
+        assert_eq!(first_max_index(&[-1.0, f32::NAN, -0.5]), 2);
+        assert_eq!(first_max_index(&[]), 0);
+    }
+
+    /// The CpuSim argmax and the device path's raw O16 argmax pick the same index when two
+    /// outputs tie exactly, as at step 51 of a 64-token Llama-3.2-1B decode on the card
+    /// (tokens 323 and 662 at 19.280893325805664): both keep the first maximum.
+    #[test]
+    fn cpu_sim_and_device_argmax_agree_on_an_exact_tie() {
+        let n = 130;
+        let mut codes = vec![0i32; n];
+        codes[5] = 1200;
+        codes[70] = 4321;
+        codes[129] = 4321;
+        let mut raw = vec![0u8; n.div_ceil(64) * 128];
+        for (i, &q) in codes.iter().enumerate() {
+            let (hi, lo) = encode_a16_s8s8_lane(q);
+            let at = i + (i / ARIES_TILE_OC) * ARIES_TILE_OC;
+            raw[at] = hi as u8;
+            raw[at + ARIES_TILE_OC] = lo as u8;
+        }
+        let scales = vec![0.00446_f32; n];
+        let inv_ratio = 1.37_f32;
+        let (device_idx, device_val) = argmax_raw_o16_bytes(&raw, n, &scales, inv_ratio);
+        let mut logits = vec![0.0f32; n];
+        dequant_o16_into(&raw, n, &scales, inv_ratio, &mut logits);
+        assert_eq!(logits[70].to_bits(), logits[129].to_bits());
+        assert_eq!(device_idx, 70);
+        assert_eq!(device_val.to_bits(), logits[70].to_bits());
+        assert_eq!(first_max_index(&logits), 70);
     }
 
     #[test]
