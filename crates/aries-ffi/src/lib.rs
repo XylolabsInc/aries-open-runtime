@@ -17,7 +17,7 @@ pub const ARIES_OPEN_ERR_IO: i32 = -3;
 pub const ARIES_OPEN_ERR_RUNTIME: i32 = -4;
 pub const ARIES_OPEN_ERR_BUF_TOO_SMALL: i32 = -5;
 
-static VERSION_CSTR: &[u8] = b"0.1.0\0";
+static VERSION_CSTR: &[u8] = b"0.1.1\0";
 
 thread_local! {
     static LAST_ERROR: RefCell<CString> = RefCell::new(CString::new("").unwrap());
@@ -676,7 +676,7 @@ mod tests {
         let ver = unsafe { CStr::from_ptr(aries_open_rt_version()) }
             .to_str()
             .unwrap();
-        assert_eq!(ver, "0.1.0");
+        assert_eq!(ver, env!("CARGO_PKG_VERSION"));
 
         let rt = aries_open_rt_open_mock();
         assert!(!rt.is_null());

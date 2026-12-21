@@ -55,9 +55,7 @@ and runs `aries-rt selftest --mock`, which ends with
   `aries_open_rt.h` to `include/` under the prefix.
 - `--skip-test` skips the self-test.
 - `--prebuilt` downloads the Linux x86-64 binary from the latest GitHub
-  release instead of building. That release (v0.1.0, 2026-12-18) is older than
-  `main`: it has no `pack-onnx` command and cannot load newer packs such as
-  the Global8 Qwen3 bundles.
+  release (v0.1.1) instead of building.
 
 ## Run a model
 
