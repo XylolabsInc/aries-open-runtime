@@ -23,14 +23,14 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::Arc;
 
-use aries_ioctl::{AriesDevice, CoreSelection, LockCoreMode, MockDevice};
+use aries_ioctl::{AriesDevice, CoreSelection, LockCoreMode};
 use aries_rt::AriesRuntime;
 use serde::Deserialize;
 
 use crate::pack_llm::{
     BankAllocator, CpuSimShardTables, PackBackend, PackLlmOptions, ShardedProj, SharedIoArena,
-    checked_arena_bytes, load_sharded_proj, pack_batched_arena_requirements, read_host_f32_opt,
-    run_sharded_proj, run_sharded_proj_batched, with_cpu_sim_device_order,
+    checked_arena_bytes, load_sharded_proj, open_mock_device, pack_batched_arena_requirements,
+    read_host_f32_opt, run_sharded_proj, run_sharded_proj_batched, with_cpu_sim_device_order,
     with_cpu_sim_serial_rows,
 };
 use crate::{ExtRuntimeError, MxqPackArchive, Result};
@@ -61,6 +61,37 @@ impl ManifestEntry {
 struct Manifest {
     model_name: String,
     projections: Vec<ManifestEntry>,
+}
+
+impl Manifest {
+    fn read(reader: &MxqPackArchive) -> Result<Self> {
+        let raw = reader.read_entry(LINEARS_MANIFEST)?;
+        serde_json::from_slice(&raw)
+            .map_err(|e| ExtRuntimeError::Validation(format!("{LINEARS_MANIFEST}: {e}")))
+    }
+
+    /// `(input, output)` bytes of the shared I/O arena that holds every projection's dispatches.
+    fn arena_requirements(&self, reader: &MxqPackArchive) -> Result<(usize, usize)> {
+        let a16 = if reader.has_required_feature(crate::archive::FEATURE_A16_S8S8_V1) {
+            2
+        } else {
+            1
+        };
+        let max_k = self
+            .projections
+            .iter()
+            .map(|e| e.k_compiled().max(e.n))
+            .max()
+            .unwrap_or(1);
+        let base = checked_arena_bytes(max_k.max(16_384), a16, "linears arena")?;
+        pack_batched_arena_requirements(reader, base, base)
+    }
+}
+
+/// The arena size [`LinearsPack::load`] uses, for `pack-probe --m1-stages` on a
+/// `compile-linears` bundle.
+pub(crate) fn linears_arena_requirements(reader: &MxqPackArchive) -> Result<(usize, usize)> {
+    Manifest::read(reader)?.arena_requirements(reader)
 }
 
 struct Linear {
@@ -112,9 +143,7 @@ impl LinearsPack {
     /// Load every projection the bundle's manifest lists.
     pub fn load(pack_path: &Path, opts: PackLlmOptions) -> Result<Self> {
         let reader = MxqPackArchive::open(pack_path)?;
-        let raw = reader.read_entry(LINEARS_MANIFEST)?;
-        let manifest: Manifest = serde_json::from_slice(&raw)
-            .map_err(|e| ExtRuntimeError::Validation(format!("{LINEARS_MANIFEST}: {e}")))?;
+        let manifest = Manifest::read(&reader)?;
         let dev: Option<Arc<dyn AriesDevice>> = match &opts.backend {
             PackBackend::Device(path) => {
                 let rt = AriesRuntime::open_device(path)?;
@@ -123,7 +152,7 @@ impl LinearsPack {
                 Some(d)
             }
             PackBackend::Mock => {
-                let d: Arc<dyn AriesDevice> = Arc::new(MockDevice::new());
+                let d = open_mock_device(&opts);
                 d.lock_cores(CoreSelection::all(), LockCoreMode::All)?;
                 Some(d)
             }
@@ -131,19 +160,7 @@ impl LinearsPack {
         };
         let mut alloc = BankAllocator::new(opts.num_banks);
         let io = if let Some(ref d) = dev {
-            let a16 = if reader.has_required_feature(crate::archive::FEATURE_A16_S8S8_V1) {
-                2
-            } else {
-                1
-            };
-            let max_k = manifest
-                .projections
-                .iter()
-                .map(|e| e.k_compiled().max(e.n))
-                .max()
-                .unwrap_or(1);
-            let base = checked_arena_bytes(max_k.max(16_384), a16, "linears arena")?;
-            let (max_in, max_out) = pack_batched_arena_requirements(&reader, base, base)?;
+            let (max_in, max_out) = manifest.arena_requirements(&reader)?;
             Some(SharedIoArena::new(
                 d,
                 &mut alloc,

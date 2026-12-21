@@ -9807,7 +9807,15 @@ fn gemma4_dimensions(reader: &MxqPackArchive) -> Result<Gemma4Dimensions> {
 }
 
 /// Use the loader's dimensions without loading missing projections of a reduced pack.
+/// A `compile-linears` bundle has no text architecture; its own manifest gives the widths.
 pub(crate) fn text_arena_requirements(reader: &MxqPackArchive) -> Result<(usize, usize)> {
+    if reader
+        .manifest()
+        .find_entry(crate::pack_linears::LINEARS_MANIFEST)
+        .is_some()
+    {
+        return crate::pack_linears::linears_arena_requirements(reader);
+    }
     let arch = reader.xylo_ext().xylo_arch.as_ref().ok_or_else(|| {
         ExtRuntimeError::Validation("--m1-stages needs a pack-llm xylo_arch".into())
     })?;
@@ -19779,6 +19787,105 @@ pub(crate) mod tests {
         let placed = &report.records[0].placement[0];
         assert_eq!(placed.output.addr - placed.input.addr, 2 * 65_536);
         assert_eq!(placed.weights[0].addr - placed.output.addr, 10 * 65_536);
+    }
+
+    /// The probe's one-row dispatches on a `compile-linears` bundle are the ones
+    /// `LinearsPack::run` issues, for a Global8 and a Global4 projection.
+    #[test]
+    fn m1_probe_matches_compile_linears_dispatches() {
+        let mxq = |mode, id| {
+            build_synthetic_v8_inb_mxq(mode, id, &[1; 8 * 4096], &[0; 8 * 512], &[1.0; 512])
+        };
+        let manifest = json!({
+            "model_name": "test",
+            "projections": [
+                { "name": "p8", "role": "test", "n": 512, "k": 64 },
+                { "name": "p4", "role": "test", "n": 512, "k": 64 },
+            ],
+        });
+        let entries = [
+            SynthEntry::mxq("p8.mxq", mxq(CoreMode::Global8, 0x84)),
+            SynthEntry::mxq("p4.mxq", mxq(CoreMode::Global4, 0x83)),
+            SynthEntry::config("linears_manifest.json", &manifest),
+        ];
+        let pack = write_synthetic_pack(ArchFamily::Vlm, json!({}), 0, &entries);
+        let row: Vec<f32> = (0..64).map(|i| (i as f32 - 31.0) * 0.03).collect();
+        let names = ["p8".to_owned(), "p4".to_owned()];
+
+        let run_dev = Arc::new(FaultDevice::new(Arc::new(MockDevice::new())));
+        TEST_MOCK_DEVICE.with(|d| *d.borrow_mut() = Some(run_dev.clone()));
+        let linears = crate::LinearsPack::load(
+            &pack.0,
+            PackLlmOptions {
+                backend: PackBackend::Mock,
+                ..PackLlmOptions::default()
+            },
+        );
+        TEST_MOCK_DEVICE.with(|d| *d.borrow_mut() = None);
+        let mut linears = linears.unwrap();
+        for name in &names {
+            linears.run(name, 1, &row, &mut [0.0; 512]).unwrap();
+        }
+        drop(linears);
+
+        let probe_dev = Arc::new(FaultDevice::new(Arc::new(MockDevice::new())));
+        let report = crate::pack_probe::probe_with_inputs(
+            &pack.0,
+            &names,
+            &crate::ProbeOptions {
+                repeats: 1,
+                ..m1_probe_options()
+            },
+            || (probe_dev.inner.clone(), probe_dev.clone()),
+            |_, _| Ok(row.clone()),
+        )
+        .unwrap();
+        assert_eq!(report.stopped, None);
+        let masks: Vec<_> = report
+            .records
+            .iter()
+            .map(|r| {
+                assert!(r.exact && r.poison_bytes == 512);
+                assert_eq!(r.dispatches.len(), 1);
+                (r.dispatches[0].mode, r.dispatches[0].core_mask)
+            })
+            .collect();
+        assert_eq!(
+            masks,
+            [(CoreMode::Global8, 0x21), (CoreMode::Global4, 0x01)]
+        );
+
+        // The same events in the same order, apart from one output fill per probe dispatch.
+        let outputs: Vec<_> = report
+            .records
+            .iter()
+            .map(|r| r.placement[0].output.addr)
+            .collect();
+        let lines = |dev: &FaultDevice, skip_fill: bool| -> Vec<_> {
+            dev.events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| {
+                    !(skip_fill
+                        && matches!(e, DeviceEvent::DmaWrite(w) if outputs.contains(&w.0)))
+                })
+                .map(|e| match e {
+                    DeviceEvent::DmaWrite(w) => format!("{w:?}"),
+                    DeviceEvent::ImemBatch(w) => format!("{w:?}"),
+                    other => json!(other).to_string(),
+                })
+                .collect()
+        };
+        let all = lines(&probe_dev, false).len();
+        let probe = lines(&probe_dev, true);
+        assert_eq!(all - probe.len(), 2, "one fill per dispatch");
+        assert_eq!(probe, lines(&run_dev, false));
+
+        // Without the manifest the bundle is not a pack-llm model, and Global4 stays refused.
+        let bare = write_synthetic_pack(ArchFamily::Vlm, json!({}), 0, &entries[..2]);
+        assert_m1_refused(&bare, "p8", "unsupported pack-llm architecture");
+        assert_m1_refused(&bare, "p4", "Global4 MXQv8");
     }
 
     fn m1_test_shard(a16: bool) -> ResidentSubgraph {

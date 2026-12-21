@@ -16,7 +16,7 @@
 //! [`ProbeOptions::m1_stages`] runs the production one-row projection instead. It checks each
 //! wave's readback before reuse. Its sole extra transfer per shard writes the complement
 //! before input staging. MockDevice runs CpuSim on the staged bytes even on the first repeat.
-//! Only Global8 decode is covered. Hybrid decode and `batched_gemm_v1` vision sidecars
+//! Only Global8 decode is covered, plus Global4 in `compile-linears` bundles. Hybrid decode and `batched_gemm_v1` vision sidecars
 //! are rejected before device work.
 
 use std::path::{Path, PathBuf};
@@ -759,6 +759,10 @@ pub(crate) fn probe_with_inputs(
         .and_then(|t| t.arena)
         .is_none_or(|a| a.shared_io);
 
+    let linears = reader
+        .manifest()
+        .find_entry(crate::pack_linears::LINEARS_MANIFEST)
+        .is_some();
     let keep_mock_proj =
         opts.m1_stages && !opts.write_reference && matches!(opts.backend, PackBackend::Mock);
     // CPU reference for every projection first, so no device work starts on a bad name. Its
@@ -777,7 +781,7 @@ pub(crate) fn probe_with_inputs(
                 shared_io,
             )?;
             if opts.m1_stages {
-                proj.validate_m1_probe(mm_arena.is_some())?;
+                proj.validate_m1_probe(mm_arena.is_some(), linears)?;
             }
             // The default probe requires one batched dispatch of one shard.
             if !opts.m1_stages && !proj.stages_rows(opts.rows) {

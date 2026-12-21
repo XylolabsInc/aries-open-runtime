@@ -4959,6 +4959,15 @@ pub(crate) mod tests {
             }
         }
 
+        pub(crate) fn config(name: impl Into<String>, value: &Value) -> Self {
+            Self {
+                name: name.into(),
+                kind: EntryKind::Config,
+                meta: None,
+                data: serde_json::to_vec(value).unwrap(),
+            }
+        }
+
         pub(crate) fn tokenizer(data: Vec<u8>) -> Self {
             Self {
                 name: "tokenizer.json".into(),

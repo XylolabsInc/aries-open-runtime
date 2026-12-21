@@ -228,8 +228,10 @@ impl M1Capture {
 }
 
 impl ShardedProj {
-    /// Keep the probe restricted to paths with a production dispatch comparison.
-    pub(crate) fn validate_m1_probe(&self, vision: bool) -> Result<()> {
+    /// Keep the probe restricted to paths with a production dispatch comparison. A
+    /// `compile-linears` bundle (`linears`) may also hold Global4 projections, which
+    /// `mxcc` emits for four to seven output tiles.
+    pub(crate) fn validate_m1_probe(&self, vision: bool, linears: bool) -> Result<()> {
         for sh in &self.shards {
             let version = sh.mxq_header.format_version;
             if sh.decode_exec_mode != sh.exec_mode {
@@ -238,7 +240,8 @@ impl ShardedProj {
                     sh.decode_exec_mode, sh.exec_mode, sh.name
                 )));
             }
-            let tested = sh.exec_mode == CoreMode::Global8
+            let tested = (sh.exec_mode == CoreMode::Global8
+                || (linears && sh.exec_mode == CoreMode::Global4))
                 && if vision {
                     version == 7 && !sh.in_is_16 && !sh.out_is_16
                 } else {
@@ -271,11 +274,16 @@ impl ShardedProj {
             .collect();
         let next = AtomicUsize::new(0);
         Arc::new(move |sel, cq, mem| {
-            assert_eq!(sel.to_bitmask(), 0x21, "Global8 controller mask");
-            assert_eq!(cq, None, "one-row dispatch does not use a CQ");
             let wave = next.fetch_add(1, Ordering::Relaxed) % addresses.len();
             let (input, output) = addresses[wave];
             let sh = &cpu.shards[wave];
+            let mask = if sh.exec_mode == CoreMode::Global4 {
+                0x01
+            } else {
+                0x21
+            };
+            assert_eq!(sel.to_bitmask(), mask, "{:?} controller mask", sh.exec_mode);
+            assert_eq!(cq, None, "one-row dispatch does not use a CQ");
             let sim = sh.cpu_sim.as_ref().expect("CpuSim projection");
             let mut bytes = vec![0; sh.in_bytes];
             mem.read(input, &mut bytes);
