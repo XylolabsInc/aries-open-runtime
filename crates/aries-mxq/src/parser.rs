@@ -220,7 +220,7 @@ impl<'a> MxqArchive<'a> {
         modes.into_iter().collect()
     }
 
-    /// Estimate per-bank NPU DDR spans (`[bank0..bank3]`, each `0..=4 GiB`) required for `mode`.
+    /// Required spans for banks 0 through 7 in `mode`. Unused banks have a zero span.
     ///
     /// Large 4B–8B+ LLMs (e.g. Qwen3-8B, Llama-3.1-8B, A.X-3.1-Light) span multiple 4 GiB
     /// LPDDR4X banks (`0x8_...`, `0x9_...`, `0xA_...`, `0xB_...`); `spans[b]` is the required

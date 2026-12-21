@@ -258,6 +258,55 @@ mod tests {
     }
 
     #[test]
+    fn plan_and_relocate_four_and_eight_ddr_banks() {
+        use aries_mxq::{ARIES_DRAM_BANK_BYTES, MxqArchive};
+        let path = std::env::temp_dir().join(format!("aries-banks-{}.mxq", std::process::id()));
+        write_test_mxq(&path, 512);
+        let raw = std::fs::read(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        for banks in [4, 8] {
+            let mut archive = MxqArchive::parse(&raw).unwrap();
+            let mode = CoreMode::Single;
+            let blob = archive.bundles[0].static_blobs[0].clone();
+            let ddr_start = |b: usize| ARIES_DRAM_BASE_ADDR + b as u64 * ARIES_DRAM_BANK_BYTES;
+            for b in 1..banks {
+                let mut copy = blob.clone();
+                copy.locations[0].npu_addr = ddr_start(b) + 0x2000;
+                archive.bundles[0].static_blobs.push(copy);
+            }
+            let spans = archive.ddr_bank_spans(mode);
+            let windows = archive.resident_bank_windows(mode, &[]);
+            assert_eq!(spans.len(), 8);
+            for b in 0..8 {
+                assert_eq!(spans[b], if b < banks { 0x2200 } else { 0 });
+                assert_eq!(windows[b], (b < banks).then_some((0, 0x2200)));
+            }
+            let mock = Arc::new(MockDevice::with_ddr_banks(banks as u32));
+            // Occupy the first slot in the last bank to force a nonzero relocation.
+            let busy = mock.alloc_ddr(65536, 16, Some(ddr_start(banks - 1))).unwrap();
+            let plan = MxqMemoryPlan::load(
+                mock.clone(),
+                &archive,
+                mode,
+                1,
+                &memory::ImemTracker::new(),
+                Arc::new(StageProfile::default()),
+            )
+            .unwrap();
+            for b in 0..banks {
+                let addr = plan.translate_addr(ddr_start(b) + 0x2000);
+                assert_eq!(addr, ddr_start(b) + 0x2000 + if b + 1 == banks { 65536 } else { 0 });
+                let mut data = [0; 512];
+                mock.dma_read(addr, &mut data).unwrap();
+                assert_eq!(data, [7; 512]);
+            }
+            drop(plan);
+            mock.free_ddr(busy).unwrap();
+            assert_eq!(mock.active_ddr_allocations(), 0);
+        }
+    }
+
+    #[test]
     fn model_loader_uploads_weight_blob_in_chunks() {
         let tmp = std::env::temp_dir().join(format!("aries_rt_chunked_{}.mxq", std::process::id()));
         let weight_len = 150_001;

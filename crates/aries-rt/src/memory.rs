@@ -7,8 +7,8 @@ use crate::error::{Result, RuntimeError};
 use crate::scheduler::{CoreLease, CoreScheduler};
 use aries_ioctl::{ARIES_OPEN_OP_WAIT_DONE, AriesDevice, CoreSelection, CqBatchOp, DmaDirection};
 use aries_mxq::{
-    ARIES_DRAM_BASE, ARIES_INTERNAL_END, ARIES_INTERNAL_START, BlobKind, CoreMode, MxqArchive,
-    RelocGroup, RmiEntry, SubgraphBundle,
+    ARIES_DRAM_BASE, ARIES_INTERNAL_END, ARIES_INTERNAL_START, ARIES_MAX_DDR_BANKS, BlobKind,
+    CoreMode, MxqArchive, RelocGroup, RmiEntry, SubgraphBundle,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -1139,7 +1139,7 @@ pub struct RegionEntry {
 pub enum AddressMap {
     FlatDelta(i64),
     PerBank {
-        bank_deltas: [Option<i64>; 4],
+        bank_deltas: [Option<i64>; ARIES_MAX_DDR_BANKS],
     },
     Regions {
         entries: Vec<RegionEntry>,
@@ -2587,7 +2587,8 @@ impl MxqMemoryPlan {
             .flatten()
             .map(|fi| fi.ddr_banks as usize)
             .filter(|&b| b > 0)
-            .unwrap_or(1);
+            .unwrap_or(if multi_bank { 4 } else { 1 })
+            .min(ARIES_MAX_DDR_BANKS);
 
         let pp_plan = if multi_bank {
             None
@@ -2726,7 +2727,7 @@ impl MxqMemoryPlan {
             const SINGLE_BANK_ORDER: [usize; 8] = [0, 1, 0, 1, 2, 3, 2, 3];
             for (rep_idx, &replica_core) in replica_targets.iter().enumerate() {
                 let (ddr_region, extra_ddr_regions, relocation_delta, addr_map) = if multi_bank {
-                    let mut bank_deltas = [None; 4];
+                    let mut bank_deltas = [None; ARIES_MAX_DDR_BANKS];
                     let mut allocs = Vec::new();
                     for (bank_idx, &b_raw) in bank_spans.iter().enumerate() {
                         if b_raw == 0 {
@@ -2740,7 +2741,7 @@ impl MxqMemoryPlan {
                         let b_span = ((b_raw + 0xFFFF) & !0xFFFF)
                             .clamp(64 * 1024, aries_mxq::ARIES_DRAM_BANK_BYTES);
                         let mut alloc =
-                            alloc_ddr_in_bank(device.clone(), b_span, bank_idx, num_banks.max(4))?;
+                            alloc_ddr_in_bank(device.clone(), b_span, bank_idx, num_banks)?;
                         alloc.attach_fault_guard(Arc::clone(&fault_guard));
                         let compiled_bank_base =
                             ARIES_DRAM_BASE + (bank_idx as u64) * aries_mxq::ARIES_DRAM_BANK_BYTES;
@@ -3107,9 +3108,7 @@ struct PingPongPlan {
     specs: Vec<PingPongArenaSpec>,
 }
 
-/// Allocate an on-card DDR arena preferring `bank_hint` across the card's 4 GiB LPDDR4X banks
-/// (`0x8_0000_0000`, `0x9_0000_0000`, `0xA_0000_0000`, `0xB_0000_0000`), falling back cleanly
-/// to dynamic bank-agnostic allocation if those slots are already occupied.
+/// Prefer the requested 4 GiB bank and fall back to dynamic allocation when full.
 fn alloc_ddr_in_bank(
     device: Arc<dyn AriesDevice>,
     aligned_span: u64,

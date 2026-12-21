@@ -1112,7 +1112,7 @@ pub(crate) struct BankAllocator {
 
 impl BankAllocator {
     pub(crate) fn new(num_banks: usize) -> Self {
-        let nb = num_banks.clamp(1, 8);
+        let nb = num_banks.clamp(1, ARIES_MAX_DDR_BANKS);
         Self {
             num_banks: nb,
             cursors: vec![0u64; nb],
@@ -15201,6 +15201,31 @@ pub(crate) mod tests {
         hi[4] ^= 1;
         assert!(ensure_movi_only_diff("hi", &orig, &hi).is_err());
         assert!(ensure_movi_only_diff("len", &orig, &orig[..16]).is_err());
+    }
+
+    #[test]
+    fn packed_windows_map_all_banks_and_reject_missing_ones() {
+        for banks in [4, 8] {
+            let dev: Arc<dyn AriesDevice> = Arc::new(MockDevice::with_ddr_banks(banks as u32));
+            let mut alloc = BankAllocator::new(banks);
+            let mut windows = [None; ARIES_MAX_DDR_BANKS];
+            let mut held = Vec::new();
+            for b in 0..banks {
+                let region = alloc.alloc(&dev, 4096).unwrap();
+                let base = ARIES_DRAM_BASE + b as u64 * BANK_STRIDE;
+                assert_eq!(region.phy_addr() >> 32, base >> 32);
+                windows[b] = Some((region.phy_addr(), 4096, 4096));
+                let (start, end) = traced_ddr_extent(
+                    8 + b as u8, Some(4096), Some(64), Some(64), Some(64),
+                ).unwrap().unwrap();
+                assert_eq!((start, end), (base + 4096, base + 8192));
+                assert_eq!(translate_multibank_addr(start + 17, &windows).unwrap(), region.phy_addr() + 17);
+                assert!(translate_multibank_addr(end, &windows).is_err());
+                held.push(region);
+            }
+            let outside = ARIES_DRAM_BASE + banks as u64 * BANK_STRIDE;
+            assert!(translate_multibank_addr(outside + 4096, &windows).is_err());
+        }
     }
 
     #[test]

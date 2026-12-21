@@ -13,7 +13,7 @@ pub const ARIES_INTERNAL_START: u64 = 0x1_0000_0000;
 pub const ARIES_INTERNAL_END: u64 = 0x1_2000_0000;
 pub const ARIES_DRAM_BASE: u64 = 0x8_0000_0000;
 pub const ARIES_DRAM_BANK_BYTES: u64 = 1u64 << 32;
-pub const ARIES_MAX_DDR_BANKS: usize = 4;
+pub const ARIES_MAX_DDR_BANKS: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
