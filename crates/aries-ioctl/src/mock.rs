@@ -12,6 +12,10 @@ use std::ops::Range;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+/// Driver version reported by `MockDevice`: aries-open-driver's `MODULE_VERSION`
+/// (`aries_main.c`) with a `-mock` suffix. Keep the two in step.
+pub const MOCK_DRIVER_VERSION: &str = "1.15.0-open2-mock";
+
 /// Sparse byte-backed simulated NPU memory (DDR + internal IMEM).
 #[derive(Default)]
 pub struct MockMemorySpace {
@@ -656,7 +660,7 @@ impl AriesDevice for MockDevice {
             dram_gb: st.ddr_banks * 4,
             pcie_gen: 4,
             pcie_lanes: 8,
-            driver_version: "1.15.0-open1-mock".to_owned(),
+            driver_version: MOCK_DRIVER_VERSION.to_owned(),
             active_fds: 1,
             monitor_fds: 0,
         })
