@@ -226,6 +226,9 @@ enum Command {
         /// Only compute CPU references into --reference-dir; no device is opened
         #[arg(long)]
         write_reference: bool,
+        /// Write the raw device output of the first failed record (and the expected codes) here
+        #[arg(long, value_name = "DIR")]
+        dump_failed: Option<PathBuf>,
         /// pack-llm placement trace (JSON) to replay: same arena, allocator state and relocated
         /// streams as a pack-llm run; a projection whose digest differs is not dispatched
         #[arg(long)]
@@ -1688,6 +1691,7 @@ fn main() -> ExitCode {
             modes,
             reference_dir,
             write_reference,
+            dump_failed,
             placement,
             write_placement,
             seed,
@@ -1725,6 +1729,7 @@ fn main() -> ExitCode {
                     .collect(),
                 reference_dir,
                 write_reference,
+                dump_failed_dir: dump_failed,
                 placement: None,
             },
             json,

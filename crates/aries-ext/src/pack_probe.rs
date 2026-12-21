@@ -76,6 +76,10 @@ pub struct ProbeOptions {
     pub reference_dir: Option<PathBuf>,
     /// Only compute the CPU references and write them into `reference_dir`; no device is opened.
     pub write_reference: bool,
+    /// When set, the first record that is not exact also writes its raw device output region,
+    /// the expected raw codes and both dequantized rows into this directory, so a failure can be
+    /// told apart (accumulator reset, pass-width decode, anything else) after the window.
+    pub dump_failed_dir: Option<PathBuf>,
     /// `pack-llm` placement of the pack ([`crate::trace_pack_placement`]). When set, the arena is
     /// built with the runner's arguments, each projection is loaded at the allocator state the
     /// runner had (names must follow load order), and a projection whose uploads, addresses and
@@ -1210,6 +1214,12 @@ pub(crate) fn probe_with_inputs(
                     poison_bytes: 0,
                 });
                 if mismatches != 0 || raw_mismatches != 0 {
+                    if let Some(dir) = &opts.dump_failed_dir {
+                        let stem = format!("{name}.{mode}.r{repeat}.rows{}", opts.rows);
+                        if let Err(e) = dump_failed_record(dir, &stem, &raw, want_raw, &got, want) {
+                            eprintln!("pack-probe: could not dump {stem}: {e}");
+                        }
+                    }
                     report.stopped = Some(format!(
                         "{name} {mode} r{repeat}: {mismatches} outputs differ from CpuSim (max abs \
                          {max_abs}), {raw_mismatches} raw output bytes differ from its codes"
@@ -1234,6 +1244,34 @@ pub(crate) fn probe_with_inputs(
         }
     }
     Ok(report)
+}
+
+/// Write the first failed record: raw device output region, expected raw codes, and both
+/// dequantized rows (little-endian f32). Never overwrites an existing file.
+fn dump_failed_record(
+    dir: &Path,
+    stem: &str,
+    raw: &[u8],
+    want_raw: &[u8],
+    got: &[f32],
+    want: &[f32],
+) -> std::io::Result<()> {
+    use std::io::Write;
+    std::fs::create_dir_all(dir)?;
+    let f32_bytes = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+    for (suffix, bytes) in [
+        ("device.raw.bin", raw.to_vec()),
+        ("expected.raw.bin", want_raw.to_vec()),
+        ("device.f32", f32_bytes(got)),
+        ("expected.f32", f32_bytes(want)),
+    ] {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dir.join(format!("{stem}.{suffix}")))?;
+        f.write_all(&bytes)?;
+    }
+    Ok(())
 }
 
 /// Output regions use staged DMA directly. Region validation and host allocation
@@ -1454,6 +1492,7 @@ mod tests {
 
     fn mock_options(reference_dir: Option<PathBuf>, write_reference: bool) -> ProbeOptions {
         ProbeOptions {
+            dump_failed_dir: None,
             backend: PackBackend::Mock,
             rows: 8,
             m1_stages: false,
@@ -1575,6 +1614,33 @@ mod tests {
         // -0.0 vs 0.0 differ in bits; NaN bit patterns are equal here.
         assert_eq!(mismatches, 2);
         assert_eq!(max_abs, 0.25);
+    }
+
+    /// The failed-record dump writes the four files once and refuses to overwrite them.
+    #[test]
+    fn failed_record_dump_writes_raw_and_f32_once() {
+        let dir = std::env::temp_dir().join(format!("pack-probe-dump-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let raw = [1u8, 2, 3, 4];
+        let want_raw = [1u8, 2, 9, 4];
+        dump_failed_record(
+            &dir,
+            "p.seq.r0.rows1",
+            &raw,
+            &want_raw,
+            &[1.5, -2.0],
+            &[1.5, 2.0],
+        )
+        .unwrap();
+        let read = |s: &str| std::fs::read(dir.join(format!("p.seq.r0.rows1.{s}"))).unwrap();
+        assert_eq!(read("device.raw.bin"), raw);
+        assert_eq!(read("expected.raw.bin"), want_raw);
+        let f = read("device.f32");
+        assert_eq!(f.len(), 8);
+        assert_eq!(f32::from_le_bytes(f[4..8].try_into().unwrap()), -2.0);
+        assert_eq!(read("expected.f32")[4..8], 2.0f32.to_le_bytes());
+        assert!(dump_failed_record(&dir, "p.seq.r0.rows1", &raw, &want_raw, &[], &[]).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1733,6 +1799,7 @@ mod tests {
             modes: vec!["split_dma".into()],
             reference_dir: None,
             write_reference: false,
+            dump_failed_dir: None,
             placement: None,
         };
         let err = probe_pack_projections(Path::new("/nonexistent.mxqpack"), &[], &opts)
