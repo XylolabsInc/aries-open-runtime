@@ -20287,8 +20287,41 @@ pub(crate) mod tests {
         check.join().unwrap();
     }
 
+    // The trace worker writes directly to stderr. Run each fault in a child so we can
+    // check the diagnostic count without intercepting output from concurrent tests.
+    fn assert_trace_warnings(test: &str, suffix: &str, count: usize) -> bool {
+        const CHILD: &str = "ARIES_TEST_TRACE_FAULT_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            return false;
+        }
+        let module = module_path!().split_once("::").unwrap().1;
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .env(CHILD, "1")
+            .args(["--exact", "--nocapture"])
+            .arg(format!("{module}::{test}"))
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert_eq!(stderr.lines().count(), count, "{stderr}");
+        for line in stderr.lines() {
+            assert!(
+                line.starts_with("warning: dispatch trace ") && line.ends_with(suffix),
+                "{line}"
+            );
+        }
+        true
+    }
+
     #[test]
     fn dispatch_trace_failure_after_first_record_disables_tracing() {
+        if assert_trace_warnings(
+            "dispatch_trace_failure_after_first_record_disables_tracing",
+            "disabled: injected dispatch trace write failure",
+            1,
+        ) {
+            return;
+        }
         #[derive(Default)]
         struct SinkState {
             accepted: Vec<u8>,
@@ -20381,6 +20414,13 @@ pub(crate) mod tests {
 
     #[test]
     fn blocked_dispatch_trace_writer_allows_generation_errors_and_shutdown_to_return() {
+        if assert_trace_warnings(
+            "blocked_dispatch_trace_writer_allows_generation_errors_and_shutdown_to_return",
+            "writer did not finish within 90 ms",
+            2,
+        ) {
+            return;
+        }
         use std::sync::{Mutex, mpsc};
         use std::thread;
         use std::time::Duration;
