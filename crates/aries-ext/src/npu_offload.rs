@@ -94,8 +94,8 @@ pub struct DecodeOp {
     pub note: &'static str,
 }
 
-const SFU2: &str = "aries-offload-sfu2";
-const KVT: &str = "aries-offload-kvt";
+const SFU2: &str = "offload-sfu2";
+const KVT: &str = "offload-kvt";
 const QUANT_BLOCKED: &str = "needs a per-row dynamic scale, i.e. an on-NPU row max; unproven";
 
 /// The per-token op inventory of a decode step.
@@ -104,7 +104,7 @@ pub const DECODE_OPS: [DecodeOp; 15] = [
         name: "embedding",
         hybrid: Placement::Host,
         offload: OffloadStatus::NeedsSiliconProbe {
-            probe: "aries-offload-embed",
+            probe: "offload-embed",
         },
         note: "u0 DMA of a pre-quantized A16 row whose DDR source is a per-token MOVI patch",
     },
@@ -655,7 +655,7 @@ mod tests {
                 op.name
             );
             if let OffloadStatus::NeedsSiliconProbe { probe } = op.offload {
-                assert!(probe.starts_with("aries-offload-"), "{}", op.name);
+                assert!(probe.starts_with("offload-"), "{}", op.name);
             }
         }
         let blocked: Vec<_> = DECODE_OPS
