@@ -17,7 +17,7 @@ pub const ARIES_OPEN_ERR_IO: i32 = -3;
 pub const ARIES_OPEN_ERR_RUNTIME: i32 = -4;
 pub const ARIES_OPEN_ERR_BUF_TOO_SMALL: i32 = -5;
 
-static VERSION_CSTR: &[u8] = b"0.1.1\0";
+static VERSION_CSTR: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
 
 thread_local! {
     static LAST_ERROR: RefCell<CString> = RefCell::new(CString::new("").unwrap());
