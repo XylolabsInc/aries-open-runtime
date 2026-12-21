@@ -24,6 +24,7 @@ pub(crate) mod moe_dispatch;
 pub mod multimodal_pack;
 pub mod ops;
 mod pack_chat;
+pub mod pack_linears;
 pub mod pack_llm;
 pub mod pack_minicpm5;
 pub mod pack_mm;
@@ -62,6 +63,7 @@ pub use ops::{
     AriesSubgraphRunner, HybridGraphExecutor, PrePostProcessor, RoutedExpert, SubgraphRunner,
     YoloDetection,
 };
+pub use pack_linears::{LINEARS_MANIFEST, LinearInfo, LinearsPack};
 pub use pack_llm::core_steps::{CoreStep, CoreStepRecord, run_core_steps};
 pub use pack_llm::{
     ArenaArgs, DispatchPhase, Gemma4PackRunner, LoadPoint, PackBackend, PackGenReport,
