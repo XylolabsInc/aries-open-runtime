@@ -2841,7 +2841,10 @@ impl SharedIoArena {
         if let Some(span) = last_span {
             let quiet = span.mul_f64(0.9);
             while t_submit.elapsed() < quiet {
-                std::hint::spin_loop();
+                // With `ARIES_KV_TOUCH`, read the next layer's KV into the CPU caches meanwhile.
+                if !crate::kv_touch::step() {
+                    std::hint::spin_loop();
+                }
             }
         }
         let budget = done_poll_budget(last_span);
@@ -9204,6 +9207,39 @@ impl FlatKvCache {
                 }
             }
         }
+    }
+
+    /// The `f32` key and value rows that attention over `..seq_len` (the last `sliding_window` of
+    /// them when set) will read, except the last position, which the step writes later: each KV
+    /// head's keys, then each KV head's values, cut at `cap_bytes` in all. For
+    /// [`crate::kv_touch::with_armed`].
+    pub(crate) fn touch_ranges(
+        &self,
+        seq_len: usize,
+        sliding_window: Option<usize>,
+        cap_bytes: usize,
+    ) -> Vec<&[f32]> {
+        let hd = self.head_dim;
+        let end = seq_len.saturating_sub(1).min(self.max_seq);
+        let t_start = match sliding_window {
+            Some(w) if w > 0 => seq_len.saturating_sub(w),
+            _ => 0,
+        }
+        .min(end);
+        let mut left = cap_bytes / std::mem::size_of::<f32>();
+        let mut out = Vec::new();
+        for buf in [&self.k, &self.v] {
+            for h in 0..self.n_kv_heads {
+                let n = ((end - t_start) * hd).min(left);
+                if n == 0 {
+                    continue;
+                }
+                let at = (h * self.max_seq + t_start) * hd;
+                out.push(&buf[at..at + n]);
+                left -= n;
+            }
+        }
+        out
     }
 
     /// One query head over the `f32` cache, the head at a time: the reference that
@@ -22409,6 +22445,60 @@ pub(crate) mod tests {
         assert!(decode_reads >= decode.dispatches, "{decode_reads}");
         // One snapshot per dispatch plus the reads after 90 % of the known span.
         assert!(reads > decode_reads);
+    }
+
+    /// `ARIES_KV_TOUCH` reads the next layer's KV rows during the MLP dispatches' done-poll spin
+    /// and changes no output: prefill logits, generated ids and top-5 equal the run without it,
+    /// and the touch did read something.
+    #[test]
+    fn kv_touch_reads_during_the_poll_and_changes_no_output() {
+        use aries_ioctl::mock::MockDoneToggle;
+        let pack = synthetic_mxqv8_qwen3_pack(&[2]);
+        let run = |on: bool| {
+            crate::kv_touch::with_forced(on, || {
+                let before = crate::kv_touch::touched_bytes();
+                let run = done_poll_run_with(&pack, true, MockDoneToggle::Flip, Duration::ZERO);
+                (run, crate::kv_touch::touched_bytes() - before)
+            })
+        };
+        let (off, off_bytes) = run(false);
+        let (on, on_bytes) = run(true);
+        assert_eq!(off_bytes, 0);
+        assert!(on_bytes > 0);
+        assert_f32_bits(&on.logits, &off.logits);
+        assert_eq!(on.report.generated_ids, off.report.generated_ids);
+        assert_eq!(on.report.last_logits_top5, off.report.last_logits_top5);
+        assert!(on.still_polling && off.still_polling);
+    }
+
+    /// `touch_ranges` names exactly the key and value rows attention over `..seq_len` reads,
+    /// except the last position, head by head, keys first, cut at the byte cap.
+    #[test]
+    fn kv_touch_ranges_cover_the_window_but_the_last_position() {
+        let (n_kv, hd, max_seq) = (3usize, 8usize, 40usize);
+        let mut kv = FlatKvCache::new(max_seq, n_kv, hd).unwrap();
+        for pos in 0..max_seq {
+            let k: Vec<f32> = (0..n_kv * hd).map(|i| (pos * 1000 + i) as f32).collect();
+            let v: Vec<f32> = k.iter().map(|x| -x).collect();
+            kv.write_pos(pos, &k, &v);
+        }
+        let bytes = |r: &[&[f32]]| r.iter().map(|x| x.len() * 4).sum::<usize>();
+        let r = kv.touch_ranges(21, None, usize::MAX);
+        assert_eq!(r.len(), 2 * n_kv);
+        for (i, x) in r.iter().enumerate() {
+            let h = i % n_kv;
+            let sign = if i < n_kv { 1.0 } else { -1.0 };
+            assert_eq!(x.len(), 20 * hd);
+            assert_eq!(x[0], sign * (h * hd) as f32);
+            assert_eq!(x[x.len() - 1], sign * (19 * 1000 + h * hd + hd - 1) as f32);
+        }
+        let r = kv.touch_ranges(21, Some(6), usize::MAX);
+        assert_eq!(r[0][0], 15000.0);
+        assert_eq!(bytes(&r), 2 * n_kv * 5 * hd * 4);
+        let r = kv.touch_ranges(21, None, 100 * 4);
+        assert_eq!(bytes(&r), 100 * 4);
+        assert_eq!(r.len(), 1);
+        assert!(kv.touch_ranges(1, None, usize::MAX).is_empty());
     }
 
     /// With the driver's interrupt path 200 us behind the flip (cores stay busy for submits and

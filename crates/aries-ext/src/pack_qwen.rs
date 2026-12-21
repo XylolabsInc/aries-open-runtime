@@ -2496,13 +2496,24 @@ impl QwenLlamaPackRunner {
         let sc = &mut self.scratch;
         self.embed_tokens
             .decode_row_scaled(token_id, self.cfg.embedding_multiplier, &mut sc.hidden);
+        // Decode reads the compact KV copy when the caches have one (`--kv-compact`) and the step
+        // allows it, so the `f32` rows are not worth touching then.
+        let touch = crate::kv_touch::enabled() && !(kv_compact && self.opts.kv_compact);
 
         let n_layers = self.layers.len();
         let num_loops = self.cfg.num_loops.max(1);
         for loop_idx in 0..num_loops {
             for l in 0..n_layers {
                 let layer = &mut self.layers[l];
-                let state = &mut self.states[loop_idx * n_layers + l];
+                let (done_states, next_states) =
+                    self.states.split_at_mut(loop_idx * n_layers + l + 1);
+                let state = done_states.last_mut().expect("layer state");
+                // With `ARIES_KV_TOUCH`, the next layer's KV cache is read into the CPU caches
+                // while this layer's MLP runs on the NPU (crate::kv_touch).
+                let next_kv = match next_states.first() {
+                    Some(LayerState::Attn(kv)) if touch && l + 1 < n_layers => Some(kv),
+                    _ => None,
+                };
             layer.prepare_mixer_input(&sc.hidden, eps, hblk, &mut sc.xn_raw, &mut sc.xn_rot);
 
             match &mut layer.mixer {
@@ -2729,74 +2740,86 @@ impl QwenLlamaPackRunner {
             );
 
             // MLP (SwiGLU)
-            rms_norm_into(&sc.hidden, &layer.post_ln, eps, &mut sc.xn_rot);
-            if hblk > 1 {
-                fwht_blocks_inplace(&mut sc.xn_rot, hblk);
-            }
-            match &layer.gate_up {
-                MlpGateUp::Fused(gu) => {
-                    run_sharded_proj::<TRACE>(
-                        gu,
-                        &sc.xn_rot,
-                        &self.opts.backend,
-                        self.dev.as_ref(),
-                        self.io.as_mut(),
-                        self.opts.timeout_ms,
-                        &mut sc.gu_buf,
-                        npu_ns,
-                    )?;
+            let touch_ranges = next_kv
+                .map(|kv| {
+                    kv.touch_ranges(
+                        pos + 1,
+                        self.cfg.sliding_window_for_layer(l + 1),
+                        crate::kv_touch::CAP_BYTES,
+                    )
+                })
+                .unwrap_or_default();
+            crate::kv_touch::with_armed(&touch_ranges, || -> Result<()> {
+                rms_norm_into(&sc.hidden, &layer.post_ln, eps, &mut sc.xn_rot);
+                if hblk > 1 {
+                    fwht_blocks_inplace(&mut sc.xn_rot, hblk);
                 }
-                MlpGateUp::Separate { gate, up } => {
-                    run_sharded_proj::<TRACE>(
-                        gate,
-                        &sc.xn_rot,
-                        &self.opts.backend,
-                        self.dev.as_ref(),
-                        self.io.as_mut(),
-                        self.opts.timeout_ms,
-                        &mut sc.gu_buf[..inter],
-                        npu_ns,
-                    )?;
-                    run_sharded_proj::<TRACE>(
-                        up,
-                        &sc.xn_rot,
-                        &self.opts.backend,
-                        self.dev.as_ref(),
-                        self.io.as_mut(),
-                        self.opts.timeout_ms,
-                        &mut sc.gu_buf[inter..],
-                        npu_ns,
-                    )?;
+                match &layer.gate_up {
+                    MlpGateUp::Fused(gu) => {
+                        run_sharded_proj::<TRACE>(
+                            gu,
+                            &sc.xn_rot,
+                            &self.opts.backend,
+                            self.dev.as_ref(),
+                            self.io.as_mut(),
+                            self.opts.timeout_ms,
+                            &mut sc.gu_buf,
+                            npu_ns,
+                        )?;
+                    }
+                    MlpGateUp::Separate { gate, up } => {
+                        run_sharded_proj::<TRACE>(
+                            gate,
+                            &sc.xn_rot,
+                            &self.opts.backend,
+                            self.dev.as_ref(),
+                            self.io.as_mut(),
+                            self.opts.timeout_ms,
+                            &mut sc.gu_buf[..inter],
+                            npu_ns,
+                        )?;
+                        run_sharded_proj::<TRACE>(
+                            up,
+                            &sc.xn_rot,
+                            &self.opts.backend,
+                            self.dev.as_ref(),
+                            self.io.as_mut(),
+                            self.opts.timeout_ms,
+                            &mut sc.gu_buf[inter..],
+                            npu_ns,
+                        )?;
+                    }
                 }
-            }
-            crate::host_simd::silu_mul_into(
-                &sc.gu_buf[..inter],
-                &sc.gu_buf[inter..2 * inter],
-                &mut sc.act_buf[..inter],
-            );
-            apply_prep_inplace(
-                &mut sc.act_buf[..inter],
-                hblk,
-                layer.down_smooth_inv.as_deref(),
-            );
-            run_sharded_proj::<TRACE>(
-                &layer.down_proj,
-                &sc.act_buf[..inter],
-                &self.opts.backend,
-                self.dev.as_ref(),
-                self.io.as_mut(),
-                self.opts.timeout_ms,
-                &mut sc.down_buf,
-                npu_ns,
-            )?;
-            add_post_norm_residual_rows(
-                &mut sc.hidden[..h],
-                &sc.down_buf[..h],
-                layer.post_ffn_norm.as_deref(),
-                eps,
-                res_mult,
-                &mut sc.xn_raw[..h],
-            );
+                crate::host_simd::silu_mul_into(
+                    &sc.gu_buf[..inter],
+                    &sc.gu_buf[inter..2 * inter],
+                    &mut sc.act_buf[..inter],
+                );
+                apply_prep_inplace(
+                    &mut sc.act_buf[..inter],
+                    hblk,
+                    layer.down_smooth_inv.as_deref(),
+                );
+                run_sharded_proj::<TRACE>(
+                    &layer.down_proj,
+                    &sc.act_buf[..inter],
+                    &self.opts.backend,
+                    self.dev.as_ref(),
+                    self.io.as_mut(),
+                    self.opts.timeout_ms,
+                    &mut sc.down_buf,
+                    npu_ns,
+                )?;
+                add_post_norm_residual_rows(
+                    &mut sc.hidden[..h],
+                    &sc.down_buf[..h],
+                    layer.post_ffn_norm.as_deref(),
+                    eps,
+                    res_mult,
+                    &mut sc.xn_raw[..h],
+                );
+                Ok(())
+            })?;
             }
             if loop_idx + 1 < num_loops && !self.cfg.skip_loop_final_norm {
                 let lnorm = self.loop_final_norm.as_deref().unwrap_or(&self.final_norm);
