@@ -8676,6 +8676,24 @@ pub(crate) fn apply_prep_inplace(x: &mut [f32], hadamard_blk: usize, smooth_inv:
     }
 }
 
+/// PLE reads the residual stream directly unless a transform needs writable rows.
+fn ple_input<'a>(
+    hidden: &'a [f32],
+    scratch: &'a mut [f32],
+    width: usize,
+    hblk: usize,
+    smooth_inv: Option<&[f32]>,
+) -> &'a [f32] {
+    if hblk <= 1 && smooth_inv.is_none() {
+        return hidden;
+    }
+    scratch.copy_from_slice(hidden);
+    for row in scratch.chunks_exact_mut(width) {
+        apply_prep_inplace(row, hblk, smooth_inv);
+    }
+    scratch
+}
+
 /// Apply [`apply_prep_inplace`] to `rows` contiguous vectors of length `dim`, parallelizing
 /// across [`crate::host_simd::host_thread_cap`] when the total work is large enough.
 pub(crate) fn apply_prep_rows_inplace(
@@ -10579,11 +10597,16 @@ impl Gemma4PackRunner {
                 ple.decode_row_scaled(first_row + layer, ple_scale, dst);
             }
 
-            sc.xn.copy_from_slice(&sc.hidden);
-            apply_prep_inplace(&mut sc.xn, hblk, self.ple_model_proj_smooth_inv.as_deref());
+            let input = ple_input(
+                &sc.hidden,
+                &mut sc.xn,
+                h,
+                hblk,
+                self.ple_model_proj_smooth_inv.as_deref(),
+            );
             run_sharded_proj::<TRACE>(
                 self.ple_model_proj.as_ref().expect("ple_model_proj"),
-                &sc.xn,
+                input,
                 &self.opts.backend,
                 self.dev.as_ref(),
                 self.io.as_mut(),
@@ -10897,11 +10920,16 @@ impl Gemma4PackRunner {
             rms_norm_add_into(&sc.down_buf, &layer.post_ff_ln, eps, &mut sc.hidden);
 
             if has_ple {
-                sc.xn.copy_from_slice(&sc.hidden);
-                apply_prep_inplace(&mut sc.xn, hblk, layer.ple_gate_smooth_inv.as_deref());
+                let input = ple_input(
+                    &sc.hidden,
+                    &mut sc.xn,
+                    h,
+                    hblk,
+                    layer.ple_gate_smooth_inv.as_deref(),
+                );
                 run_sharded_proj::<TRACE>(
                     layer.ple_gate.as_ref().expect("ple_gate"),
-                    &sc.xn,
+                    input,
                     &self.opts.backend,
                     self.dev.as_ref(),
                     self.io.as_mut(),
@@ -11138,15 +11166,19 @@ impl Gemma4PackRunner {
                     for (layer, dst) in dst_tok.chunks_exact_mut(ple_dim).enumerate() {
                         ple.decode_row_scaled(first_row + layer, ple_scale, dst);
                     }
-                    let xn_r = &mut xn_rows[r * h..(r + 1) * h];
-                    xn_r.copy_from_slice(&h_rows[r * h..(r + 1) * h]);
-                    apply_prep_inplace(xn_r, hblk, self.ple_model_proj_smooth_inv.as_deref());
                 }
+                let input = ple_input(
+                    &h_rows,
+                    &mut xn_rows,
+                    h,
+                    hblk,
+                    self.ple_model_proj_smooth_inv.as_deref(),
+                );
                 let mut ctx_all_rows = vec![0.0f32; c * total_ple];
                 run_sharded_proj_batched::<TRACE>(
                     self.ple_model_proj.as_ref().expect("ple_model_proj"),
                     c,
-                    &xn_rows,
+                    input,
                     &self.opts.backend,
                     self.dev.as_ref(),
                     self.io.as_mut(),
@@ -11611,15 +11643,17 @@ impl Gemma4PackRunner {
                 }
 
                 if has_ple {
-                    for r in 0..c {
-                        let xn_r = &mut xn_rows[r * h..(r + 1) * h];
-                        xn_r.copy_from_slice(&h_rows[r * h..(r + 1) * h]);
-                        apply_prep_inplace(xn_r, hblk, layer.ple_gate_smooth_inv.as_deref());
-                    }
+                    let input = ple_input(
+                        &h_rows,
+                        &mut xn_rows,
+                        h,
+                        hblk,
+                        layer.ple_gate_smooth_inv.as_deref(),
+                    );
                     run_sharded_proj_batched::<TRACE>(
                         layer.ple_gate.as_ref().expect("ple_gate"),
                         c,
-                        &xn_rows,
+                        input,
                         &self.opts.backend,
                         self.dev.as_ref(),
                         self.io.as_mut(),
@@ -14490,6 +14524,24 @@ pub(crate) mod tests {
                     assert!(pos(('h', 0, k)).unwrap() < pos(('h', 1, k)).unwrap());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn ple_borrows_plain_rows_and_preserves_transform_order() {
+        let x: Vec<_> = (0..192).map(|i| (i as f32 - 40.5) / 71.0).collect();
+        let inv: Vec<_> = (0..64).map(|i| 1.0 / (i + 1) as f32).collect();
+        let mut tmp = vec![f32::NAN; x.len()];
+        let plain = ple_input(&x, &mut tmp, 64, 1, None);
+        assert!(std::ptr::eq(plain, x.as_slice()));
+        assert!(tmp.iter().all(|v| v.is_nan()));
+        for (block, scale) in [(1, Some(&inv[..])), (16, None), (64, Some(&inv[..]))] {
+            let mut expected = x.clone();
+            for row in expected.chunks_exact_mut(64) {
+                apply_prep_inplace(row, block, scale);
+            }
+            let got = ple_input(&x, &mut tmp, 64, block, scale);
+            assert!(got.iter().zip(&expected).all(|(a, b)| a.to_bits() == b.to_bits()));
         }
     }
 
