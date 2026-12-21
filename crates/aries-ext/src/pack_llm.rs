@@ -11337,10 +11337,28 @@ impl Gemma4PackRunner {
         collect_all_xn: bool,
         npu_ns: &mut u64,
     ) -> Result<Vec<Vec<f32>>> {
+        self.forward_prompt_batched_embeds::<TRACE>(
+            prompt_ids,
+            PromptEmbeds::NONE,
+            collect_all_xn,
+            npu_ns,
+        )
+    }
+
+    /// [`Self::forward_prompt_batched`] with multimodal soft-token embeddings by position.
+    fn forward_prompt_batched_embeds<const TRACE: bool>(
+        &mut self,
+        prompt_ids: &[u32],
+        embeds: PromptEmbeds<'_>,
+        collect_all_xn: bool,
+        npu_ns: &mut u64,
+    ) -> Result<Vec<Vec<f32>>> {
+        embeds.check(prompt_ids.len(), self.cfg.hidden_size)?;
         let chunk_cap = self.batched_prefill_chunk_size().max(1);
         if self.opts.prefill_overlap && prompt_ids.len() > chunk_cap {
             self.forward_prompt_batched_overlap::<TRACE>(
                 prompt_ids,
+                embeds,
                 collect_all_xn,
                 npu_ns,
                 chunk_cap,
@@ -11348,6 +11366,7 @@ impl Gemma4PackRunner {
         } else {
             self.forward_prompt_batched_chunked::<TRACE>(
                 prompt_ids,
+                embeds,
                 collect_all_xn,
                 npu_ns,
                 chunk_cap,
@@ -11359,6 +11378,7 @@ impl Gemma4PackRunner {
     fn forward_prompt_batched_chunked<const TRACE: bool>(
         &mut self,
         prompt_ids: &[u32],
+        embeds: PromptEmbeds<'_>,
         collect_all_xn: bool,
         npu_ns: &mut u64,
         chunk_cap: usize,
@@ -11373,8 +11393,9 @@ impl Gemma4PackRunner {
                 self.opts.max_seq_len
             )));
         }
-        for &tid in prompt_ids {
-            if (tid as usize) >= self.cfg.vocab_size {
+        // A soft-token position embeds no token, so only the others need an id in the vocabulary.
+        for (pos, &tid) in prompt_ids.iter().enumerate() {
+            if embeds.get(pos).is_none() && (tid as usize) >= self.cfg.vocab_size {
                 return Err(ExtRuntimeError::Validation(format!(
                     "token_id {tid} >= vocab_size {}",
                     self.cfg.vocab_size
@@ -11409,11 +11430,13 @@ impl Gemma4PackRunner {
             let mut h_rows = vec![0.0f32; c * h];
             let mut xn_rows = vec![0.0f32; c * h];
             for (r, &tid) in chunk_ids.iter().enumerate() {
-                self.embed_tokens.decode_row_scaled(
-                    tid as usize,
-                    emb_scale,
-                    &mut h_rows[r * h..(r + 1) * h],
-                );
+                let dst = &mut h_rows[r * h..(r + 1) * h];
+                match embeds.get(chunk_start + r) {
+                    Some(ev) => dst.copy_from_slice(ev),
+                    None => self
+                        .embed_tokens
+                        .decode_row_scaled(tid as usize, emb_scale, dst),
+                }
             }
 
             let mut tok_ple_rows = if has_ple {
@@ -11423,6 +11446,7 @@ impl Gemma4PackRunner {
                 let ple = self.embed_ple.as_ref().expect("embed_ple");
                 let mut tple = vec![0.0f32; c * total_ple];
                 for (r, &tid) in chunk_ids.iter().enumerate() {
+                    let tid = embeds.ple_token(chunk_start + r, tid);
                     let first_row = ((tid as usize) % self.cfg.ple_vocab_size()) * n_l;
                     let dst_tok = &mut tple[r * total_ple..(r + 1) * total_ple];
                     for (layer, dst) in dst_tok.chunks_exact_mut(ple_dim).enumerate() {
@@ -11995,6 +12019,7 @@ impl Gemma4PackRunner {
     fn forward_prompt_batched_overlap<const TRACE: bool>(
         &mut self,
         prompt_ids: &[u32],
+        embeds: PromptEmbeds<'_>,
         collect_all_xn: bool,
         npu_ns: &mut u64,
         chunk_cap: usize,
@@ -12009,9 +12034,10 @@ impl Gemma4PackRunner {
                 self.opts.max_seq_len
             )));
         }
-        if let Some(&tid) = prompt_ids
+        if let Some((_, &tid)) = prompt_ids
             .iter()
-            .find(|&&t| (t as usize) >= self.cfg.vocab_size)
+            .enumerate()
+            .find(|&(pos, &t)| embeds.get(pos).is_none() && (t as usize) >= self.cfg.vocab_size)
         {
             return Err(ExtRuntimeError::Validation(format!(
                 "token_id {tid} >= vocab_size {}",
@@ -12152,6 +12178,7 @@ impl Gemma4PackRunner {
             rope_full,
             prompt_len: prompt_ids.len(),
             collect_all_xn,
+            embeds,
         };
         let mut npu = PrefillNpu::<TRACE> {
             backend: &opts.backend,
@@ -12713,12 +12740,21 @@ impl Gemma4PackRunner {
         let use_bidir_vision = !self.cfg.has_ple();
         let mut pos = 0usize;
 
-        if image_embeds.is_none()
-            && audio_embeds.is_none()
+        // PLE models (E2B, E4B) attend to image and audio soft tokens causally, as to text, so
+        // their multimodal prompts take batched prefill too. The 12B's bidirectional image spans
+        // keep the per-token path below.
+        let multimodal = image_embeds.is_some() || audio_embeds.is_some();
+        if (!multimodal || self.cfg.has_ple())
             && prompt_ids.len() > 1
             && self.batched_prefill_chunk_size() > 1
         {
-            self.forward_prompt_batched::<TRACE>(prompt_ids, false, &mut prefill_npu_ns)?;
+            let slots = multimodal_prompt_embeds(prompt_ids, image_embeds, audio_embeds)?;
+            self.forward_prompt_batched_embeds::<TRACE>(
+                prompt_ids,
+                PromptEmbeds(&slots),
+                false,
+                &mut prefill_npu_ns,
+            )?;
             if TRACE && let Some(io) = &mut self.io {
                 io.set_dispatch_token(prompt_ids.len() - 1);
             }
@@ -13035,6 +13071,78 @@ pub(crate) fn split_rows(
     (r_starts, chunk_lens)
 }
 
+/// Map each prompt position to its multimodal soft-token embedding: `image_embeds` are taken in
+/// order at image placeholders (`258880`) and `audio_embeds` at audio placeholders (`258881`), as
+/// the per-token Gemma 4 prefill consumes them. Empty when neither is given.
+fn multimodal_prompt_embeds<'a>(
+    prompt_ids: &[u32],
+    image_embeds: Option<&'a [Vec<f32>]>,
+    audio_embeds: Option<&'a [Vec<f32>]>,
+) -> Result<Vec<Option<&'a [f32]>>> {
+    if image_embeds.is_none() && audio_embeds.is_none() {
+        return Ok(Vec::new());
+    }
+    let (mut img, mut aud) = (0usize, 0usize);
+    prompt_ids
+        .iter()
+        .map(|&tid| match (tid, image_embeds, audio_embeds) {
+            (258_880, Some(imgs), _) => {
+                let emb = imgs.get(img).ok_or_else(|| {
+                    ExtRuntimeError::Validation("image_embeds exhausted during prefill".into())
+                })?;
+                img += 1;
+                Ok(Some(emb.as_slice()))
+            }
+            (258_881, _, Some(auds)) => {
+                let emb = auds.get(aud).ok_or_else(|| {
+                    ExtRuntimeError::Validation("audio_embeds exhausted during prefill".into())
+                })?;
+                aud += 1;
+                Ok(Some(emb.as_slice()))
+            }
+            _ => Ok(None),
+        })
+        .collect()
+}
+
+/// Multimodal soft-token embeddings by prompt position, for batched Gemma 4 prefill.
+///
+/// A position with an embedding takes it as its input hidden row, and its per-layer input (PLE)
+/// is looked up for token 0, the pad id Gemma 4 uses for placeholder slots, as in the per-token
+/// path ([`Gemma4PackRunner::forward_to_final_xn_embed`] with `token_id = 0`). The table is either
+/// empty (every position embeds its token id) or has one entry per prompt position.
+#[derive(Clone, Copy, Debug, Default)]
+struct PromptEmbeds<'a>(&'a [Option<&'a [f32]>]);
+
+impl<'a> PromptEmbeds<'a> {
+    const NONE: PromptEmbeds<'static> = PromptEmbeds(&[]);
+
+    fn get(&self, pos: usize) -> Option<&'a [f32]> {
+        self.0.get(pos).copied().flatten()
+    }
+
+    /// The token id whose PLE rows position `pos` uses.
+    fn ple_token(&self, pos: usize, tid: u32) -> u32 {
+        if self.get(pos).is_some() { 0 } else { tid }
+    }
+
+    fn check(&self, prompt_len: usize, hidden: usize) -> Result<()> {
+        if !self.0.is_empty() && self.0.len() != prompt_len {
+            return Err(ExtRuntimeError::Validation(format!(
+                "{} prompt embeddings for {prompt_len} prompt tokens",
+                self.0.len()
+            )));
+        }
+        if let Some(ev) = self.0.iter().flatten().find(|ev| ev.len() != hidden) {
+            return Err(ExtRuntimeError::Validation(format!(
+                "multimodal embed len {} != hidden_size {hidden}",
+                ev.len()
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Read-only model state used by the host phases of overlapped Gemma 4 prefill.
 struct Gemma4PrefillHost<'a> {
     cfg: &'a Gemma4PackConfig,
@@ -13051,6 +13159,7 @@ struct Gemma4PrefillHost<'a> {
     rope_full: &'a RopeTable,
     prompt_len: usize,
     collect_all_xn: bool,
+    embeds: PromptEmbeds<'a>,
 }
 
 impl Gemma4PrefillHost<'_> {
@@ -13160,11 +13269,13 @@ impl Gemma4PrefillHost<'_> {
         let ids = &prompt_ids[st.start..st.start + c];
         let h_rows = zeroed_rows(&mut st.h_rows, c * h);
         for (r, &tid) in ids.iter().enumerate() {
-            self.embed_tokens.decode_row_scaled(
-                tid as usize,
-                emb_scale,
-                &mut h_rows[r * h..(r + 1) * h],
-            );
+            let dst = &mut h_rows[r * h..(r + 1) * h];
+            match self.embeds.get(st.start + r) {
+                Some(ev) => dst.copy_from_slice(ev),
+                None => self
+                    .embed_tokens
+                    .decode_row_scaled(tid as usize, emb_scale, dst),
+            }
         }
         zeroed_rows(&mut st.xn_rows, c * h);
         if !self.cfg.has_ple() {
@@ -13177,6 +13288,7 @@ impl Gemma4PrefillHost<'_> {
         let ple = self.embed_ple.expect("embed_ple");
         let tple = zeroed_rows(&mut st.tok_ple_rows, c * total_ple);
         for (r, &tid) in ids.iter().enumerate() {
+            let tid = self.embeds.ple_token(st.start + r, tid);
             let first_row = ((tid as usize) % self.cfg.ple_vocab_size()) * n_l;
             let dst_tok = &mut tple[r * total_ple..(r + 1) * total_ple];
             for (layer, dst) in dst_tok.chunks_exact_mut(ple_dim).enumerate() {
@@ -14181,10 +14293,22 @@ pub(crate) mod tests {
                 for cap in 1..=prompt.len() {
                     let mut ns = 0u64;
                     let seq_all = fresh()
-                        .forward_prompt_batched_chunked::<false>(&prompt, true, &mut ns, cap)
+                        .forward_prompt_batched_chunked::<false>(
+                            &prompt,
+                            PromptEmbeds::NONE,
+                            true,
+                            &mut ns,
+                            cap,
+                        )
                         .unwrap();
                     let ovl_all = fresh()
-                        .forward_prompt_batched_overlap::<false>(&prompt, true, &mut ns, cap)
+                        .forward_prompt_batched_overlap::<false>(
+                            &prompt,
+                            PromptEmbeds::NONE,
+                            true,
+                            &mut ns,
+                            cap,
+                        )
                         .unwrap();
                     assert_eq!(seq_all.len(), prompt.len());
                     assert_eq!(ovl_all.len(), prompt.len());
@@ -14192,11 +14316,23 @@ pub(crate) mod tests {
                         assert_eq!(bits(a), bits(b), "cap {cap} position {pos}");
                     }
                     let mut seq = fresh();
-                    seq.forward_prompt_batched_chunked::<false>(&prompt, false, &mut ns, cap)
-                        .unwrap();
+                    seq.forward_prompt_batched_chunked::<false>(
+                        &prompt,
+                        PromptEmbeds::NONE,
+                        false,
+                        &mut ns,
+                        cap,
+                    )
+                    .unwrap();
                     let mut ovl = fresh();
-                    ovl.forward_prompt_batched_overlap::<false>(&prompt, false, &mut ns, cap)
-                        .unwrap();
+                    ovl.forward_prompt_batched_overlap::<false>(
+                        &prompt,
+                        PromptEmbeds::NONE,
+                        false,
+                        &mut ns,
+                        cap,
+                    )
+                    .unwrap();
                     assert_eq!(
                         bits(&ovl.scratch.xn),
                         bits(&seq.scratch.xn),
@@ -14206,6 +14342,169 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    /// Soft-token rows for the PLE test pack: deterministic, distinct per row, token-embedding scale.
+    fn gemma4_test_soft_rows(h: usize, n: usize) -> Vec<Vec<f32>> {
+        (0..n)
+            .map(|k| {
+                (0..h)
+                    .map(|d| (((d * 7 + k * 5) % 13) as f32 - 6.0) * 0.07)
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Batched Gemma 4 prefill with soft-token embeddings (PLE pack, CpuSim) gives every
+    /// position the same final `xn` bits as the per-token path, which embeds those positions from
+    /// the soft rows with PLE token 0; sequential and overlapped batching agree bit for bit at
+    /// every chunk size and lag.
+    #[test]
+    fn gemma4_prompt_embeds_batched_prefill_matches_per_token_bit_for_bit() {
+        let (pack, ..) = gemma4_ple_test_pack();
+        let prompt = [2u32, 19, 5, 7, 41, 62, 3];
+        let soft_at = [1usize, 2, 5];
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+        let fresh = |lag: usize| {
+            Gemma4PackRunner::load(
+                &pack.0,
+                PackLlmOptions {
+                    backend: PackBackend::CpuSim,
+                    max_seq_len: 16,
+                    prefill_overlap_lag: Some(lag),
+                    ..PackLlmOptions::default()
+                },
+            )
+            .unwrap()
+        };
+        let h = fresh(0).cfg.hidden_size;
+        let soft = gemma4_test_soft_rows(h, soft_at.len());
+        let mut slots: Vec<Option<&[f32]>> = vec![None; prompt.len()];
+        for (k, &p) in soft_at.iter().enumerate() {
+            slots[p] = Some(&soft[k]);
+        }
+        let embeds = PromptEmbeds(&slots);
+
+        let mut ns = 0u64;
+        let mut per_token = fresh(0);
+        let mut want = Vec::new();
+        for (pos, &tid) in prompt.iter().enumerate() {
+            match embeds.get(pos) {
+                Some(ev) => per_token
+                    .forward_to_final_xn_embed::<false>(Some(ev), 0, pos, &mut ns, false)
+                    .unwrap(),
+                None => per_token
+                    .forward_to_final_xn::<false>(tid as usize, pos, &mut ns, false)
+                    .unwrap(),
+            }
+            want.push(bits(&per_token.scratch.xn));
+        }
+        // The soft rows must change the result, or this test would not see them.
+        let mut text_only = fresh(0);
+        let plain = text_only
+            .forward_prompt_batched_chunked::<false>(&prompt, PromptEmbeds::NONE, true, &mut ns, 7)
+            .unwrap();
+        assert_ne!(bits(&plain[1]), want[1]);
+
+        // Soft positions carry the image placeholder, which lies outside this pack's vocabulary;
+        // like the per-token path, batched prefill never looks that id up.
+        let mut placeholders = prompt;
+        for &p in &soft_at {
+            placeholders[p] = 258_880;
+        }
+        let mut stray = placeholders;
+        stray[0] = 258_880;
+        for path in 0..2 {
+            let err = if path == 0 {
+                fresh(0).forward_prompt_batched_chunked::<false>(&stray, embeds, true, &mut ns, 3)
+            } else {
+                fresh(0).forward_prompt_batched_overlap::<false>(&stray, embeds, true, &mut ns, 3)
+            };
+            assert!(err.unwrap_err().to_string().contains("vocab_size"));
+        }
+
+        for lag in [0usize, 1, 3] {
+            for cap in 1..=prompt.len() {
+                let seq = fresh(lag)
+                    .forward_prompt_batched_chunked::<false>(
+                        &placeholders,
+                        embeds,
+                        true,
+                        &mut ns,
+                        cap,
+                    )
+                    .unwrap();
+                let ovl = fresh(lag)
+                    .forward_prompt_batched_overlap::<false>(
+                        &placeholders,
+                        embeds,
+                        true,
+                        &mut ns,
+                        cap,
+                    )
+                    .unwrap();
+                for pos in 0..prompt.len() {
+                    assert_eq!(
+                        bits(&seq[pos]),
+                        want[pos],
+                        "chunked cap {cap} position {pos}"
+                    );
+                    assert_eq!(
+                        bits(&ovl[pos]),
+                        want[pos],
+                        "overlap lag {lag} cap {cap} position {pos}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Soft-token slots follow the per-token prefill: images at 258880 and audio at 258881 in
+    /// order, plain tokens untouched, the same errors when a modality runs out, and a table that
+    /// must match the prompt length and hidden size.
+    #[test]
+    fn multimodal_prompt_embeds_map_placeholders_in_order() {
+        let img = vec![vec![1.0f32; 4], vec![2.0; 4]];
+        let aud = vec![vec![3.0f32; 4]];
+        let prompt = [5u32, 258_880, 258_881, 7, 258_880];
+        let slots = multimodal_prompt_embeds(&prompt, Some(&img), Some(&aud)).unwrap();
+        let firsts: Vec<Option<f32>> = slots.iter().map(|s| s.map(|v| v[0])).collect();
+        assert_eq!(firsts, [None, Some(1.0), Some(3.0), None, Some(2.0)]);
+        PromptEmbeds(&slots).check(prompt.len(), 4).unwrap();
+        assert_eq!(PromptEmbeds(&slots).ple_token(1, 258_880), 0);
+        assert_eq!(PromptEmbeds(&slots).ple_token(3, 7), 7);
+
+        // Without audio embeddings an audio placeholder is a plain token, as in the per-token path.
+        let only_img = multimodal_prompt_embeds(&prompt, Some(&img), None).unwrap();
+        assert!(only_img[2].is_none());
+        assert!(
+            multimodal_prompt_embeds(&prompt, None, None)
+                .unwrap()
+                .is_empty()
+        );
+
+        let err = |r: Result<Vec<Option<&[f32]>>>| r.unwrap_err().to_string();
+        assert!(
+            err(multimodal_prompt_embeds(&prompt, Some(&img[..1]), None))
+                .contains("image_embeds exhausted")
+        );
+        assert!(
+            err(multimodal_prompt_embeds(
+                &[258_881, 258_881],
+                None,
+                Some(&aud)
+            ))
+            .contains("audio_embeds exhausted")
+        );
+        assert!(PromptEmbeds(&slots).check(prompt.len() + 1, 4).is_err());
+        assert!(
+            PromptEmbeds(&slots)
+                .check(prompt.len(), 8)
+                .unwrap_err()
+                .to_string()
+                .contains("hidden_size 8")
+        );
+        PromptEmbeds::NONE.check(prompt.len(), 4).unwrap();
     }
 
     /// Batched attention gives the same bits as attending each row on its own, at every SIMD level
