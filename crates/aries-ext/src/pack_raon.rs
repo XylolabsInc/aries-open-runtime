@@ -3,7 +3,7 @@
 
 //! `.mxqpack` (`MXQP` v2) multi-core LLM runner for KRAFTON `Raon-1-nano` on Mobilint ARIES
 //! (`MLA100`), supporting 4-stream `Raon_mHC`, hybrid 18 RDA (short conv + V-first delta rule)
-//! + 6 NoPE gated MLA layers, SwiGLU MLP, and Per-Layer Embeddings across `Device`, `Mock`, and
+//! and 6 NoPE gated MLA layers, SwiGLU MLP, and Per-Layer Embeddings across `Device`, `Mock`, and
 //! `CpuSim` backends.
 
 use std::path::Path;
@@ -272,6 +272,7 @@ impl MhcSite {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn route(
         &self,
         stream_flat: &[f32],
@@ -1884,6 +1885,6 @@ mod tests {
         assert!((out[1] - silu_f32(0.6)).abs() < 1e-6);
         conv1d_step_silu(&[3.0, -1.0], &w, &mut hist, 2, 4, &mut out);
         assert!((out[0] - silu_f32(0.3 * 1.0 + 0.4 * 3.0)).abs() < 1e-6);
-        assert!((out[1] - silu_f32(0.5 * 2.0 + 0.3 * -1.0)).abs() < 1e-6);
+        assert!((out[1] - silu_f32(0.5 * 2.0 - 0.3)).abs() < 1e-6);
     }
 }

@@ -14537,7 +14537,7 @@ pub(crate) mod tests {
         assert!(tmp.iter().all(|v| v.is_nan()));
         for (block, scale) in [(1, Some(&inv[..])), (16, None), (64, Some(&inv[..]))] {
             let mut expected = x.clone();
-            for row in expected.chunks_exact_mut(64) {
+            for row in expected.as_chunks_mut::<64>().0 {
                 apply_prep_inplace(row, block, scale);
             }
             let got = ple_input(&x, &mut tmp, 64, block, scale);

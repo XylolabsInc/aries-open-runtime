@@ -4502,7 +4502,7 @@ pub(crate) mod neon {
         unsafe {
             let vscale = vdupq_n_f32(scale);
             let ptr = blk.as_mut_ptr();
-            for chunk in blk.chunks_exact_mut(4) {
+            for chunk in blk.as_chunks_mut::<4>().0 {
                 let a = chunk[0];
                 let c = chunk[1];
                 let d = chunk[2];
