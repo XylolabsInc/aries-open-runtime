@@ -9114,6 +9114,14 @@ impl KvCompactTiles {
     }
 }
 
+/// Scores and running maxima of the query heads that share a KV head, for
+/// [`FlatKvCache::attend_heads_into`]. Allocated once per attention call.
+#[derive(Default)]
+struct AttnHeadScratch {
+    scores: Vec<f32>,
+    max: Vec<f32>,
+}
+
 /// `x` rounded to bf16 (nearest, ties to even; NaN stays NaN).
 #[inline]
 fn f32_to_bf16(x: f32) -> u16 {
@@ -9198,6 +9206,9 @@ impl FlatKvCache {
         }
     }
 
+    /// One query head over the `f32` cache, the head at a time: the reference that
+    /// [`Self::attend_heads_into`] matches bit for bit, and the per-row prefill loop at the scalar
+    /// level ([`Self::attend_row_inline`]).
     #[inline]
     #[allow(clippy::too_many_arguments)]
     fn attend_head_into(
@@ -9282,6 +9293,121 @@ impl FlatKvCache {
                 scores_buf,
                 &mut out[h * hd..(h + 1) * hd],
             );
+        }
+    }
+
+    /// Query heads `h0..h1` over the `f32` cache, into `out` (head `h0` first), with the heads
+    /// that share a KV head taken together: each group of four keys (QK) and each value tile of
+    /// [`ATTN_KEY_TILE`] keys (PV) serves all of them before the next, so one call reads a KV
+    /// head's keys and values once instead of once per query head. Every (head, key) dot product
+    /// uses the same 4-key grouping as [`Self::attend_head_into`] (`dot4x4_f32` for four heads at
+    /// a time, which matches `dot4_f32` for every non-NaN result, `dot4_f32` for the rest, then
+    /// `dot_f32` for the last 1-3 keys), the running maximum and softmax are per head over the
+    /// same scores, and the PV sum runs in key order from zero through [`axpy_pv_accumulate`], so
+    /// every non-NaN output has the same bits as [`Self::attend_head_into`].
+    #[allow(clippy::too_many_arguments)]
+    fn attend_heads_into(
+        &self,
+        h0: usize,
+        h1: usize,
+        gqa: usize,
+        t_start: usize,
+        seq_len: usize,
+        scale: f32,
+        q: &[f32],
+        scratch: &mut AttnHeadScratch,
+        out: &mut [f32],
+    ) {
+        use crate::host_simd::{
+            axpy_pv_accumulate, dot_f32, dot4_f32, dot4x4_f32, scale_inplace,
+            softmax_exp_sum_inplace,
+        };
+        let hd = self.head_dim;
+        let win_len = seq_len - t_start;
+        let mut h = h0;
+        while h < h1 {
+            // Heads h..g1 read KV head `kv_h`.
+            let kv_h = h / gqa;
+            let g1 = ((kv_h + 1) * gqa).min(h1);
+            let ng = g1 - h;
+            let base = (kv_h * self.max_seq + t_start) * hd;
+            let k = &self.k[base..base + win_len * hd];
+            let v = &self.v[base..base + win_len * hd];
+            let qs = &q[h * hd..g1 * hd];
+            let scores = &mut scratch.scores;
+            scores.clear();
+            scores.resize(ng * win_len, 0.0);
+            let maxs = &mut scratch.max;
+            maxs.clear();
+            maxs.resize(ng, f32::NEG_INFINITY);
+
+            let mut wi = 0usize;
+            while wi + 4 <= win_len {
+                let ks = &k[wi * hd..(wi + 4) * hd];
+                let (k01, k23) = ks.split_at(2 * hd);
+                let (k0, k1) = k01.split_at(hd);
+                let (k2, k3) = k23.split_at(hd);
+                let mut g = 0usize;
+                while g + 4 <= ng {
+                    let quad: [&[f32]; 4] =
+                        std::array::from_fn(|i| &qs[(g + i) * hd..(g + i + 1) * hd]);
+                    let dots = dot4x4_f32(quad, k0, k1, k2, k3);
+                    for (i, row) in dots.iter().enumerate() {
+                        let max_s = &mut maxs[g + i];
+                        for (j, &d) in row.iter().enumerate() {
+                            let s = d * scale;
+                            scores[(g + i) * win_len + wi + j] = s;
+                            if s > *max_s {
+                                *max_s = s;
+                            }
+                        }
+                    }
+                    g += 4;
+                }
+                while g < ng {
+                    let dots = dot4_f32(&qs[g * hd..(g + 1) * hd], k0, k1, k2, k3);
+                    let max_s = &mut maxs[g];
+                    for (j, &d) in dots.iter().enumerate() {
+                        let s = d * scale;
+                        scores[g * win_len + wi + j] = s;
+                        if s > *max_s {
+                            *max_s = s;
+                        }
+                    }
+                    g += 1;
+                }
+                wi += 4;
+            }
+            while wi < win_len {
+                let kt = &k[wi * hd..(wi + 1) * hd];
+                for (g, qh) in qs.chunks_exact(hd).enumerate() {
+                    let s = dot_f32(qh, kt) * scale;
+                    scores[g * win_len + wi] = s;
+                    if s > maxs[g] {
+                        maxs[g] = s;
+                    }
+                }
+                wi += 1;
+            }
+            if win_len > 0 {
+                for (g, sc) in scores.chunks_exact_mut(win_len).enumerate() {
+                    let sum = softmax_exp_sum_inplace(sc, maxs[g]);
+                    let inv = (1.0f64 / sum.max(1e-30)) as f32;
+                    scale_inplace(sc, inv);
+                }
+            }
+            let dst = &mut out[(h - h0) * hd..(g1 - h0) * hd];
+            dst.fill(0.0);
+            let mut t0 = 0usize;
+            while t0 < win_len {
+                let t1 = (t0 + ATTN_KEY_TILE).min(win_len);
+                let vt = &v[t0 * hd..t1 * hd];
+                for (g, dst_g) in dst.chunks_exact_mut(hd).enumerate() {
+                    axpy_pv_accumulate(&scores[g * win_len + t0..g * win_len + t1], vt, hd, dst_g);
+                }
+                t0 = t1;
+            }
+            h = g1;
         }
     }
 
@@ -9383,7 +9509,8 @@ impl FlatKvCache {
     /// when set). With `compact`, a cache made by [`Self::new_compact`] reads its bf16 copy
     /// ([`Self::attend_heads_compact_into`]); callers set it only for generated tokens, so prompt
     /// processing reads the `f32` cache on every path. Without it, or without a copy, this is the
-    /// `f32` path.
+    /// `f32` path ([`Self::attend_heads_into`]). Both keep their scores in per-call scratch, so
+    /// `_scores_buf` is not read.
     #[inline]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn attend_into(
@@ -9393,7 +9520,7 @@ impl FlatKvCache {
         n_heads: usize,
         scale: f32,
         sliding_window: Option<usize>,
-        scores_buf: &mut [f32],
+        _scores_buf: &mut [f32],
         out: &mut [f32],
         compact: bool,
     ) {
@@ -9448,26 +9575,33 @@ impl FlatKvCache {
                         );
                         return;
                     }
-                    let mut local_scores = vec![0.0f32; win_len];
-                    for lh in 0..count {
-                        let head_idx = h0 + lh;
-                        self.attend_head_into(
-                            head_idx,
-                            gqa,
-                            t_start,
-                            seq_len,
-                            scale,
-                            &q[head_idx * hd..(head_idx + 1) * hd],
-                            &mut local_scores,
-                            &mut out_chunk[lh * hd..(lh + 1) * hd],
-                        );
-                    }
+                    self.attend_heads_into(
+                        h0,
+                        h0 + count,
+                        gqa,
+                        t_start,
+                        seq_len,
+                        scale,
+                        q,
+                        &mut AttnHeadScratch::default(),
+                        out_chunk,
+                    );
                 },
             );
             return;
         }
         let Some(c) = compact else {
-            self.attend_row_inline(q, seq_len, n_heads, scale, sliding_window, scores_buf, out);
+            self.attend_heads_into(
+                0,
+                n_heads,
+                gqa,
+                t_start,
+                seq_len,
+                scale,
+                q,
+                &mut AttnHeadScratch::default(),
+                &mut out[..n_heads * hd],
+            );
             return;
         };
         let mut tiles = KvCompactTiles::new(hd, win_len);
@@ -14795,6 +14929,107 @@ pub(crate) mod tests {
         // The native level with the host pool on, for the head-parallel split.
         for (n_heads, n_kv, hd, seq) in shapes {
             check(n_heads, n_kv, hd, seq, true);
+        }
+    }
+
+    /// Decode attention on the `f32` cache takes the heads of a KV head together
+    /// ([`FlatKvCache::attend_heads_into`]) and gives the same bits as the head-at-a-time
+    /// reference [`FlatKvCache::attend_head_into`]: at every SIMD level, inline and on the
+    /// head-parallel path, for GQA 1/2/3/4/7, head_dim 64/81/128, window lengths below, at and
+    /// above multiples of 4 and of the value tile, sliding windows, and head ranges that start
+    /// and end inside a KV head.
+    #[test]
+    fn grouped_f32_decode_attention_matches_head_at_a_time_bits() {
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+        let check = |n_heads: usize, n_kv: usize, hd: usize, seq: usize| {
+            let gqa = n_heads / n_kv;
+            let rows = compact_test_rows(
+                seq,
+                n_kv * hd,
+                hd,
+                0x9e37_79b9 ^ (hd * seq + n_heads) as u64,
+            );
+            let mut kv = FlatKvCache::new(seq + 5, n_kv, hd).unwrap();
+            for (pos, (k, v)) in rows.iter().enumerate() {
+                kv.write_pos(pos, k, v);
+            }
+            let q: Vec<f32> = compact_test_rows(1, n_heads * hd, hd, 31 + seq as u64)[0]
+                .1
+                .clone();
+            for window in [None, Some(1), Some(40), Some(seq + 1)] {
+                let t_start = match window {
+                    Some(w) if w > 0 => seq.saturating_sub(w),
+                    _ => 0,
+                };
+                let mut want = vec![f32::NAN; n_heads * hd];
+                let mut sc = vec![0.0f32; seq + 5];
+                for h in 0..n_heads {
+                    kv.attend_head_into(
+                        h,
+                        gqa,
+                        t_start,
+                        seq,
+                        0.0883,
+                        &q[h * hd..(h + 1) * hd],
+                        &mut sc,
+                        &mut want[h * hd..(h + 1) * hd],
+                    );
+                }
+                let tag = format!("{n_heads}/{n_kv} hd {hd} seq {seq} {window:?}");
+                let mut got = vec![f32::NAN; n_heads * hd];
+                kv.attend_into(&q, seq, n_heads, 0.0883, window, &mut sc, &mut got, false);
+                assert_eq!(bits(&got), bits(&want), "{tag}");
+                // Ranges that cut KV heads, as the head-parallel split can.
+                for (h0, h1) in [
+                    (0, n_heads),
+                    (1, n_heads),
+                    (gqa.min(n_heads - 1) + 1, n_heads),
+                    (0, 1),
+                ] {
+                    if h0 >= h1 {
+                        continue;
+                    }
+                    let mut part = vec![f32::NAN; (h1 - h0) * hd];
+                    kv.attend_heads_into(
+                        h0,
+                        h1,
+                        gqa,
+                        t_start,
+                        seq,
+                        0.0883,
+                        &q,
+                        &mut AttnHeadScratch::default(),
+                        &mut part,
+                    );
+                    assert_eq!(
+                        bits(&part),
+                        bits(&want[h0 * hd..h1 * hd]),
+                        "{tag} heads {h0}..{h1}"
+                    );
+                }
+            }
+        };
+        // Full windows of at least 262,144 MACs ((32, 8, 128, 70), (32, 8, 64, 300), (16, 8, 128, 150))
+        // take the head-parallel path in the last loop; with_simd_level runs everything inline.
+        let shapes = [
+            (32, 8, 128, 70),
+            (32, 8, 64, 300),
+            (32, 8, 64, 1),
+            (16, 8, 128, 150),
+            (8, 1, 256, 67),
+            (9, 3, 81, 70),
+            (14, 2, 64, 131),
+            (4, 4, 64, 5),
+        ];
+        for level in crate::host_simd::supported_simd_levels() {
+            crate::host_simd::with_simd_level(level, || {
+                for (n_heads, n_kv, hd, seq) in shapes {
+                    check(n_heads, n_kv, hd, seq);
+                }
+            });
+        }
+        for (n_heads, n_kv, hd, seq) in shapes {
+            check(n_heads, n_kv, hd, seq);
         }
     }
 
