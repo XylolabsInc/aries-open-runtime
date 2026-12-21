@@ -6,7 +6,10 @@ set -euo pipefail
 
 HERE=$(cd -- "$(dirname -- "$0")/.." && pwd)
 REPO="Xylolabs/Qwen3-1.7B-Mobilint-ARIES"
-FILE="qwen3_1p7b_w8a16o16_s8.mxqpack"
+# The card's Global8 file (needs aries-rt >= 6217e32); --s8 picks the single-core S8 file.
+GLOBAL8_FILE="qwen3_1p7b_w8a16o16_global8.mxqpack"
+S8_FILE="qwen3_1p7b_w8a16o16_s8.mxqpack"
+FILE="$GLOBAL8_FILE"
 PROMPT="What is the capital of France? Answer in one word."
 MAX_TOKENS=64
 CACHE_ROOT="${ARIES_CACHE_DIR:-$HOME/.cache/aries-open}"
@@ -21,6 +24,7 @@ Usage: $(basename "$0") [options] [-- extra aries-rt pack-llm args]
 Options:
   --repo REPO        Hugging Face repo ID (default: $REPO)
   --file PATH        .mxqpack filename inside repo (default: $FILE)
+  --s8               Use the S8 W8A16 file ($S8_FILE) instead of Global8
   --prompt TEXT      Prompt text (default: "$PROMPT")
   --max-tokens N     Maximum new tokens to generate (default: $MAX_TOKENS)
   --no-chat          Disable --chat template wrapping
@@ -36,6 +40,7 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --repo) REPO="${2:?Missing repo}"; FILE=""; shift 2 ;;
         --file) FILE="${2:?Missing file}"; shift 2 ;;
+        --s8) FILE="$S8_FILE"; shift ;;
         --prompt) PROMPT="${2:?Missing prompt}"; shift 2 ;;
         --max-tokens) MAX_TOKENS="${2:?Missing max-tokens}"; shift 2 ;;
         --no-chat) CHAT=0; shift ;;

@@ -72,9 +72,11 @@ aries-rt selftest
 
 Only one program can use the card at a time; `fuser /dev/aries0` shows
 whether another one has it open. `run-hf.sh` downloads
-`qwen3_1p7b_w8a16o16_s8.mxqpack` (2.4 GB) from
-`Xylolabs/Qwen3-1.7B-Mobilint-ARIES` into `~/.cache/aries-open` and runs it
-with `aries-rt pack-llm --chat`. Pick another pack with `--repo` and `--file`:
+`qwen3_1p7b_w8a16o16_global8.mxqpack` (2.4 GB), the Global8 file the model
+card recommends, from `Xylolabs/Qwen3-1.7B-Mobilint-ARIES` into
+`~/.cache/aries-open` and runs it with `aries-rt pack-llm --chat`. `--s8`
+picks the single-core S8 file instead. Pick another pack with `--repo` and
+`--file`:
 
 ```sh
 ./scripts/run-hf.sh --repo Xylolabs/gemma-4-E2B-it-Mobilint-ARIES \
