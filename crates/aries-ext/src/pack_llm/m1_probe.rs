@@ -87,6 +87,17 @@ pub(crate) struct M1Capture {
     pub(crate) poison_bytes: usize,
     pub(crate) checked: usize,
     pub(crate) raw_mismatches: usize,
+    /// The first shard that failed its check: its raw readback, the same bytes with the
+    /// expected codes written in, and both dequantized rows (for `--dump-failed`).
+    pub(crate) failed: Option<M1Failure>,
+}
+
+pub(crate) struct M1Failure {
+    pub(crate) shard: String,
+    pub(crate) raw: Vec<u8>,
+    pub(crate) expected_raw: Vec<u8>,
+    pub(crate) got: Vec<f32>,
+    pub(crate) want: Vec<f32>,
 }
 
 impl SharedIoArena {
@@ -186,6 +197,23 @@ impl M1Capture {
                 .filter(|&(offset, byte)| raw[offset] != byte)
                 .count();
             differs |= want.to_bits() != got.to_bits();
+        }
+        if (differs || raw_mismatches != 0) && self.failed.is_none() {
+            let want = self.reference[offset..offset + sh.n].to_vec();
+            let mut expected_raw = raw.to_vec();
+            for (i, &w) in want.iter().enumerate() {
+                let q = reference_code(sh, i, w, inv_ratio)?;
+                for (at, byte) in code_bytes(i, q, sh.out_is_16) {
+                    expected_raw[at] = byte;
+                }
+            }
+            self.failed = Some(M1Failure {
+                shard: sh.name.clone(),
+                raw: raw.to_vec(),
+                expected_raw,
+                got: output[..sh.n.min(output.len())].to_vec(),
+                want,
+            });
         }
         self.checked += sh.n;
         self.raw_mismatches += raw_mismatches;

@@ -18965,6 +18965,7 @@ pub(crate) mod tests {
             modes: vec!["seq".into()],
             reference_dir: None,
             write_reference: false,
+            dump_failed_dir: None,
             placement: None,
         }
     }
@@ -19691,6 +19692,35 @@ pub(crate) mod tests {
             let shard = format!("layer_00_gate_up_proj_s{}.mxq", bad % 2);
             assert!(report.stopped.unwrap().contains(&shard));
         }
+    }
+
+    /// --dump-failed keeps the first failed shard: raw readback, expected codes, both rows.
+    #[test]
+    fn m1_probe_dumps_the_first_failed_shard() {
+        let pack = synthetic_mxqv8_qwen3_pack(&[2]);
+        let names = ["layer_00_gate_up_proj".to_string()];
+        let dir = pack.0.with_extension("m1-dump");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut fault = FaultDevice::new(Arc::new(MockDevice::new()));
+        fault.corrupt_after_submit = Some(1);
+        let fault = Arc::new(fault);
+        let opts = crate::ProbeOptions {
+            dump_failed_dir: Some(dir.clone()),
+            ..m1_probe_options()
+        };
+        let report = crate::pack_probe::probe_with_mock(&pack.0, &names, &opts, || {
+            (fault.inner.clone(), fault.clone())
+        })
+        .unwrap();
+        assert!(!report.records.last().unwrap().exact);
+        let stem = dir.join("layer_00_gate_up_proj.m1.r0.layer_00_gate_up_proj_s0.mxq");
+        let read = |s: &str| std::fs::read(format!("{}.{s}", stem.display())).unwrap();
+        let (raw, want) = (read("device.raw.bin"), read("expected.raw.bin"));
+        assert_eq!(raw.len(), want.len());
+        assert_eq!(raw.iter().zip(&want).filter(|(a, b)| a != b).count(), 1);
+        assert_eq!(read("device.f32").len(), read("expected.f32").len());
+        assert_ne!(read("device.f32"), read("expected.f32"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

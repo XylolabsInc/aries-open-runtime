@@ -580,7 +580,16 @@ fn probe_m1_repeats(
             placement: input.placement.clone(),
             poison_bytes: std::mem::take(&mut trace.poison_bytes),
         });
+        let failed = trace.failed.take();
         if !exact {
+            if let (Some(dir), Some(f)) = (&opts.dump_failed_dir, failed) {
+                let stem = format!("{name}.m1.r{repeat}.{}", f.shard);
+                if let Err(e) =
+                    dump_failed_record(dir, &stem, &f.raw, &f.expected_raw, &f.got, &f.want)
+                {
+                    eprintln!("pack-probe: could not dump {stem}: {e}");
+                }
+            }
             let why = result.err().map_or_else(
                 || format!("checked {checked}/{n} outputs, {mismatches} differ from CpuSim"),
                 |e| e.to_string(),
