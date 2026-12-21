@@ -14971,7 +14971,7 @@ pub(crate) mod tests {
     /// Decode attention on the `f32` cache takes the heads of a KV head together
     /// ([`FlatKvCache::attend_heads_into`]) and gives the same bits as the head-at-a-time
     /// reference [`FlatKvCache::attend_head_into`]: at every SIMD level, inline and on the
-    /// head-parallel path, for GQA 1/2/3/4/7, head_dim 64/81/128, window lengths below, at and
+    /// head-parallel path, for GQA 1/2/3/4/7/8, head_dim 64/81/128/256, window lengths below, at and
     /// above multiples of 4 and of the value tile, sliding windows, and head ranges that start
     /// and end inside a KV head.
     #[test]
@@ -15056,6 +15056,7 @@ pub(crate) mod tests {
             (9, 3, 81, 70),
             (14, 2, 64, 131),
             (4, 4, 64, 5),
+            (8, 2, 64, 128),
         ];
         for level in crate::host_simd::supported_simd_levels() {
             crate::host_simd::with_simd_level(level, || {
@@ -22469,6 +22470,44 @@ pub(crate) mod tests {
         assert_eq!(on.report.generated_ids, off.report.generated_ids);
         assert_eq!(on.report.last_logits_top5, off.report.last_logits_top5);
         assert!(on.still_polling && off.still_polling);
+    }
+
+    /// Decode steps give the same full logits, bit for bit, with `ARIES_KV_TOUCH` on and off.
+    #[test]
+    fn kv_touch_keeps_every_decode_logit() {
+        let pack = synthetic_mxqv8_qwen3_pack(&[2]);
+        let run = |on: bool| {
+            crate::kv_touch::with_forced(on, || {
+                let mock = Arc::new(MockDevice::new());
+                mock.set_exec_model(Duration::from_micros(300), true);
+                let mut runner = load_on_device_with_options(
+                    &pack,
+                    &mock,
+                    mock.clone(),
+                    PackLlmOptions::default(),
+                );
+                runner.arena_mut().unwrap().set_done_poll(true);
+                let PackLlmRunner::QwenLlama(runner) = &mut runner else {
+                    panic!("a Qwen3 pack loads the Qwen/Llama runner");
+                };
+                let before = crate::kv_touch::touched_bytes();
+                let mut npu_ns = 0;
+                let logits: Vec<f32> = (0..12usize)
+                    .flat_map(|pos| {
+                        runner
+                            .step_token(pos * 7 + 1, pos, true, &mut npu_ns)
+                            .unwrap()
+                            .unwrap()
+                    })
+                    .collect();
+                (logits, crate::kv_touch::touched_bytes() - before)
+            })
+        };
+        let (off, off_bytes) = run(false);
+        let (on, on_bytes) = run(true);
+        assert_eq!(off_bytes, 0);
+        assert!(on_bytes > 0);
+        assert_f32_bits(&on, &off);
     }
 
     /// `touch_ranges` names exactly the key and value rows attention over `..seq_len` reads,
