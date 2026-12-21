@@ -1428,6 +1428,15 @@ fn write_selftest_v8_bundle(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Removes the self-test bundle directory when dropped.
+struct SelftestDir(PathBuf);
+
+impl Drop for SelftestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 fn cmd_selftest(device: &Path, mock: bool) -> Result<(), String> {
     println!("[1/5] Opening device backend...");
     let rt = if mock {
@@ -1506,6 +1515,10 @@ fn cmd_selftest(device: &Path, mock: bool) -> Result<(), String> {
 
     println!("[4/5] Testing MXQv8 parser, checksums, and @IVG variant dispatch...");
     let tmp_dir = std::env::temp_dir().join(format!("aries_rt_selftest_{}", std::process::id()));
+    // Declared before the bundle's mmaps and the runner so it drops after them, on success and
+    // on every early return; removing the directory while its files are still mapped leaves an
+    // empty directory behind on NFS.
+    let _tmp_guard = SelftestDir(tmp_dir.clone());
     write_selftest_v8_bundle(&tmp_dir)?;
     let mxq = MxqFile::open(tmp_dir.join("decoder.mxq")).map_err(|e| e.to_string())?;
     let archive = mxq.parse().map_err(|e| e.to_string())?;
@@ -1517,7 +1530,6 @@ fn cmd_selftest(device: &Path, mock: bool) -> Result<(), String> {
         .select_variant(CoreMode::Global8, 32, 0)
         .map(|v| v.name.as_str());
     if v_dec != Some("decode") || v_pre != Some("prefill_cache_le_1024") {
-        let _ = std::fs::remove_dir_all(&tmp_dir);
         return Err(format!(
             "unexpected variant selection: decode={v_dec:?}, prefill={v_pre:?}"
         ));
@@ -1551,7 +1563,6 @@ fn cmd_selftest(device: &Path, mock: bool) -> Result<(), String> {
             },
         )
         .map_err(|e| e.to_string())?;
-    let _ = std::fs::remove_dir_all(&tmp_dir);
     if output.generated_tokens.len() != 4 {
         return Err(format!(
             "expected 4 generated tokens, got {}",
