@@ -8,7 +8,8 @@
 use crate::profile::{ProfileArgs, ProfileSession, cmd_profile_report};
 use aries_ext::{
     AriesSubgraphRunner, DynParamValues, DynParamWriter, Gemma4MmEncoder, HybridGraphExecutor,
-    MxqPackArchive, OnnxPackRunner, PackBackend, PackLlmOptions, extract_xylo_ext_from_file,
+    LinearsPack, MxqPackArchive, OnnxPackRunner, PackBackend, PackLlmOptions,
+    extract_xylo_ext_from_file,
 };
 use aries_ioctl::{
     ARIES_DRAM_BASE_ADDR, ARIES_OPEN_OP_USE_CQ, ARIES_OPEN_OP_WAIT_DONE, CoreSelection, CqBatchOp,
@@ -372,6 +373,44 @@ enum Command {
         /// Verbose layer-by-layer loading logs
         #[arg(long)]
         verbose: bool,
+    },
+    /// Run a `compile-linears` bundle of independent projections for an external host loop
+    PackLinears {
+        /// Path to the `.mxqpack` bundle (`linears_manifest.json`)
+        pack: PathBuf,
+        /// Target ARIES device node
+        #[arg(long, default_value = "/dev/aries0")]
+        device: PathBuf,
+        /// Run on MockDevice instead of hardware
+        #[arg(long)]
+        mock: bool,
+        /// Run on exact host CPU simulator (matches device requantization)
+        #[arg(long)]
+        cpu_sim: bool,
+        /// Number of 4 GiB LPDDR4X banks to stripe across
+        #[arg(long, default_value_t = 4)]
+        banks: usize,
+        /// Per-dispatch timeout in milliseconds
+        #[arg(long, default_value_t = 10_000)]
+        timeout_ms: u32,
+        /// Print the projections as JSON and exit
+        #[arg(long)]
+        list: bool,
+        /// Answer framed requests on stdin/stdout until stdin ends (see `aries_ext::pack_linears`)
+        #[arg(long)]
+        serve: bool,
+        /// Write every projection's CPU-simulator tables to this directory and exit (--cpu-sim)
+        #[arg(long)]
+        dump_tables: Option<PathBuf>,
+        /// One-shot: projection name
+        #[arg(long)]
+        name: Option<String>,
+        /// One-shot: raw little-endian f32 input rows `[rows, K]`
+        #[arg(long)]
+        input: Option<PathBuf>,
+        /// One-shot: raw little-endian f32 output `[rows, N]`
+        #[arg(long)]
+        output: Option<PathBuf>,
     },
     /// Run a compiled ONNX `.mxqpack` (`onnx_pack_v1`) multi-input graph on MLA100 silicon, --mock, or --cpu-sim
     PackOnnx {
@@ -1809,6 +1848,33 @@ fn main() -> ExitCode {
                 run()
             }
         }
+        Command::PackLinears {
+            pack,
+            device,
+            mock,
+            cpu_sim,
+            banks,
+            timeout_ms,
+            list,
+            serve,
+            dump_tables,
+            name,
+            input,
+            output,
+        } => cmd_pack_linears(
+            &pack,
+            &device,
+            mock,
+            cpu_sim,
+            banks,
+            timeout_ms,
+            list,
+            serve,
+            dump_tables.as_deref(),
+            name.as_deref(),
+            input.as_deref(),
+            output.as_deref(),
+        ),
         Command::PackOnnx {
             pack,
             inputs,
@@ -3597,6 +3663,101 @@ fn write_npy_f32_file(path: &Path, shape: &[usize], data: &[f32]) -> Result<(), 
         w.write_all(&v.to_le_bytes()).map_err(|e| e.to_string())?;
     }
     w.flush().map_err(|e| e.to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_pack_linears(
+    pack: &Path,
+    device: &Path,
+    mock: bool,
+    cpu_sim: bool,
+    banks: usize,
+    timeout_ms: u32,
+    list: bool,
+    serve: bool,
+    dump_tables: Option<&Path>,
+    name: Option<&str>,
+    input: Option<&Path>,
+    output: Option<&Path>,
+) -> Result<(), String> {
+    let backend = if cpu_sim {
+        PackBackend::CpuSim
+    } else if mock {
+        PackBackend::Mock
+    } else {
+        PackBackend::Device(device.to_path_buf())
+    };
+    let opts = PackLlmOptions {
+        backend,
+        num_banks: banks,
+        timeout_ms,
+        ..PackLlmOptions::default()
+    };
+    let mut lp = LinearsPack::load(pack, opts).map_err(|e| e.to_string())?;
+    if list {
+        let json = serde_json::to_string_pretty(&lp.infos()).map_err(|e| e.to_string())?;
+        println!("{json}");
+        eprintln!(
+            "pack-linears: {} projections, {} B of device DDR allocated",
+            lp.infos().len(),
+            lp.ddr_allocated_bytes()
+        );
+        return Ok(());
+    }
+    if let Some(dir) = dump_tables {
+        let n = lp.dump_cpu_sim_tables(dir).map_err(|e| e.to_string())?;
+        eprintln!(
+            "pack-linears: wrote the tables of {n} projections to {}",
+            dir.display()
+        );
+        return Ok(());
+    }
+    if serve {
+        let stdin = std::io::stdin();
+        let stdout = std::io::stdout();
+        let mut out = BufWriter::new(stdout.lock());
+        let served = aries_ext::pack_linears::serve(&mut lp, &mut stdin.lock(), &mut out)
+            .map_err(|e| e.to_string())?;
+        eprintln!(
+            "pack-linears: served {served} requests ({} NPU ms)",
+            lp.npu_ns() / 1_000_000
+        );
+        return Ok(());
+    }
+    let (Some(name), Some(input), Some(output)) = (name, input, output) else {
+        return Err(
+            "pack-linears needs --list, --serve, or --name with --input and --output".into(),
+        );
+    };
+    let info = lp
+        .infos()
+        .into_iter()
+        .find(|i| i.name == name)
+        .ok_or_else(|| format!("no projection {name}"))?;
+    let raw = std::fs::read(input).map_err(|e| format!("reading {}: {e}", input.display()))?;
+    if raw.len() % (4 * info.k) != 0 || raw.is_empty() {
+        return Err(format!(
+            "{}: not a whole number of K = {} rows",
+            input.display(),
+            info.k
+        ));
+    }
+    let x: Vec<f32> = raw
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
+        .collect();
+    let rows = x.len() / info.k;
+    let mut y = vec![0.0f32; rows * info.n];
+    lp.run(name, rows, &x, &mut y).map_err(|e| e.to_string())?;
+    let bytes: Vec<u8> = y.iter().flat_map(|v| v.to_le_bytes()).collect();
+    std::fs::write(output, bytes).map_err(|e| format!("writing {}: {e}", output.display()))?;
+    eprintln!(
+        "pack-linears: {name} {rows} x {} -> {} x {}",
+        info.k, rows, info.n
+    );
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -981,7 +981,7 @@ impl CpuSimLinear {
         let params = &self.params;
 
         // Multithread across rows when matrix is large enough (>= 512K MACs)
-        let n_threads = if oc * ic >= 524_288 {
+        let n_threads = if oc * ic >= 524_288 && !CPU_SIM_SERIAL.with(std::cell::Cell::get) {
             std::thread::available_parallelism()
                 .map(|n| n.get().min(10))
                 .unwrap_or(1)
@@ -1044,7 +1044,7 @@ impl CpuSimLinear {
         let w_q = &self.w_q;
         let params = &self.params;
 
-        let n_threads = if oc * ic >= 524_288 {
+        let n_threads = if oc * ic >= 524_288 && !CPU_SIM_SERIAL.with(std::cell::Cell::get) {
             std::thread::available_parallelism()
                 .map(|n| n.get().min(10))
                 .unwrap_or(1)
@@ -3115,9 +3115,65 @@ pub(crate) struct ShardedProj {
     shared_io: bool,
 }
 
+/// The CPU simulator's decoded tables for one projection shard: everything its arithmetic reads,
+/// for checking an external reimplementation bit for bit.
+#[derive(Debug, Clone)]
+pub struct CpuSimShardTables {
+    pub name: String,
+    pub k: usize,
+    pub n: usize,
+    pub w6: bool,
+    pub in_is_16: bool,
+    pub out_is_16: bool,
+    pub in_scale: f32,
+    pub out_scales: Vec<f32>,
+    pub max_w_l2: f32,
+    /// Weight codes `[n, k]` row-major (`[n, 2k]` for W6 planes).
+    pub w_q: Vec<i8>,
+    pub bias_i24: Vec<i32>,
+    pub mult_pos: Vec<u16>,
+    pub mult_neg: Vec<u16>,
+    pub shift_lo: Vec<u8>,
+    pub shift_hi: Vec<u8>,
+    pub base_shift_hw: Vec<u8>,
+}
+
 impl ShardedProj {
     pub(crate) fn first_header(&self) -> Option<&aries_mxq::MxqHeader> {
         self.shards.first().map(|s| &s.mxq_header)
+    }
+
+    /// Whether the A16 guard is shared across the shards of a wave (`shared_io`).
+    pub(crate) fn shared_io(&self) -> bool {
+        self.shared_io
+    }
+
+    /// The CPU simulator's tables of every shard, in output order (`None` off the simulator).
+    pub(crate) fn cpu_sim_tables(&self) -> Option<Vec<CpuSimShardTables>> {
+        self.shards
+            .iter()
+            .map(|sh| {
+                let sim = sh.cpu_sim.as_ref()?;
+                Some(CpuSimShardTables {
+                    name: sh.name.clone(),
+                    k: sh.k,
+                    n: sh.n,
+                    w6: sh.w6,
+                    in_is_16: sh.in_is_16,
+                    out_is_16: sh.out_is_16,
+                    in_scale: sh.in_scale,
+                    out_scales: sh.out_scales.clone(),
+                    max_w_l2: sh.max_w_l2,
+                    w_q: sim.w_q.clone(),
+                    bias_i24: sim.params.iter().map(|p| p.bias_i24).collect(),
+                    mult_pos: sim.params.iter().map(|p| p.mult_pos).collect(),
+                    mult_neg: sim.params.iter().map(|p| p.mult_neg).collect(),
+                    shift_lo: sim.params.iter().map(|p| p.shift_lo).collect(),
+                    shift_hi: sim.params.iter().map(|p| p.shift_hi).collect(),
+                    base_shift_hw: sim.params.iter().map(|p| p.base_shift_hw).collect(),
+                })
+            })
+            .collect()
     }
 
     pub(crate) fn validate_dims(&self, k: usize, n: usize, name: &str) -> Result<()> {
@@ -6026,6 +6082,25 @@ fn quantize_input_dynamic_a16_w6_i32(x_f32: &[f32], max_w_l2: f32, dst_i32: &mut
         *d = W6_PLANE_FACTOR as i32 * *qv;
     }
     dyn_in
+}
+
+thread_local! {
+    /// Keep this thread's CPU-simulator projections on this thread (set by callers that already
+    /// spread rows over threads, [`with_cpu_sim_serial_rows`]). Results do not change.
+    static CPU_SIM_SERIAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` with this thread's CPU-simulator projections computed on this thread only, then
+/// restore the previous setting, also when `f` panics.
+pub(crate) fn with_cpu_sim_serial_rows<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CPU_SIM_SERIAL.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(CPU_SIM_SERIAL.with(|c| c.replace(true)));
+    f()
 }
 
 thread_local! {

@@ -21,6 +21,7 @@ pub mod mesh;
 pub mod mma;
 pub mod multimodal_pack;
 pub mod ops;
+pub mod pack_linears;
 pub mod pack_llm;
 pub mod pack_mm;
 pub mod pack_onnx;
@@ -57,6 +58,7 @@ pub use ops::{
     AriesSubgraphRunner, HybridGraphExecutor, PrePostProcessor, RoutedExpert, SubgraphRunner,
     YoloDetection,
 };
+pub use pack_linears::{LINEARS_MANIFEST, LinearInfo, LinearsPack};
 pub use pack_llm::{
     ArenaArgs, DispatchPhase, Gemma4PackRunner, LoadPoint, PackBackend, PackGenReport,
     PackLlmOptions, PackLlmRunner, PlacementTrace, format_gemma4_chat_prompt, runtime_build_info,
