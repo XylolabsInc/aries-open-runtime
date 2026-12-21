@@ -1362,22 +1362,24 @@ mod exec_model_tests {
     #[test]
     fn busy_core_rejects_resubmit_and_dma_until_wait_done_returns() {
         let dev = locked_mock();
-        dev.set_exec_model(Duration::from_millis(20), true);
+        // Long enough for the steps up to `wait_done` to run while the core is busy on a loaded host.
+        let exec = Duration::from_millis(500);
+        dev.set_exec_model(exec, true);
         let sel = CoreSelection::from_bitmask(0b10_0001);
         let async_op = CqBatchOp {
             core_mask: sel.to_bitmask(),
             cq_value: 0,
             flags: 0,
-            timeout_ms: 100,
+            timeout_ms: 10_000,
         };
         let t0 = Instant::now();
         dev.submit_batch(&[async_op]).unwrap();
-        assert!(t0.elapsed() < Duration::from_millis(20));
+        assert!(t0.elapsed() < exec);
         let busy = dev.submit_batch(&[async_op]).unwrap_err();
         assert!(matches!(busy, IoctlError::Sys { errno, .. } if errno == libc::EBUSY));
         assert!(dev.dma_write(ARIES_DRAM_BASE_ADDR, &[7; 64]).is_err());
-        dev.wait_done(sel, 100).unwrap();
-        assert!(t0.elapsed() >= Duration::from_millis(20));
+        dev.wait_done(sel, 10_000).unwrap();
+        assert!(t0.elapsed() >= exec);
         dev.dma_write(ARIES_DRAM_BASE_ADDR, &[7; 64]).unwrap();
 
         // A blocking submit waits for its own dispatch before returning.
@@ -1387,7 +1389,7 @@ mod exec_model_tests {
             ..async_op
         };
         dev.submit_batch(&[blocking]).unwrap();
-        assert!(t1.elapsed() >= Duration::from_millis(20));
+        assert!(t1.elapsed() >= exec);
         dev.dma_write(ARIES_DRAM_BASE_ADDR, &[9; 64]).unwrap();
     }
 

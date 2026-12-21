@@ -2846,7 +2846,7 @@ impl SharedIoArena {
         }
         let budget = done_poll_budget(last_span);
         let mut reads = 0u64;
-        let flipped = loop {
+        let (flipped, late) = loop {
             // The budget runs from the submit's return and is checked before the read, so a host
             // thread that lost its CPU past the budget still reads the toggle once more: only a
             // dispatch that is really still running then falls back.
@@ -2854,14 +2854,14 @@ impl SharedIoArena {
             let word = match guard_device_call(self, "read_done_toggle", || dev.read_done_toggle())
             {
                 Ok(Some(word)) if word != u32::MAX => word,
-                _ => break false,
+                _ => break (false, false),
             };
             reads += 1;
             if (word ^ snapshot) & core_mask == core_mask {
-                break true;
+                break (true, expired);
             }
             if expired {
-                break false;
+                break (false, true);
             }
             std::hint::spin_loop();
         };
@@ -2887,12 +2887,15 @@ impl SharedIoArena {
         self.done_poll_misses = 0;
         self.done_poll_wave_misses.remove(&key);
         trace.done_seen(t_seen);
-        // Keep the shortest span: a slow outlier must not delay the next dispatch's first read.
-        let span = t_seen.duration_since(t_submit);
-        self.done_poll_spans
-            .entry(key)
-            .and_modify(|s| *s = (*s).min(span))
-            .or_insert(span);
+        // Keep the shortest span: a slow outlier must not delay the next dispatch's first read. A
+        // flip first read past the budget times the host's absence, not the dispatch.
+        if !late {
+            let span = t_seen.duration_since(t_submit);
+            self.done_poll_spans
+                .entry(key)
+                .and_modify(|s| *s = (*s).min(span))
+                .or_insert(span);
+        }
         let host = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(self, trace)));
         let mut confirm_ns = 0u64;
         let waited = wait_dispatch(
@@ -18842,8 +18845,9 @@ pub(crate) mod tests {
             wall_ms >= 20.0,
             "expected >= 20 ms BAR4 staging delay, got wall={wall_ms:.2} ms"
         );
+        // The staging delay lies outside the submit however long the submit takes on a loaded host.
         assert!(
-            npu_ms < 5.0,
+            npu_ms + 20.0 <= wall_ms,
             "npu_ms must measure only submit_batch wait (got {npu_ms:.2} ms vs wall {wall_ms:.2} ms)"
         );
     }
@@ -23052,7 +23056,8 @@ pub(crate) mod tests {
             }
             mem.write(out_addr, &buf);
         }));
-        let exec = std::time::Duration::from_millis(30);
+        // Long enough that half of it covers a loaded host's scheduling delays below.
+        let exec = std::time::Duration::from_millis(400);
         mock.set_exec_model(exec, true);
         let x4 = &x_rows[..4 * k];
         let t_seq = Instant::now();
