@@ -130,6 +130,11 @@ Pick another pack with `--repo` and `--file`:
 Add `--cpu-sim` to run the same pack on the host CPU, which needs no card but
 is much slower.
 
+On the card, decode watches the driver's completion register and reads each
+one-row output before the interrupt path finishes (about 2 % faster decode on
+the 1B to 4B packs). Set `ARIES_DONE_POLL=0` to turn this off; see
+[docs/fast-runtime-and-multimodal.md](https://github.com/XylolabsInc/aries-open-runtime/blob/main/docs/fast-runtime-and-multimodal.md).
+
 ## Commands
 
 `aries-rt <command> --help` lists every option. The common ones:

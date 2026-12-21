@@ -1795,17 +1795,33 @@ fn io_dma_threads_from(raw: Option<&str>) -> usize {
     }
 }
 
-/// `ARIES_DONE_POLL`: `1` watches the device's done toggle for decode dispatches (see
-/// [`SharedIoArena::submit_wave_then`]); unset, empty or `0` keeps the blocking submit.
+/// `ARIES_DONE_POLL`: unset, empty, `1`, `on`, `true` or `yes` watches the device's done toggle
+/// for one-row dispatches (see [`SharedIoArena::submit_wave_then`]); `0`, `off`, `false` or `no`
+/// keeps the blocking submit, and so does any other value (with a warning), since the variable is
+/// now set mainly to turn polling off.
 fn done_poll_from(raw: Option<&str>) -> bool {
-    match raw.map(str::trim) {
-        None | Some("" | "0") => false,
-        Some("1") => true,
-        Some(v) => {
-            eprintln!("aries-ext: ignoring ARIES_DONE_POLL={v:?} (expected 0 or 1); using 0");
+    let Some(v) = raw.map(str::trim) else {
+        return true;
+    };
+    match v.to_ascii_lowercase().as_str() {
+        "" | "1" | "on" | "true" | "yes" => true,
+        "0" | "off" | "false" | "no" => false,
+        _ => {
+            eprintln!("aries-ext: ARIES_DONE_POLL={v:?} is not 0 or 1; using 0 (blocking submit)");
             false
         }
     }
+}
+
+/// The arena's done-poll setting: `ARIES_DONE_POLL`, on when unset. Unit tests keep the
+/// blocking submit unless the variable is set, so their recorded device-event fixtures stay
+/// comparable; the done-poll tests turn the mode on themselves.
+fn done_poll_default() -> bool {
+    let raw = std::env::var("ARIES_DONE_POLL").ok();
+    if cfg!(test) && raw.is_none() {
+        return false;
+    }
+    done_poll_from(raw.as_deref())
 }
 
 /// Polling budget of a done-poll dispatch before it falls back to `wait_done`: four times the
@@ -2095,7 +2111,7 @@ impl SharedIoArena {
             slot1: None,
             ledger: None,
             trace: None,
-            done_poll: done_poll_from(std::env::var("ARIES_DONE_POLL").ok().as_deref()),
+            done_poll: done_poll_default(),
             done_poll_spans: HashMap::new(),
             done_poll_misses: 0,
             done_poll_wave_misses: HashMap::new(),
@@ -22056,11 +22072,16 @@ pub(crate) mod tests {
 
     #[test]
     fn done_poll_env_parses_only_zero_and_one() {
-        assert!(!done_poll_from(None));
-        assert!(!done_poll_from(Some("")));
+        // On by default; only `0` opts out.
+        assert!(done_poll_from(None));
+        assert!(done_poll_from(Some("")));
         assert!(!done_poll_from(Some("0")));
+        assert!(!done_poll_from(Some(" 0 ")));
         assert!(done_poll_from(Some(" 1 ")));
-        assert!(!done_poll_from(Some("yes")));
+        assert!(done_poll_from(Some("On")));
+        assert!(!done_poll_from(Some("off")));
+        assert!(!done_poll_from(Some("FALSE")));
+        assert!(!done_poll_from(Some("maybe")));
         assert_eq!(done_poll_budget(None), Duration::from_millis(20));
         assert_eq!(
             done_poll_budget(Some(Duration::from_micros(100))),
