@@ -22459,7 +22459,45 @@ pub(crate) mod tests {
         assert!(new.imem_ms.unwrap() >= 5.0);
         let round: DispatchPhaseReport =
             serde_json::from_str(&serde_json::to_string(&new).unwrap()).unwrap();
-        assert_eq!(round, new);
+        // serde_json's default float parsing can move the last bit of a sum of timed intervals
+        // (5.060114 read back as 5.0601140000000004), so the float fields compare with a
+        // relative tolerance and everything else exactly.
+        let close = |a: f64, b: f64| (a - b).abs() <= 1e-12 * a.abs().max(b.abs()).max(1.0);
+        let close_opt = |a: Option<f64>, b: Option<f64>| match (a, b) {
+            (Some(a), Some(b)) => close(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        assert_eq!(round.dispatches, new.dispatches);
+        assert!(close(round.quant_ms, new.quant_ms));
+        assert!(close(round.io_ms, new.io_ms));
+        assert!(close(round.dequant_ms, new.dequant_ms));
+        assert!(close_opt(round.dma_in_ms, new.dma_in_ms));
+        assert!(close_opt(round.imem_ms, new.imem_ms));
+        assert!(close_opt(round.dma_out_ms, new.dma_out_ms));
+        assert!(close_opt(round.confirm_ms, new.confirm_ms));
+        match (round.host_phase_ms, new.host_phase_ms) {
+            (Some(a), Some(b)) => assert!(a.iter().zip(&b).all(|(&x, &y)| close(x, y))),
+            (a, b) => assert_eq!(a.is_none(), b.is_none()),
+        }
+        assert_eq!(round.done_polls, new.done_polls);
+        assert_eq!(round.done_poll_fallbacks, new.done_poll_fallbacks);
+        assert_eq!(round.done_poll_reads, new.done_poll_reads);
+        // Exhaustive on purpose: a new report field must join the comparison above.
+        let DispatchPhaseReport {
+            dispatches: _,
+            quant_ms: _,
+            io_ms: _,
+            dequant_ms: _,
+            dma_in_ms: _,
+            imem_ms: _,
+            dma_out_ms: _,
+            host_phase_ms: _,
+            done_polls: _,
+            done_poll_fallbacks: _,
+            done_poll_reads: _,
+            confirm_ms: _,
+        } = new;
         assert!(new.dma_in_ms.is_some() && new.imem_ms.is_some() && new.dma_out_ms.is_some());
     }
 
