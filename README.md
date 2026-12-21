@@ -45,6 +45,7 @@ Install the `v0.1.1` release. `Cargo.lock` pins every crate, and
 `cargo fetch --locked` fails if it is stale.
 
 ```sh
+export CARGO_HOME="$(mktemp -d)"   # shared hosts only: one CARGO_HOME per job
 git clone --branch v0.1.1 --depth 1 https://github.com/XylolabsInc/aries-open-runtime.git
 cd aries-open-runtime
 cargo fetch --locked
@@ -81,8 +82,8 @@ Common failures:
 - `Missing cargo` from `install.sh` → install Rust with rustup, or use `--prebuilt` on Linux x86-64.
 - `failed to open /dev/aries0: device ioctl error: I/O error: No such file or directory (os error 2)` → no card or no driver; add `--mock`, or install aries-open-driver.
 - `failed to open /dev/aries0: device ioctl error: I/O error: Permission denied (os error 13)` → `sudo usermod -aG render "$USER"` and log in again.
-- `device not supported on this platform` → macOS has no driver; add `--mock`.
-- `Prebuilt tarballs ship for Linux x86_64 only. Build from source on Darwin-arm64.` → drop `--prebuilt`.
+- `device not supported on this platform` or `Prebuilt tarballs ship for Linux x86_64 only.` on macOS → add `--mock`, and build from source instead of `--prebuilt`.
+- `failed to unpack package` ... `File exists (os error 17)` → another job shares this `CARGO_HOME`; give each job its own (first line of the install block).
 - `aries-rt not found. Run ./scripts/install.sh first.` from `run-hf.sh` → install, or set `ARIES_RT=/path/to/aries-rt`.
 
 Outputs:
@@ -90,7 +91,7 @@ Outputs:
 - `$PREFIX/bin/aries-rt` (default `~/.local/bin`); `--with-ffi` adds `$PREFIX/lib/libaries_open_rt.*` and `$PREFIX/include/aries_open_rt.h`.
 - The build tree in `target/release/`, or `$CARGO_TARGET_DIR/release/` (166 MB after a release build); crate sources in `$CARGO_HOME/registry`.
 - `run-hf.sh` downloads in `~/.cache/aries-open/<org>__<repo>/` (`ARIES_CACHE_DIR` or `--cache-dir` moves it).
-- `--prebuilt` downloads into a temporary `/tmp/aries-rt-install.XXXXXX` directory and deletes it on exit.
+- `--prebuilt` downloads into a temporary `aries-rt-install.XXXXXX` directory and deletes it on exit.
 - Perfetto traces at the path given to `--profile`.
 
 ### Slow start (for humans)
