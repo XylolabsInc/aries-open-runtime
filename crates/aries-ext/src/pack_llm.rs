@@ -9714,6 +9714,7 @@ pub(crate) fn text_arena_requirements(reader: &MxqPackArchive) -> Result<(usize,
         ArchFamily::Qwen2_5 | ArchFamily::Qwen3 | ArchFamily::Qwen3_5 | ArchFamily::Llama3 => {
             crate::pack_qwen::qwen_llama_arena_requirements(reader, arch)
         }
+        ArchFamily::Raon1Nano => crate::pack_raon::raon_arena_requirements(reader),
         other => Err(ExtRuntimeError::Validation(format!(
             "--m1-stages: unsupported pack-llm architecture {other:?}"
         ))),
@@ -13229,6 +13230,7 @@ pub fn trace_pack_placement(pack: &Path, num_banks: usize) -> Result<PlacementTr
 pub enum PackLlmRunner {
     Gemma4(Box<Gemma4PackRunner>),
     QwenLlama(Box<crate::pack_qwen::QwenLlamaPackRunner>),
+    Raon(Box<crate::pack_raon::RaonPackRunner>),
 }
 
 impl PackLlmRunner {
@@ -13238,6 +13240,7 @@ impl PackLlmRunner {
         match self {
             Self::Gemma4(r) => r.io.as_ref().map(SharedIoArena::phys),
             Self::QwenLlama(r) => r.io_phys(),
+            Self::Raon(r) => r.io_phys(),
         }
     }
 
@@ -13278,8 +13281,13 @@ impl PackLlmRunner {
                     pack_path, opts, trace_file,
                 )?,
             ))),
+            Some(ArchFamily::Raon1Nano) => Ok(Self::Raon(Box::new(
+                crate::pack_raon::RaonPackRunner::load_with_trace_file(
+                    pack_path, opts, trace_file,
+                )?,
+            ))),
             other => Err(ExtRuntimeError::Validation(format!(
-                "unsupported pack-llm ArchFamily {other:?} in {} (expected Gemma4, Qwen2_5, Qwen3, Qwen3_5, or Llama3)",
+                "unsupported pack-llm ArchFamily {other:?} in {} (expected Gemma4, Qwen2_5, Qwen3, Qwen3_5, Llama3, or Raon1Nano)",
                 pack_path.display()
             ))),
         }
@@ -13289,6 +13297,7 @@ impl PackLlmRunner {
         match self {
             Self::Gemma4(_) => ArchFamily::Gemma4,
             Self::QwenLlama(r) => r.arch_family(),
+            Self::Raon(_) => ArchFamily::Raon1Nano,
         }
     }
 
@@ -13296,6 +13305,7 @@ impl PackLlmRunner {
         match self {
             Self::Gemma4(r) => r.pack_compiler(),
             Self::QwenLlama(r) => r.pack_compiler(),
+            Self::Raon(r) => r.pack_compiler(),
         }
     }
 
@@ -13303,6 +13313,7 @@ impl PackLlmRunner {
         match self {
             Self::Gemma4(r) => r.tokenizer(),
             Self::QwenLlama(r) => r.tokenizer(),
+            Self::Raon(r) => r.tokenizer(),
         }
     }
 
@@ -13310,6 +13321,7 @@ impl PackLlmRunner {
         match self {
             Self::Gemma4(r) => r.bos_token_id(),
             Self::QwenLlama(r) => r.bos_token_id(),
+            Self::Raon(r) => r.bos_token_id(),
         }
     }
 
@@ -13317,6 +13329,7 @@ impl PackLlmRunner {
         match self {
             Self::Gemma4(r) => r.eos_token_ids(),
             Self::QwenLlama(r) => r.eos_token_ids(),
+            Self::Raon(r) => r.eos_token_ids(),
         }
     }
 
@@ -13324,6 +13337,7 @@ impl PackLlmRunner {
         match self {
             Self::Gemma4(r) => r.load_ms(),
             Self::QwenLlama(r) => r.load_ms(),
+            Self::Raon(r) => r.load_ms(),
         }
     }
 
@@ -13332,6 +13346,7 @@ impl PackLlmRunner {
         match self {
             Self::Gemma4(r) => r.prefill_overlap_lag(),
             Self::QwenLlama(r) => r.prefill_overlap_lag(),
+            Self::Raon(r) => r.prefill_overlap_lag(),
         }
     }
 
@@ -13339,6 +13354,7 @@ impl PackLlmRunner {
         match self {
             Self::Gemma4(r) => r.ddr_allocated_bytes(),
             Self::QwenLlama(r) => r.ddr_allocated_bytes(),
+            Self::Raon(r) => r.ddr_allocated_bytes(),
         }
     }
 
@@ -13349,6 +13365,7 @@ impl PackLlmRunner {
         match self {
             Self::Gemma4(r) => r.shutdown(),
             Self::QwenLlama(r) => r.shutdown(),
+            Self::Raon(r) => r.shutdown(),
         }
     }
 
@@ -13365,7 +13382,7 @@ impl PackLlmRunner {
     pub fn default_llama3_chat_date(&self) -> Option<String> {
         match self {
             Self::QwenLlama(runner) => runner.default_llama3_chat_date(),
-            Self::Gemma4(_) => None,
+            Self::Gemma4(_) | Self::Raon(_) => None,
         }
     }
 
@@ -13381,6 +13398,7 @@ impl PackLlmRunner {
             Self::QwenLlama(r) => {
                 r.format_chat_prompt_with_date(user_prompt, thought_stub, chat_date)
             }
+            Self::Raon(r) => r.format_chat_prompt(user_prompt, thought_stub),
         }
     }
 
@@ -13403,6 +13421,14 @@ impl PackLlmRunner {
                 tok.encode(&formatted)
                     .map_err(|e| ExtRuntimeError::Validation(e.to_string()))
             }
+            Self::Raon(r) => {
+                let tok = r.tokenizer().ok_or_else(|| {
+                    ExtRuntimeError::Validation("pack missing tokenizer.json".into())
+                })?;
+                let formatted = r.format_chat_prompt(user_prompt, thought_stub);
+                tok.encode(&formatted)
+                    .map_err(|e| ExtRuntimeError::Validation(e.to_string()))
+            }
         }
     }
 
@@ -13411,6 +13437,7 @@ impl PackLlmRunner {
         match self {
             Self::Gemma4(r) => r.eval_prompt_logits(prompt_ids),
             Self::QwenLlama(r) => r.eval_prompt_logits(prompt_ids),
+            Self::Raon(r) => r.eval_prompt_logits(prompt_ids),
         }
     }
 
@@ -13420,6 +13447,7 @@ impl PackLlmRunner {
         match self {
             Self::Gemma4(r) => r.eval_last_logits(prompt_ids),
             Self::QwenLlama(r) => r.eval_last_logits(prompt_ids),
+            Self::Raon(r) => r.eval_last_logits(prompt_ids),
         }
     }
 
@@ -13432,6 +13460,7 @@ impl PackLlmRunner {
         match self {
             Self::Gemma4(r) => r.generate_ids(prompt_ids, max_new_tokens, stop_on_eos),
             Self::QwenLlama(r) => r.generate_ids(prompt_ids, max_new_tokens, stop_on_eos),
+            Self::Raon(r) => r.generate_ids(prompt_ids, max_new_tokens, stop_on_eos),
         }
     }
 }
@@ -19964,6 +19993,7 @@ pub(crate) mod tests {
                     r.step_token_with_phase(1, 0, true, &mut npu_ns, DispatchPhase::Prefill),
                     r.step_token(2, 1, true, &mut npu_ns),
                 ),
+                PackLlmRunner::Raon(_) => unreachable!("Gemma4/Qwen3 trace test"),
             };
             assert_eq!(prefill.unwrap().unwrap().len(), 512);
             assert_eq!(decode.unwrap().unwrap().len(), 512);
@@ -20901,7 +20931,7 @@ pub(crate) mod tests {
             TEST_MOCK_DEVICE.with(|d| *d.borrow_mut() = None);
             match runner.unwrap() {
                 PackLlmRunner::QwenLlama(mut r) => r.slot0_fingerprint(),
-                PackLlmRunner::Gemma4(_) => unreachable!("Qwen3 pack"),
+                PackLlmRunner::Gemma4(_) | PackLlmRunner::Raon(_) => unreachable!("Qwen3 pack"),
             }
         };
         let one = fingerprint(1);

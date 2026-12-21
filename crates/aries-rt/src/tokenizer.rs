@@ -18,6 +18,7 @@ const LLAMA: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N
 const LLAMA_PLUS: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}+| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const DIGITS_1_3: &str = r"\p{N}{1,3}";
 const O200K: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+const RAON: &str = " ?[\u{4e00}-\u{9fa5}\u{3040}-\u{309f}\u{30a0}-\u{30ff}]+| ?(?:(?:(?![\u{4e00}-\u{9fa5}\u{3040}-\u{309f}\u{30a0}-\u{30ff}])\\p{L})\\p{M}*)+(?: (?:(?:(?![\u{4e00}-\u{9fa5}\u{3040}-\u{309f}\u{30a0}-\u{30ff}])\\p{L})\\p{M}*)+)*|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SplitMode {
@@ -30,6 +31,9 @@ enum SplitMode {
     DigitsThenTiktoken(usize, bool),
     /// OpenAI `o200k_base` Split regex (used by Kanana-2, GPT-4o, etc.).
     O200k,
+    /// KRAFTON `Raon-1-nano` Split regex (CJK/Kana spans, multi-word non-CJK letter spans,
+    /// right-aligned 1..3 digit groups).
+    Raon,
     /// Standard GPT-2 `ByteLevel { use_regex: true }`.
     Gpt2,
 }
@@ -132,6 +136,7 @@ fn split_profile(pre: &Value) -> Result<SplitMode> {
                         Some(QWEN35) => SplitMode::Tiktoken(1, true),
                         Some(LLAMA) => SplitMode::Tiktoken(3, false),
                         Some(O200K) => SplitMode::O200k,
+                        Some(RAON) => SplitMode::Raon,
                         _ => return Err(unsupported("unsupported Split expression")),
                     };
                     (mode, bytes)
@@ -726,6 +731,13 @@ impl SimpleTokenizer {
             SplitMode::O200k => {
                 while !plain.is_empty() {
                     let len = split_len_o200k(plain);
+                    self.encode_piece_opts(&plain[..len], out, allow_added)?;
+                    plain = &plain[len..];
+                }
+            }
+            SplitMode::Raon => {
+                while !plain.is_empty() {
+                    let len = split_len_raon(plain);
                     self.encode_piece_opts(&plain[..len], out, allow_added)?;
                     plain = &plain[len..];
                 }
@@ -1477,6 +1489,139 @@ fn split_len_o200k(s: &str) -> usize {
     }
 
     // Branches 5-7: \s*[\r\n]+ | \s+(?!\S) | \s+
+    let mut ws_end = 0usize;
+    let mut last_nl_end = None;
+    let mut prev_ws_end = 0usize;
+    for (idx, c) in s.char_indices() {
+        if c.is_whitespace() {
+            prev_ws_end = ws_end;
+            ws_end = idx + c.len_utf8();
+            if is_nl(c) {
+                last_nl_end = Some(ws_end);
+            }
+        } else {
+            break;
+        }
+    }
+    if let Some(nl_end) = last_nl_end {
+        nl_end
+    } else if ws_end < s.len() && prev_ws_end > 0 {
+        prev_ws_end
+    } else {
+        ws_end.max(first_len)
+    }
+}
+
+#[inline]
+fn is_raon_cjk(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x4E00..=0x9FA5 | 0x3040..=0x309F | 0x30A0..=0x30FF
+    )
+}
+
+#[inline]
+fn is_raon_non_cjk_letter(c: char) -> bool {
+    c.is_alphabetic() && !is_raon_cjk(c)
+}
+
+fn scan_raon_word(s: &str) -> usize {
+    let mut end = 0usize;
+    let mut iter = s.char_indices().peekable();
+    while let Some(&(idx, c)) = iter.peek() {
+        if is_raon_non_cjk_letter(c) {
+            end = idx + c.len_utf8();
+            iter.next();
+            while let Some(&(midx, mc)) = iter.peek() {
+                if is_combining_mark(mc) {
+                    end = midx + mc.len_utf8();
+                    iter.next();
+                } else {
+                    break;
+                }
+            }
+        } else {
+            break;
+        }
+    }
+    end
+}
+
+/// Match KRAFTON `Raon-1-nano` Split regex.
+fn split_len_raon(s: &str) -> usize {
+    let is_nl = |c: char| matches!(c, '\r' | '\n');
+    let Some(first) = s.chars().next() else {
+        return 0;
+    };
+    let first_len = first.len_utf8();
+    let start = if first == ' ' { 1 } else { 0 };
+
+    // Branch 1: ` ?[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+`
+    if let Some(c0) = s[start..].chars().next()
+        && is_raon_cjk(c0)
+    {
+        let mut end = start;
+        for (idx, c) in s[start..].char_indices() {
+            if is_raon_cjk(c) {
+                end = start + idx + c.len_utf8();
+            } else {
+                break;
+            }
+        }
+        return end;
+    }
+
+    // Branch 2: ` ?(?:(?:(?!CJK)\p{L})\p{M}*)+(?: (?:(?:(?!CJK)\p{L})\p{M}*)+)*`
+    let w0 = scan_raon_word(&s[start..]);
+    if w0 > 0 {
+        let mut end = start + w0;
+        while s[end..].starts_with(' ') {
+            let w_next = scan_raon_word(&s[end + 1..]);
+            if w_next > 0 {
+                end += 1 + w_next;
+            } else {
+                break;
+            }
+        }
+        return end;
+    }
+
+    // Branch 3: `\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))`
+    if first.is_numeric() {
+        let mut ends = Vec::new();
+        for (idx, c) in s.char_indices() {
+            if c.is_numeric() {
+                ends.push(idx + c.len_utf8());
+            } else {
+                break;
+            }
+        }
+        let rem = ends.len() % 3;
+        let take = if rem == 0 { 3 } else { rem };
+        return ends[take - 1];
+    }
+
+    // Branch 4: ` ?[^\s\p{L}\p{N}]+[\r\n/]*`
+    let mut end = start;
+    for (idx, c) in s[start..].char_indices() {
+        if !c.is_whitespace() && !c.is_alphabetic() && !c.is_numeric() {
+            end = start + idx + c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if end > start {
+        for (_, c) in s[end..].char_indices() {
+            if is_nl(c) || c == '/' {
+                end += c.len_utf8();
+            } else {
+                break;
+            }
+        }
+        return end;
+    }
+
+    // Branches 5-7: `\s*[\r\n]+ | \s+(?!\S) | \s+`
     let mut ws_end = 0usize;
     let mut last_nl_end = None;
     let mut prev_ws_end = 0usize;

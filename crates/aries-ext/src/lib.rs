@@ -26,6 +26,7 @@ pub mod pack_mm;
 pub mod pack_onnx;
 pub mod pack_probe;
 pub mod pack_qwen;
+pub mod pack_raon;
 pub mod portable_math;
 pub mod schema;
 pub mod streaming;
@@ -74,6 +75,7 @@ pub use pack_qwen::{
     QwenLlamaPackRunner, current_llama3_chat_date, format_llama3_chat_prompt,
     format_llama3_chat_prompt_with_date, format_qwen_chat_prompt, format_qwen25_chat_prompt,
 };
+pub use pack_raon::RaonPackRunner;
 pub use schema::{
     ARIES_C0_DYN_PARAM_BASE, ARIES_C1_DYN_PARAM_BASE, ARIES_DEFAULT_CARD_DDR_BYTES,
     ArchComponentRef, ArchFamily, AudioMelHint, CardMemoryBudget, ClassificationHint, CollectiveOp,
