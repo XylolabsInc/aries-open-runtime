@@ -1,68 +1,89 @@
 <!-- SPDX-License-Identifier: Apache-2.0
      Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc. -->
 
-# ARIES open profiler (`aries-prof`)
+# Profiler
 
-`crates/aries-prof` provides opt-in timeline tracing, background hardware telemetry polling, and roofline bottleneck analysis across `aries-rt`, `aries-ext`, `aries-cli`, and `aries-ffi`.
+`run`, `bench`, `bundle-run`, `llm`, `vlm` and `asr` can record a timeline of
+NPU dispatches, DMA transfers, host work and card telemetry, and summarize where
+the time went. The code is in `crates/aries-prof`. Profiling is off unless you
+pass `--profile`, `--profile-summary` or `--profile-json`.
 
-## Timeline and counter tracks
-
-Passing `--profile <trace.json>` writes Perfetto / Chrome Trace Event JSON (`traceEvents` with `M` lane metadata, `X` complete duration events, and `C` counter tracks on one monotonic microsecond clock):
-
-| Process (`pid`) | Lanes (`tid`) | Captured work |
-| --- | --- | --- |
-| `NPU` (`1`) | `cluster{0,1}_core{0..3}`, `cluster{0,1}_global`, `global4`, `global8` | NPU submit + `WAIT_DONE` per subgraph and `@IVG` variant |
-| `Host` (`2`) | `dma_h2d`, `dma_d2h`, `host_ops`, `scheduler` | DMA transfers tagged by path (`pinned`, `polled`, `plda_sg`), host CPU ops (`quantize_pack`, `dequantize_unpack`, `greedy_argmax_i8`, `embed_lookup`, `sampling`, `vision_preprocess`, `softmax_topk`, `rmsnorm`, `layernorm`, `rope`, `swiglu`, `geglu`, `router_topk`), and IMEM/BAR4 control |
-| `Telemetry` (`3`) | `power_w`, `clocks_mhz`, `thermal_c`, `efficiency` | Background poller sampling `AriesDevice::telemetry()` (Linux `/sys/class/hwmon` fallback) for `power_total_w`, `power_npu_w`, `clock_npu_mhz`, `clock_noc_mhz`, `temp_npu_c`, and derived `mj_per_token` / `mw_per_fps` |
-
-Open `<trace.json>` in [ui.perfetto.dev](https://ui.perfetto.dev) or `chrome://tracing`.
-
-## Roofline and bottleneck summary
-
-`--profile-summary` and offline `aries-rt profile-report <trace.json>` join measured span durations against `.mxq` workload metadata (`weight_bytes`, `io_bytes`, `kv_bytes`, optional `macs`) stored in `otherData.workloads`:
-
-- Phase split: `NPU active %`, `DMA overhead %` (H2D + D2H), and `Host bubble %`.
-- Roofline metrics: achieved DDR bandwidth, effective INT8 TOPS, utilization vs MLA100 ceilings (`80 TOPS` INT8 per Mobilint specs, `66.7` GBps LPDDR4X per Mobilint exhibitor listing, `15.75` GBps PCIe 4.0 x8 theoretical `8 * 16 GT/s * 128/130 / 8`), and p50 / p95 / p99 NPU latency.
-- Bottleneck tags: `DDR-bound`, `Compute-bound`, `DMA-bound`, `Host-bound`, or `Balanced`.
-- Top-N slowest subgraphs/layers, host CPU operator breakdown, and JSON output (`--profile-json <summary.json>` or `profile-report --json`).
-
-## CLI usage
+## Record a trace
 
 ```sh
-# Profile a model run, save Perfetto trace + JSON summary, and print Top-10 summary
-aries-rt run model.mxq --mock --mode global8 --iters 10 \
+# Trace a model run, print the summary and save it as JSON
+aries-rt run model.mxq --mode global8 --iters 10 \
   --profile trace.json --profile-summary --profile-json summary.json
 
-# Profile multi-worker benchmark (warmup iterations excluded automatically)
-aries-rt bench model.mxq --mock --mode multi --iters 50 --workers 4 \
+# Trace a multi-worker benchmark
+aries-rt bench model.mxq --mode multi --iters 50 --workers 4 \
   --profile bench.json --profile-summary
 
-# Profile an LLM bundle (tracks tokens and mJ/token)
-aries-rt llm Qwen2.5-0.5B-Instruct-aries-rb/ --mock --max-new 16 \
+# Trace an LLM bundle
+aries-rt llm --model Qwen2.5-0.5B-Instruct-aries-rb --max-new 16 \
   --profile llm.json --profile-summary
+```
 
-# Re-analyze any saved trace offline
+Add `--mock` to try these without a card. Open the trace in
+[ui.perfetto.dev](https://ui.perfetto.dev) or `chrome://tracing`.
+
+| Option | Effect |
+| --- | --- |
+| `--profile FILE` | Write a Perfetto / Chrome Trace JSON file |
+| `--profile-summary` | Print the summary after the run |
+| `--profile-json FILE` | Write the summary as JSON |
+| `--profile-top N` | Slowest subgraphs to list (default 10) |
+| `--profile-interval-ms MS` | Telemetry polling interval (default 500; `0` turns polling off) |
+
+## What the trace holds
+
+All events share one microsecond clock.
+
+| Process | Tracks | Events |
+| --- | --- | --- |
+| `NPU` | `cluster{0,1}_core{0..3}`, `cluster{0,1}_global`, `global4`, `global8` | Submit and wait for each subgraph and `@IVG` variant |
+| `Host` | `dma_h2d`, `dma_d2h`, `host_ops`, `scheduler` | DMA transfers tagged `pinned`, `polled` or `plda_sg`; host operators such as quantize, dequantize, argmax, embedding lookup, sampling, RMSNorm, RoPE and top-k routing; IMEM and BAR4 writes |
+| `Telemetry` | `power_w`, `clocks_mhz`, `thermal_c`, `efficiency` | Card power, NPU and NoC clocks and temperature, read from the device or Linux `hwmon`, plus mJ per token or mW per FPS |
+
+## Summary
+
+The summary joins span times with the workload sizes stored in the trace
+(`weight_bytes`, `io_bytes`, `kv_bytes`, and `macs` when known). It reports:
+
+- the share of time the NPU was busy, spent in DMA, and spent waiting on the
+  host;
+- achieved DDR bandwidth and effective INT8 TOPS against MLA100 ceilings of
+  80 TOPS (Mobilint's INT8 figure), 66.7 GB per second of LPDDR4X bandwidth
+  (Mobilint's published figure) and 15.75 GB per second over PCIe 4.0 x8;
+- p50, p95 and p99 NPU latency;
+- a bottleneck tag per subgraph: `DDR-bound`, `Compute-bound`, `DMA-bound`,
+  `Host-bound` or `Balanced`;
+- the slowest subgraphs and a host operator breakdown.
+
+To summarize a saved trace again:
+
+```sh
 aries-rt profile-report trace.json --top 10
 aries-rt profile-report trace.json --json --out report.json
 ```
 
-`--profile-interval-ms <ms>` sets background telemetry polling cadence (default `500` ms / `2 Hz`; pass `0` to disable polling).
-
-## Zero-cost hot path, Rust API, and C FFI
-
-When profiling is off (`Option<&Profiler>` is `None` or the atomic enabled flag is false), `TraceGuard::*` returns immediately with zero heap allocations and zero clock syscalls.
+## Rust and C APIs
 
 ```rust
 let prof = aries_prof::Profiler::new(aries_prof::ProfilerConfig::default());
 let rt = aries_rt::AriesRuntime::open_mock().with_profiler(prof.clone());
 prof.start_telemetry(rt.device().clone());
-// load models and run inference...
+// load models and run inference
 prof.stop_telemetry();
 prof.write_chrome_trace("trace.json")?;
 let summary = prof.summarize(10);
 ```
 
-C callers (`include/aries_open_rt.h`) use `aries_open_rt_profile_start`, `aries_open_rt_profile_stop`, `aries_open_rt_profile_export_trace`, `aries_open_rt_profile_summary_json`, and `aries_open_rt_free_string`.
+From C (`include/aries_open_rt.h`), call `aries_open_rt_profile_start`,
+`aries_open_rt_profile_stop`, `aries_open_rt_profile_export_trace` and
+`aries_open_rt_profile_summary_json`, and free the returned summary string with
+`aries_open_rt_free_string`. With profiling off, the trace hooks return without
+allocating or reading the clock.
 
 ## Trademarks
 
