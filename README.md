@@ -41,20 +41,19 @@ df -Pk . | awk 'NR==2 {print ($4 >= 1048576) ? "disk-ok" : "need 1 GiB"}'  # dis
 cat /sys/module/aries_open/version            # needs the device: the aries-open-driver version, e.g. 1.15.0-open2
 ```
 
-Install the `v0.1.1` release. `Cargo.lock` pins every crate, and
-`cargo fetch --locked` fails if it is stale.
+Install the `v0.1.2` release. `Cargo.lock` pins every crate, and
+`install.sh` builds with `--locked`, so it stops if the lockfile is stale.
 
 ```sh
 export CARGO_HOME="$(mktemp -d)"   # shared hosts only: one CARGO_HOME per job
-git clone --branch v0.1.1 --depth 1 https://github.com/XylolabsInc/aries-open-runtime.git
+git clone --branch v0.1.2 --depth 1 https://github.com/XylolabsInc/aries-open-runtime.git
 cd aries-open-runtime
-cargo fetch --locked
 ./scripts/install.sh --prefix "$HOME/.local" --skip-test   # release build, about 4 min
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
 Other `install.sh` options: `--with-ffi` also installs `libaries_open_rt` and
-`aries_open_rt.h`; `--prebuilt --version v0.1.1` downloads the Linux x86-64
+`aries_open_rt.h`; `--prebuilt --version v0.1.2` downloads the Linux x86-64
 release binary, checks it against `SHA256SUMS.txt` and needs no Rust. Without
 `--skip-test` the script ends by running the smoke test below.
 
@@ -65,7 +64,7 @@ aries-rt selftest --mock | tail -n 1
 ```
 
 Expected output: `ALL SELFTEST CHECKS PASSED.` Two more checks:
-`aries-rt --version` prints `aries-rt 0.1.1`, and `aries-rt info --mock --json`
+`aries-rt --version` prints `aries-rt 0.1.2`, and `aries-rt info --mock --json`
 contains `"backend": "mock-aries-mla100"`.
 
 Needs the device (Linux with
