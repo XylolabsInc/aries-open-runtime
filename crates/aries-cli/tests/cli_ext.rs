@@ -5,13 +5,14 @@
 
 use std::process::Command;
 
+use aries_ext::npu_offload::NPU_OFFLOAD_ENV;
 use aries_ext::{
     ArchFamily, BundleEntryMeta, CompressionKind, EntryKind, FEATURE_A16_S8S8_V1,
     FEATURE_BATCHED_GEMM_V1, FLAG_HAS_A16_ACTIVATIONS, FLAG_HAS_BATCHED_PREFILL,
     FLAG_HAS_STREAM_CHUNKS, FLAG_HAS_XYLO_EXT, MXQP_HEADER_SIZE, MXQP_MAGIC, MXQP_VERSION,
-    MXQP_VERSION_EXTENDED, MxqPackArchive, MxqPackManifest, PAYLOAD_ALIGN, StreamChunkDesc,
-    StreamChunkTable, TOC_ENTRY_SIZE, XyloArch, XyloDynParams, XyloExt, crc32_hash, hex_encode,
-    sha256_bytes,
+    MXQP_VERSION_EXTENDED, MxqPackArchive, MxqPackManifest, NPU_OFFLOAD_FEATURE, PAYLOAD_ALIGN,
+    StreamChunkDesc, StreamChunkTable, TOC_ENTRY_SIZE, XyloArch, XyloDynParams, XyloExt,
+    crc32_hash, hex_encode, sha256_bytes,
 };
 use aries_ioctl::ARIES_DRAM_BASE_ADDR;
 use aries_mxq::{MXQ_MAGIC, MXQ_SENTINEL, mxq_byte_sum};
@@ -164,16 +165,25 @@ fn build_min_mxq_with_ext(a16: bool) -> Vec<u8> {
 }
 
 fn build_min_mxqpack(mxq: &[u8], declare_a16: bool) -> Vec<u8> {
+    if declare_a16 {
+        build_min_mxqpack_with(mxq, FLAG_HAS_A16_ACTIVATIONS, &[FEATURE_A16_S8S8_V1])
+    } else {
+        build_min_mxqpack_with(mxq, 0, &[])
+    }
+}
+
+/// [`build_min_mxqpack`] with extra header flags and `required_features` (MXQP v2 when any).
+fn build_min_mxqpack_with(mxq: &[u8], extra_flags: u16, features: &[&str]) -> Vec<u8> {
     let align = |v: u64, a: u64| (v + (a - 1)) & !(a - 1);
     let sha = sha256_bytes(mxq);
     let crc = crc32_hash(mxq);
-    let mut flags = FLAG_HAS_STREAM_CHUNKS | FLAG_HAS_XYLO_EXT;
-    let (version, required_features) = if declare_a16 {
-        flags |= FLAG_HAS_A16_ACTIVATIONS;
-        (MXQP_VERSION_EXTENDED, vec![FEATURE_A16_S8S8_V1.into()])
+    let flags = FLAG_HAS_STREAM_CHUNKS | FLAG_HAS_XYLO_EXT | extra_flags;
+    let version = if features.is_empty() {
+        MXQP_VERSION
     } else {
-        (MXQP_VERSION, Vec::new())
+        MXQP_VERSION_EXTENDED
     };
+    let required_features = features.iter().map(|f| f.to_string()).collect();
     let mut manifest = MxqPackManifest {
         format_version: version,
         bundle_name: "cli-test".into(),
@@ -353,6 +363,88 @@ fn pack_llm_rejects_existing_trace_before_multimodal_setup() {
     );
     assert!(stderr.contains(&prompts.display().to_string()), "{stderr}");
     assert_eq!(after, input);
+}
+
+fn pack_llm_offload(pack: &std::path::Path, flag: bool, env: Option<&str>) -> (bool, String) {
+    let mut cmd = Command::new(aries_rt_bin());
+    cmd.arg("pack-llm")
+        .arg(pack)
+        .args(["--device", "/nonexistent/aries-npu-offload-test"]);
+    if flag {
+        cmd.arg("--npu-offload");
+    }
+    match env {
+        Some(v) => cmd.env(NPU_OFFLOAD_ENV, v),
+        None => cmd.env_remove(NPU_OFFLOAD_ENV),
+    };
+    let out = cmd.output().expect("pack-llm");
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn pack_llm_npu_offload_refuses_before_device_open() {
+    let base = std::env::temp_dir().join(format!("aries_cli_npu_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let mxq = build_min_mxq_with_ext(false);
+    let hybrid = base.join("hybrid.mxqpack");
+    std::fs::write(&hybrid, build_min_mxqpack(&mxq, false)).unwrap();
+    let offload = base.join("offload.mxqpack");
+    std::fs::write(
+        &offload,
+        build_min_mxqpack_with(&mxq, 0, &[NPU_OFFLOAD_FEATURE]),
+    )
+    .unwrap();
+
+    let flag = pack_llm_offload(&hybrid, true, None);
+    let env = pack_llm_offload(&hybrid, false, Some("1"));
+    let env_bad = pack_llm_offload(&hybrid, false, Some("0"));
+    let flag_wins = pack_llm_offload(&hybrid, true, Some("0"));
+    let off = pack_llm_offload(&hybrid, false, None);
+    let offload_flag = pack_llm_offload(&offload, true, None);
+    let offload_hybrid = pack_llm_offload(&offload, false, None);
+    let _ = std::fs::remove_dir_all(&base);
+
+    for (ok, stderr) in [&flag, &env, &flag_wins] {
+        assert!(!ok, "{stderr}");
+        assert!(stderr.contains("no NPU offload streams"), "{stderr}");
+        assert!(stderr.contains("(rule 5)"), "{stderr}");
+        assert!(stderr.contains("embedding, rmsnorm"), "{stderr}");
+        assert!(stderr.contains("without --npu-offload"), "{stderr}");
+        assert!(!stderr.contains("failed to open"), "{stderr}");
+    }
+    assert!(!env_bad.0);
+    assert!(
+        env_bad.1.contains("ARIES_NPU_OFFLOAD must be unset or 1"),
+        "{}",
+        env_bad.1
+    );
+    // Without the flag or the variable the hybrid loader runs as before (and refuses this
+    // non-LLM pack on its own terms).
+    assert!(!off.0);
+    assert!(
+        off.1.contains("unsupported pack-llm ArchFamily"),
+        "{}",
+        off.1
+    );
+    assert!(!off.1.contains("rule 5"), "{}", off.1);
+    assert!(!offload_flag.0);
+    assert!(
+        offload_flag.1.contains("no NPU offload executor"),
+        "{}",
+        offload_flag.1
+    );
+    assert!(!offload_hybrid.0);
+    assert!(
+        offload_hybrid
+            .1
+            .contains("unsupported MXQP required_feature 'npu_offload_v1'"),
+        "{}",
+        offload_hybrid.1
+    );
 }
 
 #[test]

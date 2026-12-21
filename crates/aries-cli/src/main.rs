@@ -366,6 +366,11 @@ enum Command {
         /// Maximum KV sequence length
         #[arg(long, default_value_t = 2048)]
         max_seq_len: usize,
+        /// Run the whole decode step on the NPU (ARIES_NPU_OFFLOAD=1 does the same). The compiler
+        /// emits no npu_offload_v1 streams yet, so this checks the pack and refuses before any
+        /// device open. Off by default
+        #[arg(long)]
+        npu_offload: bool,
         /// Print JSON report
         #[arg(long)]
         json: bool,
@@ -1765,6 +1770,7 @@ fn main() -> ExitCode {
             dispatch_trace,
             banks,
             max_seq_len,
+            npu_offload,
             json,
             verbose,
         } => {
@@ -1803,10 +1809,17 @@ fn main() -> ExitCode {
                     verbose,
                 )
             };
-            if cpu_sim {
-                aries_ext::with_cpu_sim_device_order(run)
-            } else {
-                run()
+            match aries_ext::ExecPlacement::resolve(npu_offload) {
+                Err(e) => Err(e),
+                Ok(aries_ext::ExecPlacement::NpuOffload) => Err(format!(
+                    "{}: {}",
+                    pack.display(),
+                    aries_ext::npu_offload::offload_preflight(&pack)
+                )),
+                Ok(aries_ext::ExecPlacement::Hybrid) if cpu_sim => {
+                    aries_ext::with_cpu_sim_device_order(run)
+                }
+                Ok(aries_ext::ExecPlacement::Hybrid) => run(),
             }
         }
         Command::PackOnnx {
