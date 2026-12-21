@@ -1434,10 +1434,6 @@ impl GdnBlock {
         z_vec: &[f32],
         eps: f32,
         mixed_buf: &mut [f32],
-        q_normed: &mut [f32],
-        k_normed: &mut [f32],
-        kv_mem: &mut [f32],
-        y_head: &mut [f32],
         out: &mut [f32],
     ) {
         let h = xn_raw.len();
@@ -1476,25 +1472,20 @@ impl GdnBlock {
             conv_hist[last_off..last_off + conv_dim].copy_from_slice(raw_qkv);
         }
 
-        let _ = (q_normed, k_normed, kv_mem, y_head);
-        let hk = hv / rep;
-        // Pre-normalize Q and K once per key head (0-ULP identical to per-value-head).
-        let mut q_all = vec![0.0f32; hk * dk];
-        let mut k_all = vec![0.0f32; hk * dk];
-        for kh in 0..hk {
-            let q_raw = &mixed_buf[kh * dk..(kh + 1) * dk];
-            let k_raw = &mixed_buf[key_dim + kh * dk..key_dim + (kh + 1) * dk];
-            let q_ss: f64 = q_raw.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+        // History already holds the raw input. Normalize the mixed Q and K heads in place
+        // before the value heads share them, leaving the V suffix untouched.
+        let (q_all, kv) = mixed_buf.split_at_mut(key_dim);
+        let (k_all, values) = kv.split_at_mut(key_dim);
+        for (q, k) in q_all.chunks_exact_mut(dk).zip(k_all.chunks_exact_mut(dk)) {
+            let q_ss: f64 = q.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
             let q_inv = ((q_ss + 1e-6).sqrt().recip() as f32) * q_scale;
-            let q_dst = &mut q_all[kh * dk..(kh + 1) * dk];
-            for i in 0..dk {
-                q_dst[i] = q_raw[i] * q_inv;
+            for x in q {
+                *x *= q_inv;
             }
-            let k_ss: f64 = k_raw.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+            let k_ss: f64 = k.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
             let k_inv = (k_ss + 1e-6).sqrt().recip() as f32;
-            let k_dst = &mut k_all[kh * dk..(kh + 1) * dk];
-            for i in 0..dk {
-                k_dst[i] = k_raw[i] * k_inv;
+            for x in k {
+                *x *= k_inv;
             }
         }
 
@@ -1521,7 +1512,7 @@ impl GdnBlock {
                 let kh = head / rep;
                 let qn = &q_all[kh * dk..(kh + 1) * dk];
                 let kn = &k_all[kh * dk..(kh + 1) * dk];
-                let v_raw = &mixed_buf[2 * key_dim + head * dv..2 * key_dim + (head + 1) * dv];
+                let v_raw = &values[head * dv..(head + 1) * dv];
                 let z_h = &z_vec[head * dv..(head + 1) * dv];
 
                 let beta = sigmoid_f32(b_val);
@@ -1835,10 +1826,6 @@ struct QwenLlamaScratch {
     down_buf: Vec<f32>,
     scores_buf: Vec<f32>,
     gdn_mixed: Vec<f32>,
-    gdn_q_norm: Vec<f32>,
-    gdn_k_norm: Vec<f32>,
-    gdn_kv_mem: Vec<f32>,
-    gdn_y_head: Vec<f32>,
     logits: Vec<f32>,
 }
 
@@ -2266,10 +2253,6 @@ impl QwenLlamaPackRunner {
             down_buf: zeroed_f32(h, "down projection")?,
             scores_buf: zeroed_f32(opts.max_seq_len, "attention scores")?,
             gdn_mixed: zeroed_f32(gdn_dims.conv_dim, "GDN convolution output")?,
-            gdn_q_norm: zeroed_f32(gdn_dims.key_head_dim, "GDN query")?,
-            gdn_k_norm: zeroed_f32(gdn_dims.key_head_dim, "GDN key")?,
-            gdn_kv_mem: zeroed_f32(gdn_dims.value_head_dim, "GDN memory")?,
-            gdn_y_head: zeroed_f32(gdn_dims.value_head_dim, "GDN head output")?,
             logits: zeroed_f32(cfg.vocab_size, "logits")?,
         };
 
@@ -2574,10 +2557,6 @@ impl QwenLlamaPackRunner {
                         z_vec,
                         eps,
                         &mut sc.gdn_mixed,
-                        &mut sc.gdn_q_norm,
-                        &mut sc.gdn_k_norm,
-                        &mut sc.gdn_kv_mem,
-                        &mut sc.gdn_y_head,
                         &mut sc.attn_buf[..val_dim],
                     );
                     apply_prep_inplace(
@@ -5878,12 +5857,18 @@ pub(crate) mod tests {
 
     #[test]
     fn incremental_gdn_step_matches_batch_reference() {
+        check_gdn_steps(2, 8, 8, 4);
+    }
+
+    #[test]
+    fn gdn_mixed_scratch_handles_shared_keys_and_unequal_head_widths() {
+        check_gdn_steps(1, 7, 11, 1);
+        check_gdn_steps(4, 9, 5, 3);
+    }
+
+    fn check_gdn_steps(hk: usize, dk: usize, dv: usize, conv_k: usize) {
         let h = 16;
-        let hk = 2;
         let hv = 4;
-        let dk = 8;
-        let dv = 8;
-        let conv_k = 4;
         let key_dim = hk * dk;
         let val_dim = hv * dv;
         let conv_dim = 2 * key_dim + val_dim;
@@ -6006,11 +5991,7 @@ pub(crate) mod tests {
             conv_hist: vec![0.0f32; (conv_k - 1) * conv_dim],
             state: vec![0.0f32; hv * dk * dv],
         };
-        let mut mixed = vec![0.0f32; conv_dim];
-        let mut qn = vec![0.0f32; dk];
-        let mut kn = vec![0.0f32; dk];
-        let mut kv_mem = vec![0.0f32; dv];
-        let mut yh = vec![0.0f32; dv];
+        let mut mixed = vec![f32::NAN; conv_dim];
         let mut out = vec![0.0f32; val_dim];
 
         for t in 0..seq_len {
@@ -6021,10 +6002,6 @@ pub(crate) mod tests {
                 &zs[t],
                 eps,
                 &mut mixed,
-                &mut qn,
-                &mut kn,
-                &mut kv_mem,
-                &mut yh,
                 &mut out,
             );
             let max_diff = out
@@ -6052,10 +6029,6 @@ pub(crate) mod tests {
                 &zs[t],
                 eps,
                 &mut mixed,
-                &mut qn,
-                &mut kn,
-                &mut kv_mem,
-                &mut yh,
                 &mut seq_outs[t * val_dim..(t + 1) * val_dim],
             );
         }
