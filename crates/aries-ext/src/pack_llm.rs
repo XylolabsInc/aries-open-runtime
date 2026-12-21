@@ -22201,6 +22201,58 @@ pub(crate) mod tests {
         assert!(matches!(events.last(), Some(DeviceEvent::Wait(0b10, _))));
     }
 
+    /// One wave whose toggle never flips (a dispatch slower than its budget) falls back
+    /// DONE_POLL_MAX_WAVE_MISSES times and then keeps the blocking submit without reading the
+    /// toggle, while another wave that flips keeps polling and the arena stays in the mode.
+    #[test]
+    fn done_poll_slow_wave_goes_blocking_while_other_waves_keep_polling() {
+        use aries_ioctl::mock::MockDoneToggle;
+        let pack = synthetic_mxqv8_qwen3_pack(&[2]);
+        let mock = Arc::new(MockDevice::new());
+        let mut runner =
+            load_on_device_with_options(&pack, &mock, mock.clone(), PackLlmOptions::default());
+        let io = runner.arena_mut().unwrap();
+        io.set_done_poll(true);
+        io.ensure_usable().unwrap();
+        let dev: Arc<dyn AriesDevice> = mock.clone();
+        let (slow, fast) = (0x51_usize, 0x52_usize);
+        let totals = |io: &SharedIoArena| io.counters().totals();
+        let dispatch = |io: &mut SharedIoArena, key: usize, toggle: MockDoneToggle| {
+            mock.set_done_toggle(toggle);
+            let mut npu_ns = 0;
+            io.submit_wave_then(
+                dev.as_ref(),
+                key,
+                1 << 1,
+                1000,
+                "slow-wave-probe",
+                &mut npu_ns,
+                &mut (),
+                |_, _| Ok(()),
+            )
+            .unwrap();
+        };
+        for _ in 0..DONE_POLL_MAX_WAVE_MISSES {
+            dispatch(io, slow, MockDoneToggle::Stuck);
+            dispatch(io, fast, MockDoneToggle::Flip);
+        }
+        let t = totals(io);
+        assert_eq!(t.done_poll_fallbacks, u64::from(DONE_POLL_MAX_WAVE_MISSES));
+        assert_eq!(t.done_polls, u64::from(DONE_POLL_MAX_WAVE_MISSES));
+        // The slow wave now submits blocking: no toggle read, no new poll or fallback.
+        let reads = mock.done_toggle_reads();
+        dispatch(io, slow, MockDoneToggle::Stuck);
+        assert_eq!(mock.done_toggle_reads(), reads);
+        let after = totals(io);
+        assert_eq!(after.done_poll_fallbacks, t.done_poll_fallbacks);
+        assert_eq!(after.done_polls, t.done_polls);
+        // The fast wave still polls, and the arena never reached its arena-wide limit.
+        dispatch(io, fast, MockDoneToggle::Flip);
+        assert_eq!(totals(io).done_polls, t.done_polls + 1);
+        assert!(io.done_poll_on());
+        io.ensure_usable().unwrap();
+    }
+
     /// A toggle that never moves costs one polling budget per dispatch and then the plain wait;
     /// a toggle the backend does not map, or one that reads all ones, keeps the blocking submit.
     /// The outputs never change.
