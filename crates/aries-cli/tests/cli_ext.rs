@@ -412,7 +412,11 @@ fn pack_llm_npu_offload_refuses_before_device_open() {
         assert!(!ok, "{stderr}");
         assert!(stderr.contains("no NPU offload streams"), "{stderr}");
         assert!(stderr.contains("(rule 5)"), "{stderr}");
-        assert!(stderr.contains("embedding, rmsnorm"), "{stderr}");
+        assert!(
+            stderr.contains("kv_append, attention_qk, softmax, attention_pv"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("rmsnorm"), "{stderr}");
         assert!(stderr.contains("without --npu-offload"), "{stderr}");
         assert!(!stderr.contains("failed to open"), "{stderr}");
     }

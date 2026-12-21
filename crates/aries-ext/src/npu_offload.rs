@@ -82,6 +82,9 @@ pub enum OffloadStatus {
     NeedsSiliconProbe { probe: &'static str },
     /// No proven primitive covers it.
     Blocked { reason: &'static str },
+    /// Stays on the host by design: light per-token work next to the projections. Only
+    /// attention (KV append, q·Kᵀ, softmax, P·V) is an NPU target.
+    HostByDesign,
 }
 
 /// One op of a decode step.
@@ -94,90 +97,84 @@ pub struct DecodeOp {
     pub note: &'static str,
 }
 
-const SFU2: &str = "offload-sfu2";
-const KVT: &str = "offload-kvt";
-const QUANT_BLOCKED: &str = "needs a per-row dynamic scale, i.e. an on-NPU row max; unproven";
+const KT: &str = "offload-v10, offload-v12";
 
 /// The per-token op inventory of a decode step.
 pub const DECODE_OPS: [DecodeOp; 15] = [
     DecodeOp {
         name: "embedding",
         hybrid: Placement::Host,
-        offload: OffloadStatus::NeedsSiliconProbe {
-            probe: "offload-embed",
-        },
-        note: "u0 DMA of a pre-quantized A16 row whose DDR source is a per-token MOVI patch",
+        offload: OffloadStatus::HostByDesign,
+        note: "",
     },
     DecodeOp {
         name: "rmsnorm",
         hybrid: Placement::Host,
-        offload: OffloadStatus::NeedsSiliconProbe { probe: SFU2 },
-        note: "F3 square/rsqrt tables are data-only twins; the E8 two-plane product and multi-line SFU geometry are unproven",
+        offload: OffloadStatus::HostByDesign,
+        note: "",
     },
     DecodeOp {
         name: "qk_norm",
         hybrid: Placement::Host,
-        offload: OffloadStatus::NeedsSiliconProbe { probe: SFU2 },
-        note: "same as rmsnorm",
+        offload: OffloadStatus::HostByDesign,
+        note: "",
     },
     DecodeOp {
         name: "rope",
         hybrid: Placement::Host,
-        offload: OffloadStatus::NeedsSiliconProbe { probe: SFU2 },
-        note: "E8 products with cos/sin rows + E0 add",
+        offload: OffloadStatus::HostByDesign,
+        note: "the rotated q, k and v rows go to the NPU attention",
     },
     DecodeOp {
         name: "kv_append",
         hybrid: Placement::Host,
-        offload: OffloadStatus::NeedsSiliconProbe { probe: KVT },
-        note: "V append proven by the 64 B u5 store (C1/C2); K: no MAC mode reads a tile transposed, and sub-64 B strided stores hung (silicon rule 2)",
+        offload: OffloadStatus::NeedsSiliconProbe { probe: KT },
+        note: "v: one 64 B line per position into a resident W8 V tile (C1/C2 stores ran clean); k: a VEC lanes-to-rows move (flag 0x10, or 0x12 for a new tile) into a resident W8 Kᵀ tile, no capture yet",
     },
     DecodeOp {
         name: "attention_qk",
         hybrid: Placement::Host,
-        offload: OffloadStatus::Blocked {
-            reason: "needs q or K transposed per token; no proven primitive (C3 hang, no transposed weight mode)",
-        },
-        note: "",
+        offload: OffloadStatus::NeedsSiliconProbe { probe: KT },
+        note: "an ordinary MAC with q rows as activations and the Kᵀ tile as W8 weights, once the tile exists",
     },
     DecodeOp {
         name: "softmax",
         hybrid: Placement::Host,
-        offload: OffloadStatus::NeedsSiliconProbe { probe: SFU2 },
-        note: "F3 exp; max/sum reductions unproven except sums through a ones-weight MAC",
+        offload: OffloadStatus::NeedsSiliconProbe {
+            probe: "offload-v38, offload-e0r, offload-e8r, offload-f3sm",
+        },
+        note: "row max across lanes (VEC flag 0x38), MAC broadcast, E0 s - max, exp table, masked ones-MAC sum, reciprocal, E8 scale on multi-row geometry; 0x38 and multi-row E0/E8 have no capture",
     },
     DecodeOp {
         name: "attention_pv",
         hybrid: Placement::Host,
-        offload: OffloadStatus::NeedsSiliconProbe { probe: KVT },
-        note: "",
+        offload: OffloadStatus::NeedsSiliconProbe {
+            probe: "offload-attn-parity",
+        },
+        note: "p rows as A16 activations, V tiles as W8 weights; needs softmax on the NPU first",
     },
     DecodeOp {
         name: "residual_add",
         hybrid: Placement::Host,
-        offload: OffloadStatus::NeedsSiliconProbe { probe: SFU2 },
-        note: "SFU E0 is captured only at zero plane distance",
+        offload: OffloadStatus::HostByDesign,
+        note: "",
     },
     DecodeOp {
         name: "silu_mul",
         hybrid: Placement::Host,
-        offload: OffloadStatus::NeedsSiliconProbe { probe: SFU2 },
-        note: "F3 SiLU table is a data-only twin; the E8 product is extrapolated beyond five W5d tuples",
+        offload: OffloadStatus::HostByDesign,
+        note: "",
     },
     DecodeOp {
         name: "a16_quant",
         hybrid: Placement::Host,
-        offload: OffloadStatus::Blocked {
-            reason: QUANT_BLOCKED,
-        },
-        note: "",
+        offload: OffloadStatus::HostByDesign,
+        note: "divides the attention output by the softmax sum unless the E8 scale runs on the NPU",
     },
     DecodeOp {
         name: "o16_dequant",
         hybrid: Placement::Host,
-        offload: OffloadStatus::Blocked {
-            reason: QUANT_BLOCKED,
-        },
+        offload: OffloadStatus::HostByDesign,
         note: "",
     },
     DecodeOp {
@@ -205,6 +202,15 @@ pub fn ops_on_host() -> Vec<&'static str> {
     DECODE_OPS
         .iter()
         .filter(|op| op.hybrid == Placement::Host)
+        .map(|op| op.name)
+        .collect()
+}
+
+/// Names of the NPU-target ops (attention) still on the host, in inventory order.
+pub fn attention_ops_on_host() -> Vec<&'static str> {
+    DECODE_OPS
+        .iter()
+        .filter(|op| op.hybrid == Placement::Host && op.offload != OffloadStatus::HostByDesign)
         .map(|op| op.name)
         .collect()
 }
@@ -392,8 +398,8 @@ impl fmt::Display for OffloadRefusal {
                 f,
                 "pack carries no NPU offload streams ({NPU_OFFLOAD_FEATURE} is not in required_features). \
                  The compiler refuses to emit them until each instruction layout has a silicon receipt (rule 5). \
-                 Ops still on the host: {}. Run without --npu-offload for the hybrid path",
-                ops_on_host().join(", ")
+                 Attention ops still on the host: {}. Run without --npu-offload for the hybrid path",
+                attention_ops_on_host().join(", ")
             ),
             Self::NoExecutor => write!(
                 f,
@@ -663,7 +669,11 @@ mod tests {
             .filter(|op| matches!(op.offload, OffloadStatus::Blocked { .. }))
             .map(|op| op.name)
             .collect();
-        assert_eq!(blocked, ["attention_qk", "a16_quant", "o16_dequant"]);
+        assert!(blocked.is_empty(), "{blocked:?}");
+        assert_eq!(
+            attention_ops_on_host(),
+            ["kv_append", "attention_qk", "softmax", "attention_pv"]
+        );
     }
 
     #[test]
@@ -674,10 +684,10 @@ mod tests {
         assert!(msg.contains("no NPU offload streams"), "{msg}");
         assert!(msg.contains("silicon receipt (rule 5)"), "{msg}");
         assert!(msg.contains("without --npu-offload"), "{msg}");
-        for op in ops_on_host() {
+        for op in attention_ops_on_host() {
             assert!(msg.contains(op), "{op}: {msg}");
         }
-        for op in ["projections", "lm_head", "argmax"] {
+        for op in ["projections", "lm_head", "argmax", "rmsnorm", "silu_mul"] {
             assert!(!msg.contains(op), "{op}: {msg}");
         }
         let a16 = [FEATURE_A16_S8S8_V1.to_string()];
