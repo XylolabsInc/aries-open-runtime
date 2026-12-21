@@ -102,7 +102,7 @@ else
         echo "No local checkout detected. Pass --prebuilt for a zero-toolchain Linux x86_64 install, or clone https://github.com/$REPO_SLUG first." >&2
         exit 1
     fi
-    command -v cargo >/dev/null 2>&1 || { echo "Missing cargo (install Rust 1.98+ via rustup, or rerun with --prebuilt on Linux x86_64)." >&2; exit 1; }
+    command -v cargo >/dev/null 2>&1 || { echo "Missing cargo (install Rust 1.89+ via rustup, or rerun with --prebuilt on Linux x86_64)." >&2; exit 1; }
 
     TARGET_DIR="${CARGO_TARGET_DIR:-$HERE/target}"
     if [[ $WITH_FFI -eq 1 ]]; then

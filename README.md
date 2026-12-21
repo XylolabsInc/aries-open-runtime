@@ -35,7 +35,7 @@ Prerequisites; the comment after each command is the expected result.
 
 ```sh
 uname -sm                                     # Linux or Darwin; the card needs Linux
-rustc --version                               # rustc 1.98.0 or newer
+rustc --version                               # rustc 1.89.0 or newer
 cc --version | head -n 1                      # any C compiler (builds the bundled zstd)
 df -Pk . | awk 'NR==2 {print ($4 >= 1048576) ? "disk-ok" : "need 1 GiB"}'  # disk-ok
 cat /sys/module/aries_open/version            # needs the device: the aries-open-driver version, e.g. 1.15.0-open2
@@ -78,7 +78,7 @@ aries-rt selftest | tail -n 1    # ALL SELFTEST CHECKS PASSED.
 
 Common failures:
 
-- `Missing cargo (install Rust 1.98+ via rustup, or rerun with --prebuilt on Linux x86_64).` → install Rust with rustup, or use `--prebuilt`.
+- `Missing cargo` from `install.sh` → install Rust with rustup, or use `--prebuilt` on Linux x86-64.
 - `failed to open /dev/aries0: device ioctl error: I/O error: No such file or directory (os error 2)` → no card or no driver; add `--mock`, or install aries-open-driver.
 - `failed to open /dev/aries0: device ioctl error: I/O error: Permission denied (os error 13)` → `sudo usermod -aG render "$USER"` and log in again.
 - `device not supported on this platform` → macOS has no driver; add `--mock`.
@@ -98,7 +98,7 @@ Outputs:
 `aries-rt` is one Rust binary, plus an optional C library. With `--mock` or
 `--cpu-sim` it runs without a card, so a laptop is enough to try it.
 
-1. Install Rust 1.98 or newer (rustup) and a C compiler. Cargo fetches the other dependencies at the versions in `Cargo.lock`.
+1. Install Rust 1.89 or newer (rustup) and a C compiler. Cargo fetches the other dependencies at the versions in `Cargo.lock`.
 2. Run `./scripts/install.sh`. It builds `aries-rt`, copies it to `~/.local/bin` and runs the mock self-test. On Linux x86-64, `--prebuilt` downloads the release binary instead.
 3. To use a card, install [aries-open-driver](https://github.com/XylolabsInc/aries-open-driver) first, then run `aries-rt info`.
 4. [Run a model](#run-a-model) downloads a model from Hugging Face and runs it.
