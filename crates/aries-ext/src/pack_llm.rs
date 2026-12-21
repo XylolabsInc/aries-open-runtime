@@ -5948,10 +5948,10 @@ fn quantize_input_dynamic_a16(
     dyn_in / in_scale.max(1e-12)
 }
 
-/// Quantize the `K` logical inputs of a W6 projection to A16 codes `|q| <= 8159` with the A16
+/// Scale for a W6 projection with A16 codes `|q| <= 8159` and the A16
 /// dynamic peak scaling, `max_w_l2` being the W6 guard norm ([`w6_guard_row_l2`]) so every
 /// partial sum over `[H | L] . [4q ; q]` stays inside `i30`. Returns `dyn_in`.
-fn quantize_w6_codes(x_f32: &[f32], max_w_l2: f32, dst_q: &mut [i32]) -> f32 {
+fn w6_dynamic_scale(x_f32: &[f32], max_w_l2: f32) -> f32 {
     let (amax, sum_sq) = crate::host_simd::amax_and_sum_sq_f64(x_f32);
     let l2 = sum_sq.sqrt() as f32;
     let guard_min = if max_w_l2 > 0.0 {
@@ -5959,11 +5959,21 @@ fn quantize_w6_codes(x_f32: &[f32], max_w_l2: f32, dst_q: &mut [i32]) -> f32 {
     } else {
         0.0
     };
-    let code_max = W6_A16_CODE_MAX as f32;
-    let dyn_in = (amax / code_max).max(guard_min).max(1e-9);
+    (amax / W6_A16_CODE_MAX as f32).max(guard_min).max(1e-9)
+}
+
+#[inline]
+fn w6_code(v: f32, inv_dyn: f32) -> i32 {
+    let limit = W6_A16_CODE_MAX as f32;
+    (v * inv_dyn).round().clamp(-limit, limit) as i32
+}
+
+// The M=1 probe checks the logical codes before plane expansion.
+fn quantize_w6_codes(x_f32: &[f32], max_w_l2: f32, dst_q: &mut [i32]) -> f32 {
+    let dyn_in = w6_dynamic_scale(x_f32, max_w_l2);
     let inv_dyn = 1.0 / dyn_in;
-    for (d, &v) in dst_q.iter_mut().zip(x_f32.iter()) {
-        *d = (v * inv_dyn).round().clamp(-code_max, code_max) as i32;
+    for (d, &v) in dst_q.iter_mut().zip(x_f32) {
+        *d = w6_code(v, inv_dyn);
     }
     dyn_in
 }
@@ -5986,21 +5996,21 @@ fn quantize_input_dynamic_a16_w6(
     max_w_l2: f32,
     dst_u8: &mut [u8],
 ) -> f32 {
-    let k = x_f32.len();
-    let mut q = vec![0i32; k];
-    let dyn_in = quantize_w6_codes(x_f32, max_w_l2, &mut q);
-    let k_tiles = k.div_ceil(ARIES_TILE_IC);
-    assert!(dst_u8.len() >= 2 * k_tiles * 128);
-    dst_u8[..2 * k_tiles * 128].fill(0);
-    for (i, &qv) in q.iter().enumerate() {
-        let (t, lane) = (i / ARIES_TILE_IC, i % ARIES_TILE_IC);
-        let (hi, lo) = a16_lane_bytes(W6_PLANE_FACTOR as i32 * qv);
-        dst_u8[t * 128 + lane] = hi;
-        dst_u8[t * 128 + 64 + lane] = lo;
-        let (hi, lo) = a16_lane_bytes(qv);
-        let tl = k_tiles + t;
-        dst_u8[tl * 128 + lane] = hi;
-        dst_u8[tl * 128 + 64 + lane] = lo;
+    let dyn_in = w6_dynamic_scale(x_f32, max_w_l2);
+    let inv_dyn = 1.0 / dyn_in;
+    let bytes = x_f32.len().div_ceil(ARIES_TILE_IC) * 128;
+    let (four, one) = dst_u8[..2 * bytes].split_at_mut(bytes);
+    let tiles = four.as_chunks_mut::<128>().0.iter_mut().zip(one.as_chunks_mut::<128>().0);
+    for (xs, (a, b)) in x_f32.chunks(ARIES_TILE_IC).zip(tiles) {
+        if xs.len() < ARIES_TILE_IC {
+            a.fill(0);
+            b.fill(0);
+        }
+        for (lane, &v) in xs.iter().enumerate() {
+            let code = w6_code(v, inv_dyn);
+            (a[lane], a[64 + lane]) = a16_lane_bytes(W6_PLANE_FACTOR as i32 * code);
+            (b[lane], b[64 + lane]) = a16_lane_bytes(code);
+        }
     }
     dyn_in / in_scale.max(1e-12)
 }
@@ -6009,9 +6019,11 @@ fn quantize_input_dynamic_a16_w6(
 fn quantize_input_dynamic_a16_w6_i32(x_f32: &[f32], max_w_l2: f32, dst_i32: &mut [i32]) -> f32 {
     let k = x_f32.len();
     let (h4, q) = dst_i32[..2 * k].split_at_mut(k);
-    let dyn_in = quantize_w6_codes(x_f32, max_w_l2, q);
-    for (d, &qv) in h4.iter_mut().zip(q.iter()) {
-        *d = W6_PLANE_FACTOR as i32 * qv;
+    let dyn_in = w6_dynamic_scale(x_f32, max_w_l2);
+    let inv_dyn = 1.0 / dyn_in;
+    for ((d, qv), &v) in h4.iter_mut().zip(q).zip(x_f32) {
+        *qv = w6_code(v, inv_dyn);
+        *d = W6_PLANE_FACTOR as i32 * *qv;
     }
     dyn_in
 }
@@ -23986,6 +23998,26 @@ pub(crate) mod tests {
         sh.dequant_m1(&raw, inv_ratio, &mut got);
         assert_eq!(got, reference);
         capture.check(sh, 0, inv_ratio, &raw, &got).unwrap();
+    }
+
+    #[test]
+    fn w6_partial_tiles_preserve_padding_and_guard_bytes() {
+        for k in [1, 63, 64, 65, 129, 1024] {
+            let x: Vec<_> = (0..k).map(|i| (i as f32 - 45.5) * 0.25).collect();
+            let padded = x.len().next_multiple_of(64);
+            let mut buf = vec![0xab; padded * 4 + 16];
+            let scale = quantize_input_dynamic_a16_w6(&x, 1.0, 0.0, &mut buf);
+            let peak = x.iter().fold(0.0f32, |p, v| p.max(v.abs()));
+            assert_eq!(scale.to_bits(), (peak / 8159.0).to_bits());
+            let mut expected = vec![0; padded * 2];
+            for (i, v) in x.iter().enumerate() {
+                let q = (v * (1.0 / scale)).round().clamp(-8159.0, 8159.0) as i32;
+                expected[i] = 4 * q;
+                expected[padded + i] = q;
+            }
+            assert_eq!(decode_a16_tiles(&buf[..padded * 4], padded * 2), expected);
+            assert_eq!(&buf[padded * 4..], &[0xab; 16]);
+        }
     }
 
     #[test]
