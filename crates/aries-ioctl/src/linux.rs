@@ -64,6 +64,9 @@ mod imp {
         transfer_lock: Mutex<()>,
         bar4_fast_pages: [AtomicPtr<u8>; BAR4_FAST_SLOTS],
         bar4_pages: RwLock<BTreeMap<u64, MappedBarWindow>>,
+        /// Uncached mapping of the register page that holds the completion toggle, made on the
+        /// first [`AriesDevice::read_done_toggle`] (`None` if the driver refused the mapping).
+        done_toggle_page: std::sync::OnceLock<Option<MappedBarWindow>>,
     }
 
     impl LinuxDevice {
@@ -86,6 +89,7 @@ mod imp {
                 transfer_lock: Mutex::new(()),
                 bar4_fast_pages: std::array::from_fn(|_| AtomicPtr::new(std::ptr::null_mut())),
                 bar4_pages: RwLock::new(BTreeMap::new()),
+                done_toggle_page: std::sync::OnceLock::new(),
             };
             if let Ok(Some(fi)) = dev.query_fast_info() {
                 dev.has_fast_abi.store(true, Ordering::Relaxed);
@@ -201,6 +205,20 @@ mod imp {
 
         pub fn is_empty(&self) -> bool {
             self.len == 0
+        }
+
+        /// One volatile 32-bit load at `offset` (4-byte aligned, in bounds).
+        pub fn read32(&self, offset: usize) -> Result<u32> {
+            if (offset & 3) != 0 || offset.checked_add(4).is_none_or(|end| end > self.len) {
+                return Err(IoctlError::InvalidArgument(format!(
+                    "mmap read32 at {offset} outside a {} B window",
+                    self.len
+                )));
+            }
+            // SAFETY: Bounds and alignment checked above; the mapping stays valid while `self` lives.
+            Ok(unsafe {
+                std::ptr::read_volatile((self.ptr as *const u8).add(offset) as *const u32)
+            })
         }
 
         pub fn write_bytes(&self, offset: usize, data: &[u8]) -> Result<()> {
@@ -808,6 +826,19 @@ mod imp {
             }
             let _ = self.ioctl_raw(ARIES_IOC_RELEASE_SNAPSHOT, 0, "RELEASE_SNAPSHOT");
             Ok(out)
+        }
+
+        fn read_done_toggle(&self) -> Result<Option<u32>> {
+            const PAGE: u64 = ARIES_REG_NPU_DONE_TOGGLE & !(BAR4_PAGE_SIZE - 1);
+            let win = self
+                .done_toggle_page
+                .get_or_init(|| self.mmap_window(PAGE, BAR4_PAGE_SIZE as usize).ok());
+            match win {
+                Some(win) => win
+                    .read32((ARIES_REG_NPU_DONE_TOGGLE - PAGE) as usize)
+                    .map(Some),
+                None => Ok(None),
+            }
         }
 
         fn reg_read32(&self, phys_off: u64) -> Result<u32> {

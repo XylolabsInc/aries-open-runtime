@@ -159,6 +159,13 @@ pub trait AriesDevice: Send + Sync {
         Ok(0)
     }
 
+    /// Read [`crate::abi::ARIES_REG_NPU_DONE_TOGGLE`] without a system call, when the backend
+    /// maps it. `Ok(None)` means there is no such path, and callers rely on [`Self::wait_done`].
+    /// The read has no side effect: the driver keeps its own copy of the last value.
+    fn read_done_toggle(&self) -> Result<Option<u32>> {
+        Ok(None)
+    }
+
     /// Write a 32-bit device register at NPU physical address `phys_off` (BAR2/BAR4).
     fn reg_write32(&self, phys_off: u64, val: u32) -> Result<()> {
         let _ = (phys_off, val);

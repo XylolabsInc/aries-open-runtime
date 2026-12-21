@@ -153,6 +153,27 @@ struct MockState {
     strict_busy_dma: bool,
     /// Per-core instant at which the last simulated dispatch completes.
     busy_until: [Option<Instant>; ARIES_NUM_ALL_CORES],
+    /// Simulated [`ARIES_REG_NPU_DONE_TOGGLE`] word and how it behaves.
+    done_toggle: u32,
+    done_toggle_mode: MockDoneToggle,
+    /// Per-core instant at which the submitted dispatch flips its toggle bit (`None` = no flip due).
+    toggle_due: [Option<Instant>; ARIES_NUM_ALL_CORES],
+    /// Reads of the toggle word through [`AriesDevice::read_done_toggle`].
+    toggle_reads: u64,
+}
+
+/// How the mock's completion toggle ([`AriesDevice::read_done_toggle`]) behaves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MockDoneToggle {
+    /// Each submitted core flips its bit when its simulated dispatch completes.
+    #[default]
+    Flip,
+    /// The backend has no mapped toggle (`Ok(None)`), as a driver that refuses the mapping.
+    Unmapped,
+    /// The word never changes, as a missed completion: callers must fall back to `wait_done`.
+    Stuck,
+    /// Reads return `0xFFFF_FFFF`, as a device that dropped off the bus.
+    AllOnes,
 }
 
 /// Complete simulated Mobilint ARIES / MLA100 card (2 clusters x 5 cores, 16 GiB DDR default).
@@ -218,6 +239,10 @@ impl MockDevice {
                 exec_time: Duration::ZERO,
                 strict_busy_dma: false,
                 busy_until: [None; ARIES_NUM_ALL_CORES],
+                done_toggle: 0,
+                done_toggle_mode: MockDoneToggle::Flip,
+                toggle_due: [None; ARIES_NUM_ALL_CORES],
+                toggle_reads: 0,
             }),
             transfer_lock: Mutex::new(()),
             strict_dma: false,
@@ -283,6 +308,16 @@ impl MockDevice {
         st.busy_until = [None; ARIES_NUM_ALL_CORES];
     }
 
+    /// Choose how the completion toggle behaves (see [`MockDoneToggle`]).
+    pub fn set_done_toggle(&self, mode: MockDoneToggle) {
+        self.state.lock().expect("mock lock").done_toggle_mode = mode;
+    }
+
+    /// Reads of the completion toggle so far.
+    pub fn done_toggle_reads(&self) -> u64 {
+        self.state.lock().expect("mock lock").toggle_reads
+    }
+
     pub fn set_compute_hook(&self, hook: MockComputeHook) {
         let mut st = self.state.lock().expect("mock lock");
         st.hook = Some(hook);
@@ -310,10 +345,11 @@ impl MockState {
 
     /// Mark `selection` busy for one simulated dispatch, rejecting cores still executing.
     fn start_dispatch(&mut self, selection: &CoreSelection, op: &'static str) -> Result<()> {
+        let now = Instant::now();
         if self.exec_time.is_zero() {
+            self.schedule_toggle(selection, now);
             return Ok(());
         }
-        let now = Instant::now();
         for i in 0..ARIES_NUM_ALL_CORES {
             if selection.cores[i] && self.busy_until[i].is_some_and(|t| t > now) {
                 return Err(mock_errno(op, libc::EBUSY));
@@ -325,7 +361,31 @@ impl MockState {
                 self.busy_until[i] = Some(done);
             }
         }
+        self.schedule_toggle(selection, done);
         Ok(())
+    }
+
+    /// Flip every selected core's toggle bit at `due` (a pending flip lands first).
+    fn schedule_toggle(&mut self, selection: &CoreSelection, due: Instant) {
+        self.settle_toggle(Instant::now());
+        for i in 0..ARIES_NUM_ALL_CORES {
+            if selection.cores[i] {
+                self.toggle_due[i] = Some(due);
+            }
+        }
+    }
+
+    /// Apply the toggle flips due by `now`.
+    fn settle_toggle(&mut self, now: Instant) {
+        if self.done_toggle_mode == MockDoneToggle::Stuck {
+            return;
+        }
+        for i in 0..ARIES_NUM_ALL_CORES {
+            if self.toggle_due[i].is_some_and(|t| t <= now) {
+                self.done_toggle ^= 1u32 << i;
+                self.toggle_due[i] = None;
+            }
+        }
     }
 }
 
@@ -943,6 +1003,19 @@ impl AriesDevice for MockDevice {
             count: (st.stats.infer_count + st.stats.cq_infer_count) as libc::c_int,
             mem_used: used,
         }])
+    }
+
+    fn read_done_toggle(&self) -> Result<Option<u32>> {
+        let mut st = self.state.lock().expect("mock lock");
+        st.toggle_reads += 1;
+        match st.done_toggle_mode {
+            MockDoneToggle::Unmapped => Ok(None),
+            MockDoneToggle::AllOnes => Ok(Some(u32::MAX)),
+            MockDoneToggle::Flip | MockDoneToggle::Stuck => {
+                st.settle_toggle(Instant::now());
+                Ok(Some(st.done_toggle))
+            }
+        }
     }
 
     fn reg_read32(&self, phys_off: u64) -> Result<u32> {

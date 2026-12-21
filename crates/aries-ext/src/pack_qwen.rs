@@ -1904,6 +1904,11 @@ impl QwenLlamaPackRunner {
         self.io.as_ref().map(SharedIoArena::phys)
     }
 
+    #[cfg(test)]
+    pub(crate) fn io_mut(&mut self) -> Option<&mut SharedIoArena> {
+        self.io.as_mut()
+    }
+
     pub fn load(pack_path: &Path, opts: PackLlmOptions) -> Result<Self> {
         let trace_file = opts.create_dispatch_trace_file()?;
         Self::load_with_trace_file(pack_path, opts, trace_file)

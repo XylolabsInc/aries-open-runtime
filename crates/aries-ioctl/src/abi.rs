@@ -17,6 +17,9 @@ pub const ARIES_DRAM_BASE_ADDR: u64 = 0x8_0000_0000;
 pub const ARIES_DRAM_BANK_SIZE: u64 = 0x1_0000_0000;
 pub const ARIES_INTERNAL_START: u64 = 0x1_0000_0000;
 pub const ARIES_INTERNAL_END: u64 = 0x1_2000_0000;
+/// NPU register word with one completion bit per core: a core's bit flips each time a dispatch
+/// on it completes. The open driver compares it with its last value to mark cores done.
+pub const ARIES_REG_NPU_DONE_TOGGLE: u64 = 0x0_1030_207C;
 
 pub const DMA_BIDIRECTIONAL: u32 = 0;
 pub const DMA_TO_DEVICE: u32 = 1;

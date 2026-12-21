@@ -15,7 +15,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use aries_ioctl::{
     ARIES_OPEN_OP_WAIT_DONE, AriesDevice, CoreSelection, CqBatchOp, DmaDirection, LockCoreMode,
@@ -305,6 +305,22 @@ pub struct DispatchPhaseReport {
     /// (`dequant_ms`, `quant_ms`). `None` when the runner does not split it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_phase_ms: Option<[f64; 4]>,
+    /// Completion seen on the device's done toggle (`ARIES_DONE_POLL=1`): dispatches whose output
+    /// was read before the driver confirmed them. `None` when the mode was off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub done_polls: Option<u64>,
+    /// Dispatches in that mode that fell back to a plain wait (no flip within the budget, or an
+    /// unreadable toggle). `None` when the mode was off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub done_poll_fallbacks: Option<u64>,
+    /// Toggle reads in that mode. `None` when the mode was off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub done_poll_reads: Option<u64>,
+    /// Time in `wait_done` after the output read of a dispatch seen done on the toggle, which is
+    /// the part of the driver's completion path that the read did not hide. Counted in the NPU
+    /// time as well. `None` when the mode was off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_ms: Option<f64>,
 }
 
 /// Per-phase dispatch host-time breakdown of a generation.
@@ -324,6 +340,10 @@ pub(crate) struct DispatchCounters {
     dma_out_ns: std::sync::atomic::AtomicU64,
     dequant_ns: std::sync::atomic::AtomicU64,
     host_phase_ns: [std::sync::atomic::AtomicU64; 4],
+    done_polls: std::sync::atomic::AtomicU64,
+    done_poll_fallbacks: std::sync::atomic::AtomicU64,
+    done_poll_reads: std::sync::atomic::AtomicU64,
+    confirm_ns: std::sync::atomic::AtomicU64,
 }
 
 /// Snapshot of [`DispatchCounters`].
@@ -336,6 +356,10 @@ pub(crate) struct DispatchTotals {
     dma_out_ns: u64,
     dequant_ns: u64,
     host_phase_ns: [u64; 4],
+    done_polls: u64,
+    done_poll_fallbacks: u64,
+    done_poll_reads: u64,
+    confirm_ns: u64,
 }
 
 impl DispatchCounters {
@@ -384,6 +408,19 @@ impl DispatchCounters {
         Self::add(&self.dequant_ns, Self::since(t0));
     }
 
+    /// A dispatch seen done on the toggle after `reads` reads, then confirmed in `confirm_ns`.
+    pub(crate) fn done_poll(&self, reads: u64, confirm_ns: u64) {
+        Self::add(&self.done_polls, 1);
+        Self::add(&self.done_poll_reads, reads);
+        Self::add(&self.confirm_ns, confirm_ns);
+    }
+
+    /// A dispatch in done-poll mode that fell back to a plain wait after `reads` reads.
+    pub(crate) fn done_poll_fallback(&self, reads: u64) {
+        Self::add(&self.done_poll_fallbacks, 1);
+        Self::add(&self.done_poll_reads, reads);
+    }
+
     /// Charge host work since `t0` to batched-prefill host phase `kind` (`0..4`).
     pub(crate) fn host_phase_since(&self, kind: usize, t0: Instant) {
         if let Some(c) = self.host_phase_ns.get(kind) {
@@ -401,6 +438,10 @@ impl DispatchCounters {
             dma_out_ns: get(&self.dma_out_ns),
             dequant_ns: get(&self.dequant_ns),
             host_phase_ns: std::array::from_fn(|i| get(&self.host_phase_ns[i])),
+            done_polls: get(&self.done_polls),
+            done_poll_fallbacks: get(&self.done_poll_fallbacks),
+            done_poll_reads: get(&self.done_poll_reads),
+            confirm_ns: get(&self.confirm_ns),
         }
     }
 }
@@ -426,6 +467,25 @@ impl DispatchTotals {
                 .iter()
                 .any(|&v| v > 0.0)
                 .then_some(host_phase_ms),
+            ..Self::done_poll_since(self, earlier)
+        }
+    }
+
+    /// The done-poll part of [`Self::since`], all `None` when no dispatch used the mode.
+    fn done_poll_since(self, earlier: Self) -> DispatchPhaseReport {
+        let polls = self.done_polls.saturating_sub(earlier.done_polls);
+        let fallbacks = self
+            .done_poll_fallbacks
+            .saturating_sub(earlier.done_poll_fallbacks);
+        if polls == 0 && fallbacks == 0 {
+            return DispatchPhaseReport::default();
+        }
+        DispatchPhaseReport {
+            done_polls: Some(polls),
+            done_poll_fallbacks: Some(fallbacks),
+            done_poll_reads: Some(self.done_poll_reads.saturating_sub(earlier.done_poll_reads)),
+            confirm_ms: Some(self.confirm_ns.saturating_sub(earlier.confirm_ns) as f64 / 1e6),
+            ..DispatchPhaseReport::default()
         }
     }
 }
@@ -1735,6 +1795,28 @@ fn io_dma_threads_from(raw: Option<&str>) -> usize {
     }
 }
 
+/// `ARIES_DONE_POLL`: `1` watches the device's done toggle for decode dispatches (see
+/// [`SharedIoArena::submit_wave_then`]); unset, empty or `0` keeps the blocking submit.
+fn done_poll_from(raw: Option<&str>) -> bool {
+    match raw.map(str::trim) {
+        None | Some("" | "0") => false,
+        Some("1") => true,
+        Some(v) => {
+            eprintln!("aries-ext: ignoring ARIES_DONE_POLL={v:?} (expected 0 or 1); using 0");
+            false
+        }
+    }
+}
+
+/// Polling budget of a done-poll dispatch before it falls back to `wait_done`: four times the
+/// shortest span seen for the same wave, at least 2 ms, or 20 ms for a wave not seen yet.
+fn done_poll_budget(last_span: Option<Duration>) -> Duration {
+    match last_span {
+        Some(span) => span.saturating_mul(4).max(Duration::from_millis(2)),
+        None => Duration::from_millis(20),
+    }
+}
+
 type PinResult =
     std::result::Result<PinnedHostBuffer, Box<(PinnedHostBuffer, aries_rt::RuntimeError)>>;
 
@@ -1890,6 +1972,11 @@ pub(crate) struct SharedIoArena {
     /// Only an arena with a second slot keeps one, so the one-slot path takes no lock.
     ledger: Option<Arc<Mutex<DispatchLedger>>>,
     trace: Option<ArenaDispatchTrace>,
+    /// Watch the done toggle for decode dispatches (`ARIES_DONE_POLL`).
+    done_poll: bool,
+    /// Shortest submit-to-flip span of each decode wave seen in done-poll mode, keyed by the
+    /// address of the wave's first shard (stable while the projections are loaded).
+    done_poll_spans: HashMap<usize, Duration>,
 }
 
 /// Lock `ledger`, recovering it if a panic poisoned the mutex: the fields stay meaningful, and
@@ -1998,7 +2085,15 @@ impl SharedIoArena {
             slot1: None,
             ledger: None,
             trace: None,
+            done_poll: done_poll_from(std::env::var("ARIES_DONE_POLL").ok().as_deref()),
+            done_poll_spans: HashMap::new(),
         })
+    }
+
+    /// Turn done-poll mode on or off (tests; the default comes from `ARIES_DONE_POLL`).
+    #[cfg(test)]
+    pub(crate) fn set_done_poll(&mut self, on: bool) {
+        self.done_poll = on;
     }
 
     /// Whether the arena's shared I/O redirect is on.
@@ -2634,6 +2729,138 @@ impl SharedIoArena {
         let t_end = counters.imem_since(t_io);
         trace.imem(t_io, t_end);
         Ok((core_mask, inv_ratios))
+    }
+
+    /// Submit one staged decode wave on `core_mask` and run `read` (output DMA and
+    /// dequantization) once the device is done with it.
+    ///
+    /// By default this is one blocking submit, then `read`. In done-poll mode
+    /// (`ARIES_DONE_POLL=1`, and a backend that maps the done toggle) the submit does not wait:
+    /// the host watches the toggle word until the bit of every started core flips, runs `read`
+    /// while the driver's interrupt path finishes, and then confirms the dispatch with
+    /// `wait_done`, whatever `read` returned. A core's bit flips only when its program has
+    /// halted, so the outputs are final when `read` starts; the dispatch stays unconfirmed (and
+    /// teardown keeps its DDR) until the wait succeeds. When the bits do not flip within
+    /// [`done_poll_budget`], or the word reads all ones, it waits first and reads after, as
+    /// without the mode. `key` names the wave for its span estimate: polling starts after 90 %
+    /// of the shortest span seen for the wave, so a dispatch costs a few register reads.
+    #[allow(clippy::too_many_arguments)]
+    fn submit_wave_then<R: DispatchRecorder, T>(
+        &mut self,
+        dev: &dyn AriesDevice,
+        key: usize,
+        core_mask: u32,
+        timeout_ms: u32,
+        label: &str,
+        npu_ns: &mut u64,
+        trace: &mut R,
+        read: impl FnOnce(&mut Self, &mut R) -> Result<T>,
+    ) -> Result<T> {
+        let snapshot = if self.done_poll {
+            match dev.read_done_toggle() {
+                Ok(Some(word)) if word != u32::MAX => Some(word),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let Some(snapshot) = snapshot else {
+            let op = CqBatchOp {
+                core_mask,
+                cq_value: 0,
+                flags: ARIES_OPEN_OP_WAIT_DONE,
+                timeout_ms,
+            };
+            self.submit_dispatch(
+                dev,
+                op,
+                None,
+                || format!("{label}: submit_batch"),
+                npu_ns,
+                trace,
+            )?;
+            return read(self, trace);
+        };
+
+        let op = CqBatchOp {
+            core_mask,
+            cq_value: 0,
+            flags: 0,
+            timeout_ms,
+        };
+        let t_submit = Instant::now();
+        self.submit_dispatch(
+            dev,
+            op,
+            None,
+            || format!("{label}: submit_batch"),
+            npu_ns,
+            trace,
+        )?;
+        let t_returned = Instant::now();
+        let last_span = self.done_poll_spans.get(&key).copied();
+        if let Some(span) = last_span {
+            let quiet = span.mul_f64(0.9);
+            while t_submit.elapsed() < quiet {
+                std::hint::spin_loop();
+            }
+        }
+        let budget = done_poll_budget(last_span);
+        let mut reads = 0u64;
+        let flipped = loop {
+            let word = match guard_device_call(self, "read_done_toggle", || dev.read_done_toggle())
+            {
+                Ok(Some(word)) if word != u32::MAX => word,
+                _ => break false,
+            };
+            reads += 1;
+            if (word ^ snapshot) & core_mask == core_mask {
+                break true;
+            }
+            if t_submit.elapsed() >= budget {
+                break false;
+            }
+            std::hint::spin_loop();
+        };
+        let t_seen = Instant::now();
+        *npu_ns += t_seen.duration_since(t_returned).as_nanos() as u64;
+        let counters = self.counters.clone();
+        if !flipped {
+            counters.done_poll_fallback(reads);
+            wait_dispatch(dev, self, core_mask, timeout_ms, label, npu_ns, trace)?;
+            return read(self, trace);
+        }
+        // Keep the shortest span: a slow outlier must not delay the next dispatch's first read.
+        let span = t_seen.duration_since(t_submit);
+        self.done_poll_spans
+            .entry(key)
+            .and_modify(|s| *s = (*s).min(span))
+            .or_insert(span);
+        let host = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(self, trace)));
+        let mut confirm_ns = 0u64;
+        let waited = wait_dispatch(
+            dev,
+            self,
+            core_mask,
+            timeout_ms,
+            label,
+            &mut confirm_ns,
+            trace,
+        );
+        *npu_ns += confirm_ns;
+        counters.done_poll(reads, confirm_ns);
+        match host {
+            Ok(res) => {
+                waited?;
+                res
+            }
+            Err(payload) => {
+                self.mark_aborted(format!(
+                    "{label}: output read panicked before the dispatch was confirmed"
+                ));
+                std::panic::resume_unwind(payload)
+            }
+        }
     }
 
     fn read_wave_output(
@@ -6205,42 +6432,39 @@ fn run_sharded_proj_at_offset<const TRACE: bool>(
     for chunk in proj.shards.chunks(proj.wave_size()) {
         trace_dispatch!(TRACE, io, token_offset, "m1", &chunk[0], 1, |trace| {
             let (core_mask, inv_ratios) = io.stage_wave(dev.as_ref(), chunk, x_f32, &mut trace)?;
-            let op = CqBatchOp {
-                core_mask,
-                cq_value: 0,
-                flags: ARIES_OPEN_OP_WAIT_DONE,
-                timeout_ms,
-            };
-            io.submit_dispatch(
+            io.submit_wave_then(
                 dev.as_ref(),
-                op,
-                None,
-                || format!("{}: submit_batch", chunk[0].name),
+                chunk.as_ptr() as usize,
+                core_mask,
+                timeout_ms,
+                &chunk[0].name,
                 npu_ns,
                 &mut trace,
+                |io, trace| {
+                    let wave_start = io.read_wave_output(chunk, trace)?;
+                    for (idx, p) in chunk.iter().enumerate() {
+                        let end = checked_dimension(global_off.checked_add(p.n), &p.name)?;
+                        let output = dst.get_mut(global_off..end).ok_or_else(|| {
+                            ExtRuntimeError::Validation(format!(
+                                "{}: output range {global_off}..{end} exceeds projection output capacity",
+                                p.name
+                            ))
+                        })?;
+                        let raw = io.read_shard_output(p, wave_start, trace)?;
+                        let t_dequant = Instant::now();
+                        p.dequant_m1(raw, inv_ratios[idx], output);
+                        counters.dequant_since(t_dequant);
+                        if let Some(probe) = trace.m1_probe() {
+                            probe
+                                .lock()
+                                .unwrap()
+                                .check(p, global_off, inv_ratios[idx], raw, output)?;
+                        }
+                        global_off = end;
+                    }
+                    Ok(())
+                },
             )?;
-
-            let wave_start = io.read_wave_output(chunk, &mut trace)?;
-            for (idx, p) in chunk.iter().enumerate() {
-                let end = checked_dimension(global_off.checked_add(p.n), &p.name)?;
-                let output = dst.get_mut(global_off..end).ok_or_else(|| {
-                    ExtRuntimeError::Validation(format!(
-                        "{}: output range {global_off}..{end} exceeds projection output capacity",
-                        p.name
-                    ))
-                })?;
-                let raw = io.read_shard_output(p, wave_start, &mut trace)?;
-                let t_dequant = Instant::now();
-                p.dequant_m1(raw, inv_ratios[idx], output);
-                counters.dequant_since(t_dequant);
-                if let Some(probe) = trace.m1_probe() {
-                    probe
-                        .lock()
-                        .unwrap()
-                        .check(p, global_off, inv_ratios[idx], raw, output)?;
-                }
-                global_off = end;
-            }
         });
     }
     Ok(())
@@ -8289,46 +8513,47 @@ pub(crate) fn run_sharded_argmax<const TRACE: bool>(
     for chunk in proj.shards.chunks(proj.wave_size()) {
         trace_dispatch!(TRACE, io, 0, "argmax", &chunk[0], 1, |trace| {
             let (core_mask, inv_ratios) = io.stage_wave(dev.as_ref(), chunk, x_f32, &mut trace)?;
-            let op = CqBatchOp {
-                core_mask,
-                cq_value: 0,
-                flags: ARIES_OPEN_OP_WAIT_DONE,
-                timeout_ms,
-            };
-            io.submit_dispatch(
+            io.submit_wave_then(
                 dev.as_ref(),
-                op,
-                None,
-                || format!("{}: submit_batch", chunk[0].name),
+                chunk.as_ptr() as usize,
+                core_mask,
+                timeout_ms,
+                &chunk[0].name,
                 npu_ns,
                 &mut trace,
+                |io, trace| {
+                    let wave_start = io.read_wave_output(chunk, trace)?;
+                    for (idx, p) in chunk.iter().enumerate() {
+                        let raw = io.read_shard_output(p, wave_start, trace)?;
+                        let t_dequant = Instant::now();
+                        let (li, lv) = if p.out_is_16 {
+                            argmax_raw_o16_bytes(raw, p.n, &p.out_scales, inv_ratios[idx])
+                        } else {
+                            argmax_raw_bytes(raw, p.n, &p.out_scales, inv_ratios[idx])
+                        };
+                        counters.dequant_since(t_dequant);
+                        if let Some(probe) = trace.m1_probe() {
+                            // Greedy decode only needs the winner. The probe also checks every
+                            // logit from that same readback before the next wave reuses the
+                            // output region.
+                            let output = &mut scratch_logits[global_off..global_off + p.n];
+                            p.dequant_m1(raw, inv_ratios[idx], output);
+                            probe.lock().unwrap().check(
+                                p,
+                                global_off,
+                                inv_ratios[idx],
+                                raw,
+                                output,
+                            )?;
+                        }
+                        if lv > best.1 {
+                            best = (global_off + li, lv);
+                        }
+                        global_off += p.n;
+                    }
+                    Ok(())
+                },
             )?;
-
-            let wave_start = io.read_wave_output(chunk, &mut trace)?;
-            for (idx, p) in chunk.iter().enumerate() {
-                let raw = io.read_shard_output(p, wave_start, &mut trace)?;
-                let t_dequant = Instant::now();
-                let (li, lv) = if p.out_is_16 {
-                    argmax_raw_o16_bytes(raw, p.n, &p.out_scales, inv_ratios[idx])
-                } else {
-                    argmax_raw_bytes(raw, p.n, &p.out_scales, inv_ratios[idx])
-                };
-                counters.dequant_since(t_dequant);
-                if let Some(probe) = trace.m1_probe() {
-                    // Greedy decode only needs the winner. The probe also checks every logit
-                    // from that same readback before the next wave reuses the output region.
-                    let output = &mut scratch_logits[global_off..global_off + p.n];
-                    p.dequant_m1(raw, inv_ratios[idx], output);
-                    probe
-                        .lock()
-                        .unwrap()
-                        .check(p, global_off, inv_ratios[idx], raw, output)?;
-                }
-                if lv > best.1 {
-                    best = (global_off + li, lv);
-                }
-                global_off += p.n;
-            }
         });
     }
     Ok(best.0 as u32)
@@ -13280,6 +13505,16 @@ pub enum PackLlmRunner {
 }
 
 impl PackLlmRunner {
+    /// The shared I/O arena of a Qwen/Llama or Gemma 4 runner (tests only).
+    #[cfg(test)]
+    pub(crate) fn arena_mut(&mut self) -> Option<&mut SharedIoArena> {
+        match self {
+            Self::Gemma4(r) => r.io.as_mut(),
+            Self::QwenLlama(r) => r.io_mut(),
+            Self::Raon(_) => None,
+        }
+    }
+
     /// Physical `(input, output)` DDR bases of the runner's shared I/O arena.
     #[cfg(test)]
     pub(crate) fn io_phys(&self) -> Option<(u64, u64)> {
@@ -17521,6 +17756,9 @@ pub(crate) mod tests {
         ) -> aries_ioctl::Result<()> {
             self.inner.post_infer_cq(selection, cq_value)
         }
+        fn read_done_toggle(&self) -> aries_ioctl::Result<Option<u32>> {
+            self.inner.read_done_toggle()
+        }
         fn wait_done(&self, selection: CoreSelection, timeout_ms: u64) -> aries_ioctl::Result<()> {
             self.log(DeviceEvent::Wait(selection.to_bitmask(), timeout_ms));
             let failing = {
@@ -21434,6 +21672,139 @@ pub(crate) mod tests {
                 Some(DeviceEvent::Wait(..))
             ));
             assert_eq!(Arc::strong_count(&fault), 1);
+        }
+    }
+
+    #[test]
+    fn done_poll_env_parses_only_zero_and_one() {
+        assert!(!done_poll_from(None));
+        assert!(!done_poll_from(Some("")));
+        assert!(!done_poll_from(Some("0")));
+        assert!(done_poll_from(Some(" 1 ")));
+        assert!(!done_poll_from(Some("yes")));
+        assert_eq!(done_poll_budget(None), Duration::from_millis(20));
+        assert_eq!(
+            done_poll_budget(Some(Duration::from_micros(100))),
+            Duration::from_millis(2)
+        );
+        assert_eq!(
+            done_poll_budget(Some(Duration::from_millis(3))),
+            Duration::from_millis(12)
+        );
+    }
+
+    /// Run prefill logits and a short greedy decode of `pack` on a mock whose dispatches take
+    /// 300 us and whose DMA refuses to run beside a dispatch, with done-poll `poll` and toggle
+    /// `mode`. Returns the logits, the report and the toggle reads.
+    fn done_poll_run(
+        pack: &TempPack,
+        poll: bool,
+        mode: aries_ioctl::mock::MockDoneToggle,
+    ) -> (Vec<f32>, PackGenReport, u64) {
+        let mock = Arc::new(MockDevice::new());
+        mock.set_exec_model(Duration::from_micros(300), true);
+        mock.set_done_toggle(mode);
+        let mut runner =
+            load_on_device_with_options(pack, &mock, mock.clone(), PackLlmOptions::default());
+        runner.arena_mut().unwrap().set_done_poll(poll);
+        let prompt = [1, 2, 3, 4, 5];
+        let logits = runner.eval_prompt_logits(&prompt).unwrap();
+        let report = runner.generate_ids(&prompt, 3, false).unwrap();
+        drop(runner);
+        (logits, report, mock.done_toggle_reads())
+    }
+
+    /// With the toggle flipping at the end of each simulated dispatch, done-poll reads every
+    /// output after the flip (the strict mock refuses DMA beside a running dispatch), gives the
+    /// same logits and tokens as the blocking submit, confirms every dispatch, and polls the
+    /// toggle only a few times per dispatch once each wave's span is known.
+    #[test]
+    fn done_poll_matches_blocking_decode_and_reads_only_after_the_flip() {
+        use aries_ioctl::mock::MockDoneToggle;
+        let pack = synthetic_mxqv8_qwen3_pack(&[2]);
+        let (base_logits, base, base_reads) = done_poll_run(&pack, false, MockDoneToggle::Flip);
+        assert_eq!(base_reads, 0);
+        let base_decode = base.dispatch.clone().unwrap().decode;
+        assert_eq!(base_decode.done_polls, None);
+        assert_eq!(base_decode.confirm_ms, None);
+
+        let (logits, polled, reads) = done_poll_run(&pack, true, MockDoneToggle::Flip);
+        assert_f32_bits(&logits, &base_logits);
+        assert_eq!(polled.generated_ids, base.generated_ids);
+        assert_eq!(polled.last_logits_top5, base.last_logits_top5);
+        let decode = polled.dispatch.clone().unwrap().decode;
+        assert!(decode.dispatches > 0);
+        assert_eq!(decode.dispatches, base_decode.dispatches);
+        assert_eq!(decode.done_polls, Some(decode.dispatches));
+        assert_eq!(decode.done_poll_fallbacks, Some(0));
+        assert!(decode.confirm_ms.unwrap() >= 0.0);
+        let decode_reads = decode.done_poll_reads.unwrap();
+        assert!(decode_reads >= decode.dispatches, "{decode_reads}");
+        // One snapshot per dispatch plus the reads after 90 % of the known span.
+        assert!(reads > decode_reads);
+    }
+
+    /// A toggle that never moves costs one polling budget per dispatch and then the plain wait;
+    /// a toggle the backend does not map, or one that reads all ones, keeps the blocking submit.
+    /// The outputs never change.
+    #[test]
+    fn done_poll_falls_back_when_the_toggle_is_stuck_unmapped_or_all_ones() {
+        use aries_ioctl::mock::MockDoneToggle;
+        let pack = synthetic_mxqv8_qwen3_pack(&[2]);
+        let (base_logits, base, _) = done_poll_run(&pack, false, MockDoneToggle::Flip);
+
+        let (logits, stuck, _) = done_poll_run(&pack, true, MockDoneToggle::Stuck);
+        assert_f32_bits(&logits, &base_logits);
+        assert_eq!(stuck.generated_ids, base.generated_ids);
+        let decode = stuck.dispatch.clone().unwrap().decode;
+        assert_eq!(decode.done_polls, Some(0));
+        assert_eq!(decode.done_poll_fallbacks, Some(decode.dispatches));
+
+        for mode in [MockDoneToggle::Unmapped, MockDoneToggle::AllOnes] {
+            let (logits, report, _) = done_poll_run(&pack, true, mode);
+            assert_f32_bits(&logits, &base_logits);
+            assert_eq!(report.generated_ids, base.generated_ids, "{mode:?}");
+            let decode = report.dispatch.clone().unwrap().decode;
+            assert_eq!(decode.done_polls, None, "{mode:?}");
+            assert_eq!(decode.done_poll_fallbacks, None, "{mode:?}");
+        }
+    }
+
+    /// A dispatch seen done on the toggle whose confirming wait fails poisons the arena and
+    /// fails the generation. Teardown then treats it as any unconfirmed dispatch: it waits again
+    /// and releases the cores and DDR only if that wait succeeds.
+    #[test]
+    fn done_poll_failed_confirm_poisons_the_arena_and_keeps_the_dispatch_unconfirmed() {
+        let pack = synthetic_mxqv8_qwen3_pack(&[2]);
+        for (failed_waits, released) in [(1usize, true), (2, false)] {
+            let mock = Arc::new(MockDevice::new());
+            let fault = Arc::new(FaultDevice::new(mock.clone()));
+            let opts = PackLlmOptions {
+                prefill_overlap: false,
+                ..PackLlmOptions::default()
+            };
+            let mut runner = load_on_device_with_options(&pack, &mock, fault.clone(), opts);
+            runner.arena_mut().unwrap().set_done_poll(true);
+            let frees_after_load = FaultDevice::count(&fault.free_calls);
+            fault.events.lock().unwrap().clear();
+            *fault.fail_waits.lock().unwrap() = failed_waits;
+            // A one-token prompt runs every dispatch on the M = 1 path.
+            let err = runner.generate_ids(&[2], 2, false).unwrap_err();
+            assert!(err.to_string().contains("wait_done"), "{err}");
+            assert!(runner.arena_mut().unwrap().ensure_usable().is_err());
+            {
+                let events = fault.events.lock().unwrap();
+                // The failed wait came after the output read of its dispatch.
+                let wait = events
+                    .iter()
+                    .position(|e| matches!(e, DeviceEvent::Wait(..)))
+                    .unwrap();
+                assert!(matches!(events[wait - 1], DeviceEvent::DmaRead(..)));
+            }
+            drop(runner);
+            let unlocked = FaultDevice::count(&fault.unlock_calls) > 0;
+            let freed = FaultDevice::count(&fault.free_calls) > frees_after_load;
+            assert_eq!((unlocked, freed), (released, released), "{failed_waits}");
         }
     }
 
