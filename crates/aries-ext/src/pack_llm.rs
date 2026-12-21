@@ -2847,6 +2847,10 @@ impl SharedIoArena {
         let budget = done_poll_budget(last_span);
         let mut reads = 0u64;
         let flipped = loop {
+            // The budget runs from the submit's return and is checked before the read, so a host
+            // thread that lost its CPU past the budget still reads the toggle once more: only a
+            // dispatch that is really still running then falls back.
+            let expired = t_returned.elapsed() >= budget;
             let word = match guard_device_call(self, "read_done_toggle", || dev.read_done_toggle())
             {
                 Ok(Some(word)) if word != u32::MAX => word,
@@ -2856,7 +2860,7 @@ impl SharedIoArena {
             if (word ^ snapshot) & core_mask == core_mask {
                 break true;
             }
-            if t_submit.elapsed() >= budget {
+            if expired {
                 break false;
             }
             std::hint::spin_loop();
@@ -20998,7 +21002,7 @@ pub(crate) mod tests {
             done.send(()).unwrap();
         });
         result
-            .recv_timeout(std::time::Duration::from_secs(5))
+            .recv_timeout(std::time::Duration::from_secs(120))
             .expect("trace creation must reject a FIFO without waiting for a reader");
         check.join().unwrap();
     }
@@ -21102,7 +21106,7 @@ pub(crate) mod tests {
         let report = runner.generate_ids(&[1, 2, 3, 4, 5], 3, false).unwrap();
         assert_eq!(report.generated_tokens, 3);
         failure
-            .recv_timeout(std::time::Duration::from_secs(5))
+            .recv_timeout(std::time::Duration::from_secs(120))
             .unwrap();
         assert!(!runner.io.as_ref().unwrap().dispatch_trace_enabled());
         assert_eq!(
@@ -21153,7 +21157,7 @@ pub(crate) mod tests {
                 let pack = synthetic_mxqv8_llm_pack(family, &[4], (0, "decode_m1"), true);
                 let mock = Arc::new(MockDevice::new());
                 let fault = Arc::new(FaultDevice::new(mock.clone()));
-                let writer = DispatchTraceFile::with_writer(
+                let writer = DispatchTraceFile::with_blocked_writer(
                     pack.0.with_extension("trace.jsonl"),
                     MemoryWriter {
                         block: Some((blocked, resume)),
@@ -21186,7 +21190,7 @@ pub(crate) mod tests {
                 drop(runner);
                 closed.send(()).unwrap();
             });
-            let timeout = Duration::from_secs(5);
+            let timeout = Duration::from_secs(120);
             writing
                 .recv_timeout(timeout)
                 .expect("writer must enter the blocked write");

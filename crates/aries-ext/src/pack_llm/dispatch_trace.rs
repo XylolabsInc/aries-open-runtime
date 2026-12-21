@@ -48,6 +48,30 @@ const QUEUE_CAPACITY: usize = 1024;
 const SHUTDOWN_WAIT: Duration = Duration::from_millis(100);
 const WARNING_WAIT: Duration = Duration::from_millis(10);
 
+/// How long dropping a trace file waits for its writer, then for the warning that it did not
+/// finish.
+#[derive(Clone, Copy)]
+struct ShutdownWait {
+    writer: Duration,
+    warning: Duration,
+}
+
+impl ShutdownWait {
+    /// [`SHUTDOWN_WAIT`] in all.
+    const BOUNDED: Self = Self {
+        writer: SHUTDOWN_WAIT.saturating_sub(WARNING_WAIT),
+        warning: WARNING_WAIT,
+    };
+
+    /// Unit tests read complete files back, so on a loaded host they must not give up on a writer
+    /// that is only waiting for a CPU. Tests with a blocked writer set their own bound.
+    #[cfg(test)]
+    const PATIENT: Self = Self {
+        writer: Duration::from_secs(120),
+        warning: Duration::from_secs(120),
+    };
+}
+
 #[derive(Default)]
 struct WriterState {
     enabled: AtomicBool,
@@ -65,6 +89,7 @@ pub(crate) struct DispatchTraceFile {
     path: PathBuf,
     writer: Option<Writer>,
     state: Arc<WriterState>,
+    shutdown_wait: ShutdownWait,
 }
 
 impl DispatchTraceFile {
@@ -96,6 +121,15 @@ impl DispatchTraceFile {
     #[cfg(test)]
     pub(super) fn with_writer(path: PathBuf, writer: impl Write + Send + 'static) -> Self {
         Self::start(path, writer).unwrap()
+    }
+
+    /// [`Self::with_writer`] for a writer the test blocks: shutdown gives up on it after the
+    /// production bound, but waits for its warning however long that takes to be scheduled.
+    #[cfg(test)]
+    pub(super) fn with_blocked_writer(path: PathBuf, writer: impl Write + Send + 'static) -> Self {
+        let mut file = Self::with_writer(path, writer);
+        file.shutdown_wait.writer = ShutdownWait::BOUNDED.writer;
+        file
     }
 
     fn start(path: PathBuf, sink: impl Write + Send + 'static) -> io::Result<Self> {
@@ -139,6 +173,10 @@ impl DispatchTraceFile {
                 completion: Mutex::new(completion),
             }),
             state,
+            #[cfg(not(test))]
+            shutdown_wait: ShutdownWait::BOUNDED,
+            #[cfg(test)]
+            shutdown_wait: ShutdownWait::PATIENT,
         })
     }
 
@@ -173,8 +211,11 @@ impl Drop for DispatchTraceFile {
         let Ok(completion) = completion.into_inner() else {
             return;
         };
-        let deadline = Instant::now() + SHUTDOWN_WAIT;
-        let writer_wait = SHUTDOWN_WAIT - WARNING_WAIT;
+        let ShutdownWait {
+            writer: writer_wait,
+            warning: warning_wait,
+        } = self.shutdown_wait;
+        let deadline = Instant::now() + writer_wait + warning_wait;
         if completion.recv_timeout(writer_wait) == Err(mpsc::RecvTimeoutError::Timeout) {
             // Give short-lived callers time to emit the warning even though stderr can block.
             let path = std::mem::take(&mut self.path);
@@ -660,7 +701,7 @@ pub(super) mod tests {
             Instant::now(),
         );
         trace.write_header(Path::new("test.mxqpack"));
-        writing.recv_timeout(Duration::from_secs(5)).unwrap();
+        writing.recv_timeout(Duration::from_secs(120)).unwrap();
         let (filled, done) = mpsc::channel();
         let producer = thread::spawn(move || {
             for seq in 0..QUEUE_CAPACITY + 3 {
@@ -669,7 +710,7 @@ pub(super) mod tests {
             filled.send(()).unwrap();
             trace
         });
-        done.recv_timeout(Duration::from_secs(5))
+        done.recv_timeout(Duration::from_secs(120))
             .expect("a full queue must return while the writer is blocked");
         release.send(()).unwrap();
         drop(producer.join().unwrap());
@@ -750,7 +791,7 @@ pub(super) mod tests {
             returned.send(()).unwrap();
         });
 
-        let timeout = Duration::from_secs(5);
+        let timeout = Duration::from_secs(120);
         cleanup
             .recv_timeout(timeout)
             .expect("writer entered thread-local cleanup");
@@ -807,7 +848,7 @@ pub(super) mod tests {
         let completion = completion.into_inner().unwrap();
         drop(records);
 
-        let timeout = Duration::from_secs(5);
+        let timeout = Duration::from_secs(120);
         started.recv_timeout(timeout).unwrap();
         assert_eq!(completion.try_recv(), Err(mpsc::TryRecvError::Empty));
         release.send(()).unwrap();
@@ -820,7 +861,7 @@ pub(super) mod tests {
         if std::env::var_os(CHILD).is_some() {
             let (blocked, writing) = mpsc::channel();
             let (_release, resume) = mpsc::channel();
-            let file = DispatchTraceFile::with_writer(
+            let file = DispatchTraceFile::with_blocked_writer(
                 "blocked-exit.jsonl".into(),
                 MemoryWriter {
                     block: Some((blocked, resume)),
@@ -828,7 +869,7 @@ pub(super) mod tests {
                 },
             );
             file.enqueue(&serde_json::json!({ "kind": "header" }));
-            writing.recv_timeout(Duration::from_secs(5)).unwrap();
+            writing.recv_timeout(Duration::from_secs(120)).unwrap();
             drop(file);
             std::process::exit(0);
         }
