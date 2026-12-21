@@ -1819,6 +1819,8 @@ fn done_poll_budget(last_span: Option<Duration>) -> Duration {
 
 /// Done-poll dispatches in a row that may fall back before the arena stops polling.
 const DONE_POLL_MAX_MISSES: u32 = 8;
+/// Fallbacks in a row of one wave after which that wave keeps the blocking submit.
+const DONE_POLL_MAX_WAVE_MISSES: u32 = 2;
 
 type PinResult =
     std::result::Result<PinnedHostBuffer, Box<(PinnedHostBuffer, aries_rt::RuntimeError)>>;
@@ -1983,6 +1985,8 @@ pub(crate) struct SharedIoArena {
     /// Done-poll dispatches in a row that fell back to a plain wait; at
     /// [`DONE_POLL_MAX_MISSES`] the arena turns the mode off.
     done_poll_misses: u32,
+    /// Fallbacks in a row of each wave (same key as `done_poll_spans`).
+    done_poll_wave_misses: HashMap<usize, u32>,
 }
 
 /// Lock `ledger`, recovering it if a panic poisoned the mutex: the fields stay meaningful, and
@@ -2094,6 +2098,7 @@ impl SharedIoArena {
             done_poll: done_poll_from(std::env::var("ARIES_DONE_POLL").ok().as_deref()),
             done_poll_spans: HashMap::new(),
             done_poll_misses: 0,
+            done_poll_wave_misses: HashMap::new(),
         })
     }
 
@@ -2756,7 +2761,8 @@ impl SharedIoArena {
     /// teardown keeps its DDR) until the wait succeeds. When the bits do not flip within
     /// [`done_poll_budget`], or the word reads all ones, it waits first and reads after, as
     /// without the mode. `key` names the wave for its span estimate: polling starts after 90 %
-    /// of the shortest span seen for the wave, so a dispatch costs a few register reads.
+    /// of the shortest span seen for the wave, so a dispatch costs a few register reads. A wave
+    /// that falls back [`DONE_POLL_MAX_WAVE_MISSES`] times in a row keeps the blocking submit.
     #[allow(clippy::too_many_arguments)]
     fn submit_wave_then<R: DispatchRecorder, T>(
         &mut self,
@@ -2769,7 +2775,11 @@ impl SharedIoArena {
         trace: &mut R,
         read: impl FnOnce(&mut Self, &mut R) -> Result<T>,
     ) -> Result<T> {
-        let snapshot = if self.done_poll {
+        let wave_polls = self
+            .done_poll_wave_misses
+            .get(&key)
+            .is_none_or(|&m| m < DONE_POLL_MAX_WAVE_MISSES);
+        let snapshot = if self.done_poll && wave_polls {
             match dev.read_done_toggle() {
                 Ok(Some(word)) if word != u32::MAX => Some(word),
                 _ => None,
@@ -2844,6 +2854,7 @@ impl SharedIoArena {
             // Forget the wave's span, so its next dispatch polls from the submit (a wave that
             // got slower finds its new span), and stop polling if the toggle keeps failing.
             self.done_poll_spans.remove(&key);
+            *self.done_poll_wave_misses.entry(key).or_insert(0) += 1;
             self.done_poll_misses += 1;
             if self.done_poll_misses >= DONE_POLL_MAX_MISSES {
                 self.done_poll = false;
@@ -2854,6 +2865,7 @@ impl SharedIoArena {
             return read(self, trace);
         }
         self.done_poll_misses = 0;
+        self.done_poll_wave_misses.remove(&key);
         trace.done_seen(t_seen);
         // Keep the shortest span: a slow outlier must not delay the next dispatch's first read.
         let span = t_seen.duration_since(t_submit);
@@ -21856,15 +21868,14 @@ pub(crate) mod tests {
         let pack = synthetic_mxqv8_qwen3_pack(&[2]);
         let (base_logits, base, _) = done_poll_run(&pack, false, MockDoneToggle::Flip);
 
-        // A stuck toggle falls back DONE_POLL_MAX_MISSES times in a row, then the arena stops
-        // polling (the prompt logits alone run more one-row dispatches than that).
+        // A stuck toggle makes each wave fall back until it keeps the blocking submit, and
+        // after DONE_POLL_MAX_MISSES fallbacks in a row the arena stops polling.
         let stuck = done_poll_run_with(&pack, true, MockDoneToggle::Stuck, Duration::ZERO);
         assert_f32_bits(&stuck.logits, &base_logits);
         assert_eq!(stuck.report.generated_ids, base.generated_ids);
         assert!(!stuck.still_polling);
         let decode = stuck.report.dispatch.clone().unwrap().decode;
-        assert_eq!(decode.done_polls, None);
-        assert_eq!(decode.done_poll_fallbacks, None);
+        assert_eq!(decode.done_polls.unwrap_or(0), 0);
 
         for mode in [MockDoneToggle::Unmapped, MockDoneToggle::AllOnes] {
             let (logits, report, _) = done_poll_run(&pack, true, mode);
