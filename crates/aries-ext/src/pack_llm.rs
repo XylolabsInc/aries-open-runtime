@@ -4793,6 +4793,120 @@ fn validate_v8_variants_before_load(
     Ok(decode_exec_mode)
 }
 
+/// Refusal of a subgraph whose resident span in `bank` is over the per-bank cap. Under the budget
+/// it tells the user which ways the pack can still load.
+fn over_bank_cap_error(
+    name: &str,
+    bank: usize,
+    aligned: u64,
+    bank_cap: BankCap,
+) -> ExtRuntimeError {
+    let cap_mib = bank_cap.per_bank() / (1024 * 1024);
+    let hint = if bank_cap == BankCap::Budget && aligned <= LEGACY_BANK_RESIDENT_BYTES {
+        format!(
+            ". aries-open-runtime {} does not know this pack. Published `_4core` packs patched after this release need a newer aries-open-runtime: look for the version on the pack's model card. To load a pack you trust with this version, set {LEGACY_BANK_SPAN_ENV}=1",
+            env!("CARGO_PKG_VERSION")
+        )
+    } else {
+        String::new()
+    };
+    ExtRuntimeError::Validation(format!(
+        "{name}: bank {bank} resident DDR allocation ({aligned} B) exceeds {cap_mib} MiB per-bank cap{hint}"
+    ))
+}
+
+/// Check one subgraph's resident spans, without its shared I/O regions (`io_addrs`), against
+/// `bank_cap`. `announce` prints a line for each span that only the legacy cap allows.
+fn check_resident_bank_spans(
+    name: &str,
+    archive: &MxqArchive,
+    exec_mode: CoreMode,
+    io_addrs: &[u64],
+    bank_cap: BankCap,
+    announce: bool,
+) -> Result<()> {
+    let per_bank_cap = bank_cap.per_bank();
+    let resident_windows = archive.resident_bank_windows(exec_mode, io_addrs);
+    let mut resident_active = 0u64;
+    let mut resident_total = 0u64;
+    for (b, win) in resident_windows.iter().enumerate() {
+        if let Some((start, end)) = *win {
+            let len = end.saturating_sub(start);
+            if len > 0 {
+                let aligned = BankAllocator::aligned_span(len)?;
+                if aligned > per_bank_cap {
+                    return Err(over_bank_cap_error(name, b, aligned, bank_cap));
+                }
+                if announce
+                    && aligned > MAX_BANK_RESIDENT_BYTES
+                    && let BankCap::Legacy(why) = bank_cap
+                {
+                    eprintln!(
+                        "aries-ext: {name}: bank {b} resident {aligned} B is over the 56 MiB budget; allowed for a pre-budget pack ({why})"
+                    );
+                }
+                resident_active += 1;
+                resident_total = resident_total.checked_add(aligned).ok_or_else(|| {
+                    ExtRuntimeError::Validation(format!("{name}: resident DDR total overflow"))
+                })?;
+            }
+        }
+    }
+    let resident_cap = if resident_active > 1 {
+        4 * per_bank_cap
+    } else {
+        per_bank_cap
+    };
+    if resident_total > resident_cap {
+        return Err(ExtRuntimeError::Validation(format!(
+            "{name}: aggregate resident DDR allocation ({resident_total} B) exceeds {} MiB cap",
+            resident_cap / (1024 * 1024)
+        )));
+    }
+    Ok(())
+}
+
+/// Check every subgraph of an LLM pack against its per-bank cap before the device is opened. The
+/// oversized shards are in `lm_head`, which loads last, so the check in `load_subgraph_archive`
+/// alone would refuse a pack only after its layers were in device memory. That check still covers
+/// what this one leaves to it: entries that do not parse, and compressed or chunked entries no
+/// larger than the cap.
+pub(crate) fn check_pack_bank_spans(reader: &MxqPackArchive, backend: &PackBackend) -> Result<()> {
+    if matches!(backend, PackBackend::CpuSim) {
+        return Ok(());
+    }
+    let bank_cap = bank_resident_cap(reader);
+    for ent in &reader.manifest().entries {
+        if ent.kind != EntryKind::MxqSubgraph {
+            continue;
+        }
+        let owned;
+        let bytes = match reader.entry_zero_copy_slice(&ent.name)? {
+            Some(slice) => slice,
+            None if ent.raw_len > bank_cap.per_bank() => {
+                owned = reader.read_entry(&ent.name)?;
+                owned.as_slice()
+            }
+            None => continue,
+        };
+        let Ok(archive) = MxqArchive::parse(bytes) else {
+            continue;
+        };
+        let Some((input, output)) = archive
+            .bundles
+            .first()
+            .and_then(|b| b.inputs.first().zip(b.outputs.first()))
+        else {
+            continue;
+        };
+        let exec_mode = select_pack_exec_mode(&archive);
+        let io_addrs =
+            [input, output].map(|desc| desc.addr_for_mode(exec_mode).unwrap_or(ARIES_DRAM_BASE));
+        check_resident_bank_spans(&ent.name, &archive, exec_mode, &io_addrs, bank_cap, false)?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn load_subgraph_archive(
     name: &str,
@@ -5037,52 +5151,14 @@ fn load_subgraph_archive(
     // Enforce the whole-resident 56 MiB per-bank / 224 MiB 4-bank allocation cap (including
     // weights, params, all variant instruction streams, and 64 KiB BankAllocator rounding) BEFORE
     // allocating device DDR. Published pre-budget packs use the legacy cap (see `BankCap`).
-    let per_bank_cap = bank_cap.per_bank();
-    let resident_windows = archive.resident_bank_windows(exec_mode, &[in_compiled, out_compiled]);
-    let mut resident_active = 0u64;
-    let mut resident_total = 0u64;
-    for (b, win) in resident_windows.iter().enumerate() {
-        if let Some((start, end)) = *win {
-            let len = end.saturating_sub(start);
-            if len > 0 {
-                let aligned = BankAllocator::aligned_span(len)?;
-                if aligned > per_bank_cap {
-                    let hint = match bank_cap {
-                        BankCap::Budget if aligned <= LEGACY_BANK_RESIDENT_BYTES => format!(
-                            "; a pack built before the 56 MiB budget (2026-12-18) can load with {LEGACY_BANK_SPAN_ENV}=1"
-                        ),
-                        _ => String::new(),
-                    };
-                    return Err(ExtRuntimeError::Validation(format!(
-                        "{name}: bank {b} resident DDR allocation ({aligned} B) exceeds {} MiB per-bank cap{hint}",
-                        per_bank_cap / (1024 * 1024)
-                    )));
-                }
-                if aligned > MAX_BANK_RESIDENT_BYTES
-                    && let BankCap::Legacy(why) = bank_cap
-                {
-                    eprintln!(
-                        "aries-ext: {name}: bank {b} resident {aligned} B is over the 56 MiB budget; allowed for a pre-budget pack ({why})"
-                    );
-                }
-                resident_active += 1;
-                resident_total = resident_total.checked_add(aligned).ok_or_else(|| {
-                    ExtRuntimeError::Validation(format!("{name}: resident DDR total overflow"))
-                })?;
-            }
-        }
-    }
-    let resident_cap = if resident_active > 1 {
-        4 * per_bank_cap
-    } else {
-        per_bank_cap
-    };
-    if resident_total > resident_cap {
-        return Err(ExtRuntimeError::Validation(format!(
-            "{name}: aggregate resident DDR allocation ({resident_total} B) exceeds {} MiB cap",
-            resident_cap / (1024 * 1024)
-        )));
-    }
+    check_resident_bank_spans(
+        name,
+        archive,
+        exec_mode,
+        &[in_compiled, out_compiled],
+        bank_cap,
+        true,
+    )?;
 
     let raw_windows = archive.resident_bank_windows(exec_mode, &skip_io);
     let active_banks: Vec<(usize, u64, u64)> = raw_windows
@@ -10405,6 +10481,8 @@ impl Gemma4PackRunner {
             )));
         }
 
+        check_pack_bank_spans(&reader, &opts.backend)?;
+
         let Gemma4Dimensions {
             cfg,
             max_inter,
@@ -13902,6 +13980,8 @@ impl PackLlmRunner {
         prepare: impl FnOnce(&PackLlmOptions) -> Result<()>,
     ) -> Result<Self> {
         let trace_file = opts.create_dispatch_trace_file()?;
+        // `prepare` may put sidecars on the device, so refuse an over-budget LLM pack first.
+        check_pack_bank_spans(&MxqPackArchive::open(pack_path)?, &opts.backend)?;
         prepare(&opts)?;
         Self::load_with_trace_file(pack_path, opts, trace_file)
     }
@@ -19315,7 +19395,10 @@ pub(crate) mod tests {
         ];
         let bank_w_pages = (weights.len() as u64 / 4).div_ceil(4096) * 4096;
         let params_pages = (params.len() as u64).div_ceil(4096) * 4096;
-        let p_addr = ARIES_DRAM_BASE + io_hole_bytes + bank_w_pages.max(0x4000);
+        let p_addr = ARIES_DRAM_BASE
+            + io_hole_bytes
+            + bank_w_pages.max(0x4000)
+            + SYNTH_PARAMS_GAP.with(std::cell::Cell::get);
         let isa_base_addr = p_addr + params_pages.max(0x2000);
 
         let write_loc = |buf: &mut Vec<u8>, addr: u64| {
@@ -19665,6 +19748,10 @@ pub(crate) mod tests {
         /// With [`SYNTH_FULL_RELOC`]: patch each local stream's input word against the output
         /// base, a reference a second-slot copy would move by the wrong delta.
         static SYNTH_MISBASED_IN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Unused bytes `build_synthetic_gemm_variants_global8_mxq` leaves in bank 0 before the
+        /// params, to make a small subgraph span more than the per-bank cap.
+        /// `synthetic_mxqv8_llm_pack_bits` applies it to `lm_head` only.
+        static SYNTH_PARAMS_GAP: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     }
 
     /// Write one reloc patch (`base`, list-0 words) in the MXQ layout.
@@ -19850,6 +19937,10 @@ pub(crate) mod tests {
                 tile[320..384].fill(1);
                 tile[496] = 15;
             }
+            let gap = SYNTH_PARAMS_GAP.with(std::cell::Cell::get);
+            if name != "lm_head.mxq" {
+                SYNTH_PARAMS_GAP.with(|g| g.set(0));
+            }
             let mxq = build_synthetic_gemm_variants_global8_mxq(
                 k as u32,
                 n as u32,
@@ -19862,6 +19953,7 @@ pub(crate) mod tests {
                 0x10_0000,
                 a16,
             );
+            SYNTH_PARAMS_GAP.with(|g| g.set(gap));
             SynthEntry::mxq(name, mxq)
         };
         let embed: Vec<f32> = (0..vocab * h)
@@ -19919,6 +20011,76 @@ pub(crate) mod tests {
                 FLAG_HAS_BATCHED_PREFILL
             },
         )
+    }
+
+    /// Packs whose `lm_head` is over the per-bank cap and whose layers are not.
+    #[test]
+    fn unknown_over_budget_pack_is_refused_before_any_device_memory() {
+        // The opt-in variable is read from the environment, so its half runs in a child process.
+        const CHILD: &str = "ARIES_TEST_LEGACY_BANK_SPAN_CHILD";
+        let opted_in = std::env::var_os(CHILD).is_some();
+        if !opted_in {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .env(CHILD, "1")
+                .env(LEGACY_BANK_SPAN_ENV, "1")
+                .args(["--exact", "--nocapture"])
+                .arg(std::thread::current().name().unwrap())
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{stderr}");
+            assert_eq!(
+                stderr.matches("lm_head.mxq: bank 0 resident").count(),
+                3,
+                "one line per loaded pack: {stderr}"
+            );
+        }
+        for family in [ArchFamily::Qwen3, ArchFamily::Llama3, ArchFamily::Gemma4] {
+            SYNTH_PARAMS_GAP.with(|g| g.set(MAX_BANK_RESIDENT_BYTES));
+            let pack = synthetic_mxqv8_llm_pack(family, &[4], (0, "decode_m1"), true);
+            SYNTH_PARAMS_GAP.with(|g| g.set(0));
+            let mock = Arc::new(MockDevice::new());
+            let prepared = std::cell::Cell::new(false);
+            TEST_MOCK_DEVICE.with(|d| *d.borrow_mut() = Some(mock.clone()));
+            let result = PackLlmRunner::load_with_prepare(
+                &pack.0,
+                PackLlmOptions {
+                    backend: PackBackend::Mock,
+                    max_seq_len: 32,
+                    ..PackLlmOptions::default()
+                },
+                |_| {
+                    prepared.set(true);
+                    Ok(())
+                },
+            );
+            TEST_MOCK_DEVICE.with(|d| *d.borrow_mut() = None);
+            if opted_in {
+                result.unwrap_or_else(|e| panic!("{family:?}: {e}"));
+                assert!(prepared.get() && mock.stats().ddr_alloc_count > 0);
+                continue;
+            }
+            let err = result
+                .err()
+                .expect("over-budget pack must be refused")
+                .to_string();
+            for part in [
+                "lm_head.mxq: bank 0",
+                "exceeds 56 MiB per-bank cap",
+                concat!(
+                    "aries-open-runtime ",
+                    env!("CARGO_PKG_VERSION"),
+                    " does not know this pack"
+                ),
+                "need a newer aries-open-runtime",
+                "model card",
+                "ARIES_ALLOW_LEGACY_BANK_SPAN=1",
+            ] {
+                assert!(err.contains(part), "{family:?}: {part:?} not in {err}");
+            }
+            assert!(!prepared.get(), "{family:?}: sidecars were prepared");
+            assert_eq!(mock.stats().ddr_alloc_count, 0, "{family:?}");
+        }
     }
 
     /// Load `pack` on `dev` (installed as the `Mock` backend device for this thread) and install
@@ -24705,6 +24867,10 @@ pub(crate) mod tests {
         assert!(err_cap.to_string().contains("per-bank cap"), "{err_cap}");
         assert!(
             err_cap.to_string().contains(LEGACY_BANK_SPAN_ENV),
+            "{err_cap}"
+        );
+        assert!(
+            err_cap.to_string().contains(env!("CARGO_PKG_VERSION")),
             "{err_cap}"
         );
 
