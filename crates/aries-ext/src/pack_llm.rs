@@ -2100,7 +2100,6 @@ pub(crate) struct DispatchLedger {
 
 impl SharedIoArena {
     /// Physical `(input, output)` DDR bases of the arena.
-    #[cfg(test)]
     pub(crate) fn phys(&self) -> (u64, u64) {
         (self.in_phy, self.out_phy)
     }
@@ -2188,6 +2187,12 @@ impl SharedIoArena {
     #[cfg(test)]
     pub(crate) fn set_done_poll(&mut self, on: bool) {
         self.done_poll = on;
+    }
+
+    /// Waves done-poll mode holds a span estimate for (tests).
+    #[cfg(test)]
+    pub(crate) fn done_poll_waves(&self) -> usize {
+        self.done_poll_spans.len()
     }
 
     /// Whether done-poll mode is still on (tests).
@@ -2736,6 +2741,139 @@ impl SharedIoArena {
             }
         }
         Ok(())
+    }
+
+    /// Run one row through a projection whose instruction streams were just relocated: write
+    /// the streams to their slot, then the input and the IMEM bootstraps, submit, and read and
+    /// dequantize the output, all through the shared bank-0 I/O buffers. The previous dispatch
+    /// is confirmed before this starts, so nothing runs from the slot while it is rewritten.
+    pub(crate) fn dispatch_dynamic_expert(
+        &mut self,
+        dev: &dyn AriesDevice,
+        call: &DynamicExpertCall<'_>,
+        x_f32: &[f32],
+        dst: &mut [f32],
+        npu_ns: &mut u64,
+    ) -> Result<()> {
+        let name = call.name;
+        self.ensure_usable()?;
+        if x_f32.len() < call.k || dst.len() < call.n {
+            return Err(ExtRuntimeError::Validation(format!(
+                "{name}: buffers of {} and {} elements for a {} to {} projection",
+                x_f32.len(),
+                dst.len(),
+                call.k,
+                call.n
+            )));
+        }
+        if call.in_bytes > self.in_pin.len() || call.out_bytes > self.out_pin.len() {
+            return Err(ExtRuntimeError::Validation(format!(
+                "{name}: transfers of {} and {} B exceed the shared I/O buffers ({} and {} B)",
+                call.in_bytes,
+                call.out_bytes,
+                self.in_pin.len(),
+                self.out_pin.len(),
+            )));
+        }
+        validate_imem_boots_for_mode(name, call.exec_mode, call.imem_boots)?;
+        let mut core_mask = 0u32;
+        let mut imem_writes: Vec<(u64, &[u8])> = Vec::with_capacity(call.imem_boots.len());
+        if matches!(call.exec_mode, CoreMode::Global4 | CoreMode::Global8) {
+            for (seq, boot) in call.imem_boots {
+                let addr = core_seq_to_imem_addr(*seq).ok_or_else(|| {
+                    ExtRuntimeError::Validation(format!("{name}: invalid core seq {seq}"))
+                })?;
+                imem_writes.push((addr, boot.as_slice()));
+                if matches!(*seq, 0 | 5) {
+                    core_mask |= 1u32 << seq;
+                }
+            }
+        } else {
+            let seq = LOCAL_CORES[0];
+            let addr = core_seq_to_imem_addr(seq).expect("local core IMEM");
+            imem_writes.push((addr, call.imem_boots[0].1.as_slice()));
+            core_mask |= 1u32 << seq;
+        }
+
+        let counters = self.counters.clone();
+        for (addr, bytes) in call.streams {
+            if let Err(e) = upload_ddr_init(dev, *addr, bytes) {
+                let msg = format!("{name}: instruction upload at 0x{addr:010x} failed: {e}");
+                self.mark_aborted(msg.clone());
+                return Err(ExtRuntimeError::Validation(msg));
+            }
+        }
+
+        let in_phy = self.in_phy;
+        let out_phy = self.out_phy;
+        let threads = self.dma_threads;
+        let (inv_ratio, dma_res) = {
+            let in_buf = self.in_buf_for_len(call.in_bytes)?;
+            let buf = &mut in_buf.as_mut_slice()[..call.in_bytes];
+            let x = &x_f32[..call.k];
+            let t_quant = Instant::now();
+            let inv_ratio = if call.w6 {
+                quantize_input_dynamic_a16_w6(x, call.in_scale, call.max_w_l2, buf)
+            } else if call.in_is_16 {
+                quantize_input_dynamic_a16(x, call.in_scale, call.max_w_l2, buf)
+            } else {
+                quantize_input_dynamic(x, call.in_scale, buf)
+            };
+            counters.quant_since(t_quant);
+            let t_io = Instant::now();
+            let res = arena_write(in_buf, in_phy, call.in_bytes, threads);
+            counters.dma_in_since(t_io);
+            (inv_ratio, res)
+        };
+        if let Err(e) = dma_res {
+            let msg = format!("{name}: input DMA write failed: {e}");
+            self.mark_aborted(msg.clone());
+            e.resume_panic();
+            return Err(ExtRuntimeError::Validation(msg));
+        }
+        let t_imem = Instant::now();
+        self.upload_imem_batch(dev, &imem_writes)?;
+        counters.imem_since(t_imem);
+
+        self.submit_wave_then(
+            dev,
+            call.wave_key,
+            core_mask,
+            call.timeout_ms,
+            name,
+            npu_ns,
+            &mut (),
+            |io, _| {
+                let t_io = Instant::now();
+                let dma_res = {
+                    let (buf, exact_len) = io.out_buf_for_len(call.out_bytes)?;
+                    arena_read(buf, out_phy, call.out_bytes, threads).map(|()| exact_len)
+                };
+                counters.dma_out_since(t_io);
+                let exact_len = match dma_res {
+                    Ok(len) => len,
+                    Err(e) => {
+                        let msg = format!("{name}: output DMA read failed: {e}");
+                        io.mark_aborted(msg.clone());
+                        e.resume_panic();
+                        return Err(ExtRuntimeError::Validation(msg));
+                    }
+                };
+                let pin = exact_len
+                    .and_then(|len| io.out_exact_pins.get(&len))
+                    .unwrap_or(&io.out_pin);
+                let raw = &pin.as_slice()[..call.out_bytes];
+                let t_deq = Instant::now();
+                let dst = &mut dst[..call.n];
+                if call.out_is_16 {
+                    dequant_o16_into(raw, call.n, call.out_scales, inv_ratio, dst);
+                } else {
+                    dequant_into(raw, call.out_scales, inv_ratio, dst);
+                }
+                counters.dequant_since(t_deq);
+                Ok(())
+            },
+        )
     }
 
     fn stage_wave(
@@ -3606,6 +3744,29 @@ fn validate_shared_batched_inputs(shards: &[ResidentSubgraph], m_rows: usize) ->
         }
     }
     Ok(())
+}
+
+/// One call of [`SharedIoArena::dispatch_dynamic_expert`].
+pub(crate) struct DynamicExpertCall<'a> {
+    pub(crate) name: &'a str,
+    /// Names the dispatch to the done-poll span estimate. It must stay the same from call to
+    /// call and differ from every other wave's.
+    pub(crate) wave_key: usize,
+    pub(crate) exec_mode: CoreMode,
+    /// Relocated instruction streams and the DDR addresses they go to.
+    pub(crate) streams: &'a [(u64, Vec<u8>)],
+    pub(crate) imem_boots: &'a [(usize, Vec<u8>)],
+    pub(crate) k: usize,
+    pub(crate) n: usize,
+    pub(crate) in_is_16: bool,
+    pub(crate) out_is_16: bool,
+    pub(crate) w6: bool,
+    pub(crate) in_bytes: usize,
+    pub(crate) out_bytes: usize,
+    pub(crate) in_scale: f32,
+    pub(crate) max_w_l2: f32,
+    pub(crate) out_scales: &'a [f32],
+    pub(crate) timeout_ms: u32,
 }
 
 pub(crate) fn validate_imem_boots_for_mode(
@@ -6124,6 +6285,77 @@ pub(crate) fn has_proj_entry(reader: &MxqPackArchive, base_name: &str) -> bool {
         || manifest
             .find_entry(&format!("{base_name}_s0.mxq"))
             .is_some()
+}
+
+/// Check on the host that projection `base_name` is in the pack and maps `k` inputs to `n`
+/// outputs, so a runner can refuse a pack before it allocates device memory.
+pub(crate) fn validate_proj_entry(
+    reader: &MxqPackArchive,
+    base_name: &str,
+    k: usize,
+    n: usize,
+) -> Result<()> {
+    let single = format!("{base_name}.mxq");
+    let shards: Vec<String> = if reader.manifest().find_entry(&single).is_some() {
+        vec![single.clone()]
+    } else {
+        (0..64)
+            .map(|si| format!("{base_name}_s{si}.mxq"))
+            .take_while(|name| reader.manifest().find_entry(name).is_some())
+            .collect()
+    };
+    if shards.is_empty() {
+        return Err(ExtRuntimeError::EntryNotFound(single));
+    }
+    let mut outputs = 0usize;
+    for name in &shards {
+        let owned;
+        let bytes = match reader.entry_zero_copy_slice(name)? {
+            Some(slice) => slice,
+            None => {
+                owned = reader.read_entry(name)?;
+                owned.as_slice()
+            }
+        };
+        let archive = MxqArchive::parse(bytes)?;
+        validate_subgraph_activations(
+            name,
+            &archive,
+            reader.has_required_feature(FEATURE_A16_S8S8_V1),
+            reader.has_required_feature(FEATURE_BATCHED_GEMM_V1),
+            reader.has_required_feature(FEATURE_W6_PLANES_V1),
+        )?;
+        let (input, output) = archive
+            .bundles
+            .first()
+            .and_then(|b| Some((b.inputs.first()?, b.outputs.first()?)))
+            .ok_or_else(|| {
+                ExtRuntimeError::Validation(format!("{name}: missing bundle, input or output"))
+            })?;
+        let k_dev = if archive.graph.w6_planes.is_some() {
+            k.saturating_mul(2)
+        } else {
+            k
+        };
+        if input.checked_logical_elements() != Some(k_dev) {
+            return Err(ExtRuntimeError::Validation(format!(
+                "{name}: input shape {:?}, expected {k_dev} elements",
+                input.logical_shape
+            )));
+        }
+        outputs = checked_dimension(
+            output
+                .checked_logical_elements()
+                .and_then(|n| outputs.checked_add(n)),
+            name,
+        )?;
+    }
+    if outputs != n {
+        return Err(ExtRuntimeError::Validation(format!(
+            "{base_name}: output dimension {outputs}, expected {n}"
+        )));
+    }
+    Ok(())
 }
 
 /// Inspect all `MxqSubgraph` entries in a `batched_gemm_v1` pack to compute the exact
@@ -19721,6 +19953,18 @@ pub(crate) mod tests {
                     let (hi, lo) = enc_dma2d(5, 40, 42, 42, 43, 41, 42, 0, 8);
                     push_inst(&mut lbytes, hi, lo);
                     push_inst(&mut lbytes, 0x7c00_0000, 0);
+                    // After the halt: a MOVI and a DMA word per weight bank and for the parameters.
+                    let weight_refs = SYNTH_WEIGHT_REFS.with(std::cell::Cell::get);
+                    let refs: Vec<u64> = w_addrs.into_iter().chain([p_addr]).collect();
+                    if weight_refs {
+                        for &addr in &refs {
+                            let (hi, lo) = enc_movi(17, addr as u32);
+                            push_inst(&mut lbytes, hi, lo);
+                            let bank = (addr >> 32) as u8 & 0xf;
+                            let (hi, lo) = enc_dma2d(0, 17, 18, 18, 19, 16, 18, bank, 0);
+                            push_inst(&mut lbytes, hi, lo);
+                        }
+                    }
                     lbytes.resize(4096, 0);
 
                     write_blob_head(&mut out, 0xFF40, laddr, &lbytes);
@@ -19747,7 +19991,15 @@ pub(crate) mod tests {
                         out.extend_from_slice(&kind.to_le_bytes());
                         out.extend_from_slice(&MXQ_SENTINEL);
                     }
-                    if SYNTH_FULL_RELOC.with(std::cell::Cell::get) {
+                    if weight_refs {
+                        out.extend_from_slice(&(2 + refs.len() as u32).to_le_bytes());
+                        push_patch(&mut out, in_addr, [&[9], &[13], &[]]);
+                        push_patch(&mut out, out_addr, [&[15], &[], &[18]]);
+                        for (i, &addr) in refs.iter().enumerate() {
+                            let word = 20 + 2 * i as u32;
+                            push_patch(&mut out, addr, [&[word], &[word + 1], &[]]);
+                        }
+                    } else if SYNTH_FULL_RELOC.with(std::cell::Cell::get) {
                         out.extend_from_slice(&2u32.to_le_bytes());
                         if SYNTH_MISBASED_IN.with(std::cell::Cell::get) {
                             push_patch(&mut out, in_addr, [&[], &[], &[]]);
@@ -19808,7 +20060,9 @@ pub(crate) mod tests {
                     out.extend_from_slice(&kind.to_le_bytes());
                     out.extend_from_slice(&MXQ_SENTINEL);
                 }
-                if SYNTH_FULL_RELOC.with(std::cell::Cell::get) {
+                if SYNTH_FULL_RELOC.with(std::cell::Cell::get)
+                    || SYNTH_WEIGHT_REFS.with(std::cell::Cell::get)
+                {
                     out.extend_from_slice(&4u32.to_le_bytes());
                     for c in 0..4usize {
                         let at = 10 + 3 * c as u32;
@@ -19884,6 +20138,9 @@ pub(crate) mod tests {
         /// Make `build_synthetic_gemm_variants_global8_mxq` emit reloc patches for every address
         /// a stream holds (input, output, local streams), as compiled packs do.
         static SYNTH_FULL_RELOC: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+        /// Also hold, and relocate, the address of every weight bank and of the parameters in each
+        /// local stream, for [`weight_reading_gemm_hook`]. Implies [`SYNTH_FULL_RELOC`].
+        static SYNTH_WEIGHT_REFS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// Load without the relocation table check, for the tests of the refusals behind it.
         pub(crate) static SKIP_RELOC_CHECK: std::cell::Cell<bool> =
             const { std::cell::Cell::new(false) };
@@ -19918,8 +20175,88 @@ pub(crate) mod tests {
         out.extend_from_slice(&aries_mxq::MXQ_SENTINEL);
     }
 
-    /// Fills every local core's output range with bytes derived from the exact input bytes its
-    /// stream loads. Every address comes from the relocated MOVI words themselves (bootstrap -> controller -> local streams ->
+    /// Requantization parameters for `n` outputs of a synthetic A16/O16 GEMM.
+    pub(crate) fn synthetic_gemm_params(n: usize, shift: u8) -> Vec<u8> {
+        let mut params = vec![0u8; n.div_ceil(64) * 512];
+        for tile in params.as_chunks_mut::<512>().0 {
+            tile[192..256].fill(1);
+            tile[320..384].fill(1);
+            tile[496] = shift;
+        }
+        params
+    }
+
+    /// One-row Global8 A16/O16 W8 GEMM with weights in all four banks, whose streams name the
+    /// weights and parameters they use, so [`weight_reading_gemm_hook`] can compute it.
+    pub(crate) fn synthetic_global8_gemm(
+        k: usize,
+        n: usize,
+        weights: &[u8],
+        params: &[u8],
+        out_scale: f32,
+    ) -> Vec<u8> {
+        SYNTH_WEIGHT_REFS.with(|f| f.set(true));
+        let mxq = build_synthetic_gemm_variants_global8_mxq(
+            k as u32,
+            n as u32,
+            weights,
+            params,
+            &vec![out_scale; n],
+            &[],
+            (0, "decode_m1", CoreMode::Global8),
+            "planar_tile_major",
+            0x10_0000,
+            true,
+        );
+        SYNTH_WEIGHT_REFS.with(|f| f.set(false));
+        mxq
+    }
+
+    /// Compute for [`synthetic_global8_gemm`] projections that follows the relocated words from
+    /// the IMEM bootstrap to the input, output, weight and parameter addresses, and multiplies
+    /// what it finds there. A stream left pointing at another projection or expert gives that
+    /// one's output.
+    pub(crate) fn weight_reading_gemm_hook() -> aries_ioctl::MockComputeHook {
+        fn word(mem: &aries_ioctl::MockMemorySpace, addr: u64, word: u64) -> u32 {
+            let mut b = [0u8; 4];
+            mem.read(addr + word * 8, &mut b);
+            u32::from_le_bytes(b)
+        }
+        Arc::new(move |sel, _cq, mem| {
+            assert!(sel.cores[0] && sel.cores[5], "both clusters start together");
+            let boot = core_seq_to_imem_addr(0).unwrap();
+            let ctrl = ARIES_DRAM_BASE + u64::from(word(mem, boot, 1));
+            let local = ARIES_DRAM_BASE + u64::from(word(mem, ctrl, 10));
+            let in_at = ARIES_DRAM_BASE + u64::from(word(mem, local, 9));
+            let k = word(mem, local, 10) as usize / 2;
+            let out_at = ARIES_DRAM_BASE + u64::from(word(mem, local, 15));
+            let n = word(mem, local, 17) as usize * 8 * 64;
+            let slice = |i: u64, len: usize| {
+                let bank = u64::from(word(mem, local, 21 + 2 * i) >> 8 & 0xf);
+                let mut b = vec![0u8; len];
+                mem.read(bank << 32 | u64::from(word(mem, local, 20 + 2 * i)), &mut b);
+                b
+            };
+            let weights: Vec<u8> = (0..4).flat_map(|b| slice(b, k * n / 4)).collect();
+            let sim =
+                CpuSimLinear::from_raw_weg_prm(&weights, &slice(4, n / 64 * 512), n, k, true, false)
+                    .unwrap();
+            let mut raw = vec![0u8; 2 * k];
+            mem.read(in_at, &mut raw);
+            let mut codes = vec![0f32; n];
+            sim.run_a16_into(&decode_a16_tiles(&raw, k), &[1.0], 1.0, &mut codes);
+            let mut out = vec![0u8; 2 * n];
+            for (i, &c) in codes.iter().enumerate() {
+                let (hi, lo) = encode_a16_s8s8_lane(c as i32);
+                out[i / 64 * 128 + i % 64] = hi as u8;
+                out[i / 64 * 128 + 64 + i % 64] = lo as u8;
+            }
+            mem.write(out_at, &out);
+        })
+    }
+
+    /// [`synthetic_gemm_hook`] for packs built with [`SYNTH_FULL_RELOC`]: every address comes
+    /// from the relocated MOVI words themselves (bootstrap -> controller -> local streams ->
     /// input/output), so a stream copy that still pointed at slot 0 would read or write slot 0.
     fn synthetic_gemm_hook_reloc(
         inputs_seen: Arc<Mutex<BTreeSet<u64>>>,
@@ -22233,7 +22570,7 @@ pub(crate) mod tests {
             TEST_MOCK_DEVICE.with(|d| *d.borrow_mut() = None);
             match runner.unwrap() {
                 PackLlmRunner::QwenLlama(mut r) => r.slot0_fingerprint(),
-                PackLlmRunner::Gemma4(_) | PackLlmRunner::Raon(_) => unreachable!("Qwen3 pack"),
+                _ => unreachable!("Qwen3 pack"),
             }
         };
         let one = fingerprint(1);
@@ -25627,22 +25964,22 @@ pub(crate) mod tests {
     /// W6 fixture written by the compiler (`aries-open-compiler`, `mxcc-sim` test
     /// `write_runtime_cpu_sim_fixture`): a Single A16/O16 W6 GEMM with `K = 256`, `N = 128` and an
     /// M=4 prefill variant, the f32 inputs, the planar M=4 input bytes and the `AriesVm` O16 codes.
-    const W6_FIXTURE_MXQ: &[u8] = include_bytes!("../tests/fixtures/w6_k256_n128.mxq");
+    pub(crate) const W6_FIXTURE_MXQ: &[u8] = include_bytes!("../tests/fixtures/w6_k256_n128.mxq");
     const W6_FIXTURE_IO: &[u8] = include_bytes!("../tests/fixtures/w6_k256_n128.io");
 
-    struct W6Fixture {
-        k: usize,
-        n: usize,
-        rows: usize,
+    pub(crate) struct W6Fixture {
+        pub(crate) k: usize,
+        pub(crate) n: usize,
+        pub(crate) rows: usize,
         m: usize,
-        x_dec: Vec<f32>,
+        pub(crate) x_dec: Vec<f32>,
         codes_dec: Vec<i32>,
         x_pre: Vec<f32>,
         planar: Vec<u8>,
         codes_pre: Vec<i32>,
     }
 
-    fn w6_fixture() -> W6Fixture {
+    pub(crate) fn w6_fixture() -> W6Fixture {
         let io = W6_FIXTURE_IO;
         assert_eq!(&io[..4], b"W6FX");
         let u =

@@ -20,6 +20,8 @@ pub(crate) mod host_simd;
 pub(crate) mod kv_touch;
 pub mod mesh;
 pub mod mma;
+#[allow(dead_code)] // The first runner that uses it follows.
+pub(crate) mod moe_dispatch;
 pub mod multimodal_pack;
 pub mod ops;
 pub mod pack_llm;

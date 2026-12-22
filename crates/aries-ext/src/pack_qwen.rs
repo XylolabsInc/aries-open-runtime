@@ -4957,10 +4957,10 @@ pub(crate) mod tests {
 
     #[derive(Clone)]
     pub(crate) struct SynthEntry {
-        name: String,
+        pub(crate) name: String,
         kind: EntryKind,
         meta: Option<(HostTensorDtype, Vec<u64>)>,
-        data: Vec<u8>,
+        pub(crate) data: Vec<u8>,
     }
 
     impl SynthEntry {
@@ -4989,6 +4989,11 @@ pub(crate) mod tests {
                 meta: None,
                 data,
             }
+        }
+
+        pub(crate) fn raw_bytes(name: impl Into<String>, data: Vec<u8>) -> Self {
+            let len = data.len() as u64;
+            Self::raw_tensor(name, HostTensorDtype::RawBytes, vec![len], data)
         }
 
         pub(crate) fn tokenizer(data: Vec<u8>) -> Self {
