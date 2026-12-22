@@ -1863,7 +1863,7 @@ fn bank_cap_for(head_fingerprint: &[u8; 32], env_opt_in: bool) -> BankCap {
     }
 }
 
-fn bank_resident_cap(reader: &MxqPackArchive) -> BankCap {
+pub(crate) fn bank_resident_cap(reader: &MxqPackArchive) -> BankCap {
     let opt_in = std::env::var(LEGACY_BANK_SPAN_ENV).is_ok_and(|v| v == "1");
     bank_cap_for(&reader.head_fingerprint(), opt_in)
 }
@@ -5300,19 +5300,29 @@ pub(crate) fn check_lm_head_bank_spans(
         else {
             continue;
         };
-        let Some((input, output)) = archive
-            .bundles
-            .first()
-            .and_then(|b| b.inputs.first().zip(b.outputs.first()))
-        else {
-            continue;
-        };
-        let exec_mode = select_pack_exec_mode(&archive);
-        let io_addrs =
-            [input, output].map(|desc| desc.addr_for_mode(exec_mode).unwrap_or(ARIES_DRAM_BASE));
-        check_resident_bank_spans(&name, &archive, exec_mode, &io_addrs, bank_cap, false)?;
+        check_subgraph_bank_spans(&name, &archive, bank_cap)?;
     }
     Ok(())
+}
+
+/// [`check_resident_bank_spans`] for a parsed subgraph that is not loaded yet. One without an
+/// input or output is left to the check in `load_subgraph_archive`.
+pub(crate) fn check_subgraph_bank_spans(
+    name: &str,
+    archive: &MxqArchive,
+    bank_cap: BankCap,
+) -> Result<()> {
+    let Some((input, output)) = archive
+        .bundles
+        .first()
+        .and_then(|b| b.inputs.first().zip(b.outputs.first()))
+    else {
+        return Ok(());
+    };
+    let exec_mode = select_pack_exec_mode(archive);
+    let io_addrs =
+        [input, output].map(|desc| desc.addr_for_mode(exec_mode).unwrap_or(ARIES_DRAM_BASE));
+    check_resident_bank_spans(name, archive, exec_mode, &io_addrs, bank_cap, false)
 }
 
 #[allow(clippy::too_many_arguments)]

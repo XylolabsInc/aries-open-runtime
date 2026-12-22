@@ -31,13 +31,14 @@ use aries_rt::AriesRuntime;
 use serde::Deserialize;
 
 use crate::archive::{
-    FEATURE_A16_S8S8_V1, FEATURE_BATCHED_GEMM_V1, FEATURE_W6_PLANES_V1,
+    FEATURE_A16_S8S8_V1, FEATURE_BATCHED_GEMM_V1, FEATURE_W6_PLANES_V1, crc32_hash,
     validate_subgraph_activations,
 };
 use crate::pack_llm::{
-    BankAllocator, CpuSimShardTables, PackBackend, PackLlmOptions, ShardedProj, SharedIoArena,
-    checked_arena_bytes, load_sharded_proj, open_mock_device, pack_batched_arena_requirements,
-    read_host_f32_opt, run_sharded_proj, run_sharded_proj_batched, with_cpu_sim_device_order,
+    BankAllocator, BankCap, CpuSimShardTables, PackBackend, PackLlmOptions, ShardedProj,
+    SharedIoArena, bank_resident_cap, check_subgraph_bank_spans, checked_arena_bytes,
+    load_sharded_proj, open_mock_device, pack_batched_arena_requirements, read_host_f32_opt,
+    run_sharded_proj, run_sharded_proj_batched, with_cpu_sim_device_order,
     with_cpu_sim_serial_rows,
 };
 use crate::{ExtRuntimeError, MxqPackArchive, Result};
@@ -76,7 +77,13 @@ impl Manifest {
     /// Check every projection against its subgraphs and bias, so that a bad entry is refused
     /// before the device opens instead of after the entries ahead of it are on the card.
     /// Returns the biases in manifest order.
-    fn validate(&self, reader: &MxqPackArchive) -> Result<Vec<Option<Vec<f32>>>> {
+    fn validate(
+        &self,
+        reader: &MxqPackArchive,
+        backend: &PackBackend,
+    ) -> Result<Vec<Option<Vec<f32>>>> {
+        // The simulator allocates no device memory, so no bank limit applies.
+        let bank_cap = (!matches!(backend, PackBackend::CpuSim)).then(|| bank_resident_cap(reader));
         let bad = |msg: String| ExtRuntimeError::Validation(format!("{LINEARS_MANIFEST}: {msg}"));
         if self.projections.is_empty() {
             return Err(bad("no projections".into()));
@@ -100,8 +107,12 @@ impl Manifest {
                     e.k, e.n, e.k_pad
                 )));
             }
-            e.validate_subgraphs(reader)?;
-            let bias = read_host_f32_opt(reader, &format!("{name}.bias"))?;
+            e.validate_subgraphs(reader, bank_cap)?;
+            let bias_name = format!("{name}.bias");
+            if reader.manifest().find_entry(&bias_name).is_some() {
+                read_verified(reader, &bias_name)?;
+            }
+            let bias = read_host_f32_opt(reader, &bias_name)?;
             if let Some(b) = &bias {
                 if b.len() != e.n {
                     return Err(bad(format!(
@@ -122,8 +133,9 @@ impl Manifest {
 
 impl ManifestEntry {
     /// Parse `<name>.mxq`, or the shards `<name>_s0.mxq`, `<name>_s1.mxq`, ..., and compare their
-    /// dimensions and batched row count with the manifest.
-    fn validate_subgraphs(&self, reader: &MxqPackArchive) -> Result<()> {
+    /// dimensions and batched row count with the manifest, and their resident memory with
+    /// `bank_cap`. Every byte is read, so damaged data is found here too.
+    fn validate_subgraphs(&self, reader: &MxqPackArchive, bank_cap: Option<BankCap>) -> Result<()> {
         let bad = |msg: String| {
             ExtRuntimeError::Validation(format!("{LINEARS_MANIFEST}: {}: {msg}", self.name))
         };
@@ -142,15 +154,8 @@ impl ManifestEntry {
         }
         let mut outputs = 0usize;
         for file in &files {
-            let owned;
-            let bytes = match reader.entry_zero_copy_slice(file)? {
-                Some(slice) => slice,
-                None => {
-                    owned = reader.read_entry(file)?;
-                    owned.as_slice()
-                }
-            };
-            let archive = MxqArchive::parse(bytes)?;
+            let bytes = read_verified(reader, file)?;
+            let archive = MxqArchive::parse(&bytes)?;
             validate_subgraph_activations(
                 file,
                 &archive,
@@ -158,6 +163,9 @@ impl ManifestEntry {
                 reader.has_required_feature(FEATURE_BATCHED_GEMM_V1),
                 reader.has_required_feature(FEATURE_W6_PLANES_V1),
             )?;
+            if let Some(cap) = bank_cap {
+                check_subgraph_bank_spans(file, &archive, cap)?;
+            }
             let bundle = archive.bundles.first();
             let width = |desc: Option<&aries_mxq::TensorDesc>| {
                 desc.and_then(|d| d.checked_logical_elements())
@@ -192,6 +200,26 @@ impl ManifestEntry {
         }
         Ok(())
     }
+}
+
+/// [`MxqPackArchive::read_entry`], which checks the CRC-32 of chunked entries only, with the check
+/// for the others.
+fn read_verified(reader: &MxqPackArchive, name: &str) -> Result<Vec<u8>> {
+    let data = reader.read_entry(name)?;
+    let manifest = reader.manifest();
+    if manifest.chunks_for_entry(name).is_empty()
+        && let Some(meta) = manifest.find_entry(name)
+    {
+        let computed = crc32_hash(&data);
+        if computed != meta.crc32 {
+            return Err(ExtRuntimeError::Crc32Mismatch {
+                context: format!("entry '{name}'"),
+                expected: meta.crc32,
+                computed,
+            });
+        }
+    }
+    Ok(data)
 }
 
 struct Linear {
@@ -241,13 +269,14 @@ impl Drop for LinearsPack {
 
 impl LinearsPack {
     /// Load every projection the bundle's manifest lists. The whole manifest is checked first: a
-    /// projection that does not match its subgraphs or bias is refused before the device opens.
+    /// projection that does not match its subgraphs or bias, is damaged or is over the bank limit
+    /// is refused before the device opens.
     pub fn load(pack_path: &Path, opts: PackLlmOptions) -> Result<Self> {
         let reader = MxqPackArchive::open(pack_path)?;
         let raw = reader.read_entry(LINEARS_MANIFEST)?;
         let manifest: Manifest = serde_json::from_slice(&raw)
             .map_err(|e| ExtRuntimeError::Validation(format!("{LINEARS_MANIFEST}: {e}")))?;
-        let biases = manifest.validate(&reader)?;
+        let biases = manifest.validate(&reader, &opts.backend)?;
         let dev: Option<Arc<dyn AriesDevice>> = match &opts.backend {
             PackBackend::Device(path) => {
                 let rt = AriesRuntime::open_device(path)?;
@@ -812,6 +841,45 @@ mod tests {
                 assert!(err.to_string().contains(message), "{case}: {err}");
                 let stats = mock.stats();
                 assert_eq!((stats.ddr_alloc_count, stats.dma_writes), (0, 0), "{case}");
+            }
+        }
+        // Parameters 57 MiB after the weights: over the bank limit, which the simulator ignores.
+        let over = {
+            let mut raw = mxq();
+            let at = |off: u64| (aries_ioctl::ARIES_DRAM_BASE_ADDR + off).to_le_bytes();
+            let params = raw.windows(8).position(|w| w == at(0x3000)).unwrap();
+            raw[params..params + 8].copy_from_slice(&at(0x3000 + (57 << 20)));
+            pack(
+                json!([proj("a"), proj("b")]),
+                vec![SynthEntry::mxq("b.mxq", raw)],
+            )
+        };
+        let (mock, loaded) = load(&over, PackBackend::Mock);
+        let err = loaded.err().unwrap().to_string();
+        assert!(err.contains("exceeds 56 MiB per-bank cap"), "{err}");
+        assert_eq!(mock.stats().ddr_alloc_count, 0);
+        load(&over, PackBackend::CpuSim).1.unwrap();
+
+        // One flipped weight bit in the last subgraph, or one in the last bias.
+        for damaged in ["b.mxq", "b.bias"] {
+            let p = pack(json!([proj("a"), proj("b")]), bias(&[0.25; 64]));
+            let mut raw = std::fs::read(&p.0).unwrap();
+            let at = MxqPackArchive::open(&p.0).unwrap();
+            let meta = at.manifest().find_entry(damaged).unwrap();
+            let toc = &at.toc()[meta.toc_index as usize];
+            raw[(toc.file_offset + toc.stored_len / 2) as usize] ^= 1;
+            drop(at);
+            std::fs::write(&p.0, raw).unwrap();
+            for backend in [PackBackend::Mock, PackBackend::CpuSim] {
+                let (mock, loaded) = load(&p, backend);
+                let err = loaded
+                    .err()
+                    .unwrap_or_else(|| panic!("damaged {damaged} loaded"));
+                assert!(
+                    matches!(err, ExtRuntimeError::Crc32Mismatch { .. }),
+                    "{damaged}: {err}"
+                );
+                assert_eq!(mock.stats().ddr_alloc_count, 0, "{damaged}");
             }
         }
         let (_, empty) = load(&pack(json!([]), vec![]), PackBackend::Mock);
