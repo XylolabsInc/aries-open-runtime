@@ -8,10 +8,10 @@
 //! requantization parameters as one slab in bank 0, both in the order of the group's `expert_ids`.
 //! `layer_{l:02}_moe_meta.json` names the entries ([`MoeLayerMeta`]).
 //!
-//! For each token the host router picks the top-k experts. To run one, the runtime relocates the
-//! template's instruction streams to that expert's weight and parameter addresses, writes them
-//! (a few KiB) to an instruction slot in bank 0 that the group reuses, and dispatches through the
-//! shared I/O arena. No weights are copied after the load.
+//! For each token the host router picks the top-k experts. Once the DDR placement is known, the
+//! runtime resolves each expert's program bytes. A group keeps a reusable host image and a DDR
+//! instruction slot. Changing experts updates the variable bytes in the host image and uploads
+//! it to the slot before dispatch through the shared I/O arena.
 //!
 //! Loading has two steps: [`MoeLayerPlan::read`] checks everything the metadata, the templates and
 //! the entry sizes can show without touching the device, and [`MoeLayerDispatch::load`] places the
@@ -20,10 +20,10 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use aries_ioctl::AriesDevice;
+use aries_ioctl::{AriesDevice, DmaDirection};
 use aries_mxq::{ARIES_DRAM_BASE, ARIES_MAX_DDR_BANKS, BlobKind, CoreMode, MxqArchive, RelocGroup};
-use aries_rt::{DdrAllocation, imem_addr_to_core_seq};
-use serde::Deserialize;
+use aries_rt::{DdrAllocation, PinnedHostBuffer, imem_addr_to_core_seq};
+use serde::{Deserialize, de::DeserializeOwned};
 
 use crate::archive::{
     FEATURE_A16_S8S8_V1, FEATURE_BATCHED_GEMM_V1, FEATURE_W6_PLANES_V1, MxqPackArchive,
@@ -31,14 +31,16 @@ use crate::archive::{
 };
 use crate::error::{ExtRuntimeError, Result};
 use crate::pack_llm::{
-    BANK_STRIDE, BankAllocator, BankWindow, CpuSimLinear, DynamicExpertCall, MlpGateUp,
-    PackBackend, ShardedProj, SharedIoArena, apply_prep_inplace, apply_reloc_redirected,
-    check_subgraph_decoded, check_subgraph_relocs, checked_dimension, dma_banks,
-    fwht_blocks_inplace, has_proj_entry, load_sharded_proj, quantize_input_dynamic_a16_i32,
-    quantize_input_dynamic_a16_w6_i32, read_host_f32, read_host_f32_opt, run_sharded_proj,
-    select_pack_exec_mode, upload_ddr_init, validate_imem_boots_for_mode, validate_length,
-    validate_proj_entry, validate_v8_variants_before_load,
+    BANK_STRIDE, BankAllocator, BankWindow, CpuSimLinear, DynamicExpertCall, ExpertSlotUpload,
+    MlpGateUp, PackBackend, ShardedProj, SharedIoArena, apply_prep_inplace_timed,
+    apply_reloc_redirected, check_subgraph_decoded, check_subgraph_relocs, checked_dimension,
+    dma_banks, expert_slot_addr, fwht_blocks_inplace, has_proj_entry, load_sharded_proj,
+    quantize_input_dynamic_a16_i32, quantize_input_dynamic_a16_w6_i32, read_host_f32,
+    read_host_f32_opt, run_sharded_proj_timed, select_pack_exec_mode, upload_ddr_init,
+    validate_imem_boots_for_mode, validate_length, validate_proj_entry,
+    validate_v8_variants_before_load,
 };
+use crate::pack_nemotron_h::timing::{Phase, PhaseTimer};
 
 /// DDR banks an expert's weights may be spread over.
 const MOE_DDR_BANKS: usize = 4;
@@ -72,13 +74,48 @@ pub(crate) fn sigmoid_f32(x: f32) -> f32 {
 // Pack metadata (`layer_{l:02}_moe_meta.json`)
 // ============================================================================
 
-/// Expert activation. Only plain SwiGLU (`silu(gate) * up`) is implemented; a pack that names
-/// another kind, or adds parameters to this one, is refused.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+/// Expert activation. Packs must declare the activation their model uses.
+#[derive(Clone, Copy)]
 enum MoeActivation {
+    SwiGlu,
+    Relu2,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum SwiGluMetadata {
     #[serde(rename = "swiglu")]
     SwiGlu {},
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum Relu2Metadata {
+    Relu2 {},
+}
+
+impl MoeActivation {
+    fn up_width(self, inter: usize) -> usize {
+        match self {
+            Self::SwiGlu => 2 * inter,
+            Self::Relu2 => inter,
+        }
+    }
+
+    fn apply(self, up: &[f32], dst: &mut [f32]) {
+        match self {
+            Self::SwiGlu => {
+                let (gate, up) = up.split_at(dst.len());
+                crate::host_simd::silu_mul_into(gate, up, dst);
+            }
+            Self::Relu2 => {
+                for (d, &u) in dst.iter_mut().zip(up) {
+                    let r = u.max(0.0);
+                    *d = r * r;
+                }
+            }
+        }
+    }
 }
 
 /// Router scoring rule. Only the sigmoid rule is implemented.
@@ -122,7 +159,7 @@ struct MoeBankMeta {
 /// Contents of `layer_{l:02}_moe_meta.json`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct MoeLayerMeta {
+struct MoeLayerMeta<A = SwiGluMetadata> {
     version: u32,
     num_experts: usize,
     top_k: usize,
@@ -132,8 +169,8 @@ struct MoeLayerMeta {
     norm_topk_prob: bool,
     #[allow(dead_code)] // One rule so far; parsing it refuses the others.
     scoring: RouterScoring,
-    #[allow(dead_code)] // One kind so far; parsing it refuses the others.
-    activation: MoeActivation,
+    #[serde(rename = "activation")]
+    _activation: A,
     up_bank: MoeBankMeta,
     down_bank: MoeBankMeta,
 }
@@ -607,6 +644,32 @@ impl ExpertTemplate {
         }
         r
     }
+
+    fn relocate_instructions(&self, image: &mut [u8], redirects: &[(u64, u64)]) -> Result<()> {
+        for blob in self.inst_blobs.iter().filter(|b| !b.raw.is_empty()) {
+            let at = blob.slot_offset as usize;
+            let bytes = &mut image[at..at + blob.raw.len()];
+            bytes.copy_from_slice(&blob.raw);
+            relocate_blob(bytes, &blob.reloc, redirects)?;
+        }
+        Ok(())
+    }
+
+    fn writes_to_slot(&self) -> bool {
+        self.inst_blobs
+            .iter()
+            .map(|b| &b.reloc)
+            .chain(self.boot_blobs.iter().map(|b| &b.reloc))
+            .filter_map(Option::as_ref)
+            .flat_map(|reloc| &reloc.patches)
+            .any(|patch| {
+                !patch.offset_lists[2].is_empty()
+                    && self
+                        .inst_blobs
+                        .iter()
+                        .any(|b| b.compiled_addr == patch.base_addr)
+            })
+    }
 }
 
 /// One group, checked against its template and the sizes of its slab entries.
@@ -754,6 +817,7 @@ pub(crate) struct MoeLayerPlan {
     prefix: String,
     dims: MoeDims,
     router: MoeRouter,
+    activation: MoeActivation,
     shared_down_smooth_inv: Option<Vec<f32>>,
     up: BankPlan,
     down: BankPlan,
@@ -763,9 +827,40 @@ impl MoeLayerPlan {
     /// Read and check layer `layer_idx`. Touches no device; weight and parameter slabs are
     /// checked by size only and read when the layer is placed.
     pub(crate) fn read(reader: &MxqPackArchive, layer_idx: usize, dims: MoeDims) -> Result<Self> {
+        Self::read_with_activation::<SwiGluMetadata>(
+            reader,
+            layer_idx,
+            dims,
+            MoeActivation::SwiGlu,
+            &mut BTreeSet::new(),
+        )
+    }
+
+    pub(crate) fn read_relu2<'a>(
+        reader: &'a MxqPackArchive,
+        layer_idx: usize,
+        dims: MoeDims,
+        used_entries: &mut BTreeSet<&'a str>,
+    ) -> Result<Self> {
+        Self::read_with_activation::<Relu2Metadata>(
+            reader,
+            layer_idx,
+            dims,
+            MoeActivation::Relu2,
+            used_entries,
+        )
+    }
+
+    fn read_with_activation<'a, A: DeserializeOwned>(
+        reader: &'a MxqPackArchive,
+        layer_idx: usize,
+        dims: MoeDims,
+        activation: MoeActivation,
+        used_entries: &mut BTreeSet<&'a str>,
+    ) -> Result<Self> {
         let prefix = format!("layer_{layer_idx:02}");
         let meta_name = format!("{prefix}_moe_meta.json");
-        let meta: MoeLayerMeta = serde_json::from_slice(&reader.read_entry(&meta_name)?)
+        let meta: MoeLayerMeta<A> = serde_json::from_slice(&reader.read_entry(&meta_name)?)
             .map_err(|e| invalid(format!("{meta_name}: {e}")))?;
         if meta.version != 1 {
             return Err(invalid(format!(
@@ -819,27 +914,59 @@ impl MoeLayerPlan {
         {
             return Err(unused_entry(&entry.name));
         }
+        used_entries.extend(
+            used.into_iter()
+                .filter_map(|name| reader.manifest().find_entry(name).map(|e| e.name.as_str())),
+        );
 
         let (h, si) = (dims.hidden, dims.shared_inter);
         let fused = format!("{prefix}_shared_gate_up_proj");
-        if has_proj_entry(reader, &fused) {
-            validate_proj_entry(reader, &fused, h, 2 * si)?;
-        } else {
-            validate_proj_entry(reader, &format!("{prefix}_shared_gate_proj"), h, si)?;
-            validate_proj_entry(reader, &format!("{prefix}_shared_up_proj"), h, si)?;
+        let gate = format!("{prefix}_shared_gate_proj");
+        let up = format!("{prefix}_shared_up_proj");
+        let down = format!("{prefix}_shared_down_proj");
+        match activation {
+            MoeActivation::SwiGlu => {
+                if has_proj_entry(reader, &fused) {
+                    used_entries.extend(validate_proj_entry(reader, &fused, h, 2 * si)?);
+                } else {
+                    used_entries.extend(validate_proj_entry(reader, &gate, h, si)?);
+                    used_entries.extend(validate_proj_entry(reader, &up, h, si)?);
+                }
+            }
+            MoeActivation::Relu2 => {
+                if let Some(unused) = [&fused, &gate]
+                    .into_iter()
+                    .find(|n| has_proj_entry(reader, n))
+                {
+                    return Err(unused_entry(unused));
+                }
+                if si > 0 {
+                    used_entries.extend(validate_proj_entry(reader, &up, h, si)?);
+                }
+            }
         }
-        validate_proj_entry(reader, &format!("{prefix}_shared_down_proj"), si, h)?;
+        if si > 0 || matches!(activation, MoeActivation::SwiGlu) {
+            used_entries.extend(validate_proj_entry(reader, &down, si, h)?);
+        } else if let Some(unused) = [&up, &down].into_iter().find(|n| has_proj_entry(reader, n)) {
+            return Err(unused_entry(unused));
+        }
         let smooth = format!("{prefix}_shared_down_in_smooth_inv");
         let shared_down_smooth_inv = read_host_f32_opt(reader, &smooth)?;
         if let Some(ref s) = shared_down_smooth_inv {
+            if si == 0 && matches!(activation, MoeActivation::Relu2) {
+                return Err(unused_entry(&smooth));
+            }
             validate_length(&smooth, "element", s.len(), si)?;
+            if let Some(entry) = reader.manifest().find_entry(&smooth) {
+                used_entries.insert(entry.name.as_str());
+            }
         }
 
         let up = BankPlan::read(
             reader,
             &format!("{meta_name} up_bank"),
             meta.up_bank,
-            (h, 2 * dims.inter),
+            (h, activation.up_width(dims.inter)),
             dims.num_experts,
         )?;
         let down = BankPlan::read(
@@ -853,6 +980,7 @@ impl MoeLayerPlan {
             prefix,
             dims,
             router,
+            activation,
             shared_down_smooth_inv,
             up,
             down,
@@ -916,11 +1044,353 @@ impl ExpertSlabs {
     fn prm_addr(&self, slot: usize) -> u64 {
         self.prm.phy_addr() + slot as u64 * self.prm_stride
     }
+
+    fn redirects(
+        &self,
+        tmpl: &ExpertTemplate,
+        slot: usize,
+        (in_phy, out_phy): (u64, u64),
+    ) -> Vec<(u64, u64)> {
+        tmpl.redirects(
+            in_phy,
+            out_phy,
+            &self.weg_addrs(slot),
+            self.prm_addr(slot),
+            self.inst.as_ref().map_or(0, DdrAllocation::phy_addr),
+        )
+    }
+}
+
+fn relocate_blob(
+    raw: &mut [u8],
+    reloc: &Option<RelocGroup>,
+    redirects: &[(u64, u64)],
+) -> Result<()> {
+    if let Some(group) = reloc {
+        const NO_WINDOWS: [Option<BankWindow>; ARIES_MAX_DDR_BANKS] = [None; ARIES_MAX_DDR_BANKS];
+        apply_reloc_redirected(raw, group, &NO_WINDOWS, redirects)?;
+    }
+    Ok(())
+}
+
+/// Byte positions that can change with the expert and their final values in each slab row.
+#[derive(Default)]
+struct ProgramEdits {
+    offsets: Vec<usize>,
+    values: Vec<u8>,
+}
+
+impl ProgramEdits {
+    fn add_sites(&mut self, tmpl: &ExpertTemplate, group: &Option<RelocGroup>, blob_at: usize) {
+        for patch in group.iter().flat_map(|g| &g.patches) {
+            // I/O and instruction bases are fixed within a group. Only the slab addresses
+            // depend on the expert. Relocation edits the low four bytes of each listed word.
+            let base = patch.base_addr;
+            if base == tmpl.prm_compiled || tmpl.weg_compiled.contains(&Some(base)) {
+                for &word in patch.offset_lists.iter().flatten() {
+                    let at = blob_at + word as usize * 8;
+                    self.offsets.extend(at..at + 4);
+                }
+            }
+        }
+    }
+
+    fn reserve(&mut self, experts: usize) {
+        self.offsets.sort_unstable();
+        self.offsets.dedup();
+        self.values.reserve_exact(self.offsets.len() * experts);
+    }
+
+    fn record(&mut self, relocated: &[u8]) {
+        self.values
+            .extend(self.offsets.iter().map(|&i| relocated[i]));
+    }
+
+    fn discard_constant_bytes(&mut self) {
+        let width = self.offsets.len();
+        if width == 0 {
+            return;
+        }
+        // Keep the same positions in every row so switching experts restores bytes whose new
+        // value equals the initial image as well as writing the new expert's changes.
+        let columns: Vec<usize> = (0..width)
+            .filter(|&i| {
+                let first = self.values[i];
+                self.values[i..].iter().step_by(width).any(|&b| b != first)
+            })
+            .collect();
+        let mut to = 0;
+        for row in (0..self.values.len()).step_by(width) {
+            for &column in &columns {
+                self.values[to] = self.values[row + column];
+                to += 1;
+            }
+        }
+        self.values.truncate(to);
+        let width = columns.len();
+        for (to, from) in columns.into_iter().enumerate() {
+            self.offsets[to] = self.offsets[from];
+        }
+        self.offsets.truncate(width);
+    }
+
+    fn apply(&self, expert: usize, image: &mut [u8]) {
+        let width = self.offsets.len();
+        let values = &self.values[expert * width..][..width];
+        for (&at, &value) in self.offsets.iter().zip(values) {
+            image[at] = value;
+        }
+    }
+}
+
+/// One host image per group. The pinned DDR payload includes any internal alignment gaps;
+/// the bootstraps are separate because other projections also use IMEM between expert calls.
+struct CachedExpertProgram {
+    inst: Option<PinnedHostBuffer>,
+    inst_edits: ProgramEdits,
+    boots: Vec<(usize, Vec<u8>)>,
+    boot_edits: Vec<ProgramEdits>,
+}
+
+impl CachedExpertProgram {
+    fn load(
+        tmpl: &ExpertTemplate,
+        slabs: &ExpertSlabs,
+        slots: usize,
+        io: &SharedIoArena,
+        dev: &Arc<dyn AriesDevice>,
+        alloc: &mut BankAllocator,
+    ) -> Result<Option<Self>> {
+        const MAX_IMAGE_BYTES: usize = 1024 * 1024;
+        let inst_len = tmpl
+            .inst_blobs
+            .iter()
+            .rfind(|b| !b.raw.is_empty())
+            .map_or(0, |b| b.slot_offset as usize + b.raw.len());
+        let boot_len = tmpl.boot_blobs.iter().map(|b| b.raw.len()).sum::<usize>();
+        if inst_len > io.expert_slot_dma_limit() || inst_len + boot_len > MAX_IMAGE_BYTES {
+            return Ok(None);
+        }
+        let mut inst_edits = ProgramEdits::default();
+        for blob in &tmpl.inst_blobs {
+            inst_edits.add_sites(tmpl, &blob.reloc, blob.slot_offset as usize);
+        }
+        let mut boot_edits: Vec<_> = tmpl
+            .boot_blobs
+            .iter()
+            .map(|blob| {
+                let mut edits = ProgramEdits::default();
+                edits.add_sites(tmpl, &blob.reloc, 0);
+                edits
+            })
+            .collect();
+        let sites = inst_edits.offsets.capacity()
+            + boot_edits
+                .iter()
+                .map(|edits| edits.offsets.capacity())
+                .sum::<usize>();
+        // Include the working images, pin alignment, and the column indices used during
+        // compaction. Packs with larger programs can keep using the blob uploader.
+        let bytes = sites
+            .checked_mul(slots + 2 * size_of::<usize>())
+            .and_then(|size| size.checked_add(2 * (inst_len + boot_len) + 4096));
+        if !bytes.is_some_and(|bytes| alloc.reserve_expert_program(bytes)) {
+            return Ok(None);
+        }
+        inst_edits.reserve(slots);
+        for edits in &mut boot_edits {
+            edits.reserve(slots);
+        }
+
+        let keep = alloc.keep_switch();
+        let mut inst = if let Some(slot) = slabs.inst.as_ref() {
+            let addr = expert_slot_addr(slot, 0, inst_len)?;
+            let mut pin = PinnedHostBuffer::new_split_or_retain(
+                dev.clone(),
+                inst_len,
+                DmaDirection::ToDevice,
+                1,
+            )
+            .map_err(|boxed| boxed.1)?
+            .with_keep_switch(keep.clone());
+            // Blob-by-blob writes left the gaps untouched. Read them once so a combined DMA
+            // preserves any device padding bytes.
+            let payload_bytes: usize = tmpl.inst_blobs.iter().map(|b| b.raw.len()).sum();
+            if payload_bytes < inst_len
+                && let Err(e) = dev.dma_read(addr, pin.as_mut_slice())
+            {
+                if e.dma_uncertain() {
+                    keep.keep_dma_buffers();
+                }
+                return Err(invalid(format!(
+                    "{}: reading DDR slot padding: {e}",
+                    tmpl.name
+                )));
+            }
+            Some(pin)
+        } else {
+            None
+        };
+
+        // Start both images with the same DDR padding. Full relocation overwrites the blobs.
+        let mut scratch = inst
+            .as_ref()
+            .map_or_else(Vec::new, |pin| pin.as_slice().to_vec());
+        let mut boots: Vec<_> = tmpl
+            .boot_blobs
+            .iter()
+            .map(|b| (b.core_seq, b.raw.clone()))
+            .collect();
+        let mut scratch_boots: Vec<_> = boots.iter().map(|(_, b)| b.clone()).collect();
+        let io_phy = io.phys();
+        for slot in 0..slots {
+            let redirects = slabs.redirects(tmpl, slot, io_phy);
+            tmpl.relocate_instructions(&mut scratch, &redirects)?;
+            if slot == 0
+                && let Some(pin) = &mut inst
+            {
+                pin.as_mut_slice().copy_from_slice(&scratch);
+            }
+            inst_edits.record(&scratch);
+            for (((b, (_, boot)), bytes), edits) in tmpl
+                .boot_blobs
+                .iter()
+                .zip(&mut boots)
+                .zip(&mut scratch_boots)
+                .zip(&mut boot_edits)
+            {
+                if slot != 0 && edits.offsets.is_empty() {
+                    continue;
+                }
+                bytes.copy_from_slice(&b.raw);
+                relocate_blob(bytes, &b.reloc, &redirects)?;
+                if slot == 0 {
+                    boot.copy_from_slice(bytes);
+                }
+                edits.record(bytes);
+            }
+        }
+        inst_edits.discard_constant_bytes();
+        for edits in &mut boot_edits {
+            edits.discard_constant_bytes();
+        }
+        let mut program = Self {
+            inst,
+            inst_edits,
+            boots,
+            boot_edits,
+        };
+        #[cfg(test)]
+        tests::omit_slot_edit_if_requested(&mut program.inst_edits);
+        program.verify(tmpl, slabs, slots, io_phy, &mut scratch, &mut scratch_boots)?;
+        Ok(Some(program))
+    }
+
+    /// Replay the compacted rows against freshly relocated copies, using one scratch image.
+    fn verify(
+        &mut self,
+        tmpl: &ExpertTemplate,
+        slabs: &ExpertSlabs,
+        slots: usize,
+        io_phy: (u64, u64),
+        expected_inst: &mut [u8],
+        expected_boots: &mut [Vec<u8>],
+    ) -> Result<()> {
+        for slot in 0..slots {
+            self.stage(slot);
+            let redirects = slabs.redirects(tmpl, slot, io_phy);
+            tmpl.relocate_instructions(expected_inst, &redirects)?;
+            if self
+                .inst
+                .as_ref()
+                .is_some_and(|pin| pin.as_slice() != expected_inst)
+            {
+                return Err(invalid(format!(
+                    "{}: cached instruction image differs from full relocation for expert slot {slot}",
+                    tmpl.name
+                )));
+            }
+            for ((blob, (core, boot)), expected) in tmpl
+                .boot_blobs
+                .iter()
+                .zip(&self.boots)
+                .zip(expected_boots.iter_mut())
+            {
+                expected.copy_from_slice(&blob.raw);
+                relocate_blob(expected, &blob.reloc, &redirects)?;
+                if boot != expected {
+                    return Err(invalid(format!(
+                        "{}: cached bootstrap for core {core} differs from full relocation for expert slot {slot}",
+                        tmpl.name
+                    )));
+                }
+            }
+        }
+        self.stage(0);
+        Ok(())
+    }
+
+    fn stage(&mut self, expert: usize) {
+        if let Some(pin) = &mut self.inst {
+            self.inst_edits.apply(expert, pin.as_mut_slice());
+        }
+        for ((_, boot), edits) in self.boots.iter_mut().zip(&self.boot_edits) {
+            edits.apply(expert, boot);
+        }
+    }
+}
+
+struct DeviceExperts {
+    slabs: ExpertSlabs,
+    program: Option<CachedExpertProgram>,
+    slot_read_only: bool,
+    /// Set only after both the upload and the dispatch have completed successfully.
+    resident: Option<usize>,
+}
+
+struct RelocatedExpertProgram {
+    streams: Vec<(u64, Vec<u8>)>,
+    boots: Vec<(usize, Vec<u8>)>,
+}
+
+impl RelocatedExpertProgram {
+    fn new(
+        tmpl: &ExpertTemplate,
+        redirects: &[(u64, u64)],
+        resident: bool,
+        timer: Option<&PhaseTimer>,
+    ) -> Result<Self> {
+        let mut program = PhaseTimer::measure(timer, Phase::ExpertSlotCopy, || Self {
+            streams: if resident {
+                Vec::new()
+            } else {
+                tmpl.inst_blobs
+                    .iter()
+                    .map(|b| (b.slot_offset, b.raw.clone()))
+                    .collect()
+            },
+            boots: tmpl
+                .boot_blobs
+                .iter()
+                .map(|b| (b.core_seq, b.raw.clone()))
+                .collect(),
+        });
+        PhaseTimer::measure(timer, Phase::ExpertSlotPatch, || {
+            for (b, (_, bytes)) in tmpl.inst_blobs.iter().zip(&mut program.streams) {
+                relocate_blob(bytes, &b.reloc, redirects)?;
+            }
+            for (b, (_, bytes)) in tmpl.boot_blobs.iter().zip(&mut program.boots) {
+                relocate_blob(bytes, &b.reloc, redirects)?;
+            }
+            Ok::<_, ExtRuntimeError>(())
+        })?;
+        Ok(program)
+    }
 }
 
 enum ExpertStore {
     CpuSim(Vec<CpuSimLinear>),
-    Device(Box<ExpertSlabs>),
+    Device(Box<DeviceExperts>),
 }
 
 struct MoeExpertGroup {
@@ -963,6 +1433,7 @@ impl MoeExpertGroup {
         backend: &PackBackend,
         dev: Option<&Arc<dyn AriesDevice>>,
         alloc: &mut BankAllocator,
+        io: Option<&SharedIoArena>,
     ) -> Result<Self> {
         let GroupPlan {
             meta,
@@ -1018,12 +1489,27 @@ impl MoeExpertGroup {
             } else {
                 None
             };
-            ExpertStore::Device(Box::new(ExpertSlabs {
+            let slabs = ExpertSlabs {
                 weg: slabs,
                 weg_strides,
                 prm,
                 prm_stride,
                 inst,
+            };
+            let io = io.ok_or_else(|| invalid("no shared I/O arena".into()))?;
+            // A DMA destination in the slot can change its contents or padding during execution.
+            // Keep blob-by-blob staging for such templates, even when the same expert repeats.
+            let slot_read_only = !tmpl.writes_to_slot();
+            let program = if slot_read_only {
+                CachedExpertProgram::load(&tmpl, &slabs, slots, io, dev, alloc)?
+            } else {
+                None
+            };
+            ExpertStore::Device(Box::new(DeviceExperts {
+                slabs,
+                program,
+                slot_read_only,
+                resident: None,
             }))
         };
         Ok(Self {
@@ -1037,7 +1523,7 @@ impl MoeExpertGroup {
 
     #[allow(clippy::too_many_arguments)]
     fn dispatch_slot(
-        &self,
+        &mut self,
         slot: usize,
         x: &[f32],
         dev: Option<&Arc<dyn AriesDevice>>,
@@ -1045,12 +1531,16 @@ impl MoeExpertGroup {
         timeout_ms: u32,
         dst: &mut [f32],
         npu_ns: &mut u64,
+        timer: Option<&PhaseTimer>,
     ) -> Result<()> {
+        // The group stays where it is while the model is loaded, so its address identifies the
+        // wave to the done-poll span estimate.
+        let wave_key = std::ptr::from_ref(self) as usize;
         let t = &self.tmpl;
         let per = self.out_scales_per_expert;
         let out_scales = &self.out_scales[slot * per..(slot + 1) * per];
         let max_w_l2 = self.max_w_l2[slot];
-        let slabs = match &self.store {
+        let store = match &mut self.store {
             ExpertStore::CpuSim(experts) => {
                 let sim = &experts[slot];
                 let x = &x[..t.k];
@@ -1073,46 +1563,41 @@ impl MoeExpertGroup {
                 }
                 return Ok(());
             }
-            ExpertStore::Device(slabs) => slabs,
+            ExpertStore::Device(store) => store,
         };
 
+        // DMA, IMEM upload, and dispatch failures all leave this slot unknown. Taking the value
+        // before staging also covers a panic partway through the call.
+        let resident = store.resident.take() == Some(slot);
         let dev = dev.ok_or_else(|| invalid("no device".into()))?;
         let io = io.ok_or_else(|| invalid("no shared I/O arena".into()))?;
-        let (in_phy, out_phy) = io.phys();
-        let inst_base = slabs.inst.as_ref().map_or(0, DdrAllocation::phy_addr);
-        let redirects = t.redirects(
-            in_phy,
-            out_phy,
-            &slabs.weg_addrs(slot),
-            slabs.prm_addr(slot),
-            inst_base,
-        );
-        let no_windows: [Option<BankWindow>; ARIES_MAX_DDR_BANKS] = [None; ARIES_MAX_DDR_BANKS];
-        let relocate = |raw: &[u8], reloc: &Option<RelocGroup>| -> Result<Vec<u8>> {
-            let mut patched = raw.to_vec();
-            if let Some(rg) = reloc {
-                apply_reloc_redirected(&mut patched, rg, &no_windows, &redirects)?;
+        // A failed DMA may still read the pinned host image. Refuse before modifying it.
+        io.ensure_usable()?;
+        let ddr = store.slabs.inst.as_ref().filter(|_| !resident);
+        let relocated;
+        let (upload, boots) = if let Some(program) = &mut store.program {
+            if !resident {
+                PhaseTimer::measure(timer, Phase::ExpertSlotPatch, || program.stage(slot));
             }
-            Ok(patched)
+            (
+                ddr.zip(program.inst.as_ref())
+                    .map(|(slot, pin)| ExpertSlotUpload::Image(slot, pin)),
+                &program.boots,
+            )
+        } else {
+            let redirects = store.slabs.redirects(t, slot, io.phys());
+            relocated = RelocatedExpertProgram::new(t, &redirects, resident, timer)?;
+            (
+                ddr.map(|slot| ExpertSlotUpload::Blobs(slot, &relocated.streams)),
+                &relocated.boots,
+            )
         };
-        let streams = t
-            .inst_blobs
-            .iter()
-            .map(|b| Ok((inst_base + b.slot_offset, relocate(&b.raw, &b.reloc)?)))
-            .collect::<Result<Vec<_>>>()?;
-        let boots = t
-            .boot_blobs
-            .iter()
-            .map(|b| Ok((b.core_seq, relocate(&b.raw, &b.reloc)?)))
-            .collect::<Result<Vec<_>>>()?;
         let call = DynamicExpertCall {
             name: &t.name,
-            // The group stays where it is while the model is loaded, so its address identifies
-            // the wave to the done-poll span estimate.
-            wave_key: std::ptr::from_ref(self) as usize,
+            wave_key,
             exec_mode: t.exec_mode,
-            streams: &streams,
-            imem_boots: &boots,
+            upload,
+            imem_boots: boots,
             k: t.k,
             n: t.n,
             in_is_16: t.in_is_16,
@@ -1124,8 +1609,11 @@ impl MoeExpertGroup {
             max_w_l2,
             out_scales,
             timeout_ms,
+            timer,
         };
-        io.dispatch_dynamic_expert(dev.as_ref(), &call, x, dst, npu_ns)
+        io.dispatch_dynamic_expert(dev.as_ref(), &call, x, dst, npu_ns)?;
+        store.resident = store.slot_read_only.then_some(slot);
+        Ok(())
     }
 }
 
@@ -1142,11 +1630,12 @@ impl MoeExpertBank {
         backend: &PackBackend,
         dev: Option<&Arc<dyn AriesDevice>>,
         alloc: &mut BankAllocator,
+        io: Option<&SharedIoArena>,
     ) -> Result<Self> {
         let groups = plan
             .groups
             .into_iter()
-            .map(|g| MoeExpertGroup::load(reader, g, backend, dev, alloc))
+            .map(|g| MoeExpertGroup::load(reader, g, backend, dev, alloc, io))
             .collect::<Result<_>>()?;
         Ok(Self {
             groups,
@@ -1156,7 +1645,7 @@ impl MoeExpertBank {
 
     #[allow(clippy::too_many_arguments)]
     fn dispatch_expert(
-        &self,
+        &mut self,
         expert_id: usize,
         x: &[f32],
         dev: Option<&Arc<dyn AriesDevice>>,
@@ -1164,6 +1653,7 @@ impl MoeExpertBank {
         timeout_ms: u32,
         dst: &mut [f32],
         npu_ns: &mut u64,
+        timer: Option<&PhaseTimer>,
     ) -> Result<()> {
         let &(group, slot) = self.expert_map.get(expert_id).ok_or_else(|| {
             invalid(format!(
@@ -1171,7 +1661,9 @@ impl MoeExpertBank {
                 self.expert_map.len()
             ))
         })?;
-        self.groups[group].dispatch_slot(slot, x, dev, io, timeout_ms, dst, npu_ns)
+        PhaseTimer::measure(timer, Phase::Projection, || {
+            self.groups[group].dispatch_slot(slot, x, dev, io, timeout_ms, dst, npu_ns, timer)
+        })
     }
 }
 
@@ -1181,16 +1673,22 @@ impl MoeExpertBank {
 
 /// The expert every token runs through, a static projection pair like a dense MLP.
 struct SharedExpert {
-    gate_up: MlpGateUp,
+    up: SharedExpertUp,
     down_proj: ShardedProj,
     down_smooth_inv: Option<Vec<f32>>,
+}
+
+enum SharedExpertUp {
+    SwiGlu(MlpGateUp),
+    Relu2(ShardedProj),
 }
 
 /// A loaded MoE layer.
 pub(crate) struct MoeLayerDispatch {
     dims: MoeDims,
     router: MoeRouter,
-    shared: SharedExpert,
+    activation: MoeActivation,
+    shared: Option<SharedExpert>,
     up_bank: MoeExpertBank,
     down_bank: MoeExpertBank,
 }
@@ -1207,12 +1705,20 @@ pub(crate) struct MoeScratch {
 
 impl MoeScratch {
     pub(crate) fn new(dims: MoeDims) -> Self {
+        Self::with_activation(dims, MoeActivation::SwiGlu)
+    }
+
+    pub(crate) fn new_relu2(dims: MoeDims) -> Self {
+        Self::with_activation(dims, MoeActivation::Relu2)
+    }
+
+    fn with_activation(dims: MoeDims, activation: MoeActivation) -> Self {
         Self {
             routed: Vec::with_capacity(dims.top_k),
-            up_buf: vec![0.0; 2 * dims.inter],
+            up_buf: vec![0.0; activation.up_width(dims.inter)],
             act_buf: vec![0.0; dims.inter],
             expert_out: vec![0.0; dims.hidden],
-            shared_up_buf: vec![0.0; 2 * dims.shared_inter],
+            shared_up_buf: vec![0.0; activation.up_width(dims.shared_inter)],
             shared_act_buf: vec![0.0; dims.shared_inter],
         }
     }
@@ -1236,26 +1742,63 @@ impl MoeLayerDispatch {
             p.validate_dims(k, n, &name)?;
             Ok(p)
         };
-        let gate_up = if has_proj_entry(reader, &format!("{}_shared_gate_up_proj", plan.prefix)) {
-            MlpGateUp::Fused(proj("shared_gate_up_proj", h, 2 * si)?)
+        let shared = if si == 0 && matches!(plan.activation, MoeActivation::Relu2) {
+            None
         } else {
-            MlpGateUp::Separate {
-                gate: proj("shared_gate_proj", h, si)?,
-                up: proj("shared_up_proj", h, si)?,
-            }
-        };
-        let shared = SharedExpert {
-            gate_up,
-            down_proj: proj("shared_down_proj", si, h)?,
-            down_smooth_inv: plan.shared_down_smooth_inv,
+            let up = match plan.activation {
+                MoeActivation::SwiGlu => {
+                    let gate_up = if has_proj_entry(
+                        reader,
+                        &format!("{}_shared_gate_up_proj", plan.prefix),
+                    ) {
+                        MlpGateUp::Fused(proj("shared_gate_up_proj", h, 2 * si)?)
+                    } else {
+                        MlpGateUp::Separate {
+                            gate: proj("shared_gate_proj", h, si)?,
+                            up: proj("shared_up_proj", h, si)?,
+                        }
+                    };
+                    SharedExpertUp::SwiGlu(gate_up)
+                }
+                MoeActivation::Relu2 => SharedExpertUp::Relu2(proj("shared_up_proj", h, si)?),
+            };
+            Some(SharedExpert {
+                up,
+                down_proj: proj("shared_down_proj", si, h)?,
+                down_smooth_inv: plan.shared_down_smooth_inv,
+            })
         };
         Ok(Self {
             dims: plan.dims,
             router: plan.router,
+            activation: plan.activation,
             shared,
-            up_bank: MoeExpertBank::load(reader, plan.up, backend, dev, alloc)?,
-            down_bank: MoeExpertBank::load(reader, plan.down, backend, dev, alloc)?,
+            up_bank: MoeExpertBank::load(reader, plan.up, backend, dev, alloc, io)?,
+            down_bank: MoeExpertBank::load(reader, plan.down, backend, dev, alloc, io)?,
         })
+    }
+
+    pub(crate) fn shutdown(&mut self) -> Result<()> {
+        let mut first_err = None;
+        for group in self
+            .up_bank
+            .groups
+            .iter_mut()
+            .chain(&mut self.down_bank.groups)
+        {
+            if let ExpertStore::Device(store) = &mut group.store
+                && let Some(image) = store.program.as_mut().and_then(|p| p.inst.as_mut())
+                && let Err(err) = image.try_unpin()
+            {
+                first_err.get_or_insert_with(|| {
+                    invalid(format!(
+                        "{}: expert slot image unpin failed: {err}",
+                        group.tmpl.name
+                    ))
+                });
+            }
+        }
+        first_err.map_or(Ok(()), Err)
     }
 
     /// Run one token: `xn_raw` is the normalized hidden state for the router and `xn_rot` the
@@ -1263,7 +1806,7 @@ impl MoeLayerDispatch {
     /// expert's output plus the weighted sum of the selected experts to `dst[..H]`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn forward_token<const TRACE: bool>(
-        &self,
+        &mut self,
         xn_raw: &[f32],
         xn_rot: &[f32],
         hadamard_blk: usize,
@@ -1274,16 +1817,16 @@ impl MoeLayerDispatch {
         sc: &mut MoeScratch,
         dst: &mut [f32],
         npu_ns: &mut u64,
+        timer: Option<&PhaseTimer>,
     ) -> Result<()> {
         let MoeDims {
             hidden: h,
-            inter: mi,
             shared_inter: si,
             ..
         } = self.dims;
 
         let mut run = |proj: &ShardedProj, x: &[f32], out: &mut [f32]| -> Result<()> {
-            run_sharded_proj::<TRACE>(
+            run_sharded_proj_timed::<TRACE>(
                 proj,
                 x,
                 backend,
@@ -1292,25 +1835,35 @@ impl MoeLayerDispatch {
                 timeout_ms,
                 out,
                 npu_ns,
+                timer,
             )
         };
-        match &self.shared.gate_up {
-            MlpGateUp::Fused(gu) => run(gu, xn_rot, &mut sc.shared_up_buf)?,
-            MlpGateUp::Separate { gate, up } => {
-                run(gate, xn_rot, &mut sc.shared_up_buf[..si])?;
-                run(up, xn_rot, &mut sc.shared_up_buf[si..])?;
+        if let Some(shared) = &self.shared {
+            match &shared.up {
+                SharedExpertUp::SwiGlu(MlpGateUp::Fused(gu)) | SharedExpertUp::Relu2(gu) => {
+                    run(gu, xn_rot, &mut sc.shared_up_buf)?;
+                }
+                SharedExpertUp::SwiGlu(MlpGateUp::Separate { gate, up }) => {
+                    run(gate, xn_rot, &mut sc.shared_up_buf[..si])?;
+                    run(up, xn_rot, &mut sc.shared_up_buf[si..])?;
+                }
             }
+            self.activation
+                .apply(&sc.shared_up_buf, &mut sc.shared_act_buf);
+            apply_prep_inplace_timed(
+                &mut sc.shared_act_buf,
+                hadamard_blk,
+                shared.down_smooth_inv.as_deref(),
+                timer,
+            );
+            run(&shared.down_proj, &sc.shared_act_buf, &mut dst[..h])?;
+        } else {
+            dst[..h].fill(0.0);
         }
-        let (gate, up) = sc.shared_up_buf.split_at(si);
-        crate::host_simd::silu_mul_into(gate, up, &mut sc.shared_act_buf);
-        apply_prep_inplace(
-            &mut sc.shared_act_buf,
-            hadamard_blk,
-            self.shared.down_smooth_inv.as_deref(),
-        );
-        run(&self.shared.down_proj, &sc.shared_act_buf, &mut dst[..h])?;
 
-        self.router.route_into(xn_raw, &mut sc.routed);
+        PhaseTimer::measure(timer, Phase::Router, || {
+            self.router.route_into(xn_raw, &mut sc.routed);
+        });
         for &(eid, weight) in &sc.routed {
             self.up_bank.dispatch_expert(
                 eid,
@@ -1320,11 +1873,13 @@ impl MoeLayerDispatch {
                 timeout_ms,
                 &mut sc.up_buf,
                 npu_ns,
+                timer,
             )?;
-            let (gate, up) = sc.up_buf.split_at(mi);
-            crate::host_simd::silu_mul_into(gate, up, &mut sc.act_buf);
+            self.activation.apply(&sc.up_buf, &mut sc.act_buf);
             if hadamard_blk > 1 {
-                fwht_blocks_inplace(&mut sc.act_buf, hadamard_blk);
+                PhaseTimer::measure(timer, Phase::Hadamard, || {
+                    fwht_blocks_inplace(&mut sc.act_buf, hadamard_blk);
+                });
             }
             self.down_bank.dispatch_expert(
                 eid,
@@ -1334,6 +1889,7 @@ impl MoeLayerDispatch {
                 timeout_ms,
                 &mut sc.expert_out,
                 npu_ns,
+                timer,
             )?;
             for (d, &e) in dst[..h].iter_mut().zip(&sc.expert_out) {
                 *d += e * weight;

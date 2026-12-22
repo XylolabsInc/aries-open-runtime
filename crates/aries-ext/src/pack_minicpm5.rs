@@ -953,7 +953,18 @@ impl MiniCpm5MoEPackRunner {
     }
 
     pub fn shutdown(&mut self) -> Result<()> {
-        self.io.as_mut().map_or(Ok(()), SharedIoArena::shutdown)
+        let mut result = self.io.as_mut().map_or(Ok(()), SharedIoArena::shutdown);
+        for layer in &mut self.layers {
+            if let MiniCpm5Ffn::Moe(moe) = &mut layer.ffn {
+                result = result.and(moe.shutdown());
+            }
+        }
+        if let Err(err) = &result
+            && let Some(io) = &mut self.io
+        {
+            io.mark_aborted(err.to_string());
+        }
+        result
     }
 
     /// The model's chat template for one user message.
@@ -1017,7 +1028,7 @@ impl MiniCpm5MoEPackRunner {
         self.embed_tokens
             .decode_row_scaled(token_id, 1.0, &mut sc.hidden);
 
-        for (l, layer) in self.layers.iter().enumerate() {
+        for (l, layer) in self.layers.iter_mut().enumerate() {
             rms_norm_into(&sc.hidden, &layer.in_ln, eps, &mut sc.xn_rot);
             if hblk > 1 {
                 fwht_blocks_inplace(&mut sc.xn_rot, hblk);
@@ -1151,7 +1162,7 @@ impl MiniCpm5MoEPackRunner {
                 fwht_blocks_inplace(&mut sc.xn_rot, hblk);
             }
 
-            match &layer.ffn {
+            match &mut layer.ffn {
                 MiniCpm5Ffn::Dense {
                     gate_up,
                     down_proj,
@@ -1226,6 +1237,7 @@ impl MiniCpm5MoEPackRunner {
                         &mut sc.moe,
                         &mut sc.ffn_out[..h],
                         npu_ns,
+                        None,
                     )?;
                 }
             }
@@ -1492,9 +1504,10 @@ impl MiniCpm5MoEPackRunner {
                 prefill: dispatch_prefill.since(dispatch_start),
                 decode: self.dispatch_totals().since(dispatch_prefill),
             }),
+            phase_timings: None,
         })
     }
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

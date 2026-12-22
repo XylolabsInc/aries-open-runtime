@@ -18,6 +18,7 @@ const LLAMA: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N
 const LLAMA_PLUS: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}+| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const DIGITS_1_3: &str = r"\p{N}{1,3}";
 const O200K: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+const NEMOTRON_H: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const RAON: &str = " ?[\u{4e00}-\u{9fa5}\u{3040}-\u{309f}\u{30a0}-\u{30ff}]+| ?(?:(?:(?![\u{4e00}-\u{9fa5}\u{3040}-\u{309f}\u{30a0}-\u{30ff}])\\p{L})\\p{M}*)+(?: (?:(?:(?![\u{4e00}-\u{9fa5}\u{3040}-\u{309f}\u{30a0}-\u{30ff}])\\p{L})\\p{M}*)+)*|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,8 +30,11 @@ enum SplitMode {
     /// Two-stage Split: isolate `\p{N}{1,digits}` first, then apply Tiktoken Split on each
     /// non-digit span (e.g. MiniCPM5 `Sequence[Split("\p{N}{1,3}"), Split(LLAMA_PLUS), ByteLevel]`).
     DigitsThenTiktoken(usize, bool),
-    /// OpenAI `o200k_base` Split regex (used by Kanana-2, GPT-4o, etc.).
-    O200k,
+    /// Shared word alternatives of `o200k_base` and Nemotron-H.
+    O200k {
+        digits: usize,
+        contractions: bool,
+    },
     /// KRAFTON `Raon-1-nano` Split regex (CJK/Kana spans, multi-word non-CJK letter spans,
     /// right-aligned 1..3 digit groups).
     Raon,
@@ -135,7 +139,14 @@ fn split_profile(pre: &Value) -> Result<SplitMode> {
                         Some(QWEN) => SplitMode::Tiktoken(1, false),
                         Some(QWEN35) => SplitMode::Tiktoken(1, true),
                         Some(LLAMA) => SplitMode::Tiktoken(3, false),
-                        Some(O200K) => SplitMode::O200k,
+                        Some(O200K) => SplitMode::O200k {
+                            digits: 3,
+                            contractions: true,
+                        },
+                        Some(NEMOTRON_H) => SplitMode::O200k {
+                            digits: 1,
+                            contractions: false,
+                        },
                         Some(RAON) => SplitMode::Raon,
                         _ => return Err(unsupported("unsupported Split expression")),
                     };
@@ -789,9 +800,12 @@ impl SimpleTokenizer {
                     }
                 }
             }
-            SplitMode::O200k => {
+            SplitMode::O200k {
+                digits,
+                contractions,
+            } => {
                 while !plain.is_empty() {
-                    let len = split_len_o200k(plain);
+                    let len = split_len_o200k(plain, digits, contractions);
                     self.encode_piece_opts(&plain[..len], out, allow_added)?;
                     plain = &plain[len..];
                 }
@@ -938,7 +952,9 @@ impl SimpleTokenizer {
             );
         }
         let s = String::from_utf8_lossy(&bytes);
-        if self.sp_strip_leading_space && let Some(stripped) = s.strip_prefix(' ') {
+        if self.sp_strip_leading_space
+            && let Some(stripped) = s.strip_prefix(' ')
+        {
             return Ok(stripped.to_owned());
         }
         Ok(s.into_owned())
@@ -1412,7 +1428,6 @@ fn split_len_tiktoken(s: &str, digits: usize, include_marks: bool) -> usize {
     }
 }
 
-
 fn is_titlecase_letter(c: char) -> bool {
     matches!(
         c as u32,
@@ -1487,7 +1502,7 @@ fn is_o200k_l(c: char) -> bool {
     (is_letter(c) && !c.is_uppercase() && !is_titlecase_letter(c)) || is_combining_mark(c)
 }
 
-/// Match `U* L+ (?i:'s|'t|'re|'ve|'m|'ll|'d)?` at the start of `s`.
+/// Match `U* L+` at the start of `s`.
 fn match_o200k_branch1(s: &str) -> Option<usize> {
     let mut u_max = 0usize;
     let mut last_l_in_u: Option<usize> = None;
@@ -1509,15 +1524,14 @@ fn match_o200k_branch1(s: &str) -> Option<usize> {
             break;
         }
     }
-    let body_end = if l_end > u_max {
-        l_end
+    if l_end > u_max {
+        Some(l_end)
     } else {
-        last_l_in_u?
-    };
-    Some(body_end + match_contraction_ci(&s[body_end..]))
+        last_l_in_u
+    }
 }
 
-/// Match `U+ L* (?i:'s|'t|'re|'ve|'m|'ll|'d)?` at the start of `s`.
+/// Match `U+ L*` at the start of `s`.
 fn match_o200k_branch2(s: &str) -> Option<usize> {
     let mut u_max = 0usize;
     for (idx, c) in s.char_indices() {
@@ -1538,44 +1552,47 @@ fn match_o200k_branch2(s: &str) -> Option<usize> {
             break;
         }
     }
-    Some(l_end + match_contraction_ci(&s[l_end..]))
+    Some(l_end)
 }
 
-/// Match OpenAI `o200k_base` Split regex.
-fn split_len_o200k(s: &str) -> usize {
+/// Match the configured `o200k_base` or Nemotron-H Split expression.
+fn split_len_o200k(s: &str, digits: usize, contractions: bool) -> usize {
     let is_nl = |c: char| matches!(c, '\r' | '\n');
     let Some(first) = s.chars().next() else {
         return 0;
     };
     let first_len = first.len_utf8();
     let prefix_ok = !is_nl(first) && !is_letter(first) && !first.is_numeric();
+    let with_suffix = |end| {
+        if contractions {
+            end + match_contraction_ci(&s[end..])
+        } else {
+            end
+        }
+    };
 
     // Branch 1: [^\r\n\p{L}\p{N}]? U* L+ contraction?
-    if prefix_ok
-        && let Some(m) = match_o200k_branch1(&s[first_len..])
-    {
-        return first_len + m;
+    if prefix_ok && let Some(m) = match_o200k_branch1(&s[first_len..]) {
+        return with_suffix(first_len + m);
     }
     if let Some(m) = match_o200k_branch1(s) {
-        return m;
+        return with_suffix(m);
     }
 
     // Branch 2: [^\r\n\p{L}\p{N}]? U+ L* contraction?
-    if prefix_ok
-        && let Some(m) = match_o200k_branch2(&s[first_len..])
-    {
-        return first_len + m;
+    if prefix_ok && let Some(m) = match_o200k_branch2(&s[first_len..]) {
+        return with_suffix(first_len + m);
     }
     if let Some(m) = match_o200k_branch2(s) {
-        return m;
+        return with_suffix(m);
     }
 
-    // Branch 3: \p{N}{1,3}
+    // Branch 3: a run of at most `digits` numeric characters.
     if first.is_numeric() {
         let mut count = 1usize;
         let mut end = first_len;
         for (idx, c) in s[first_len..].char_indices() {
-            if count < 3 && c.is_numeric() {
+            if count < digits && c.is_numeric() {
                 end = first_len + idx + c.len_utf8();
                 count += 1;
             } else {
@@ -2052,7 +2069,7 @@ mod tests {
             assert_eq!(match_contraction_ci(text), len, "{text:?}");
         }
         assert_eq!(split_len_tiktoken("'ſres", 1, false), 3);
-        assert_eq!(split_len_o200k("A'ſ'res"), 4);
+        assert_eq!(split_len_o200k("A'ſ'res", 3, true), 4);
     }
 
     #[test]
@@ -2066,6 +2083,24 @@ mod tests {
             s = rest;
         }
         assert!(s.is_empty());
+    }
+
+    #[test]
+    fn nemotron_h_isolates_digits_and_contractions() {
+        let mut file = fixture();
+        file["pre_tokenizer"]["pretokenizers"][0]["pattern"]["Regex"] = json!(NEMOTRON_H);
+        let tok = tokenizer(file);
+        assert_eq!(tok.encode("abc 11").unwrap(), [0, 4, 6, 10, 10]);
+
+        let text = "NASA's 2048\n한글!";
+        let mut rest = text;
+        for expected in ["NASA", "'s", " ", "2", "0", "4", "8", "\n", "한글", "!"] {
+            let (piece, remaining) = rest.split_at(split_len_o200k(rest, 1, false));
+            assert_eq!(piece, expected);
+            rest = remaining;
+        }
+        assert!(rest.is_empty());
+        assert_eq!(split_len_o200k(text, 3, true), "NASA's".len());
     }
 
     #[test]

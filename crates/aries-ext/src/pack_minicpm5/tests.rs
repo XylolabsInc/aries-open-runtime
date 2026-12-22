@@ -194,6 +194,10 @@ fn write(mut p: Parts) -> TempPack {
     )
 }
 
+pub(crate) fn synthetic_moe_pack() -> TempPack {
+    write(parts())
+}
+
 fn load(pack: &TempPack, opts: PackLlmOptions) -> Result<PackLlmRunner> {
     PackLlmRunner::load(
         &pack.0,
@@ -233,7 +237,7 @@ fn cpu_sim(pack: &TempPack) -> PackLlmRunner {
 /// logits and tokens, with the blocking submit, completion polling and the compact KV cache.
 #[test]
 fn device_path_matches_cpu_sim() {
-    let pack = write(parts());
+    let pack = synthetic_moe_pack();
     let mut sim = cpu_sim(&pack);
     assert_eq!(sim.arch_family(), ArchFamily::MiniCpm5MoE);
     let want = sim.eval_prompt_logits(&PROMPT).unwrap();

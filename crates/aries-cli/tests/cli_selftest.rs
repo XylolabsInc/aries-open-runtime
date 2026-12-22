@@ -7,7 +7,8 @@ use std::process::Command;
 
 #[test]
 fn selftest_mock_removes_its_temp_dir() {
-    let tmp = std::env::temp_dir().join(format!("aries-cli-selftest-tmpdir-{}", std::process::id()));
+    let tmp =
+        std::env::temp_dir().join(format!("aries-cli-selftest-tmpdir-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_aries-rt"))

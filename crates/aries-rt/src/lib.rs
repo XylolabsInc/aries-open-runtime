@@ -283,7 +283,9 @@ mod tests {
             }
             let mock = Arc::new(MockDevice::with_ddr_banks(banks as u32));
             // Occupy the first slot in the last bank to force a nonzero relocation.
-            let busy = mock.alloc_ddr(65536, 16, Some(ddr_start(banks - 1))).unwrap();
+            let busy = mock
+                .alloc_ddr(65536, 16, Some(ddr_start(banks - 1)))
+                .unwrap();
             let plan = MxqMemoryPlan::load(
                 mock.clone(),
                 &archive,
@@ -295,7 +297,10 @@ mod tests {
             .unwrap();
             for b in 0..banks {
                 let addr = plan.translate_addr(ddr_start(b) + 0x2000);
-                assert_eq!(addr, ddr_start(b) + 0x2000 + if b + 1 == banks { 65536 } else { 0 });
+                assert_eq!(
+                    addr,
+                    ddr_start(b) + 0x2000 + if b + 1 == banks { 65536 } else { 0 }
+                );
                 let mut data = [0; 512];
                 mock.dma_read(addr, &mut data).unwrap();
                 assert_eq!(data, [7; 512]);

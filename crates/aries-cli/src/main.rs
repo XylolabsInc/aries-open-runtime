@@ -340,7 +340,8 @@ enum Command {
         /// Pin the date used by --chat for Llama 3 Instruct (e.g. "26 Jul 2024")
         #[arg(long, value_name = "DATE")]
         chat_date: Option<String>,
-        /// Override the model's default thought stub (true to suppress thinking where supported)
+        /// Override the model's default thought stub (true to suppress thinking where supported).
+        /// Nemotron-H defaults to `false`, which leaves `<think>` open.
         #[arg(long)]
         thought_stub: Option<bool>,
         /// Maximum new tokens to generate
@@ -3414,6 +3415,9 @@ fn cmd_pack_llm(
             });
             if let (Some(dispatch), Some(obj)) = (&rep.dispatch, result.as_object_mut()) {
                 obj.insert("dispatch".into(), serde_json::json!(dispatch));
+            }
+            if let (Some(timings), Some(obj)) = (&rep.phase_timings, result.as_object_mut()) {
+                obj.insert("phase_timings".into(), serde_json::json!(timings));
             }
             results.push(result);
         }

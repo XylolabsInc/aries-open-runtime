@@ -27,6 +27,7 @@ mod pack_chat;
 pub mod pack_llm;
 pub mod pack_minicpm5;
 pub mod pack_mm;
+pub mod pack_nemotron_h;
 pub mod pack_onnx;
 pub mod pack_probe;
 pub mod pack_qwen;
@@ -69,6 +70,7 @@ pub use pack_llm::{
 };
 pub use pack_minicpm5::{MiniCpm5MoEPackConfig, MiniCpm5MoEPackRunner};
 pub use pack_mm::Gemma4MmEncoder;
+pub use pack_nemotron_h::{NemotronHBlockKind, NemotronHPackConfig, NemotronHPackRunner};
 pub use pack_onnx::{
     ONNX_PACK_PLAN_ENTRY, ONNX_PACK_PLAN_VERSION, OnnxPackInferResult, OnnxPackOp, OnnxPackOpKind,
     OnnxPackOutput, OnnxPackPlan, OnnxPackRunner, OnnxPackTensorInfo, PackFusedAct, PackPadMode,

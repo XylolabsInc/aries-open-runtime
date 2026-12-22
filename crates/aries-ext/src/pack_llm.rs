@@ -41,6 +41,8 @@ use crate::archive::{
 };
 use crate::error::{ExtRuntimeError, Result};
 use crate::pack_chat::{ChatPrompt, ChatTemplate, PackChatTemplate, extend_generation_eos};
+use crate::pack_nemotron_h::NemotronHPhaseTimings;
+use crate::pack_nemotron_h::timing::{Phase, PhaseTimer};
 use crate::schema::ArchFamily;
 
 pub(crate) mod core_steps;
@@ -270,6 +272,8 @@ thread_local! {
     /// Device that `open_mock_device` returns instead of a new `MockDevice` (tests only).
     pub(crate) static TEST_MOCK_DEVICE: std::cell::RefCell<Option<Arc<dyn AriesDevice>>> =
         const { std::cell::RefCell::new(None) };
+    pub(crate) static TEST_MOCK_OPEN_COUNT: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
     /// Pause added to the IMEM write preparation of a staged launch (tests only).
     pub(crate) static TEST_IMEM_PREP_PAUSE: std::cell::Cell<std::time::Duration> =
         const { std::cell::Cell::new(std::time::Duration::ZERO) };
@@ -277,6 +281,8 @@ thread_local! {
 
 /// Create the `Mock` backend device, applying the optional simulated dispatch time.
 pub(crate) fn open_mock_device(opts: &PackLlmOptions) -> Arc<dyn AriesDevice> {
+    #[cfg(test)]
+    TEST_MOCK_OPEN_COUNT.with(|count| count.set(count.get() + 1));
     #[cfg(test)]
     if let Some(dev) = TEST_MOCK_DEVICE.with(|d| d.borrow().clone()) {
         return dev;
@@ -314,6 +320,13 @@ pub struct DispatchPhaseReport {
     /// `None` in reports written before the split existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dma_out_ms: Option<f64>,
+    /// Runtime DDR instruction upload requests for routed experts. The backend may split a
+    /// request into multiple DMA jobs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expert_slot_uploads: Option<u64>,
+    /// Bytes in the routed experts' DDR instruction upload requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expert_slot_upload_bytes: Option<u64>,
     /// Host work between batched-prefill NPU phases, by the NPU phase it follows (Qwen/Llama:
     /// after qkv = attention, after o = residual and norm, after gate/up = activation, after
     /// down = residual and the next layer's norm). Dequantization and staging are not included
@@ -354,6 +367,8 @@ pub(crate) struct DispatchCounters {
     imem_ns: std::sync::atomic::AtomicU64,
     dma_out_ns: std::sync::atomic::AtomicU64,
     dequant_ns: std::sync::atomic::AtomicU64,
+    expert_slot_uploads: std::sync::atomic::AtomicU64,
+    expert_slot_upload_bytes: std::sync::atomic::AtomicU64,
     host_phase_ns: [std::sync::atomic::AtomicU64; 4],
     done_polls: std::sync::atomic::AtomicU64,
     done_poll_fallbacks: std::sync::atomic::AtomicU64,
@@ -370,6 +385,8 @@ pub(crate) struct DispatchTotals {
     imem_ns: u64,
     dma_out_ns: u64,
     dequant_ns: u64,
+    expert_slot_uploads: u64,
+    expert_slot_upload_bytes: u64,
     host_phase_ns: [u64; 4],
     done_polls: u64,
     done_poll_fallbacks: u64,
@@ -423,6 +440,13 @@ impl DispatchCounters {
         Self::add(&self.dequant_ns, Self::since(t0));
     }
 
+    fn expert_slot_upload(&self, bytes: usize) {
+        if bytes != 0 {
+            Self::add(&self.expert_slot_uploads, 1);
+            Self::add(&self.expert_slot_upload_bytes, bytes as u64);
+        }
+    }
+
     /// A dispatch seen done on the toggle after `reads` reads, then confirmed in `confirm_ns`.
     pub(crate) fn done_poll(&self, reads: u64, confirm_ns: u64) {
         Self::add(&self.done_polls, 1);
@@ -452,6 +476,8 @@ impl DispatchCounters {
             imem_ns: get(&self.imem_ns),
             dma_out_ns: get(&self.dma_out_ns),
             dequant_ns: get(&self.dequant_ns),
+            expert_slot_uploads: get(&self.expert_slot_uploads),
+            expert_slot_upload_bytes: get(&self.expert_slot_upload_bytes),
             host_phase_ns: std::array::from_fn(|i| get(&self.host_phase_ns[i])),
             done_polls: get(&self.done_polls),
             done_poll_fallbacks: get(&self.done_poll_fallbacks),
@@ -468,6 +494,9 @@ impl DispatchTotals {
         let dma_in_ms = ms(self.dma_in_ns, earlier.dma_in_ns);
         let imem_ms = ms(self.imem_ns, earlier.imem_ns);
         let dma_out_ms = ms(self.dma_out_ns, earlier.dma_out_ns);
+        let expert_slot_uploads = self
+            .expert_slot_uploads
+            .saturating_sub(earlier.expert_slot_uploads);
         let host_phase_ms: [f64; 4] =
             std::array::from_fn(|i| ms(self.host_phase_ns[i], earlier.host_phase_ns[i]));
         DispatchPhaseReport {
@@ -478,6 +507,11 @@ impl DispatchTotals {
             dma_in_ms: Some(dma_in_ms),
             imem_ms: Some(imem_ms),
             dma_out_ms: Some(dma_out_ms),
+            expert_slot_uploads: (expert_slot_uploads != 0).then_some(expert_slot_uploads),
+            expert_slot_upload_bytes: (expert_slot_uploads != 0).then(|| {
+                self.expert_slot_upload_bytes
+                    .saturating_sub(earlier.expert_slot_upload_bytes)
+            }),
             host_phase_ms: host_phase_ms
                 .iter()
                 .any(|&v| v > 0.0)
@@ -534,6 +568,9 @@ pub struct PackGenReport {
     /// `PackLlmOptions::dispatch_stats` (zero on `CpuSim`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatch: Option<DispatchReport>,
+    /// Exclusive Nemotron-H generation phase totals when phase timing is enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase_timings: Option<NemotronHPhaseTimings>,
 }
 
 // ============================================================================
@@ -1204,12 +1241,15 @@ pub(crate) struct BankAllocator {
     cursors: Vec<u64>,
     rr: usize,
     pub(crate) total_allocated: u64,
+    expert_program_bytes: usize,
     /// Attached to every allocation; a runner sets it when teardown cannot confirm that the
     /// device stopped using its DDR.
     keep_switch: DdrKeepSwitch,
 }
 
 impl BankAllocator {
+    pub(crate) const EXPERT_PROGRAM_HOST_BUDGET: usize = 256 * 1024 * 1024;
+
     pub(crate) fn new(num_banks: usize) -> Self {
         let nb = num_banks.clamp(1, ARIES_MAX_DDR_BANKS);
         Self {
@@ -1217,6 +1257,7 @@ impl BankAllocator {
             cursors: vec![0u64; nb],
             rr: 0,
             total_allocated: 0,
+            expert_program_bytes: 0,
             keep_switch: DdrKeepSwitch::new(),
         }
     }
@@ -1224,6 +1265,14 @@ impl BankAllocator {
     /// The switch attached to every allocation made by this allocator.
     pub(crate) fn keep_switch(&self) -> DdrKeepSwitch {
         self.keep_switch.clone()
+    }
+
+    pub(crate) fn reserve_expert_program(&mut self, bytes: usize) -> bool {
+        if bytes > Self::EXPERT_PROGRAM_HOST_BUDGET - self.expert_program_bytes {
+            return false;
+        }
+        self.expert_program_bytes += bytes;
+        true
     }
 
     /// Move the per-bank cursors and the round-robin bank to a recorded [`LoadPoint`], so the next
@@ -2064,6 +2113,8 @@ pub(crate) struct SharedIoArena {
     pin_parts: Option<usize>,
     /// The driver's polled-DMA threshold, read once (64 KiB when the driver does not report one).
     poll_threshold: usize,
+    /// Maximum size of a single pinned expert program upload.
+    expert_slot_dma_limit: usize,
     /// Threads that issue the DMA jobs of one multi-registration transfer
     /// (`ARIES_IO_DMA_THREADS`, `1` = one after another).
     dma_threads: usize,
@@ -2119,6 +2170,10 @@ impl SharedIoArena {
         (self.in_phy, self.out_phy)
     }
 
+    pub(crate) fn expert_slot_dma_limit(&self) -> usize {
+        self.expert_slot_dma_limit
+    }
+
     pub(crate) fn new(
         dev: &Arc<dyn AriesDevice>,
         alloc: &mut BankAllocator,
@@ -2159,6 +2214,7 @@ impl SharedIoArena {
         let imem_pin = PinnedHostBuffer::new(dev.clone(), 4096, DmaDirection::ToDevice)?
             .with_keep_switch(keep.clone());
         clear_all_cores_static_rmi(dev.as_ref())?;
+        let fast_info = dev.fast_info().ok().flatten();
         Ok(Self {
             dev: dev.clone(),
             keep,
@@ -2182,11 +2238,12 @@ impl SharedIoArena {
             counters: Arc::default(),
             inflight: 0,
             pin_parts: io_pin_parts_from(std::env::var("ARIES_IO_PIN_PARTS").ok().as_deref()),
-            poll_threshold: dev
-                .fast_info()
-                .ok()
-                .flatten()
+            poll_threshold: fast_info
+                .as_ref()
                 .map_or(65_536, |fi| fi.poll_dma_threshold as usize),
+            expert_slot_dma_limit: fast_info
+                .filter(|fi| fi.max_dma_bytes != 0)
+                .map_or(65_536, |fi| fi.max_dma_bytes as usize),
             dma_threads: io_dma_threads_from(std::env::var("ARIES_IO_DMA_THREADS").ok().as_deref()),
             slot1: None,
             ledger: None,
@@ -2629,7 +2686,7 @@ impl SharedIoArena {
         }
     }
 
-    fn ensure_usable(&self) -> Result<()> {
+    pub(crate) fn ensure_usable(&self) -> Result<()> {
         let poisoned = self
             .ledger
             .as_ref()
@@ -2758,10 +2815,8 @@ impl SharedIoArena {
         Ok(())
     }
 
-    /// Run one row through a projection whose instruction streams were just relocated: write
-    /// the streams to their slot, then the input and the IMEM bootstraps, submit, and read and
-    /// dequantize the output, all through the shared bank-0 I/O buffers. The previous dispatch
-    /// is confirmed before this starts, so nothing runs from the slot while it is rewritten.
+    /// Run one row through a routed expert. Stage any new DDR program, then input and IMEM,
+    /// submit, and read and dequantize the output through the shared bank-0 I/O buffers.
     pub(crate) fn dispatch_dynamic_expert(
         &mut self,
         dev: &dyn AriesDevice,
@@ -2810,15 +2865,39 @@ impl SharedIoArena {
             core_mask |= 1u32 << seq;
         }
 
-        let counters = self.counters.clone();
-        for (addr, bytes) in call.streams {
-            if let Err(e) = upload_ddr_init(dev, *addr, bytes) {
-                let msg = format!("{name}: instruction upload at 0x{addr:010x} failed: {e}");
-                self.mark_aborted(msg.clone());
-                return Err(ExtRuntimeError::Validation(msg));
-            }
+        if let Some(upload) = call.upload {
+            PhaseTimer::measure(call.timer, Phase::ExpertSlotUpload, || {
+                match upload {
+                    ExpertSlotUpload::Image(slot, pin) => {
+                        let addr = expert_slot_addr(slot, 0, pin.len())?;
+                        if let Err(e) = arena_write(pin, addr, pin.len(), 1) {
+                            let msg =
+                                format!("{name}: instruction DMA at 0x{addr:010x} failed: {e}");
+                            self.mark_aborted(msg.clone());
+                            e.resume_panic();
+                            return Err(ExtRuntimeError::Validation(msg));
+                        }
+                        self.counters.expert_slot_upload(pin.len());
+                    }
+                    ExpertSlotUpload::Blobs(slot, blobs) => {
+                        for (offset, bytes) in blobs {
+                            let addr = expert_slot_addr(slot, *offset, bytes.len())?;
+                            if let Err(e) = upload_ddr_init(dev, addr, bytes) {
+                                let msg = format!(
+                                    "{name}: instruction upload at 0x{addr:010x} failed: {e}"
+                                );
+                                self.mark_aborted(msg.clone());
+                                return Err(ExtRuntimeError::Validation(msg));
+                            }
+                            self.counters.expert_slot_upload(bytes.len());
+                        }
+                    }
+                }
+                Ok(())
+            })?;
         }
 
+        let counters = self.counters.clone();
         let in_phy = self.in_phy;
         let out_phy = self.out_phy;
         let threads = self.dma_threads;
@@ -3761,6 +3840,31 @@ fn validate_shared_batched_inputs(shards: &[ResidentSubgraph], m_rows: usize) ->
     Ok(())
 }
 
+/// Refuse a program transfer outside the group's exclusive DDR allocation.
+pub(crate) fn expert_slot_addr(slot: &DdrAllocation, offset: u64, len: usize) -> Result<u64> {
+    slot.phy_addr()
+        .checked_add(offset)
+        .filter(|addr| addr.checked_add(len as u64).is_some())
+        .filter(|_| {
+            offset
+                .checked_add(len as u64)
+                .is_some_and(|end| end <= slot.byte_size())
+        })
+        .ok_or_else(|| {
+            ExtRuntimeError::Validation(format!(
+                "instruction transfer of {len} B at offset {offset} exceeds the DDR slot at 0x{:010x} ({} B)",
+                slot.phy_addr(),
+                slot.byte_size()
+            ))
+        })
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ExpertSlotUpload<'a> {
+    Image(&'a DdrAllocation, &'a PinnedHostBuffer),
+    Blobs(&'a DdrAllocation, &'a [(u64, Vec<u8>)]),
+}
+
 /// One call of [`SharedIoArena::dispatch_dynamic_expert`].
 pub(crate) struct DynamicExpertCall<'a> {
     pub(crate) name: &'a str,
@@ -3768,8 +3872,7 @@ pub(crate) struct DynamicExpertCall<'a> {
     /// call and differ from every other wave's.
     pub(crate) wave_key: usize,
     pub(crate) exec_mode: CoreMode,
-    /// Relocated instruction streams and the DDR addresses they go to.
-    pub(crate) streams: &'a [(u64, Vec<u8>)],
+    pub(crate) upload: Option<ExpertSlotUpload<'a>>,
     pub(crate) imem_boots: &'a [(usize, Vec<u8>)],
     pub(crate) k: usize,
     pub(crate) n: usize,
@@ -3782,6 +3885,7 @@ pub(crate) struct DynamicExpertCall<'a> {
     pub(crate) max_w_l2: f32,
     pub(crate) out_scales: &'a [f32],
     pub(crate) timeout_ms: u32,
+    pub(crate) timer: Option<&'a PhaseTimer>,
 }
 
 pub(crate) fn validate_imem_boots_for_mode(
@@ -6338,26 +6442,30 @@ pub(crate) fn has_proj_entry(reader: &MxqPackArchive, base_name: &str) -> bool {
 
 /// Check on the host that projection `base_name` is in the pack and maps `k` inputs to `n`
 /// outputs, so a runner can refuse a pack before it allocates device memory.
-pub(crate) fn validate_proj_entry(
-    reader: &MxqPackArchive,
+pub(crate) fn validate_proj_entry<'a>(
+    reader: &'a MxqPackArchive,
     base_name: &str,
     k: usize,
     n: usize,
-) -> Result<()> {
+) -> Result<Vec<&'a str>> {
     let single = format!("{base_name}.mxq");
-    let shards: Vec<String> = if reader.manifest().find_entry(&single).is_some() {
-        vec![single.clone()]
+    let shards: Vec<&str> = if let Some(entry) = reader.manifest().find_entry(&single) {
+        vec![entry.name.as_str()]
     } else {
         (0..64)
-            .map(|si| format!("{base_name}_s{si}.mxq"))
-            .take_while(|name| reader.manifest().find_entry(name).is_some())
+            .map_while(|si| {
+                reader
+                    .manifest()
+                    .find_entry(&format!("{base_name}_s{si}.mxq"))
+                    .map(|entry| entry.name.as_str())
+            })
             .collect()
     };
     if shards.is_empty() {
         return Err(ExtRuntimeError::EntryNotFound(single));
     }
     let mut outputs = 0usize;
-    for name in &shards {
+    for &name in &shards {
         let owned;
         let bytes = match reader.entry_zero_copy_slice(name)? {
             Some(slice) => slice,
@@ -6404,7 +6512,7 @@ pub(crate) fn validate_proj_entry(
             "{base_name}: output dimension {outputs}, expected {n}"
         )));
     }
-    Ok(())
+    Ok(shards)
 }
 
 /// Inspect all `MxqSubgraph` entries in a `batched_gemm_v1` pack to compute the exact
@@ -6796,7 +6904,11 @@ fn quantize_input_dynamic_a16_w6(
     let inv_dyn = 1.0 / dyn_in;
     let bytes = x_f32.len().div_ceil(ARIES_TILE_IC) * 128;
     let (four, one) = dst_u8[..2 * bytes].split_at_mut(bytes);
-    let tiles = four.as_chunks_mut::<128>().0.iter_mut().zip(one.as_chunks_mut::<128>().0);
+    let tiles = four
+        .as_chunks_mut::<128>()
+        .0
+        .iter_mut()
+        .zip(one.as_chunks_mut::<128>().0);
     for (xs, (a, b)) in x_f32.chunks(ARIES_TILE_IC).zip(tiles) {
         if xs.len() < ARIES_TILE_IC {
             a.fill(0);
@@ -6924,6 +7036,23 @@ pub(crate) fn run_sharded_proj<const TRACE: bool>(
     npu_ns: &mut u64,
 ) -> Result<()> {
     run_sharded_proj_at_offset::<TRACE>(proj, x_f32, backend, dev, io, timeout_ms, dst, npu_ns, 0)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_sharded_proj_timed<const TRACE: bool>(
+    proj: &ShardedProj,
+    x: &[f32],
+    backend: &PackBackend,
+    dev: Option<&Arc<dyn AriesDevice>>,
+    io: Option<&mut SharedIoArena>,
+    timeout_ms: u32,
+    dst: &mut [f32],
+    npu_ns: &mut u64,
+    timer: Option<&PhaseTimer>,
+) -> Result<()> {
+    PhaseTimer::measure(timer, Phase::Projection, || {
+        run_sharded_proj::<TRACE>(proj, x, backend, dev, io, timeout_ms, dst, npu_ns)
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7077,21 +7206,18 @@ fn pack_batched_planar_tile_major_into(
             if in_is_16 {
                 for row in 0..m_rows {
                     let src_off = (row * k_tiles + kt) * 128;
-                    out[out_off..out_off + 64]
-                        .copy_from_slice(&row_major[src_off..src_off + 64]);
+                    out[out_off..out_off + 64].copy_from_slice(&row_major[src_off..src_off + 64]);
                     out_off += 64;
                 }
                 for row in 0..m_rows {
                     let src_off = (row * k_tiles + kt) * 128 + 64;
-                    out[out_off..out_off + 64]
-                        .copy_from_slice(&row_major[src_off..src_off + 64]);
+                    out[out_off..out_off + 64].copy_from_slice(&row_major[src_off..src_off + 64]);
                     out_off += 64;
                 }
             } else {
                 for row in 0..m_rows {
                     let src_off = (row * k_tiles + kt) * 64;
-                    out[out_off..out_off + 64]
-                        .copy_from_slice(&row_major[src_off..src_off + 64]);
+                    out[out_off..out_off + 64].copy_from_slice(&row_major[src_off..src_off + 64]);
                     out_off += 64;
                 }
             }
@@ -9473,8 +9599,20 @@ fn softcap_inplace(logits: &mut [f32], cap: f32) {
 
 #[inline]
 pub(crate) fn apply_prep_inplace(x: &mut [f32], hadamard_blk: usize, smooth_inv: Option<&[f32]>) {
+    apply_prep_inplace_timed(x, hadamard_blk, smooth_inv, None);
+}
+
+#[inline]
+pub(crate) fn apply_prep_inplace_timed(
+    x: &mut [f32],
+    hadamard_blk: usize,
+    smooth_inv: Option<&[f32]>,
+    timer: Option<&PhaseTimer>,
+) {
     if hadamard_blk > 1 {
-        fwht_blocks_inplace(x, hadamard_blk);
+        PhaseTimer::measure(timer, Phase::Hadamard, || {
+            fwht_blocks_inplace(x, hadamard_blk);
+        });
     }
     if let Some(inv) = smooth_inv {
         crate::host_simd::mul_inplace(x, inv);
@@ -10720,6 +10858,9 @@ pub(crate) fn text_arena_requirements(reader: &MxqPackArchive) -> Result<(usize,
         ArchFamily::MiniCpm5MoE => {
             crate::pack_minicpm5::minicpm5_moe_arena_requirements(reader, arch)
         }
+        ArchFamily::NemotronH => {
+            crate::pack_nemotron_h::nemotron_h_arena_requirements(reader, arch)
+        }
         other => Err(ExtRuntimeError::Validation(format!(
             "--m1-stages: unsupported pack-llm architecture {other:?}"
         ))),
@@ -10951,7 +11092,6 @@ impl Gemma4PackRunner {
         opts: PackLlmOptions,
         trace_file: Option<DispatchTraceFile>,
     ) -> Result<Self> {
-
         let t_load = Instant::now();
         let reader = MxqPackArchive::open(pack_path)?;
 
@@ -11030,35 +11170,35 @@ impl Gemma4PackRunner {
             h,
             cfg.vocab_size,
         )?;
-        let (embed_ple, ple_proj_norm, mut ple_model_proj, ple_model_proj_smooth_inv) = if cfg.has_ple()
-        {
-            // Each token has one row (and one quantization scale) per layer.
-            let ple_rows = checked_dimension(
-                cfg.ple_vocab_size().checked_mul(cfg.num_hidden_layers),
-                "per-layer embeddings",
-            )?;
-            let ep = read_host_table(
-                &reader,
-                "embed_tokens_per_layer",
-                "embed_tokens_per_layer_scales",
-                ple_dim,
-                ple_rows,
-            )?;
-            let pn = read_host_f32(&reader, "per_layer_projection_norm")?;
-            let pm = load_sharded_proj(
-                &reader,
-                "ple_model_proj",
-                &opts.backend,
-                dev.as_ref(),
-                &mut alloc,
-                io.as_ref(),
-                opts.shared_io,
-            )?;
-            let pm_inv = read_host_f32_opt(&reader, "ple_model_proj_smooth_inv")?;
-            (Some(ep), Some(pn), Some(pm), pm_inv)
-        } else {
-            (None, None, None, None)
-        };
+        let (embed_ple, ple_proj_norm, mut ple_model_proj, ple_model_proj_smooth_inv) =
+            if cfg.has_ple() {
+                // Each token has one row (and one quantization scale) per layer.
+                let ple_rows = checked_dimension(
+                    cfg.ple_vocab_size().checked_mul(cfg.num_hidden_layers),
+                    "per-layer embeddings",
+                )?;
+                let ep = read_host_table(
+                    &reader,
+                    "embed_tokens_per_layer",
+                    "embed_tokens_per_layer_scales",
+                    ple_dim,
+                    ple_rows,
+                )?;
+                let pn = read_host_f32(&reader, "per_layer_projection_norm")?;
+                let pm = load_sharded_proj(
+                    &reader,
+                    "ple_model_proj",
+                    &opts.backend,
+                    dev.as_ref(),
+                    &mut alloc,
+                    io.as_ref(),
+                    opts.shared_io,
+                )?;
+                let pm_inv = read_host_f32_opt(&reader, "ple_model_proj_smooth_inv")?;
+                (Some(ep), Some(pn), Some(pm), pm_inv)
+            } else {
+                (None, None, None, None)
+            };
 
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         let mut kv_caches = HashMap::new();
@@ -11354,9 +11494,8 @@ impl Gemma4PackRunner {
             let mut total = 0usize;
             if let Some(p) = ple_model_proj.as_mut() {
                 total += 1;
-                copied += usize::from(
-                    p.attach_second_slot(&reader, d, &mut alloc, slot1, slot_sizes)?,
-                );
+                copied +=
+                    usize::from(p.attach_second_slot(&reader, d, &mut alloc, slot1, slot_sizes)?);
             }
             for layer in layers.iter_mut() {
                 for p in layer.prefill_projs_mut() {
@@ -13716,6 +13855,7 @@ impl Gemma4PackRunner {
                 prefill: dispatch_prefill.since(dispatch_start),
                 decode: self.dispatch_totals().since(dispatch_prefill),
             }),
+            phase_timings: None,
         })
     }
 }
@@ -14424,8 +14564,6 @@ impl<'a> Gemma4PrefillPlan<'a> {
     }
 }
 
-/// Unified `.mxqpack` text-LLM runner auto-dispatching `Gemma4`, `Qwen2_5`, `Qwen3`, `Qwen3_5`,
-/// `Llama3`, and `MiniCpm5MoE` bundles on MLA100 silicon, `MockDevice`, or `CpuSim`.
 /// Load `pack` the way `pack-llm` does, on a [`MockDevice`] with `num_banks` banks and the
 /// default [`PackLlmOptions`] otherwise, and return where every projection landed.
 /// `pack-probe --placement` replays it so a probed projection gets the same DDR addresses and
@@ -14441,11 +14579,13 @@ pub fn trace_pack_placement(pack: &Path, num_banks: usize) -> Result<PlacementTr
     Ok(trace)
 }
 
+/// Unified `.mxqpack` runner for text models on MLA100 silicon, `MockDevice`, or `CpuSim`.
 pub enum PackLlmRunner {
     Gemma4(Box<Gemma4PackRunner>),
     QwenLlama(Box<crate::pack_qwen::QwenLlamaPackRunner>),
     Raon(Box<crate::pack_raon::RaonPackRunner>),
     MiniCpm5MoE(Box<crate::pack_minicpm5::MiniCpm5MoEPackRunner>),
+    NemotronH(Box<crate::pack_nemotron_h::NemotronHPackRunner>),
 }
 
 impl PackLlmRunner {
@@ -14457,6 +14597,7 @@ impl PackLlmRunner {
             Self::QwenLlama(r) => r.io_mut(),
             Self::Raon(_) => None,
             Self::MiniCpm5MoE(r) => r.io_mut(),
+            Self::NemotronH(r) => r.io_mut(),
         }
     }
 
@@ -14468,6 +14609,7 @@ impl PackLlmRunner {
             Self::QwenLlama(r) => r.io_phys(),
             Self::Raon(r) => r.io_phys(),
             Self::MiniCpm5MoE(r) => r.io_phys(),
+            Self::NemotronH(r) => r.io_phys(),
         }
     }
 
@@ -14497,20 +14639,24 @@ impl PackLlmRunner {
         let reader = MxqPackArchive::open(pack_path)?;
         check_lm_head_bank_spans(&reader, &opts.backend)?;
         check_pack_relocs(&reader, &opts.backend)?;
+        let family = reader.xylo_ext().xylo_arch.as_ref().map(|a| a.family);
+        if family == Some(ArchFamily::NemotronH) {
+            let runner = crate::pack_nemotron_h::NemotronHPackRunner::load_checked(
+                pack_path, &reader, opts, trace_file, prepare,
+            )?;
+            return Ok(Self::NemotronH(Box::new(runner)));
+        }
         drop(reader);
         prepare(&opts)?;
-        Self::load_with_trace_file(pack_path, opts, trace_file)
+        Self::load_with_trace_file(pack_path, opts, trace_file, family)
     }
 
     fn load_with_trace_file(
         pack_path: &Path,
         opts: PackLlmOptions,
         trace_file: Option<DispatchTraceFile>,
+        family: Option<ArchFamily>,
     ) -> Result<Self> {
-        let family = {
-            let reader = MxqPackArchive::open(pack_path)?;
-            reader.xylo_ext().xylo_arch.as_ref().map(|a| a.family)
-        };
         match family {
             Some(ArchFamily::Gemma4) => Ok(Self::Gemma4(Box::new(
                 Gemma4PackRunner::load_with_trace_file(pack_path, opts, trace_file)?,
@@ -14533,7 +14679,7 @@ impl PackLlmRunner {
                 )?,
             ))),
             other => Err(ExtRuntimeError::Validation(format!(
-                "unsupported pack-llm ArchFamily {other:?} in {} (expected Gemma4, Qwen2_5, Qwen3, Qwen3_5, Llama3, Raon1Nano, or MiniCpm5MoE)",
+                "unsupported pack-llm ArchFamily {other:?} in {} (expected Gemma4, Qwen2_5, Qwen3, Qwen3_5, Llama3, Raon1Nano, MiniCpm5MoE, or NemotronH)",
                 pack_path.display()
             ))),
         }
@@ -14545,6 +14691,7 @@ impl PackLlmRunner {
             Self::QwenLlama(r) => r.arch_family(),
             Self::Raon(_) => ArchFamily::Raon1Nano,
             Self::MiniCpm5MoE(_) => ArchFamily::MiniCpm5MoE,
+            Self::NemotronH(_) => ArchFamily::NemotronH,
         }
     }
 
@@ -14554,6 +14701,7 @@ impl PackLlmRunner {
             Self::QwenLlama(r) => r.pack_compiler(),
             Self::Raon(r) => r.pack_compiler(),
             Self::MiniCpm5MoE(r) => r.pack_compiler(),
+            Self::NemotronH(r) => r.pack_compiler(),
         }
     }
 
@@ -14563,6 +14711,7 @@ impl PackLlmRunner {
             Self::QwenLlama(r) => r.tokenizer(),
             Self::Raon(r) => r.tokenizer(),
             Self::MiniCpm5MoE(r) => r.tokenizer(),
+            Self::NemotronH(r) => r.tokenizer(),
         }
     }
 
@@ -14572,6 +14721,7 @@ impl PackLlmRunner {
             Self::QwenLlama(r) => r.bos_token_id(),
             Self::Raon(r) => r.bos_token_id(),
             Self::MiniCpm5MoE(r) => r.bos_token_id(),
+            Self::NemotronH(r) => r.bos_token_id(),
         }
     }
 
@@ -14581,6 +14731,7 @@ impl PackLlmRunner {
             Self::QwenLlama(r) => r.eos_token_ids(),
             Self::Raon(r) => r.eos_token_ids(),
             Self::MiniCpm5MoE(r) => r.eos_token_ids(),
+            Self::NemotronH(r) => r.eos_token_ids(),
         }
     }
 
@@ -14590,6 +14741,7 @@ impl PackLlmRunner {
             Self::QwenLlama(r) => r.load_ms(),
             Self::Raon(r) => r.load_ms(),
             Self::MiniCpm5MoE(r) => r.load_ms(),
+            Self::NemotronH(r) => r.load_ms(),
         }
     }
 
@@ -14599,7 +14751,7 @@ impl PackLlmRunner {
             Self::Gemma4(r) => r.prefill_overlap_lag(),
             Self::QwenLlama(r) => r.prefill_overlap_lag(),
             Self::Raon(r) => r.prefill_overlap_lag(),
-            Self::MiniCpm5MoE(_) => None,
+            Self::MiniCpm5MoE(_) | Self::NemotronH(_) => None,
         }
     }
 
@@ -14609,6 +14761,7 @@ impl PackLlmRunner {
             Self::QwenLlama(r) => r.ddr_allocated_bytes(),
             Self::Raon(r) => r.ddr_allocated_bytes(),
             Self::MiniCpm5MoE(r) => r.ddr_allocated_bytes(),
+            Self::NemotronH(r) => r.ddr_allocated_bytes(),
         }
     }
 
@@ -14621,6 +14774,7 @@ impl PackLlmRunner {
             Self::QwenLlama(r) => r.shutdown(),
             Self::Raon(r) => r.shutdown(),
             Self::MiniCpm5MoE(r) => r.shutdown(),
+            Self::NemotronH(r) => r.shutdown(),
         }
     }
 
@@ -14630,6 +14784,7 @@ impl PackLlmRunner {
             Self::QwenLlama(r) => &r.chat_template,
             Self::Raon(r) => &r.chat_template,
             Self::MiniCpm5MoE(r) => &r.chat_template,
+            Self::NemotronH(r) => &r.chat_template,
         }
     }
 
@@ -14652,7 +14807,7 @@ impl PackLlmRunner {
     pub fn default_llama3_chat_date(&self) -> Option<String> {
         match self {
             Self::QwenLlama(runner) => runner.default_llama3_chat_date(),
-            Self::Gemma4(_) | Self::Raon(_) | Self::MiniCpm5MoE(_) => None,
+            Self::Gemma4(_) | Self::Raon(_) | Self::MiniCpm5MoE(_) | Self::NemotronH(_) => None,
         }
     }
 
@@ -14670,6 +14825,7 @@ impl PackLlmRunner {
             }
             Self::Raon(r) => r.format_chat_prompt(user_prompt, thought_stub),
             Self::MiniCpm5MoE(r) => r.format_chat_prompt(user_prompt, thought_stub),
+            Self::NemotronH(r) => r.format_chat_prompt(user_prompt, thought_stub),
         }
     }
 
@@ -14702,6 +14858,7 @@ impl PackLlmRunner {
             Self::QwenLlama(r) => r.eval_prompt_logits(prompt_ids),
             Self::Raon(r) => r.eval_prompt_logits(prompt_ids),
             Self::MiniCpm5MoE(r) => r.eval_prompt_logits(prompt_ids),
+            Self::NemotronH(r) => r.eval_prompt_logits(prompt_ids),
         }
     }
 
@@ -14713,6 +14870,7 @@ impl PackLlmRunner {
             Self::QwenLlama(r) => r.eval_last_logits(prompt_ids),
             Self::Raon(r) => r.eval_last_logits(prompt_ids),
             Self::MiniCpm5MoE(r) => r.eval_last_logits(prompt_ids),
+            Self::NemotronH(r) => r.eval_last_logits(prompt_ids),
         }
     }
 
@@ -14727,6 +14885,7 @@ impl PackLlmRunner {
             Self::QwenLlama(r) => r.generate_ids(prompt_ids, max_new_tokens, stop_on_eos),
             Self::Raon(r) => r.generate_ids(prompt_ids, max_new_tokens, stop_on_eos),
             Self::MiniCpm5MoE(r) => r.generate_ids(prompt_ids, max_new_tokens, stop_on_eos),
+            Self::NemotronH(r) => r.generate_ids(prompt_ids, max_new_tokens, stop_on_eos),
         }
     }
 
@@ -14754,6 +14913,9 @@ impl PackLlmRunner {
             Self::MiniCpm5MoE(r) => {
                 r.generate_ids_with(prompt_ids, max_new_tokens, stop_on_eos, on_token)
             }
+            Self::NemotronH(r) => {
+                r.generate_ids_with(prompt_ids, max_new_tokens, stop_on_eos, on_token)
+            }
         }
     }
 }
@@ -14779,8 +14941,16 @@ pub(crate) mod tests {
             }
         };
         let special = [
-            -0.0, 0.0, -f32::NAN, f32::NEG_INFINITY, 0.0, -0.0, f32::INFINITY,
-            f32::from_bits(0x7fc0_0042), f32::NAN, f32::INFINITY,
+            -0.0,
+            0.0,
+            -f32::NAN,
+            f32::NEG_INFINITY,
+            0.0,
+            -0.0,
+            f32::INFINITY,
+            f32::from_bits(0x7fc0_0042),
+            f32::NAN,
+            f32::INFINITY,
         ];
         for n in 0..=special.len() {
             check(&special[..n]);
@@ -16077,7 +16247,11 @@ pub(crate) mod tests {
                 apply_prep_inplace(row, block, scale);
             }
             let got = ple_input(&x, &mut tmp, 64, block, scale);
-            assert!(got.iter().zip(&expected).all(|(a, b)| a.to_bits() == b.to_bits()));
+            assert!(
+                got.iter()
+                    .zip(&expected)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
         }
     }
 
@@ -16824,11 +16998,15 @@ pub(crate) mod tests {
                 let base = ARIES_DRAM_BASE + b as u64 * BANK_STRIDE;
                 assert_eq!(region.phy_addr() >> 32, base >> 32);
                 windows[b] = Some((region.phy_addr(), 4096, 4096));
-                let (start, end) = traced_ddr_extent(
-                    8 + b as u8, Some(4096), Some(64), Some(64), Some(64),
-                ).unwrap().unwrap();
+                let (start, end) =
+                    traced_ddr_extent(8 + b as u8, Some(4096), Some(64), Some(64), Some(64))
+                        .unwrap()
+                        .unwrap();
                 assert_eq!((start, end), (base + 4096, base + 8192));
-                assert_eq!(translate_multibank_addr(start + 17, &windows).unwrap(), region.phy_addr() + 17);
+                assert_eq!(
+                    translate_multibank_addr(start + 17, &windows).unwrap(),
+                    region.phy_addr() + 17
+                );
                 assert!(translate_multibank_addr(end, &windows).is_err());
                 held.push(region);
             }
@@ -19843,7 +20021,11 @@ pub(crate) mod tests {
         let hybrid = mode == CoreMode::Global4;
         assert!(k.is_multiple_of(64) && n.is_multiple_of(512));
         let oc_tiles = (n / 64) as usize;
-        assert_eq!(weights.len(), oc_tiles * (k as usize / 64) * 4096);
+        let weight_plane = oc_tiles * (k as usize / 64) * 512;
+        assert!(
+            weights.len().is_multiple_of(weight_plane)
+                && matches!(weights.len() / weight_plane, 2 | 4 | 8)
+        );
         assert_eq!(params.len(), oc_tiles * 512);
         assert_eq!(out_scales.len(), n as usize);
         assert!(io_hole_bytes >= 0x2000 && io_hole_bytes.is_multiple_of(4096));
@@ -20229,6 +20411,16 @@ pub(crate) mod tests {
                     let (hi, lo) = enc_dma2d(0, 2, 5, 5, 4, 3, 5, 8, 1);
                     push_inst(&mut gbytes, hi, lo);
                 }
+                let slot_dma = cl == 0 && SYNTH_SLOT_DMA.with(std::cell::Cell::get);
+                let slot_dma_word = gbytes.len() as u32 / 8;
+                if slot_dma {
+                    let (hi, lo) = enc_movi(3, local_addrs[0] as u32 + SYNTH_SLOT_DMA_OFFSET);
+                    push_inst(&mut gbytes, hi, lo);
+                    let (hi, lo) = enc_movi(5, 128);
+                    push_inst(&mut gbytes, hi, lo);
+                    let (hi, lo) = enc_dma2d(5, 40, 5, 5, 1, 3, 5, 0, 8);
+                    push_inst(&mut gbytes, hi, lo);
+                }
                 push_inst(&mut gbytes, 0x7c00_0000, 0);
                 write_blob_head(&mut out, 0xFF40, gaddr, &gbytes);
                 out.extend_from_slice(&8u32.to_le_bytes());
@@ -20259,7 +20451,16 @@ pub(crate) mod tests {
                     out.extend_from_slice(&4u32.to_le_bytes());
                     for c in 0..4usize {
                         let at = 10 + 3 * c as u32;
-                        push_patch(&mut out, local_addrs[cl * 4 + c], [&[at], &[at + 2], &[]]);
+                        let addr = local_addrs[cl * 4 + c];
+                        if slot_dma && c == 0 {
+                            push_patch(
+                                &mut out,
+                                addr,
+                                [&[at, slot_dma_word], &[at + 2], &[slot_dma_word + 2]],
+                            );
+                        } else {
+                            push_patch(&mut out, addr, [&[at], &[at + 2], &[]]);
+                        }
                     }
                 } else {
                     out.extend_from_slice(&0u32.to_le_bytes());
@@ -20334,6 +20535,8 @@ pub(crate) mod tests {
         /// Also hold, and relocate, the address of every weight bank and of the parameters in each
         /// local stream, for [`weight_reading_gemm_hook`]. Implies [`SYNTH_FULL_RELOC`].
         static SYNTH_WEIGHT_REFS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        // Have the first controller write into a local instruction blob after it loads the code.
+        static SYNTH_SLOT_DMA: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// Load without the relocation table check, for the tests of the refusals behind it.
         pub(crate) static SKIP_RELOC_CHECK: std::cell::Cell<bool> =
             const { std::cell::Cell::new(false) };
@@ -20405,6 +20608,21 @@ pub(crate) mod tests {
         mxq
     }
 
+    pub(crate) const SYNTH_SLOT_DMA_OFFSET: u32 = 512;
+
+    pub(crate) fn synthetic_global8_gemm_writing_slot(
+        k: usize,
+        n: usize,
+        weights: &[u8],
+        params: &[u8],
+        out_scale: f32,
+    ) -> Vec<u8> {
+        SYNTH_SLOT_DMA.with(|flag| flag.set(true));
+        let mxq = synthetic_global8_gemm(k, n, weights, params, out_scale);
+        SYNTH_SLOT_DMA.with(|flag| flag.set(false));
+        mxq
+    }
+
     /// Compute for [`synthetic_global8_gemm`] projections that follows the relocated words from
     /// the IMEM bootstrap to the input, output, weight and parameter addresses, and multiplies
     /// what it finds there. A stream left pointing at another projection or expert gives that
@@ -20431,9 +20649,15 @@ pub(crate) mod tests {
                 b
             };
             let weights: Vec<u8> = (0..4).flat_map(|b| slice(b, k * n / 4)).collect();
-            let sim =
-                CpuSimLinear::from_raw_weg_prm(&weights, &slice(4, n / 64 * 512), n, k, true, false)
-                    .unwrap();
+            let sim = CpuSimLinear::from_raw_weg_prm(
+                &weights,
+                &slice(4, n / 64 * 512),
+                n,
+                k,
+                true,
+                false,
+            )
+            .unwrap();
             let mut raw = vec![0u8; 2 * k];
             mem.read(in_at, &mut raw);
             let mut codes = vec![0f32; n];
@@ -21747,9 +21971,8 @@ pub(crate) mod tests {
                 (ids, events)
             };
             let run = |body: Body<'_>| run_with(None, body);
-            let plain = |r: &mut PackLlmRunner, n| {
-                r.generate_ids(&prompt, n, false).unwrap().generated_ids
-            };
+            let plain =
+                |r: &mut PackLlmRunner, n| r.generate_ids(&prompt, n, false).unwrap().generated_ids;
             let mut stream_all = |r: &mut PackLlmRunner| {
                 let mut seen = Vec::new();
                 let report = r.generate_ids_with(&prompt, 4, false, &mut |id| {
@@ -21961,7 +22184,9 @@ pub(crate) mod tests {
                     r.step_token_with_phase(1, 0, true, &mut npu_ns, DispatchPhase::Prefill),
                     r.step_token(2, 1, true, &mut npu_ns),
                 ),
-                PackLlmRunner::Raon(_) | PackLlmRunner::MiniCpm5MoE(_) => {
+                PackLlmRunner::Raon(_)
+                | PackLlmRunner::MiniCpm5MoE(_)
+                | PackLlmRunner::NemotronH(_) => {
                     unreachable!("Gemma4/Qwen3 trace test")
                 }
             };
@@ -22453,6 +22678,7 @@ pub(crate) mod tests {
                         ..PackLlmOptions::default()
                     },
                     Some(writer),
+                    Some(family),
                 )
                 .unwrap();
                 TEST_MOCK_DEVICE.with(|d| *d.borrow_mut() = None);
@@ -24036,6 +24262,8 @@ pub(crate) mod tests {
         assert_eq!(round.done_polls, new.done_polls);
         assert_eq!(round.done_poll_fallbacks, new.done_poll_fallbacks);
         assert_eq!(round.done_poll_reads, new.done_poll_reads);
+        assert_eq!(round.expert_slot_uploads, new.expert_slot_uploads);
+        assert_eq!(round.expert_slot_upload_bytes, new.expert_slot_upload_bytes);
         // Exhaustive on purpose: a new report field must join the comparison above.
         let DispatchPhaseReport {
             dispatches: _,
@@ -24045,6 +24273,8 @@ pub(crate) mod tests {
             dma_in_ms: _,
             imem_ms: _,
             dma_out_ms: _,
+            expert_slot_uploads: _,
+            expert_slot_upload_bytes: _,
             host_phase_ms: _,
             done_polls: _,
             done_poll_fallbacks: _,

@@ -39,6 +39,7 @@ pub(crate) enum ChatTemplate {
         default_stub: bool,
     },
     Raon,
+    NemotronH,
     /// Plain ChatML without a thought block, for Llama-family packs of an unknown model.
     ChatMl,
 }
@@ -55,7 +56,8 @@ impl ChatPrompt {
     /// A known template writes its own start token. The general prompt of a family leaves it to
     /// the tokenizer.
     pub(crate) fn encode(&self, tok: &SimpleTokenizer, text: &str) -> Result<Vec<u32>> {
-        let ids = if self.note.is_none() {
+        let own_start = self.note.is_none() || self.template == ChatTemplate::NemotronH;
+        let ids = if own_start {
             tok.encode_no_bos(text)
         } else {
             tok.encode(text)
@@ -275,6 +277,7 @@ impl ChatTemplate {
         match family {
             ArchFamily::Gemma4 => Self::Gemma4 { default_stub: true },
             ArchFamily::Raon1Nano => Self::Raon,
+            ArchFamily::NemotronH => Self::NemotronH,
             ArchFamily::MiniCpm5MoE => Self::MiniCpm5 { default_open: true },
             ArchFamily::Qwen2_5 => Self::Qwen25,
             ArchFamily::Llama3 => Self::ChatMl,
@@ -292,6 +295,7 @@ impl ChatTemplate {
         let name = model_name(arch, config);
         Ok(match arch.family {
             ArchFamily::Raon1Nano => Some(Self::Raon),
+            ArchFamily::NemotronH => Some(Self::NemotronH),
             ArchFamily::MiniCpm5MoE => Some(Self::MiniCpm5 { default_open: true }),
             ArchFamily::Llama3 if matches!(name.as_str(), "minicpm5-1b" | "minicpm5-2b") => {
                 Some(Self::MiniCpm5 {
@@ -390,6 +394,7 @@ impl ChatTemplate {
                 Self::Gemma4 { default_stub: true }
             }
             "fea045381c5719db567f34771a4e7d1daefc33571b18898e6ff22be14522ddc8" => Self::Raon,
+            "4b82ee810198cef6707e07968e8c892b6083a65928246d6e8bf7d487134809ba" => Self::NemotronH,
             _ => return None,
         };
         Some(template)
@@ -458,6 +463,11 @@ impl ChatTemplate {
             ),
             Self::Lfm3 => chatml(
                 "<|startoftext|>",
+                "\n",
+                if stub { CLOSED } else { "<think>" },
+            ),
+            Self::NemotronH => chatml(
+                "<|im_start|>system\n<|im_end|>\n",
                 "\n",
                 if stub { CLOSED } else { "<think>" },
             ),

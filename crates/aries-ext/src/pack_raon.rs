@@ -21,11 +21,10 @@ use crate::pack_chat::{ChatTemplate, PackChatTemplate, extend_generation_eos};
 use crate::pack_llm::{
     BankAllocator, DispatchTraceFile, HostTable, PackBackend, PackGenReport, PackLlmOptions,
     ShardedProj, SharedIoArena, TokenSink, checked_dimension, extract_pack_compiler_info,
-    fwht_blocks_inplace,
-    load_sharded_proj, pack_batched_arena_requirements, parse_hadamard_max_block,
-    prompt_logits_buffer, read_host_f32, read_host_table, rms_norm_into, run_sharded_argmax,
-    run_sharded_proj, run_sharded_proj_batched, runtime_build_info, top5_logits, validate_length,
-    zeroed_f32,
+    fwht_blocks_inplace, load_sharded_proj, pack_batched_arena_requirements,
+    parse_hadamard_max_block, prompt_logits_buffer, read_host_f32, read_host_table, rms_norm_into,
+    run_sharded_argmax, run_sharded_proj, run_sharded_proj_batched, runtime_build_info,
+    top5_logits, validate_length, zeroed_f32,
 };
 use crate::portable_math::{
     portable_exp_f32, portable_exp_f64, portable_ln_f32, portable_tanh_f32,
@@ -255,7 +254,12 @@ impl MhcSite {
         let nm = n - 1;
         let rows = 2 * n + nm * nm;
         let weight = read_host_f32(reader, &format!("{prefix}_w"))?;
-        validate_length(&format!("{prefix}_w"), "element", weight.len(), rows * n * c)?;
+        validate_length(
+            &format!("{prefix}_w"),
+            "element",
+            weight.len(),
+            rows * n * c,
+        )?;
         let p = read_host_f32(reader, &format!("{prefix}_params"))?;
         validate_length(
             &format!("{prefix}_params"),
@@ -676,9 +680,8 @@ impl RaonPackRunner {
 
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         let mut states = Vec::with_capacity(cfg.num_hidden_layers);
-        let mut common_batch: Option<usize> = ple_model_proj
-            .as_ref()
-            .map(ShardedProj::max_prefill_rows);
+        let mut common_batch: Option<usize> =
+            ple_model_proj.as_ref().map(ShardedProj::max_prefill_rows);
 
         let mut track_batch = |p: &ShardedProj| {
             let b = p.max_prefill_rows();
@@ -750,8 +753,11 @@ impl RaonPackRunner {
             } else {
                 let in_proj = proj(&format!("{pfx}_mla_in_proj"), h, cfg.mla_in_proj_dim())?;
                 let q_b_proj = proj(&format!("{pfx}_q_b_proj"), cfg.q_lora_rank, cfg.mla_q_dim())?;
-                let kv_b_proj =
-                    proj(&format!("{pfx}_kv_b_proj"), cfg.kv_lora_rank, cfg.mla_kv_b_dim())?;
+                let kv_b_proj = proj(
+                    &format!("{pfx}_kv_b_proj"),
+                    cfg.kv_lora_rank,
+                    cfg.mla_kv_b_dim(),
+                )?;
                 let o_proj = proj(&format!("{pfx}_o_proj"), cfg.mla_v_dim(), h)?;
                 track_batch(&in_proj);
                 track_batch(&q_b_proj);
@@ -1089,7 +1095,14 @@ impl RaonPackRunner {
                         let (q_hist, rest) = state.conv_hist.split_at_mut(hist_stride);
                         let (k_hist, v_hist) = rest.split_at_mut(hist_stride);
                         conv1d_step_silu(&row[0..ps], &rda.q_conv1d, q_hist, ps, ksz, &mut q_c);
-                        conv1d_step_silu(&row[ps..2 * ps], &rda.k_conv1d, k_hist, ps, ksz, &mut k_c);
+                        conv1d_step_silu(
+                            &row[ps..2 * ps],
+                            &rda.k_conv1d,
+                            k_hist,
+                            ps,
+                            ksz,
+                            &mut k_c,
+                        );
                         conv1d_step_silu(
                             &row[2 * ps..3 * ps],
                             &rda.v_conv1d,
@@ -1153,7 +1166,12 @@ impl RaonPackRunner {
                                 }
                                 out_h[vi] = acc;
                             }
-                            rms_norm_into(&out_h, &rda.o_norm, self.cfg.rms_norm_eps, &mut normed_h);
+                            rms_norm_into(
+                                &out_h,
+                                &rda.o_norm,
+                                self.cfg.rms_norm_eps,
+                                &mut normed_h,
+                            );
                             let dst = &mut o_in[t * ps + off..t * ps + off + hd];
                             for j in 0..hd {
                                 dst[j] = normed_h[j] * sigmoid_f32(gh[j]);
@@ -1307,7 +1325,8 @@ impl RaonPackRunner {
                     let mut scores = Vec::new();
 
                     for t in 0..t_len {
-                        let k_pe = &mla_in[t * mla_in_dim + ql + kvl..t * mla_in_dim + ql + kvl + qk_pe];
+                        let k_pe =
+                            &mla_in[t * mla_in_dim + ql + kvl..t * mla_in_dim + ql + kvl + qk_pe];
                         let kv_t = &kv_all[t * kv_b_dim..(t + 1) * kv_b_dim];
                         for head in 0..nh {
                             let kv_off = head * (qk_nope + vd);
@@ -1326,7 +1345,8 @@ impl RaonPackRunner {
                             let qh = &q_all[t * q_dim + head * q_hd..t * q_dim + (head + 1) * q_hd];
                             let mut max_s = f64::NEG_INFINITY;
                             for s in 0..kv_len {
-                                let kh = &kv_cache.k[s * q_dim + head * q_hd..s * q_dim + (head + 1) * q_hd];
+                                let kh = &kv_cache.k
+                                    [s * q_dim + head * q_hd..s * q_dim + (head + 1) * q_hd];
                                 let dot = f64::from(crate::host_simd::dot_f32(qh, kh)) * scale;
                                 scores[s] = dot;
                                 if dot > max_s {
@@ -1343,7 +1363,8 @@ impl RaonPackRunner {
                             dst.fill(0.0);
                             for s in 0..kv_len {
                                 let w = (scores[s] * inv_d) as f32;
-                                let vh = &kv_cache.v[s * v_dim + head * vd..s * v_dim + (head + 1) * vd];
+                                let vh =
+                                    &kv_cache.v[s * v_dim + head * vd..s * v_dim + (head + 1) * vd];
                                 for (d, &vv) in dst.iter_mut().zip(vh.iter()) {
                                     *d += w * vv;
                                 }
@@ -1830,6 +1851,7 @@ impl RaonPackRunner {
             ddr_allocated_mib: (self.ddr_allocated_bytes as f64) / (1024.0 * 1024.0),
             last_logits_top5: indexed,
             dispatch: None,
+            phase_timings: None,
         })
     }
 }

@@ -17,15 +17,15 @@ use aries_ioctl::{AriesDevice, CoreSelection, LockCoreMode, MockDevice};
 use aries_rt::AriesRuntime;
 use serde::Deserialize;
 
+use crate::host_simd;
 use crate::pack_llm::{
     BankAllocator, HostTable, PackBackend, PackLlmOptions, ShardedProj, SharedIoArena,
     checked_arena_bytes, extract_pack_compiler_info, fast_tanh_f32, fwht_blocks_inplace,
     gelu_pytorch_tanh, load_sharded_proj, pack_batched_arena_requirements,
-    parse_hadamard_max_block, read_host_f32, read_host_f32_opt, read_host_table,
-    rms_norm_add_into, rms_norm_heads_inplace, rms_norm_into, run_sharded_proj,
-    run_sharded_proj_batched, v_norm_heads_inplace, with_cpu_sim_device_order,
+    parse_hadamard_max_block, read_host_f32, read_host_f32_opt, read_host_table, rms_norm_add_into,
+    rms_norm_heads_inplace, rms_norm_into, run_sharded_proj, run_sharded_proj_batched,
+    v_norm_heads_inplace, with_cpu_sim_device_order,
 };
-use crate::host_simd;
 use crate::{ExtRuntimeError, MxqPackArchive, Result};
 
 // ============================================================================

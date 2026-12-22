@@ -35,6 +35,8 @@ use crate::portable_math::{
 };
 use crate::portable_math::{portable_exp_f32, portable_exp_f64};
 
+pub(crate) mod mamba;
+
 const A16_MIN_F32: f32 = -32_768.0;
 const A16_MAX_F32: f32 = 32_639.0;
 const SQRT_2_OVER_PI: f32 = 0.797_884_6;
@@ -586,6 +588,26 @@ fn silu_scalar(x: f32) -> f32 {
     x / (1.0 + portable_exp_f32(-x))
 }
 
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_feature = "neon")
+))]
+#[inline]
+fn silu_tail<const PRODUCT: bool>(
+    gate: &[f32],
+    up: &[f32],
+    dst: &mut [f32],
+    range: std::ops::Range<usize>,
+) {
+    for i in range {
+        dst[i] = if PRODUCT {
+            silu_scalar(gate[i]) * up[i]
+        } else {
+            silu_scalar(dst[i])
+        };
+    }
+}
+
 // ============================================================================
 // Portable Scalar Reference Implementation (exact bit-for-bit contract)
 // ============================================================================
@@ -739,6 +761,13 @@ pub(crate) mod scalar {
         let n = gate.len().min(up.len()).min(dst.len());
         for i in 0..n {
             dst[i] = silu_scalar(gate[i]) * up[i];
+        }
+    }
+
+    #[inline]
+    pub(crate) fn silu_inplace(dst: &mut [f32]) {
+        for x in dst {
+            *x = silu_scalar(*x);
         }
     }
 
@@ -1473,7 +1502,21 @@ pub(crate) mod avx2 {
 
     #[target_feature(enable = "avx2")]
     pub(crate) unsafe fn silu_mul_into(gate: &[f32], up: &[f32], dst: &mut [f32]) {
-        let n = gate.len().min(up.len()).min(dst.len());
+        silu::<true>(gate, up, dst);
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(crate) fn silu_inplace(dst: &mut [f32]) {
+        silu::<false>(&[], &[], dst);
+    }
+
+    #[target_feature(enable = "avx2")]
+    fn silu<const PRODUCT: bool>(gate: &[f32], up: &[f32], dst: &mut [f32]) {
+        let n = if PRODUCT {
+            gate.len().min(up.len()).min(dst.len())
+        } else {
+            dst.len()
+        };
         let vlo = _mm256_set1_pd(EXP_F32_LO_F64);
         let vhi = _mm256_set1_pd(EXP_F32_HI_F64);
         let vneg0 = _mm_set1_ps(-0.0);
@@ -1481,9 +1524,15 @@ pub(crate) mod avx2 {
 
         let mut i = 0usize;
         while i + 4 <= n {
-            // SAFETY: `i + 4 <= n` across `gate`, `up`, `dst`.
+            // SAFETY: `i + 4 <= n` fits dst and, for PRODUCT, both input slices.
             unsafe {
-                let g4 = _mm_loadu_ps(gate.as_ptr().add(i));
+                let dst_ptr = dst.as_mut_ptr().add(i);
+                let gate_ptr = if PRODUCT {
+                    gate.as_ptr().add(i)
+                } else {
+                    dst_ptr.cast_const()
+                };
+                let g4 = _mm_loadu_ps(gate_ptr);
                 let ng4 = _mm_xor_ps(g4, vneg0);
                 let x = _mm256_cvtps_pd(ng4);
                 let gt_lo = _mm256_cmp_pd::<_CMP_GT_OQ>(x, vlo);
@@ -1498,20 +1547,20 @@ pub(crate) mod avx2 {
                         _mm256_mul_pd,
                         lookup_scale_f32
                     ));
-                    let u4 = _mm_loadu_ps(up.as_ptr().add(i));
                     let silu = _mm_div_ps(g4, _mm_add_ps(vone_f32, e));
-                    _mm_storeu_ps(dst.as_mut_ptr().add(i), _mm_mul_ps(silu, u4));
+                    let out = if PRODUCT {
+                        _mm_mul_ps(silu, _mm_loadu_ps(up.as_ptr().add(i)))
+                    } else {
+                        silu
+                    };
+                    _mm_storeu_ps(dst_ptr, out);
                 } else {
-                    for k in 0..4 {
-                        dst[i + k] = silu_scalar(gate[i + k]) * up[i + k];
-                    }
+                    silu_tail::<PRODUCT>(gate, up, dst, i..i + 4);
                 }
             }
             i += 4;
         }
-        for k in i..n {
-            dst[k] = silu_scalar(gate[k]) * up[k];
-        }
+        silu_tail::<PRODUCT>(gate, up, dst, i..n);
     }
 
     #[target_feature(enable = "avx2")]
@@ -1855,7 +1904,11 @@ pub(crate) mod avx2 {
                 let q16 = _mm_packs_epi32(q_lo, q_hi);
                 let q8 = _mm_packs_epi16(q16, q16);
                 let q_u64 = _mm_cvtsi128_si64(q8) as u64;
-                std::ptr::copy_nonoverlapping(q_u64.to_ne_bytes().as_ptr(), dst.as_mut_ptr().add(c), 8);
+                std::ptr::copy_nonoverlapping(
+                    q_u64.to_ne_bytes().as_ptr(),
+                    dst.as_mut_ptr().add(c),
+                    8,
+                );
             }
             c += 8;
         }
@@ -2882,7 +2935,33 @@ pub(crate) mod avx512 {
         enable = "avx512vl"
     )]
     pub(crate) unsafe fn silu_mul_into(gate: &[f32], up: &[f32], dst: &mut [f32]) {
-        let n = gate.len().min(up.len()).min(dst.len());
+        silu::<true>(gate, up, dst);
+    }
+
+    #[target_feature(
+        enable = "avx2",
+        enable = "avx512f",
+        enable = "avx512dq",
+        enable = "avx512bw",
+        enable = "avx512vl"
+    )]
+    pub(crate) fn silu_inplace(dst: &mut [f32]) {
+        silu::<false>(&[], &[], dst);
+    }
+
+    #[target_feature(
+        enable = "avx2",
+        enable = "avx512f",
+        enable = "avx512dq",
+        enable = "avx512bw",
+        enable = "avx512vl"
+    )]
+    fn silu<const PRODUCT: bool>(gate: &[f32], up: &[f32], dst: &mut [f32]) {
+        let n = if PRODUCT {
+            gate.len().min(up.len()).min(dst.len())
+        } else {
+            dst.len()
+        };
         let vlo = _mm512_set1_pd(EXP_F32_LO_F64);
         let vhi = _mm512_set1_pd(EXP_F32_HI_F64);
         let vneg0 = _mm256_set1_ps(-0.0);
@@ -2890,9 +2969,15 @@ pub(crate) mod avx512 {
 
         let mut i = 0usize;
         while i + 8 <= n {
-            // SAFETY: `i + 8 <= n`.
+            // SAFETY: `i + 8 <= n` fits dst and, for PRODUCT, both input slices.
             unsafe {
-                let g8 = _mm256_loadu_ps(gate.as_ptr().add(i));
+                let dst_ptr = dst.as_mut_ptr().add(i);
+                let gate_ptr = if PRODUCT {
+                    gate.as_ptr().add(i)
+                } else {
+                    dst_ptr.cast_const()
+                };
+                let g8 = _mm256_loadu_ps(gate_ptr);
                 let ng8 = _mm256_xor_ps(g8, vneg0);
                 let x = _mm512_cvtps_pd(ng8);
                 let gt_lo = _mm512_cmp_pd_mask::<_CMP_GT_OQ>(x, vlo);
@@ -2906,20 +2991,20 @@ pub(crate) mod avx512 {
                         _mm512_mul_pd,
                         lookup_scale_f32
                     ));
-                    let u8 = _mm256_loadu_ps(up.as_ptr().add(i));
                     let silu = _mm256_div_ps(g8, _mm256_add_ps(vone_f32, e));
-                    _mm256_storeu_ps(dst.as_mut_ptr().add(i), _mm256_mul_ps(silu, u8));
+                    let out = if PRODUCT {
+                        _mm256_mul_ps(silu, _mm256_loadu_ps(up.as_ptr().add(i)))
+                    } else {
+                        silu
+                    };
+                    _mm256_storeu_ps(dst_ptr, out);
                 } else {
-                    for k in 0..8 {
-                        dst[i + k] = silu_scalar(gate[i + k]) * up[i + k];
-                    }
+                    silu_tail::<PRODUCT>(gate, up, dst, i..i + 8);
                 }
             }
             i += 8;
         }
-        for k in i..n {
-            dst[k] = silu_scalar(gate[k]) * up[k];
-        }
+        silu_tail::<PRODUCT>(gate, up, dst, i..n);
     }
 
     #[target_feature(
@@ -4101,41 +4186,57 @@ pub(crate) mod neon {
     }
 
     pub(crate) fn silu_mul_into(gate: &[f32], up: &[f32], dst: &mut [f32]) {
-        let n = gate.len().min(up.len()).min(dst.len());
-        // SAFETY: NEON is enabled by cfg; `i + 2 <= n`.
-        unsafe {
-            let mut i = 0usize;
-            while i + 2 <= n {
-                let x0 = f64::from(-gate[i]);
-                let x1 = f64::from(-gate[i + 1]);
-                if x0 > EXP_F32_LO_F64
-                    && x0 < EXP_F32_HI_F64
-                    && x1 > EXP_F32_LO_F64
-                    && x1 < EXP_F32_HI_F64
-                {
-                    let x = vld1q_f64([x0, x1].as_ptr());
-                    let e = exp_f32_core_eval!(
+        silu::<true>(gate, up, dst);
+    }
+
+    pub(crate) fn silu_inplace(dst: &mut [f32]) {
+        silu::<false>(&[], &[], dst);
+    }
+
+    fn silu<const PRODUCT: bool>(gate: &[f32], up: &[f32], dst: &mut [f32]) {
+        let n = if PRODUCT {
+            gate.len().min(up.len()).min(dst.len())
+        } else {
+            dst.len()
+        };
+        let mut i = 0;
+        while i + 2 <= n {
+            // SAFETY: NEON is enabled by cfg and i..i + 2 fits dst and, for PRODUCT, both inputs.
+            unsafe {
+                let dst_ptr = dst.as_mut_ptr().add(i);
+                let gate_ptr = if PRODUCT {
+                    gate.as_ptr().add(i)
+                } else {
+                    dst_ptr.cast_const()
+                };
+                let g = vld1_f32(gate_ptr);
+                let x = vcvt_f64_f32(vneg_f32(g));
+                let gt_lo = vcgtq_f64(x, vdupq_n_f64(EXP_F32_LO_F64));
+                let lt_hi = vcltq_f64(x, vdupq_n_f64(EXP_F32_HI_F64));
+                let ok = vandq_u64(gt_lo, lt_hi);
+                if vgetq_lane_u64::<0>(ok) & vgetq_lane_u64::<1>(ok) != 0 {
+                    let e = vcvt_f32_f64(exp_f32_core_eval!(
                         x,
                         vdupq_n_f64,
                         vaddq_f64,
                         vsubq_f64,
                         vmulq_f64,
                         lookup_scale_f32
-                    );
-                    let e0 = vgetq_lane_f64::<0>(e) as f32;
-                    let e1 = vgetq_lane_f64::<1>(e) as f32;
-                    dst[i] = (gate[i] / (1.0 + e0)) * up[i];
-                    dst[i + 1] = (gate[i + 1] / (1.0 + e1)) * up[i + 1];
+                    ));
+                    let silu = vdiv_f32(g, vadd_f32(vdup_n_f32(1.0), e));
+                    let out = if PRODUCT {
+                        vmul_f32(silu, vld1_f32(up.as_ptr().add(i)))
+                    } else {
+                        silu
+                    };
+                    vst1_f32(dst_ptr, out);
                 } else {
-                    dst[i] = silu_scalar(gate[i]) * up[i];
-                    dst[i + 1] = silu_scalar(gate[i + 1]) * up[i + 1];
+                    silu_tail::<PRODUCT>(gate, up, dst, i..i + 2);
                 }
-                i += 2;
             }
-            for k in i..n {
-                dst[k] = silu_scalar(gate[k]) * up[k];
-            }
+            i += 2;
         }
+        silu_tail::<PRODUCT>(gate, up, dst, i..n);
     }
 
     pub(crate) fn gelu_mul_into(gate: &[f32], up: &[f32], dst: &mut [f32]) {
@@ -4977,6 +5078,12 @@ fn pv_accumulate_body(weights: &[f32], v_rows: &[f32], head_dim: usize, acc: &mu
     }
 }
 
+/// Apply SiLU to each value using the same portable exponential as the scalar path.
+#[inline]
+pub(crate) fn silu_inplace(x: &mut [f32]) {
+    dispatch!(silu_inplace(x));
+}
+
 #[inline]
 pub(crate) fn silu_mul_into(gate: &[f32], up: &[f32], dst: &mut [f32]) {
     dispatch!(silu_mul_into(gate, up, dst));
@@ -5364,6 +5471,12 @@ mod tests {
             silu_mul_into(&g_edge, &b, &mut sm_s);
             scalar::silu_mul_into(&g_edge, &b, &mut sm_r);
             assert_bits_eq(&sm_s, &sm_r, "silu_mul_into");
+
+            let mut si_s = g_edge.clone();
+            let mut si_r = g_edge.clone();
+            silu_inplace(&mut si_s);
+            scalar::silu_inplace(&mut si_r);
+            assert_bits_eq(&si_s, &si_r, "silu_inplace");
 
             let mut gm_s = vec![0.0f32; n];
             let mut gm_r = vec![0.0f32; n];

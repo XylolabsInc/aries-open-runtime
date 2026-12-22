@@ -191,6 +191,7 @@ pub enum ArchFamily {
     OnnxGraph,
     Raon1Nano,
     MiniCpm5MoE,
+    NemotronH,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

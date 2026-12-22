@@ -23,13 +23,14 @@ use crate::pack_llm::{
     BankAllocator, DispatchCounters, DispatchPhase, DispatchReport, DispatchTraceFile, FlatKvCache,
     HostTable, MlpGateUp, OverlapFn, PackBackend, PackGenReport, PackLlmOptions, PrefillChunk,
     PrefillJob, PrefillNpu, RawRows, ShardedProj, SharedIoArena, SlotDma, StagedRows, TokenSink,
-    apply_prep_inplace, apply_prep_rows_inplace, checked_arena_bytes, checked_dimension, extract_pack_compiler_info,
-    fwht_blocks_inplace, has_proj_entry, load_sharded_proj, pack_batched_arena_requirements,
-    parse_hadamard_max_block, prefill_chunk_bounds, prefill_dispatch, prefill_finish,
-    prefill_flush, prefill_stage_slots, prefill_upload, prompt_logits_buffer, read_host_f32,
-    read_host_table, rms_norm_heads_inplace, rms_norm_into, run_prefill_pair, run_sharded_argmax,
-    run_sharded_proj, run_sharded_proj_batched, run_with_dispatch_trace, runtime_build_info,
-    split_rows, top5_logits, validate_length, zeroed_f32, zeroed_rows,
+    apply_prep_inplace, apply_prep_rows_inplace, checked_arena_bytes, checked_dimension,
+    extract_pack_compiler_info, fwht_blocks_inplace, has_proj_entry, load_sharded_proj,
+    pack_batched_arena_requirements, parse_hadamard_max_block, prefill_chunk_bounds,
+    prefill_dispatch, prefill_finish, prefill_flush, prefill_stage_slots, prefill_upload,
+    prompt_logits_buffer, read_host_f32, read_host_table, rms_norm_heads_inplace, rms_norm_into,
+    run_prefill_pair, run_sharded_argmax, run_sharded_proj, run_sharded_proj_batched,
+    run_with_dispatch_trace, runtime_build_info, split_rows, top5_logits, validate_length,
+    zeroed_f32, zeroed_rows,
 };
 use crate::schema::{ArchFamily, XyloArch};
 
@@ -235,15 +236,16 @@ impl RopeScaling {
             let beta_slow = config_f64(params.get("beta_slow"), "beta_slow")?.unwrap_or(1.0);
             let mscale = config_f64(params.get("mscale"), "mscale")?;
             let mscale_all_dim = config_f64(params.get("mscale_all_dim"), "mscale_all_dim")?;
-            let attention_factor = match config_f64(params.get("attention_factor"), "attention_factor")? {
-                Some(v) => v,
-                None => match (mscale, mscale_all_dim) {
-                    (Some(m), Some(ma)) if m != 0.0 && ma != 0.0 => {
-                        yarn_get_mscale(factor, m) / yarn_get_mscale(factor, ma)
-                    }
-                    _ => yarn_get_mscale(factor, 1.0),
-                },
-            };
+            let attention_factor =
+                match config_f64(params.get("attention_factor"), "attention_factor")? {
+                    Some(v) => v,
+                    None => match (mscale, mscale_all_dim) {
+                        (Some(m), Some(ma)) if m != 0.0 && ma != 0.0 => {
+                            yarn_get_mscale(factor, m) / yarn_get_mscale(factor, ma)
+                        }
+                        _ => yarn_get_mscale(factor, 1.0),
+                    },
+                };
             let truncate = params
                 .get("truncate")
                 .and_then(Value::as_bool)
@@ -362,7 +364,8 @@ impl PartialRopeTable {
             } => {
                 let dim_f = rotary_dim as f64;
                 let find_corr = |rot: f64| {
-                    (dim_f * (original_max_position_embeddings / (rot * std::f64::consts::TAU)).ln())
+                    (dim_f
+                        * (original_max_position_embeddings / (rot * std::f64::consts::TAU)).ln())
                         / (2.0 * theta.ln())
                 };
                 let mut low = find_corr(beta_fast);
@@ -388,7 +391,9 @@ impl PartialRopeTable {
                     "llama3 RoPE inverse frequency must be finite".into(),
                 ));
             }
-            let (base_inv, attn_scale) = if let Some((factor, low, high, attention_factor)) = yarn_params {
+            let (base_inv, attn_scale) = if let Some((factor, low, high, attention_factor)) =
+                yarn_params
+            {
                 let pos_freq = f64::from(theta as f32).powf(f64::from(exponent as f32)) as f32;
                 let inv_extrap = pos_freq.recip();
                 let inv_interp = (factor as f32 * pos_freq).recip();
@@ -794,7 +799,11 @@ impl QwenLlamaPackConfig {
         // (Kanana-2 Tiny / Gemma3 pattern).
         let mut rope_params_full: Option<(&Value, RopeScaling)> = None;
         let mut rope_params_sliding: Option<(&Value, RopeScaling)> = None;
-        for value in configs.into_iter().flatten().filter_map(|c| c.get("rope_parameters")) {
+        for value in configs
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c.get("rope_parameters"))
+        {
             match value {
                 Value::Null => {
                     rope_params_full = None;
@@ -819,7 +828,10 @@ impl QwenLlamaPackConfig {
                             })?;
                             rope_params_full = Some((
                                 sub,
-                                RopeScaling::from_config(sub_obj, "rope_parameters.full_attention")?,
+                                RopeScaling::from_config(
+                                    sub_obj,
+                                    "rope_parameters.full_attention",
+                                )?,
                             ));
                         }
                         if let Some(sub) = fields.get("sliding_attention") {
@@ -837,10 +849,8 @@ impl QwenLlamaPackConfig {
                             ));
                         }
                     } else {
-                        rope_params_full = Some((
-                            value,
-                            RopeScaling::from_config(fields, "rope_parameters")?,
-                        ));
+                        rope_params_full =
+                            Some((value, RopeScaling::from_config(fields, "rope_parameters")?));
                         rope_params_sliding = None;
                     }
                 }
@@ -852,7 +862,11 @@ impl QwenLlamaPackConfig {
             }
         }
         let mut scaling_params: Option<(&Value, RopeScaling)> = None;
-        for value in configs.into_iter().flatten().filter_map(|c| c.get("rope_scaling")) {
+        for value in configs
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c.get("rope_scaling"))
+        {
             scaling_params = match value {
                 Value::Null => None,
                 Value::Object(fields) => {
@@ -1919,7 +1933,10 @@ impl QwenLlamaPackRunner {
         let kv_dim = cfg.kv_dim;
         let gdn_dims = cfg.gdn.unwrap_or_default();
         let short_conv_in = if cfg.conv_l_cache > 0 { 3 * h } else { 0 };
-        let qkv_buf_len = cfg.qkv_proj_dim.max(gdn_dims.in_proj_dim).max(short_conv_in);
+        let qkv_buf_len = cfg
+            .qkv_proj_dim
+            .max(gdn_dims.in_proj_dim)
+            .max(short_conv_in);
         let (max_in, max_out) = cfg.arena_requirements(&reader)?;
 
         let embed_tokens = read_host_table(
@@ -2193,22 +2210,24 @@ impl QwenLlamaPackRunner {
             )?
         };
         let rope_sliding = if let Some(stheta) = cfg.sliding_rope_theta {
-            Some(if cfg.zero_tail_rope && cfg.sliding_partial_rotary_factor < 1.0 {
-                PartialRopeTable::new_zero_tail(
-                    opts.max_seq_len,
-                    cfg.head_dim,
-                    cfg.sliding_partial_rotary_factor,
-                    stheta,
-                )?
-            } else {
-                PartialRopeTable::new(
-                    opts.max_seq_len,
-                    cfg.head_dim,
-                    cfg.sliding_rotary_dim(),
-                    stheta,
-                    cfg.sliding_rope_scaling,
-                )?
-            })
+            Some(
+                if cfg.zero_tail_rope && cfg.sliding_partial_rotary_factor < 1.0 {
+                    PartialRopeTable::new_zero_tail(
+                        opts.max_seq_len,
+                        cfg.head_dim,
+                        cfg.sliding_partial_rotary_factor,
+                        stheta,
+                    )?
+                } else {
+                    PartialRopeTable::new(
+                        opts.max_seq_len,
+                        cfg.head_dim,
+                        cfg.sliding_rotary_dim(),
+                        stheta,
+                        cfg.sliding_rope_scaling,
+                    )?
+                },
+            )
         } else {
             None
         };
@@ -2425,8 +2444,11 @@ impl QwenLlamaPackRunner {
         let attn_output_gate = self.cfg.attn_output_gate;
 
         let sc = &mut self.scratch;
-        self.embed_tokens
-            .decode_row_scaled(token_id, self.cfg.embedding_multiplier, &mut sc.hidden);
+        self.embed_tokens.decode_row_scaled(
+            token_id,
+            self.cfg.embedding_multiplier,
+            &mut sc.hidden,
+        );
         // Decode reads the compact KV copy when the caches have one (`--kv-compact`) and the step
         // allows it, so the `f32` rows are not worth touching then.
         let touch = crate::kv_touch::enabled() && !(kv_compact && self.opts.kv_compact);
@@ -2445,312 +2467,324 @@ impl QwenLlamaPackRunner {
                     Some(LayerState::Attn(kv)) if touch && l + 1 < n_layers => Some(kv),
                     _ => None,
                 };
-            layer.prepare_mixer_input(&sc.hidden, eps, hblk, &mut sc.xn_raw, &mut sc.xn_rot);
+                layer.prepare_mixer_input(&sc.hidden, eps, hblk, &mut sc.xn_raw, &mut sc.xn_rot);
 
-            match &mut layer.mixer {
-                MixerBlock::ShortConv(conv) => {
-                    run_sharded_proj::<TRACE>(
-                        &conv.in_proj,
-                        &sc.xn_rot,
-                        &self.opts.backend,
-                        self.dev.as_ref(),
-                        self.io.as_mut(),
-                        self.opts.timeout_ms,
-                        &mut sc.qkv_buf[..3 * h],
-                        npu_ns,
-                    )?;
-                    conv.step_into(state.short_conv(), &sc.qkv_buf[..3 * h], &mut sc.attn_buf[..h]);
-                    apply_prep_inplace(&mut sc.attn_buf[..h], hblk, conv.o_smooth_inv.as_deref());
-                    run_sharded_proj::<TRACE>(
-                        &conv.out_proj,
-                        &sc.attn_buf[..h],
-                        &self.opts.backend,
-                        self.dev.as_ref(),
-                        self.io.as_mut(),
-                        self.opts.timeout_ms,
-                        &mut sc.o_buf,
-                        npu_ns,
-                    )?;
-                }
-                MixerBlock::Gdn(gdn) => {
-                    let GdnConfig {
-                        conv_dim,
-                        val_dim,
-                        in_proj_dim,
-                        ..
-                    } = gdn.cfg;
-                    match &gdn.in_proj {
-                        GdnInProj::Fused(fused) => {
-                            run_sharded_proj::<TRACE>(
-                                fused,
-                                &sc.xn_rot,
-                                &self.opts.backend,
-                                self.dev.as_ref(),
-                                self.io.as_mut(),
-                                self.opts.timeout_ms,
-                                &mut sc.qkv_buf[..in_proj_dim],
-                                npu_ns,
-                            )?;
-                        }
-                        GdnInProj::Separate { qkv, z } => {
-                            run_sharded_proj::<TRACE>(
-                                qkv,
-                                &sc.xn_rot,
-                                &self.opts.backend,
-                                self.dev.as_ref(),
-                                self.io.as_mut(),
-                                self.opts.timeout_ms,
-                                &mut sc.qkv_buf[..conv_dim],
-                                npu_ns,
-                            )?;
-                            run_sharded_proj::<TRACE>(
-                                z,
-                                &sc.xn_rot,
-                                &self.opts.backend,
-                                self.dev.as_ref(),
-                                self.io.as_mut(),
-                                self.opts.timeout_ms,
-                                &mut sc.qkv_buf[conv_dim..in_proj_dim],
-                                npu_ns,
-                            )?;
-                        }
-                    }
-                    let (raw_qkv, z_vec) = sc.qkv_buf[..in_proj_dim].split_at(conv_dim);
-                    gdn.step_into(
-                        state.gdn(),
-                        &sc.xn_raw,
-                        raw_qkv,
-                        z_vec,
-                        eps,
-                        &mut sc.gdn_mixed,
-                        &mut sc.attn_buf[..val_dim],
-                    );
-                    apply_prep_inplace(
-                        &mut sc.attn_buf[..val_dim],
-                        hblk,
-                        gdn.o_smooth_inv.as_deref(),
-                    );
-                    run_sharded_proj::<TRACE>(
-                        &gdn.out_proj,
-                        &sc.attn_buf[..val_dim],
-                        &self.opts.backend,
-                        self.dev.as_ref(),
-                        self.io.as_mut(),
-                        self.opts.timeout_ms,
-                        &mut sc.o_buf,
-                        npu_ns,
-                    )?;
-                }
-                MixerBlock::FullAttn(attn) => {
-                    match &attn.qkv {
-                        QkvProj::Fused(qkv) => {
-                            run_sharded_proj::<TRACE>(
-                                qkv,
-                                &sc.xn_rot,
-                                &self.opts.backend,
-                                self.dev.as_ref(),
-                                self.io.as_mut(),
-                                self.opts.timeout_ms,
-                                &mut sc.qkv_buf[..self.cfg.qkv_proj_dim],
-                                npu_ns,
-                            )?;
-                        }
-                        QkvProj::Separate { q, k, v } => {
-                            run_sharded_proj::<TRACE>(
-                                q,
-                                &sc.xn_rot,
-                                &self.opts.backend,
-                                self.dev.as_ref(),
-                                self.io.as_mut(),
-                                self.opts.timeout_ms,
-                                &mut sc.qkv_buf[..q_proj_dim],
-                                npu_ns,
-                            )?;
-                            run_sharded_proj::<TRACE>(
-                                k,
-                                &sc.xn_rot,
-                                &self.opts.backend,
-                                self.dev.as_ref(),
-                                self.io.as_mut(),
-                                self.opts.timeout_ms,
-                                &mut sc.qkv_buf[q_proj_dim..q_proj_dim + kv_dim],
-                                npu_ns,
-                            )?;
-                            run_sharded_proj::<TRACE>(
-                                v,
-                                &sc.xn_rot,
-                                &self.opts.backend,
-                                self.dev.as_ref(),
-                                self.io.as_mut(),
-                                self.opts.timeout_ms,
-                                &mut sc.qkv_buf[q_proj_dim + kv_dim..self.cfg.qkv_proj_dim],
-                                npu_ns,
-                            )?;
-                        }
-                    }
-
-                    let (q_raw, kv_rest) = sc.qkv_buf.split_at_mut(q_proj_dim);
-                    let (k_part, v_rest) = kv_rest.split_at_mut(kv_dim);
-                    let v_part = &mut v_rest[..kv_dim];
-                    add_bias_inplace(q_raw, attn.q_bias.as_deref());
-                    add_bias_inplace(k_part, attn.k_bias.as_deref());
-                    add_bias_inplace(v_part, attn.v_bias.as_deref());
-
-                    let q_slice: &mut [f32] = if attn_output_gate {
-                        for h_idx in 0..n_heads {
-                            let src = h_idx * 2 * hd;
-                            let dst = h_idx * hd;
-                            sc.q_split[dst..dst + hd].copy_from_slice(&q_raw[src..src + hd]);
-                            sc.q_gate[dst..dst + hd]
-                                .copy_from_slice(&q_raw[src + hd..src + 2 * hd]);
-                        }
-                        &mut sc.q_split[..q_dim]
-                    } else {
-                        &mut q_raw[..q_dim]
-                    };
-
-                    if let Some(ref qn) = attn.q_norm {
-                        rms_norm_heads_inplace(q_slice, qn, eps);
-                    }
-                    if let Some(ref kn) = attn.k_norm {
-                        rms_norm_heads_inplace(k_part, kn, eps);
-                    }
-                    let rope_l = if self.cfg.is_sliding_attn_layer(l) { self.rope_sliding.as_ref().unwrap_or(&self.rope) } else { &self.rope };
-                    rope_l.apply_inplace(q_slice, pos);
-                    rope_l.apply_inplace(k_part, pos);
-                    state.kv().write_pos(pos, k_part, v_part);
-                    state.kv().attend_into(
-                        q_slice,
-                        pos + 1,
-                        n_heads,
-                        attn_scale,
-                        self.cfg.sliding_window_for_layer(l),
-                        &mut sc.scores_buf,
-                        &mut sc.attn_buf[..q_dim],
-                        kv_compact,
-                    );
-                    if attn_output_gate {
-                        for i in 0..q_dim {
-                            sc.attn_buf[i] *= sigmoid_f32(sc.q_gate[i]);
-                        }
-                    }
-                    if let Some(ref gate_w) = attn.head_gate {
-                        apply_head_gate_inplace(
-                            &mut sc.attn_buf[..q_dim],
-                            &sc.xn_raw,
-                            gate_w,
-                            n_heads,
-                            hd,
+                match &mut layer.mixer {
+                    MixerBlock::ShortConv(conv) => {
+                        run_sharded_proj::<TRACE>(
+                            &conv.in_proj,
+                            &sc.xn_rot,
+                            &self.opts.backend,
+                            self.dev.as_ref(),
+                            self.io.as_mut(),
+                            self.opts.timeout_ms,
+                            &mut sc.qkv_buf[..3 * h],
+                            npu_ns,
+                        )?;
+                        conv.step_into(
+                            state.short_conv(),
+                            &sc.qkv_buf[..3 * h],
+                            &mut sc.attn_buf[..h],
                         );
+                        apply_prep_inplace(
+                            &mut sc.attn_buf[..h],
+                            hblk,
+                            conv.o_smooth_inv.as_deref(),
+                        );
+                        run_sharded_proj::<TRACE>(
+                            &conv.out_proj,
+                            &sc.attn_buf[..h],
+                            &self.opts.backend,
+                            self.dev.as_ref(),
+                            self.io.as_mut(),
+                            self.opts.timeout_ms,
+                            &mut sc.o_buf,
+                            npu_ns,
+                        )?;
                     }
-                    apply_prep_inplace(
-                        &mut sc.attn_buf[..q_dim],
-                        hblk,
-                        attn.o_smooth_inv.as_deref(),
-                    );
-                    run_sharded_proj::<TRACE>(
-                        &attn.o_proj,
-                        &sc.attn_buf[..q_dim],
-                        &self.opts.backend,
-                        self.dev.as_ref(),
-                        self.io.as_mut(),
-                        self.opts.timeout_ms,
-                        &mut sc.o_buf,
-                        npu_ns,
-                    )?;
-                }
-            }
+                    MixerBlock::Gdn(gdn) => {
+                        let GdnConfig {
+                            conv_dim,
+                            val_dim,
+                            in_proj_dim,
+                            ..
+                        } = gdn.cfg;
+                        match &gdn.in_proj {
+                            GdnInProj::Fused(fused) => {
+                                run_sharded_proj::<TRACE>(
+                                    fused,
+                                    &sc.xn_rot,
+                                    &self.opts.backend,
+                                    self.dev.as_ref(),
+                                    self.io.as_mut(),
+                                    self.opts.timeout_ms,
+                                    &mut sc.qkv_buf[..in_proj_dim],
+                                    npu_ns,
+                                )?;
+                            }
+                            GdnInProj::Separate { qkv, z } => {
+                                run_sharded_proj::<TRACE>(
+                                    qkv,
+                                    &sc.xn_rot,
+                                    &self.opts.backend,
+                                    self.dev.as_ref(),
+                                    self.io.as_mut(),
+                                    self.opts.timeout_ms,
+                                    &mut sc.qkv_buf[..conv_dim],
+                                    npu_ns,
+                                )?;
+                                run_sharded_proj::<TRACE>(
+                                    z,
+                                    &sc.xn_rot,
+                                    &self.opts.backend,
+                                    self.dev.as_ref(),
+                                    self.io.as_mut(),
+                                    self.opts.timeout_ms,
+                                    &mut sc.qkv_buf[conv_dim..in_proj_dim],
+                                    npu_ns,
+                                )?;
+                            }
+                        }
+                        let (raw_qkv, z_vec) = sc.qkv_buf[..in_proj_dim].split_at(conv_dim);
+                        gdn.step_into(
+                            state.gdn(),
+                            &sc.xn_raw,
+                            raw_qkv,
+                            z_vec,
+                            eps,
+                            &mut sc.gdn_mixed,
+                            &mut sc.attn_buf[..val_dim],
+                        );
+                        apply_prep_inplace(
+                            &mut sc.attn_buf[..val_dim],
+                            hblk,
+                            gdn.o_smooth_inv.as_deref(),
+                        );
+                        run_sharded_proj::<TRACE>(
+                            &gdn.out_proj,
+                            &sc.attn_buf[..val_dim],
+                            &self.opts.backend,
+                            self.dev.as_ref(),
+                            self.io.as_mut(),
+                            self.opts.timeout_ms,
+                            &mut sc.o_buf,
+                            npu_ns,
+                        )?;
+                    }
+                    MixerBlock::FullAttn(attn) => {
+                        match &attn.qkv {
+                            QkvProj::Fused(qkv) => {
+                                run_sharded_proj::<TRACE>(
+                                    qkv,
+                                    &sc.xn_rot,
+                                    &self.opts.backend,
+                                    self.dev.as_ref(),
+                                    self.io.as_mut(),
+                                    self.opts.timeout_ms,
+                                    &mut sc.qkv_buf[..self.cfg.qkv_proj_dim],
+                                    npu_ns,
+                                )?;
+                            }
+                            QkvProj::Separate { q, k, v } => {
+                                run_sharded_proj::<TRACE>(
+                                    q,
+                                    &sc.xn_rot,
+                                    &self.opts.backend,
+                                    self.dev.as_ref(),
+                                    self.io.as_mut(),
+                                    self.opts.timeout_ms,
+                                    &mut sc.qkv_buf[..q_proj_dim],
+                                    npu_ns,
+                                )?;
+                                run_sharded_proj::<TRACE>(
+                                    k,
+                                    &sc.xn_rot,
+                                    &self.opts.backend,
+                                    self.dev.as_ref(),
+                                    self.io.as_mut(),
+                                    self.opts.timeout_ms,
+                                    &mut sc.qkv_buf[q_proj_dim..q_proj_dim + kv_dim],
+                                    npu_ns,
+                                )?;
+                                run_sharded_proj::<TRACE>(
+                                    v,
+                                    &sc.xn_rot,
+                                    &self.opts.backend,
+                                    self.dev.as_ref(),
+                                    self.io.as_mut(),
+                                    self.opts.timeout_ms,
+                                    &mut sc.qkv_buf[q_proj_dim + kv_dim..self.cfg.qkv_proj_dim],
+                                    npu_ns,
+                                )?;
+                            }
+                        }
 
-            add_post_norm_residual_rows(
-                &mut sc.hidden[..h],
-                &sc.o_buf[..h],
-                layer.post_op_norm.as_deref(),
-                eps,
-                res_mult,
-                &mut sc.xn_raw[..h],
-            );
+                        let (q_raw, kv_rest) = sc.qkv_buf.split_at_mut(q_proj_dim);
+                        let (k_part, v_rest) = kv_rest.split_at_mut(kv_dim);
+                        let v_part = &mut v_rest[..kv_dim];
+                        add_bias_inplace(q_raw, attn.q_bias.as_deref());
+                        add_bias_inplace(k_part, attn.k_bias.as_deref());
+                        add_bias_inplace(v_part, attn.v_bias.as_deref());
 
-            // MLP (SwiGLU)
-            let touch_ranges = next_kv
-                .map(|kv| {
-                    kv.touch_ranges(
-                        pos + 1,
-                        self.cfg.sliding_window_for_layer(l + 1),
-                        crate::kv_touch::CAP_BYTES,
-                    )
-                })
-                .unwrap_or_default();
-            crate::kv_touch::with_armed(&touch_ranges, || -> Result<()> {
-                rms_norm_into(&sc.hidden, &layer.post_ln, eps, &mut sc.xn_rot);
-                if hblk > 1 {
-                    fwht_blocks_inplace(&mut sc.xn_rot, hblk);
-                }
-                match &layer.gate_up {
-                    MlpGateUp::Fused(gu) => {
+                        let q_slice: &mut [f32] = if attn_output_gate {
+                            for h_idx in 0..n_heads {
+                                let src = h_idx * 2 * hd;
+                                let dst = h_idx * hd;
+                                sc.q_split[dst..dst + hd].copy_from_slice(&q_raw[src..src + hd]);
+                                sc.q_gate[dst..dst + hd]
+                                    .copy_from_slice(&q_raw[src + hd..src + 2 * hd]);
+                            }
+                            &mut sc.q_split[..q_dim]
+                        } else {
+                            &mut q_raw[..q_dim]
+                        };
+
+                        if let Some(ref qn) = attn.q_norm {
+                            rms_norm_heads_inplace(q_slice, qn, eps);
+                        }
+                        if let Some(ref kn) = attn.k_norm {
+                            rms_norm_heads_inplace(k_part, kn, eps);
+                        }
+                        let rope_l = if self.cfg.is_sliding_attn_layer(l) {
+                            self.rope_sliding.as_ref().unwrap_or(&self.rope)
+                        } else {
+                            &self.rope
+                        };
+                        rope_l.apply_inplace(q_slice, pos);
+                        rope_l.apply_inplace(k_part, pos);
+                        state.kv().write_pos(pos, k_part, v_part);
+                        state.kv().attend_into(
+                            q_slice,
+                            pos + 1,
+                            n_heads,
+                            attn_scale,
+                            self.cfg.sliding_window_for_layer(l),
+                            &mut sc.scores_buf,
+                            &mut sc.attn_buf[..q_dim],
+                            kv_compact,
+                        );
+                        if attn_output_gate {
+                            for i in 0..q_dim {
+                                sc.attn_buf[i] *= sigmoid_f32(sc.q_gate[i]);
+                            }
+                        }
+                        if let Some(ref gate_w) = attn.head_gate {
+                            apply_head_gate_inplace(
+                                &mut sc.attn_buf[..q_dim],
+                                &sc.xn_raw,
+                                gate_w,
+                                n_heads,
+                                hd,
+                            );
+                        }
+                        apply_prep_inplace(
+                            &mut sc.attn_buf[..q_dim],
+                            hblk,
+                            attn.o_smooth_inv.as_deref(),
+                        );
                         run_sharded_proj::<TRACE>(
-                            gu,
-                            &sc.xn_rot,
+                            &attn.o_proj,
+                            &sc.attn_buf[..q_dim],
                             &self.opts.backend,
                             self.dev.as_ref(),
                             self.io.as_mut(),
                             self.opts.timeout_ms,
-                            &mut sc.gu_buf,
+                            &mut sc.o_buf,
                             npu_ns,
                         )?;
                     }
-                    MlpGateUp::Separate { gate, up } => {
-                        run_sharded_proj::<TRACE>(
-                            gate,
-                            &sc.xn_rot,
-                            &self.opts.backend,
-                            self.dev.as_ref(),
-                            self.io.as_mut(),
-                            self.opts.timeout_ms,
-                            &mut sc.gu_buf[..inter],
-                            npu_ns,
-                        )?;
-                        run_sharded_proj::<TRACE>(
-                            up,
-                            &sc.xn_rot,
-                            &self.opts.backend,
-                            self.dev.as_ref(),
-                            self.io.as_mut(),
-                            self.opts.timeout_ms,
-                            &mut sc.gu_buf[inter..],
-                            npu_ns,
-                        )?;
-                    }
                 }
-                crate::host_simd::silu_mul_into(
-                    &sc.gu_buf[..inter],
-                    &sc.gu_buf[inter..2 * inter],
-                    &mut sc.act_buf[..inter],
-                );
-                apply_prep_inplace(
-                    &mut sc.act_buf[..inter],
-                    hblk,
-                    layer.down_smooth_inv.as_deref(),
-                );
-                run_sharded_proj::<TRACE>(
-                    &layer.down_proj,
-                    &sc.act_buf[..inter],
-                    &self.opts.backend,
-                    self.dev.as_ref(),
-                    self.io.as_mut(),
-                    self.opts.timeout_ms,
-                    &mut sc.down_buf,
-                    npu_ns,
-                )?;
+
                 add_post_norm_residual_rows(
                     &mut sc.hidden[..h],
-                    &sc.down_buf[..h],
-                    layer.post_ffn_norm.as_deref(),
+                    &sc.o_buf[..h],
+                    layer.post_op_norm.as_deref(),
                     eps,
                     res_mult,
                     &mut sc.xn_raw[..h],
                 );
-                Ok(())
-            })?;
+
+                // MLP (SwiGLU)
+                let touch_ranges = next_kv
+                    .map(|kv| {
+                        kv.touch_ranges(
+                            pos + 1,
+                            self.cfg.sliding_window_for_layer(l + 1),
+                            crate::kv_touch::CAP_BYTES,
+                        )
+                    })
+                    .unwrap_or_default();
+                crate::kv_touch::with_armed(&touch_ranges, || -> Result<()> {
+                    rms_norm_into(&sc.hidden, &layer.post_ln, eps, &mut sc.xn_rot);
+                    if hblk > 1 {
+                        fwht_blocks_inplace(&mut sc.xn_rot, hblk);
+                    }
+                    match &layer.gate_up {
+                        MlpGateUp::Fused(gu) => {
+                            run_sharded_proj::<TRACE>(
+                                gu,
+                                &sc.xn_rot,
+                                &self.opts.backend,
+                                self.dev.as_ref(),
+                                self.io.as_mut(),
+                                self.opts.timeout_ms,
+                                &mut sc.gu_buf,
+                                npu_ns,
+                            )?;
+                        }
+                        MlpGateUp::Separate { gate, up } => {
+                            run_sharded_proj::<TRACE>(
+                                gate,
+                                &sc.xn_rot,
+                                &self.opts.backend,
+                                self.dev.as_ref(),
+                                self.io.as_mut(),
+                                self.opts.timeout_ms,
+                                &mut sc.gu_buf[..inter],
+                                npu_ns,
+                            )?;
+                            run_sharded_proj::<TRACE>(
+                                up,
+                                &sc.xn_rot,
+                                &self.opts.backend,
+                                self.dev.as_ref(),
+                                self.io.as_mut(),
+                                self.opts.timeout_ms,
+                                &mut sc.gu_buf[inter..],
+                                npu_ns,
+                            )?;
+                        }
+                    }
+                    crate::host_simd::silu_mul_into(
+                        &sc.gu_buf[..inter],
+                        &sc.gu_buf[inter..2 * inter],
+                        &mut sc.act_buf[..inter],
+                    );
+                    apply_prep_inplace(
+                        &mut sc.act_buf[..inter],
+                        hblk,
+                        layer.down_smooth_inv.as_deref(),
+                    );
+                    run_sharded_proj::<TRACE>(
+                        &layer.down_proj,
+                        &sc.act_buf[..inter],
+                        &self.opts.backend,
+                        self.dev.as_ref(),
+                        self.io.as_mut(),
+                        self.opts.timeout_ms,
+                        &mut sc.down_buf,
+                        npu_ns,
+                    )?;
+                    add_post_norm_residual_rows(
+                        &mut sc.hidden[..h],
+                        &sc.down_buf[..h],
+                        layer.post_ffn_norm.as_deref(),
+                        eps,
+                        res_mult,
+                        &mut sc.xn_raw[..h],
+                    );
+                    Ok(())
+                })?;
             }
             if loop_idx + 1 < num_loops && !self.cfg.skip_loop_final_norm {
                 let lnorm = self.loop_final_norm.as_deref().unwrap_or(&self.final_norm);
@@ -2984,490 +3018,500 @@ impl QwenLlamaPackRunner {
                 for l in 0..n_layers {
                     let layer = &mut self.layers[l];
                     let state = &mut self.states[loop_idx * n_layers + l];
-                for r in 0..c {
-                    let h_r = &h_rows[r * h..(r + 1) * h];
-                    let raw_r = &mut xn_raw_rows[r * h..(r + 1) * h];
-                    let rot_r = &mut xn_rot_rows[r * h..(r + 1) * h];
-                    layer.prepare_mixer_input(h_r, eps, hblk, raw_r, rot_r);
-                }
-
-                match &mut layer.mixer {
-                    MixerBlock::ShortConv(conv) => {
-                        let mut bcx_rows = vec![0.0f32; c * 3 * h];
-                        let mut conv_out_rows = vec![0.0f32; c * h];
-                        run_sharded_proj_batched::<TRACE>(
-                            &conv.in_proj,
-                            c,
-                            &xn_rot_rows,
-                            &self.opts.backend,
-                            self.dev.as_ref(),
-                            self.io.as_mut(),
-                            self.opts.timeout_ms,
-                            &mut bcx_rows,
-                            npu_ns,
-                        )?;
-                        conv.step_batch_into(state.short_conv(), c, &bcx_rows, &mut conv_out_rows);
-                        for r in 0..c {
-                            apply_prep_inplace(
-                                &mut conv_out_rows[r * h..(r + 1) * h],
-                                hblk,
-                                conv.o_smooth_inv.as_deref(),
-                            );
-                        }
-                        run_sharded_proj_batched::<TRACE>(
-                            &conv.out_proj,
-                            c,
-                            &conv_out_rows,
-                            &self.opts.backend,
-                            self.dev.as_ref(),
-                            self.io.as_mut(),
-                            self.opts.timeout_ms,
-                            &mut o_rows,
-                            npu_ns,
-                        )?;
+                    for r in 0..c {
+                        let h_r = &h_rows[r * h..(r + 1) * h];
+                        let raw_r = &mut xn_raw_rows[r * h..(r + 1) * h];
+                        let rot_r = &mut xn_rot_rows[r * h..(r + 1) * h];
+                        layer.prepare_mixer_input(h_r, eps, hblk, raw_r, rot_r);
                     }
-                    MixerBlock::Gdn(gdn) => {
-                        let GdnConfig {
-                            conv_dim,
-                            val_dim,
-                            in_proj_dim,
-                            ..
-                        } = gdn.cfg;
-                        let mut attn_rows = vec![0.0f32; c * val_dim];
-                        match &gdn.in_proj {
-                            GdnInProj::Fused(fused) => {
-                                let mut in_rows = vec![0.0f32; c * in_proj_dim];
-                                run_sharded_proj_batched::<TRACE>(
-                                    fused,
-                                    c,
-                                    &xn_rot_rows,
-                                    &self.opts.backend,
-                                    self.dev.as_ref(),
-                                    self.io.as_mut(),
-                                    self.opts.timeout_ms,
-                                    &mut in_rows,
-                                    npu_ns,
-                                )?;
-                                gdn.step_batch_into(
-                                    state.gdn(),
-                                    c,
-                                    &xn_raw_rows,
-                                    h,
-                                    &in_rows,
-                                    in_proj_dim,
-                                    &in_rows,
-                                    conv_dim,
-                                    in_proj_dim,
-                                    eps,
-                                    &mut attn_rows,
+
+                    match &mut layer.mixer {
+                        MixerBlock::ShortConv(conv) => {
+                            let mut bcx_rows = vec![0.0f32; c * 3 * h];
+                            let mut conv_out_rows = vec![0.0f32; c * h];
+                            run_sharded_proj_batched::<TRACE>(
+                                &conv.in_proj,
+                                c,
+                                &xn_rot_rows,
+                                &self.opts.backend,
+                                self.dev.as_ref(),
+                                self.io.as_mut(),
+                                self.opts.timeout_ms,
+                                &mut bcx_rows,
+                                npu_ns,
+                            )?;
+                            conv.step_batch_into(
+                                state.short_conv(),
+                                c,
+                                &bcx_rows,
+                                &mut conv_out_rows,
+                            );
+                            for r in 0..c {
+                                apply_prep_inplace(
+                                    &mut conv_out_rows[r * h..(r + 1) * h],
+                                    hblk,
+                                    conv.o_smooth_inv.as_deref(),
                                 );
                             }
-                            GdnInProj::Separate { qkv, z } => {
-                                let z_dim = in_proj_dim - conv_dim;
-                                let mut qkv_rows = vec![0.0f32; c * conv_dim];
-                                let mut z_rows = vec![0.0f32; c * z_dim];
-                                run_sharded_proj_batched::<TRACE>(
-                                    qkv,
-                                    c,
-                                    &xn_rot_rows,
-                                    &self.opts.backend,
-                                    self.dev.as_ref(),
-                                    self.io.as_mut(),
-                                    self.opts.timeout_ms,
-                                    &mut qkv_rows,
-                                    npu_ns,
-                                )?;
-                                run_sharded_proj_batched::<TRACE>(
-                                    z,
-                                    c,
-                                    &xn_rot_rows,
-                                    &self.opts.backend,
-                                    self.dev.as_ref(),
-                                    self.io.as_mut(),
-                                    self.opts.timeout_ms,
-                                    &mut z_rows,
-                                    npu_ns,
-                                )?;
-                                gdn.step_batch_into(
-                                    state.gdn(),
-                                    c,
-                                    &xn_raw_rows,
-                                    h,
-                                    &qkv_rows,
-                                    conv_dim,
-                                    &z_rows,
-                                    0,
-                                    z_dim,
-                                    eps,
-                                    &mut attn_rows,
-                                );
-                            }
+                            run_sharded_proj_batched::<TRACE>(
+                                &conv.out_proj,
+                                c,
+                                &conv_out_rows,
+                                &self.opts.backend,
+                                self.dev.as_ref(),
+                                self.io.as_mut(),
+                                self.opts.timeout_ms,
+                                &mut o_rows,
+                                npu_ns,
+                            )?;
                         }
-                        for r in 0..c {
-                            apply_prep_inplace(
-                                &mut attn_rows[r * val_dim..(r + 1) * val_dim],
-                                hblk,
-                                gdn.o_smooth_inv.as_deref(),
-                            );
-                        }
-                        run_sharded_proj_batched::<TRACE>(
-                            &gdn.out_proj,
-                            c,
-                            &attn_rows,
-                            &self.opts.backend,
-                            self.dev.as_ref(),
-                            self.io.as_mut(),
-                            self.opts.timeout_ms,
-                            &mut o_rows,
-                            npu_ns,
-                        )?;
-                    }
-                    MixerBlock::FullAttn(attn) => {
-                        let mut attn_rows = vec![0.0f32; c * q_dim];
-                        let qkv_stride = self.cfg.qkv_proj_dim;
-                        let mut q_rows_sep = Vec::new();
-                        let mut k_rows_sep = Vec::new();
-                        let mut v_rows_sep = Vec::new();
-                        let mut qkv_rows_fused = Vec::new();
-                        let is_fused = match &attn.qkv {
-                            QkvProj::Fused(qkv) => {
-                                qkv_rows_fused.resize(c * qkv_stride, 0.0);
-                                run_sharded_proj_batched::<TRACE>(
-                                    qkv,
-                                    c,
-                                    &xn_rot_rows,
-                                    &self.opts.backend,
-                                    self.dev.as_ref(),
-                                    self.io.as_mut(),
-                                    self.opts.timeout_ms,
-                                    &mut qkv_rows_fused,
-                                    npu_ns,
-                                )?;
-                                true
-                            }
-                            QkvProj::Separate { q, k, v } => {
-                                q_rows_sep.resize(c * q_proj_dim, 0.0);
-                                k_rows_sep.resize(c * kv_dim, 0.0);
-                                v_rows_sep.resize(c * kv_dim, 0.0);
-                                run_sharded_proj_batched::<TRACE>(
-                                    q,
-                                    c,
-                                    &xn_rot_rows,
-                                    &self.opts.backend,
-                                    self.dev.as_ref(),
-                                    self.io.as_mut(),
-                                    self.opts.timeout_ms,
-                                    &mut q_rows_sep,
-                                    npu_ns,
-                                )?;
-                                run_sharded_proj_batched::<TRACE>(
-                                    k,
-                                    c,
-                                    &xn_rot_rows,
-                                    &self.opts.backend,
-                                    self.dev.as_ref(),
-                                    self.io.as_mut(),
-                                    self.opts.timeout_ms,
-                                    &mut k_rows_sep,
-                                    npu_ns,
-                                )?;
-                                run_sharded_proj_batched::<TRACE>(
-                                    v,
-                                    c,
-                                    &xn_rot_rows,
-                                    &self.opts.backend,
-                                    self.dev.as_ref(),
-                                    self.io.as_mut(),
-                                    self.opts.timeout_ms,
-                                    &mut v_rows_sep,
-                                    npu_ns,
-                                )?;
-                                false
-                            }
-                        };
-
-                        let mut q_gate_rows = if attn_output_gate {
-                            vec![0.0f32; c * q_dim]
-                        } else {
-                            Vec::new()
-                        };
-                        let mut q_split_rows = if attn_output_gate {
-                            vec![0.0f32; c * q_dim]
-                        } else {
-                            Vec::new()
-                        };
-                        for r in 0..c {
-                            let pos = chunk_start + r;
-                            let (q_raw, k_part, v_part): (&mut [f32], &mut [f32], &mut [f32]) =
-                                if is_fused {
-                                    let (q_raw, rest) = qkv_rows_fused
-                                        [r * qkv_stride..(r + 1) * qkv_stride]
-                                        .split_at_mut(q_proj_dim);
-                                    let (k_part, v_rest) = rest.split_at_mut(kv_dim);
-                                    (q_raw, k_part, &mut v_rest[..kv_dim])
-                                } else {
-                                    (
-                                        &mut q_rows_sep[r * q_proj_dim..(r + 1) * q_proj_dim],
-                                        &mut k_rows_sep[r * kv_dim..(r + 1) * kv_dim],
-                                        &mut v_rows_sep[r * kv_dim..(r + 1) * kv_dim],
-                                    )
-                                };
-                            add_bias_inplace(q_raw, attn.q_bias.as_deref());
-                            add_bias_inplace(k_part, attn.k_bias.as_deref());
-                            add_bias_inplace(v_part, attn.v_bias.as_deref());
-
-                            let q_slice: &mut [f32] = if attn_output_gate {
-                                let qs = &mut q_split_rows[r * q_dim..(r + 1) * q_dim];
-                                let qg = &mut q_gate_rows[r * q_dim..(r + 1) * q_dim];
-                                for h_idx in 0..n_heads {
-                                    let src = h_idx * 2 * hd;
-                                    let dst = h_idx * hd;
-                                    qs[dst..dst + hd].copy_from_slice(&q_raw[src..src + hd]);
-                                    qg[dst..dst + hd]
-                                        .copy_from_slice(&q_raw[src + hd..src + 2 * hd]);
+                        MixerBlock::Gdn(gdn) => {
+                            let GdnConfig {
+                                conv_dim,
+                                val_dim,
+                                in_proj_dim,
+                                ..
+                            } = gdn.cfg;
+                            let mut attn_rows = vec![0.0f32; c * val_dim];
+                            match &gdn.in_proj {
+                                GdnInProj::Fused(fused) => {
+                                    let mut in_rows = vec![0.0f32; c * in_proj_dim];
+                                    run_sharded_proj_batched::<TRACE>(
+                                        fused,
+                                        c,
+                                        &xn_rot_rows,
+                                        &self.opts.backend,
+                                        self.dev.as_ref(),
+                                        self.io.as_mut(),
+                                        self.opts.timeout_ms,
+                                        &mut in_rows,
+                                        npu_ns,
+                                    )?;
+                                    gdn.step_batch_into(
+                                        state.gdn(),
+                                        c,
+                                        &xn_raw_rows,
+                                        h,
+                                        &in_rows,
+                                        in_proj_dim,
+                                        &in_rows,
+                                        conv_dim,
+                                        in_proj_dim,
+                                        eps,
+                                        &mut attn_rows,
+                                    );
                                 }
-                                qs
-                            } else {
-                                &mut q_raw[..q_dim]
+                                GdnInProj::Separate { qkv, z } => {
+                                    let z_dim = in_proj_dim - conv_dim;
+                                    let mut qkv_rows = vec![0.0f32; c * conv_dim];
+                                    let mut z_rows = vec![0.0f32; c * z_dim];
+                                    run_sharded_proj_batched::<TRACE>(
+                                        qkv,
+                                        c,
+                                        &xn_rot_rows,
+                                        &self.opts.backend,
+                                        self.dev.as_ref(),
+                                        self.io.as_mut(),
+                                        self.opts.timeout_ms,
+                                        &mut qkv_rows,
+                                        npu_ns,
+                                    )?;
+                                    run_sharded_proj_batched::<TRACE>(
+                                        z,
+                                        c,
+                                        &xn_rot_rows,
+                                        &self.opts.backend,
+                                        self.dev.as_ref(),
+                                        self.io.as_mut(),
+                                        self.opts.timeout_ms,
+                                        &mut z_rows,
+                                        npu_ns,
+                                    )?;
+                                    gdn.step_batch_into(
+                                        state.gdn(),
+                                        c,
+                                        &xn_raw_rows,
+                                        h,
+                                        &qkv_rows,
+                                        conv_dim,
+                                        &z_rows,
+                                        0,
+                                        z_dim,
+                                        eps,
+                                        &mut attn_rows,
+                                    );
+                                }
+                            }
+                            for r in 0..c {
+                                apply_prep_inplace(
+                                    &mut attn_rows[r * val_dim..(r + 1) * val_dim],
+                                    hblk,
+                                    gdn.o_smooth_inv.as_deref(),
+                                );
+                            }
+                            run_sharded_proj_batched::<TRACE>(
+                                &gdn.out_proj,
+                                c,
+                                &attn_rows,
+                                &self.opts.backend,
+                                self.dev.as_ref(),
+                                self.io.as_mut(),
+                                self.opts.timeout_ms,
+                                &mut o_rows,
+                                npu_ns,
+                            )?;
+                        }
+                        MixerBlock::FullAttn(attn) => {
+                            let mut attn_rows = vec![0.0f32; c * q_dim];
+                            let qkv_stride = self.cfg.qkv_proj_dim;
+                            let mut q_rows_sep = Vec::new();
+                            let mut k_rows_sep = Vec::new();
+                            let mut v_rows_sep = Vec::new();
+                            let mut qkv_rows_fused = Vec::new();
+                            let is_fused = match &attn.qkv {
+                                QkvProj::Fused(qkv) => {
+                                    qkv_rows_fused.resize(c * qkv_stride, 0.0);
+                                    run_sharded_proj_batched::<TRACE>(
+                                        qkv,
+                                        c,
+                                        &xn_rot_rows,
+                                        &self.opts.backend,
+                                        self.dev.as_ref(),
+                                        self.io.as_mut(),
+                                        self.opts.timeout_ms,
+                                        &mut qkv_rows_fused,
+                                        npu_ns,
+                                    )?;
+                                    true
+                                }
+                                QkvProj::Separate { q, k, v } => {
+                                    q_rows_sep.resize(c * q_proj_dim, 0.0);
+                                    k_rows_sep.resize(c * kv_dim, 0.0);
+                                    v_rows_sep.resize(c * kv_dim, 0.0);
+                                    run_sharded_proj_batched::<TRACE>(
+                                        q,
+                                        c,
+                                        &xn_rot_rows,
+                                        &self.opts.backend,
+                                        self.dev.as_ref(),
+                                        self.io.as_mut(),
+                                        self.opts.timeout_ms,
+                                        &mut q_rows_sep,
+                                        npu_ns,
+                                    )?;
+                                    run_sharded_proj_batched::<TRACE>(
+                                        k,
+                                        c,
+                                        &xn_rot_rows,
+                                        &self.opts.backend,
+                                        self.dev.as_ref(),
+                                        self.io.as_mut(),
+                                        self.opts.timeout_ms,
+                                        &mut k_rows_sep,
+                                        npu_ns,
+                                    )?;
+                                    run_sharded_proj_batched::<TRACE>(
+                                        v,
+                                        c,
+                                        &xn_rot_rows,
+                                        &self.opts.backend,
+                                        self.dev.as_ref(),
+                                        self.io.as_mut(),
+                                        self.opts.timeout_ms,
+                                        &mut v_rows_sep,
+                                        npu_ns,
+                                    )?;
+                                    false
+                                }
                             };
 
-                            if let Some(ref qn) = attn.q_norm {
-                                rms_norm_heads_inplace(q_slice, qn, eps);
+                            let mut q_gate_rows = if attn_output_gate {
+                                vec![0.0f32; c * q_dim]
+                            } else {
+                                Vec::new()
+                            };
+                            let mut q_split_rows = if attn_output_gate {
+                                vec![0.0f32; c * q_dim]
+                            } else {
+                                Vec::new()
+                            };
+                            for r in 0..c {
+                                let pos = chunk_start + r;
+                                let (q_raw, k_part, v_part): (&mut [f32], &mut [f32], &mut [f32]) =
+                                    if is_fused {
+                                        let (q_raw, rest) = qkv_rows_fused
+                                            [r * qkv_stride..(r + 1) * qkv_stride]
+                                            .split_at_mut(q_proj_dim);
+                                        let (k_part, v_rest) = rest.split_at_mut(kv_dim);
+                                        (q_raw, k_part, &mut v_rest[..kv_dim])
+                                    } else {
+                                        (
+                                            &mut q_rows_sep[r * q_proj_dim..(r + 1) * q_proj_dim],
+                                            &mut k_rows_sep[r * kv_dim..(r + 1) * kv_dim],
+                                            &mut v_rows_sep[r * kv_dim..(r + 1) * kv_dim],
+                                        )
+                                    };
+                                add_bias_inplace(q_raw, attn.q_bias.as_deref());
+                                add_bias_inplace(k_part, attn.k_bias.as_deref());
+                                add_bias_inplace(v_part, attn.v_bias.as_deref());
+
+                                let q_slice: &mut [f32] = if attn_output_gate {
+                                    let qs = &mut q_split_rows[r * q_dim..(r + 1) * q_dim];
+                                    let qg = &mut q_gate_rows[r * q_dim..(r + 1) * q_dim];
+                                    for h_idx in 0..n_heads {
+                                        let src = h_idx * 2 * hd;
+                                        let dst = h_idx * hd;
+                                        qs[dst..dst + hd].copy_from_slice(&q_raw[src..src + hd]);
+                                        qg[dst..dst + hd]
+                                            .copy_from_slice(&q_raw[src + hd..src + 2 * hd]);
+                                    }
+                                    qs
+                                } else {
+                                    &mut q_raw[..q_dim]
+                                };
+
+                                if let Some(ref qn) = attn.q_norm {
+                                    rms_norm_heads_inplace(q_slice, qn, eps);
+                                }
+                                if let Some(ref kn) = attn.k_norm {
+                                    rms_norm_heads_inplace(k_part, kn, eps);
+                                }
+                                let rope_l = if self.cfg.is_sliding_attn_layer(l) {
+                                    self.rope_sliding.as_ref().unwrap_or(&self.rope)
+                                } else {
+                                    &self.rope
+                                };
+                                rope_l.apply_inplace(q_slice, pos);
+                                rope_l.apply_inplace(k_part, pos);
+                                state.kv().write_pos(pos, k_part, v_part);
                             }
-                            if let Some(ref kn) = attn.k_norm {
-                                rms_norm_heads_inplace(k_part, kn, eps);
-                            }
-                            let rope_l = if self.cfg.is_sliding_attn_layer(l) { self.rope_sliding.as_ref().unwrap_or(&self.rope) } else { &self.rope };
-                            rope_l.apply_inplace(q_slice, pos);
-                            rope_l.apply_inplace(k_part, pos);
-                            state.kv().write_pos(pos, k_part, v_part);
-                        }
-                        let sw = self.cfg.sliding_window_for_layer(l);
-                        if attn_output_gate {
-                            state.kv().attend_batch_into(
-                                chunk_start,
-                                c,
-                                &q_split_rows,
-                                q_dim,
-                                n_heads,
-                                attn_scale,
-                                sw,
-                                &mut attn_rows,
-                            );
-                        } else if is_fused {
-                            state.kv().attend_batch_into(
-                                chunk_start,
-                                c,
-                                &qkv_rows_fused,
-                                qkv_stride,
-                                n_heads,
-                                attn_scale,
-                                sw,
-                                &mut attn_rows,
-                            );
-                        } else {
-                            state.kv().attend_batch_into(
-                                chunk_start,
-                                c,
-                                &q_rows_sep,
-                                q_proj_dim,
-                                n_heads,
-                                attn_scale,
-                                sw,
-                                &mut attn_rows,
-                            );
-                        }
-                        for r in 0..c {
-                            let attn_r = &mut attn_rows[r * q_dim..(r + 1) * q_dim];
+                            let sw = self.cfg.sliding_window_for_layer(l);
                             if attn_output_gate {
-                                let qg = &q_gate_rows[r * q_dim..(r + 1) * q_dim];
-                                for i in 0..q_dim {
-                                    attn_r[i] *= sigmoid_f32(qg[i]);
+                                state.kv().attend_batch_into(
+                                    chunk_start,
+                                    c,
+                                    &q_split_rows,
+                                    q_dim,
+                                    n_heads,
+                                    attn_scale,
+                                    sw,
+                                    &mut attn_rows,
+                                );
+                            } else if is_fused {
+                                state.kv().attend_batch_into(
+                                    chunk_start,
+                                    c,
+                                    &qkv_rows_fused,
+                                    qkv_stride,
+                                    n_heads,
+                                    attn_scale,
+                                    sw,
+                                    &mut attn_rows,
+                                );
+                            } else {
+                                state.kv().attend_batch_into(
+                                    chunk_start,
+                                    c,
+                                    &q_rows_sep,
+                                    q_proj_dim,
+                                    n_heads,
+                                    attn_scale,
+                                    sw,
+                                    &mut attn_rows,
+                                );
+                            }
+                            for r in 0..c {
+                                let attn_r = &mut attn_rows[r * q_dim..(r + 1) * q_dim];
+                                if attn_output_gate {
+                                    let qg = &q_gate_rows[r * q_dim..(r + 1) * q_dim];
+                                    for i in 0..q_dim {
+                                        attn_r[i] *= sigmoid_f32(qg[i]);
+                                    }
+                                }
+                                if let Some(ref gate_w) = attn.head_gate {
+                                    apply_head_gate_inplace(
+                                        attn_r,
+                                        &xn_raw_rows[r * h..(r + 1) * h],
+                                        gate_w,
+                                        n_heads,
+                                        hd,
+                                    );
+                                }
+                                apply_prep_inplace(attn_r, hblk, attn.o_smooth_inv.as_deref());
+                            }
+                            run_sharded_proj_batched::<TRACE>(
+                                &attn.o_proj,
+                                c,
+                                &attn_rows,
+                                &self.opts.backend,
+                                self.dev.as_ref(),
+                                self.io.as_mut(),
+                                self.opts.timeout_ms,
+                                &mut o_rows,
+                                npu_ns,
+                            )?;
+                        }
+                    }
+
+                    add_post_norm_residual_rows(
+                        &mut h_rows,
+                        &o_rows,
+                        layer.post_op_norm.as_deref(),
+                        eps,
+                        res_mult,
+                        &mut xn_raw_rows,
+                    );
+                    for r in 0..c {
+                        let h_r = &h_rows[r * h..(r + 1) * h];
+                        let rot_r = &mut xn_rot_rows[r * h..(r + 1) * h];
+                        rms_norm_into(h_r, &layer.post_ln, eps, rot_r);
+                        if hblk > 1 {
+                            fwht_blocks_inplace(rot_r, hblk);
+                        }
+                    }
+
+                    match &layer.gate_up {
+                        MlpGateUp::Fused(gu) => {
+                            let mut gu_rows = vec![0.0f32; c * 2 * inter];
+                            run_sharded_proj_batched::<TRACE>(
+                                gu,
+                                c,
+                                &xn_rot_rows,
+                                &self.opts.backend,
+                                self.dev.as_ref(),
+                                self.io.as_mut(),
+                                self.opts.timeout_ms,
+                                &mut gu_rows,
+                                npu_ns,
+                            )?;
+                            let n_threads = crate::host_simd::host_thread_cap().min(c);
+                            if c >= 16 && c.saturating_mul(inter) >= 65_536 && n_threads > 1 {
+                                let rows_per = c.div_ceil(n_threads);
+                                let mut chunk_lens = Vec::with_capacity(n_threads);
+                                let mut r_starts = Vec::with_capacity(n_threads);
+                                let mut r = 0usize;
+                                while r < c {
+                                    let take = rows_per.min(c - r);
+                                    r_starts.push(r);
+                                    chunk_lens.push(take * inter);
+                                    r += take;
+                                }
+                                crate::host_simd::parallel_for_chunks_mut(
+                                    &mut act_rows,
+                                    &chunk_lens,
+                                    n_threads,
+                                    |ci, act_c| {
+                                        let r0 = r_starts[ci];
+                                        let count = act_c.len() / inter;
+                                        let gu_c =
+                                            &gu_rows[r0 * 2 * inter..(r0 + count) * 2 * inter];
+                                        for (gu_r, act_r) in gu_c
+                                            .chunks_exact(2 * inter)
+                                            .zip(act_c.chunks_exact_mut(inter))
+                                        {
+                                            crate::host_simd::silu_mul_into(
+                                                &gu_r[..inter],
+                                                &gu_r[inter..2 * inter],
+                                                act_r,
+                                            );
+                                        }
+                                    },
+                                );
+                            } else {
+                                for r in 0..c {
+                                    let gu_r = &gu_rows[r * 2 * inter..(r + 1) * 2 * inter];
+                                    let act_r = &mut act_rows[r * inter..(r + 1) * inter];
+                                    crate::host_simd::silu_mul_into(
+                                        &gu_r[..inter],
+                                        &gu_r[inter..2 * inter],
+                                        act_r,
+                                    );
                                 }
                             }
-                            if let Some(ref gate_w) = attn.head_gate {
-                                apply_head_gate_inplace(
-                                    attn_r,
-                                    &xn_raw_rows[r * h..(r + 1) * h],
-                                    gate_w,
-                                    n_heads,
-                                    hd,
-                                );
-                            }
-                            apply_prep_inplace(attn_r, hblk, attn.o_smooth_inv.as_deref());
                         }
-                        run_sharded_proj_batched::<TRACE>(
-                            &attn.o_proj,
-                            c,
-                            &attn_rows,
-                            &self.opts.backend,
-                            self.dev.as_ref(),
-                            self.io.as_mut(),
-                            self.opts.timeout_ms,
-                            &mut o_rows,
-                            npu_ns,
-                        )?;
-                    }
-                }
-
-                add_post_norm_residual_rows(
-                    &mut h_rows,
-                    &o_rows,
-                    layer.post_op_norm.as_deref(),
-                    eps,
-                    res_mult,
-                    &mut xn_raw_rows,
-                );
-                for r in 0..c {
-                    let h_r = &h_rows[r * h..(r + 1) * h];
-                    let rot_r = &mut xn_rot_rows[r * h..(r + 1) * h];
-                    rms_norm_into(h_r, &layer.post_ln, eps, rot_r);
-                    if hblk > 1 {
-                        fwht_blocks_inplace(rot_r, hblk);
-                    }
-                }
-
-                match &layer.gate_up {
-                    MlpGateUp::Fused(gu) => {
-                        let mut gu_rows = vec![0.0f32; c * 2 * inter];
-                        run_sharded_proj_batched::<TRACE>(
-                            gu,
-                            c,
-                            &xn_rot_rows,
-                            &self.opts.backend,
-                            self.dev.as_ref(),
-                            self.io.as_mut(),
-                            self.opts.timeout_ms,
-                            &mut gu_rows,
-                            npu_ns,
-                        )?;
-                        let n_threads = crate::host_simd::host_thread_cap().min(c);
-                        if c >= 16 && c.saturating_mul(inter) >= 65_536 && n_threads > 1 {
-                            let rows_per = c.div_ceil(n_threads);
-                            let mut chunk_lens = Vec::with_capacity(n_threads);
-                            let mut r_starts = Vec::with_capacity(n_threads);
-                            let mut r = 0usize;
-                            while r < c {
-                                let take = rows_per.min(c - r);
-                                r_starts.push(r);
-                                chunk_lens.push(take * inter);
-                                r += take;
-                            }
-                            crate::host_simd::parallel_for_chunks_mut(
-                                &mut act_rows,
-                                &chunk_lens,
-                                n_threads,
-                                |ci, act_c| {
-                                    let r0 = r_starts[ci];
-                                    let count = act_c.len() / inter;
-                                    let gu_c = &gu_rows[r0 * 2 * inter..(r0 + count) * 2 * inter];
-                                    for (gu_r, act_r) in gu_c
-                                        .chunks_exact(2 * inter)
-                                        .zip(act_c.chunks_exact_mut(inter))
-                                    {
+                        MlpGateUp::Separate { gate, up } => {
+                            let mut g_rows = vec![0.0f32; c * inter];
+                            let mut u_rows = vec![0.0f32; c * inter];
+                            run_sharded_proj_batched::<TRACE>(
+                                gate,
+                                c,
+                                &xn_rot_rows,
+                                &self.opts.backend,
+                                self.dev.as_ref(),
+                                self.io.as_mut(),
+                                self.opts.timeout_ms,
+                                &mut g_rows,
+                                npu_ns,
+                            )?;
+                            run_sharded_proj_batched::<TRACE>(
+                                up,
+                                c,
+                                &xn_rot_rows,
+                                &self.opts.backend,
+                                self.dev.as_ref(),
+                                self.io.as_mut(),
+                                self.opts.timeout_ms,
+                                &mut u_rows,
+                                npu_ns,
+                            )?;
+                            let n_threads = crate::host_simd::host_thread_cap().min(c);
+                            if c >= 16 && c.saturating_mul(inter) >= 65_536 && n_threads > 1 {
+                                let rows_per = c.div_ceil(n_threads);
+                                let mut chunk_lens = Vec::with_capacity(n_threads);
+                                let mut r_starts = Vec::with_capacity(n_threads);
+                                let mut r = 0usize;
+                                while r < c {
+                                    let take = rows_per.min(c - r);
+                                    r_starts.push(r);
+                                    chunk_lens.push(take * inter);
+                                    r += take;
+                                }
+                                crate::host_simd::parallel_for_chunks_mut(
+                                    &mut act_rows,
+                                    &chunk_lens,
+                                    n_threads,
+                                    |ci, act_c| {
+                                        let off = r_starts[ci] * inter;
+                                        let len = act_c.len();
                                         crate::host_simd::silu_mul_into(
-                                            &gu_r[..inter],
-                                            &gu_r[inter..2 * inter],
-                                            act_r,
+                                            &g_rows[off..off + len],
+                                            &u_rows[off..off + len],
+                                            act_c,
                                         );
-                                    }
-                                },
-                            );
-                        } else {
-                            for r in 0..c {
-                                let gu_r = &gu_rows[r * 2 * inter..(r + 1) * 2 * inter];
-                                let act_r = &mut act_rows[r * inter..(r + 1) * inter];
-                                crate::host_simd::silu_mul_into(
-                                    &gu_r[..inter],
-                                    &gu_r[inter..2 * inter],
-                                    act_r,
+                                    },
                                 );
+                            } else {
+                                crate::host_simd::silu_mul_into(&g_rows, &u_rows, &mut act_rows);
                             }
                         }
                     }
-                    MlpGateUp::Separate { gate, up } => {
-                        let mut g_rows = vec![0.0f32; c * inter];
-                        let mut u_rows = vec![0.0f32; c * inter];
-                        run_sharded_proj_batched::<TRACE>(
-                            gate,
-                            c,
-                            &xn_rot_rows,
-                            &self.opts.backend,
-                            self.dev.as_ref(),
-                            self.io.as_mut(),
-                            self.opts.timeout_ms,
-                            &mut g_rows,
-                            npu_ns,
-                        )?;
-                        run_sharded_proj_batched::<TRACE>(
-                            up,
-                            c,
-                            &xn_rot_rows,
-                            &self.opts.backend,
-                            self.dev.as_ref(),
-                            self.io.as_mut(),
-                            self.opts.timeout_ms,
-                            &mut u_rows,
-                            npu_ns,
-                        )?;
-                        let n_threads = crate::host_simd::host_thread_cap().min(c);
-                        if c >= 16 && c.saturating_mul(inter) >= 65_536 && n_threads > 1 {
-                            let rows_per = c.div_ceil(n_threads);
-                            let mut chunk_lens = Vec::with_capacity(n_threads);
-                            let mut r_starts = Vec::with_capacity(n_threads);
-                            let mut r = 0usize;
-                            while r < c {
-                                let take = rows_per.min(c - r);
-                                r_starts.push(r);
-                                chunk_lens.push(take * inter);
-                                r += take;
-                            }
-                            crate::host_simd::parallel_for_chunks_mut(
-                                &mut act_rows,
-                                &chunk_lens,
-                                n_threads,
-                                |ci, act_c| {
-                                    let off = r_starts[ci] * inter;
-                                    let len = act_c.len();
-                                    crate::host_simd::silu_mul_into(
-                                        &g_rows[off..off + len],
-                                        &u_rows[off..off + len],
-                                        act_c,
-                                    );
-                                },
-                            );
-                        } else {
-                            crate::host_simd::silu_mul_into(&g_rows, &u_rows, &mut act_rows);
-                        }
-                    }
-                }
 
-                for r in 0..c {
-                    apply_prep_inplace(
-                        &mut act_rows[r * inter..(r + 1) * inter],
-                        hblk,
-                        layer.down_smooth_inv.as_deref(),
+                    for r in 0..c {
+                        apply_prep_inplace(
+                            &mut act_rows[r * inter..(r + 1) * inter],
+                            hblk,
+                            layer.down_smooth_inv.as_deref(),
+                        );
+                    }
+                    run_sharded_proj_batched::<TRACE>(
+                        &layer.down_proj,
+                        c,
+                        &act_rows,
+                        &self.opts.backend,
+                        self.dev.as_ref(),
+                        self.io.as_mut(),
+                        self.opts.timeout_ms,
+                        &mut down_rows,
+                        npu_ns,
+                    )?;
+                    add_post_norm_residual_rows(
+                        &mut h_rows,
+                        &down_rows,
+                        layer.post_ffn_norm.as_deref(),
+                        eps,
+                        res_mult,
+                        &mut xn_raw_rows,
                     );
-                }
-                run_sharded_proj_batched::<TRACE>(
-                    &layer.down_proj,
-                    c,
-                    &act_rows,
-                    &self.opts.backend,
-                    self.dev.as_ref(),
-                    self.io.as_mut(),
-                    self.opts.timeout_ms,
-                    &mut down_rows,
-                    npu_ns,
-                )?;
-                add_post_norm_residual_rows(
-                    &mut h_rows,
-                    &down_rows,
-                    layer.post_ffn_norm.as_deref(),
-                    eps,
-                    res_mult,
-                    &mut xn_raw_rows,
-                );
                 }
                 if loop_idx + 1 < num_loops && !self.cfg.skip_loop_final_norm {
                     let lnorm = self.loop_final_norm.as_deref().unwrap_or(&self.final_norm);
@@ -4021,6 +4065,7 @@ impl QwenLlamaPackRunner {
                 prefill: dispatch_prefill.since(dispatch_start),
                 decode: self.dispatch_totals().since(dispatch_prefill),
             }),
+            phase_timings: None,
         })
     }
 }
@@ -4356,7 +4401,13 @@ impl QwenPrefillHost<'_> {
                         );
                     }
                 }
-                apply_prep_rows_inplace(attn_rows, c, val_dim, self.hblk, gdn.o_smooth_inv.as_deref());
+                apply_prep_rows_inplace(
+                    attn_rows,
+                    c,
+                    val_dim,
+                    self.hblk,
+                    gdn.o_smooth_inv.as_deref(),
+                );
             }
             MixerBlock::FullAttn(attn) => {
                 let q_dim = cfg.q_dim;
@@ -5426,8 +5477,14 @@ pub(crate) mod tests {
             let want_sin = (inv_f.sin() * af) as f32;
             let got_cos = tbl.cos[64 + i];
             let got_sin = tbl.sin[64 + i];
-            assert!((got_cos - want_cos).abs() < 1e-5, "i={i} cos got={got_cos} want={want_cos}");
-            assert!((got_sin - want_sin).abs() < 1e-5, "i={i} sin got={got_sin} want={want_sin}");
+            assert!(
+                (got_cos - want_cos).abs() < 1e-5,
+                "i={i} cos got={got_cos} want={want_cos}"
+            );
+            assert!(
+                (got_sin - want_sin).abs() < 1e-5,
+                "i={i} sin got={got_sin} want={want_sin}"
+            );
         }
     }
 
@@ -5996,10 +6053,18 @@ pub(crate) mod tests {
         );
         assert_eq!(bat_outs.len(), seq_outs.len());
         for (i, (&a, &b)) in bat_outs.iter().zip(seq_outs.iter()).enumerate() {
-            assert_eq!(a.to_bits(), b.to_bits(), "GDN step_batch_into 0-ULP mismatch at {i}: {a} vs {b}");
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "GDN step_batch_into 0-ULP mismatch at {i}: {a} vs {b}"
+            );
         }
         for (i, (&a, &b)) in rec_bat.state.iter().zip(rec_seq.state.iter()).enumerate() {
-            assert_eq!(a.to_bits(), b.to_bits(), "GDN state 0-ULP mismatch at {i}: {a} vs {b}");
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "GDN state 0-ULP mismatch at {i}: {a} vs {b}"
+            );
         }
     }
 
@@ -7050,24 +7115,53 @@ pub(crate) mod tests {
         let entries = vec![
             SynthEntry::tensor("embed_tokens", vec![vocab as u64, h as u64], &embed),
             SynthEntry::tensor("layer_00_input_layernorm", vec![h as u64], &ones_h),
-            SynthEntry::mxq("layer_00_conv_in_proj.mxq", build_varied_i8_mxq(h, 3 * h, 0x4001)),
-            SynthEntry::tensor("layer_00_conv_kernel", vec![h as u64, conv_k as u64], &conv_w),
-            SynthEntry::mxq("layer_00_conv_out_proj.mxq", build_varied_i8_mxq(h, h, 0x4002)),
+            SynthEntry::mxq(
+                "layer_00_conv_in_proj.mxq",
+                build_varied_i8_mxq(h, 3 * h, 0x4001),
+            ),
+            SynthEntry::tensor(
+                "layer_00_conv_kernel",
+                vec![h as u64, conv_k as u64],
+                &conv_w,
+            ),
+            SynthEntry::mxq(
+                "layer_00_conv_out_proj.mxq",
+                build_varied_i8_mxq(h, h, 0x4002),
+            ),
             SynthEntry::tensor("layer_00_post_operator_norm", vec![h as u64], &post_op),
             SynthEntry::tensor("layer_00_post_attention_layernorm", vec![h as u64], &ones_h),
-            SynthEntry::mxq("layer_00_gate_up_proj.mxq", build_varied_i8_mxq(h, 2 * inter, 0x4003)),
-            SynthEntry::mxq("layer_00_down_proj.mxq", build_varied_i8_mxq(inter, h, 0x4004)),
+            SynthEntry::mxq(
+                "layer_00_gate_up_proj.mxq",
+                build_varied_i8_mxq(h, 2 * inter, 0x4003),
+            ),
+            SynthEntry::mxq(
+                "layer_00_down_proj.mxq",
+                build_varied_i8_mxq(inter, h, 0x4004),
+            ),
             SynthEntry::tensor("layer_00_post_ffn_norm", vec![h as u64], &post_ffn),
             SynthEntry::tensor("layer_01_input_layernorm", vec![h as u64], &ones_h),
-            SynthEntry::mxq("layer_01_qkv_proj.mxq", build_varied_i8_mxq(h, q_dim + 2 * kv_dim, 0x4005)),
+            SynthEntry::mxq(
+                "layer_01_qkv_proj.mxq",
+                build_varied_i8_mxq(h, q_dim + 2 * kv_dim, 0x4005),
+            ),
             SynthEntry::tensor("layer_01_q_norm", vec![hd as u64], &ones_hd),
             SynthEntry::tensor("layer_01_k_norm", vec![hd as u64], &ones_hd),
-            SynthEntry::tensor("layer_01_attn_head_gate", vec![n_heads as u64, h as u64], &head_gate),
+            SynthEntry::tensor(
+                "layer_01_attn_head_gate",
+                vec![n_heads as u64, h as u64],
+                &head_gate,
+            ),
             SynthEntry::mxq("layer_01_o_proj.mxq", build_varied_i8_mxq(q_dim, h, 0x4006)),
             SynthEntry::tensor("layer_01_post_operator_norm", vec![h as u64], &post_op),
             SynthEntry::tensor("layer_01_post_attention_layernorm", vec![h as u64], &ones_h),
-            SynthEntry::mxq("layer_01_gate_up_proj.mxq", build_varied_i8_mxq(h, 2 * inter, 0x4007)),
-            SynthEntry::mxq("layer_01_down_proj.mxq", build_varied_i8_mxq(inter, h, 0x4008)),
+            SynthEntry::mxq(
+                "layer_01_gate_up_proj.mxq",
+                build_varied_i8_mxq(h, 2 * inter, 0x4007),
+            ),
+            SynthEntry::mxq(
+                "layer_01_down_proj.mxq",
+                build_varied_i8_mxq(inter, h, 0x4008),
+            ),
             SynthEntry::tensor("layer_01_post_ffn_norm", vec![h as u64], &post_ffn),
             SynthEntry::tensor("final_norm", vec![h as u64], &ones_h),
             SynthEntry::mxq("lm_head.mxq", build_varied_i8_mxq(h, vocab, 0x4009)),

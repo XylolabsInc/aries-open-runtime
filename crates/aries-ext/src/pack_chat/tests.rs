@@ -542,3 +542,37 @@ fn invalid_generation_config_is_ignored() {
         assert_eq!(eos, [7]);
     }
 }
+
+/// The text that Hugging Face `transformers` builds from the template of Nemotron-Labs-Cascade-3.
+#[test]
+fn nemotron_h_uses_the_cascade_3_template() {
+    let digest = "4b82ee810198cef6707e07968e8c892b6083a65928246d6e8bf7d487134809ba";
+    let pack = write_synthetic_pack(ArchFamily::NemotronH, json!({}), 0, &[]);
+    let prompt = ChatTemplate::for_pack(&MxqPackArchive::open(&pack.0).unwrap()).unwrap();
+    assert_eq!(prompt.note, None);
+    let template = prompt.template;
+    assert_eq!(Some(template), ChatTemplate::from_digest(digest));
+    let open = "<|im_start|>system\n<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>";
+    assert_eq!(template.render("Hi", None, None), open);
+    assert_eq!(template.render("Hi", Some(false), None), open);
+    assert_eq!(
+        template.render("Hi", Some(true), None),
+        format!("{open}</think>")
+    );
+}
+
+/// Its prompt is complete, also when the pack's template is an unknown revision.
+#[test]
+fn nemotron_h_never_gets_a_second_start_token() {
+    let fixture: Value = serde_json::from_str(include_str!("fixtures/MiniCPM5-1B.json")).unwrap();
+    let tokenizer = serde_json::to_vec(&fixture["tokenizer"]).unwrap();
+    let tok = SimpleTokenizer::from_hf_bytes(&tokenizer).unwrap();
+    let text = fixture["prompts"][0]["question"].as_str().unwrap();
+    let plain = tok.encode_no_bos(text).unwrap();
+    assert_ne!(tok.encode(text).unwrap(), plain);
+    let prompt = ChatPrompt {
+        template: ChatTemplate::NemotronH,
+        note: Some(String::new()),
+    };
+    assert_eq!(prompt.encode(&tok, text).unwrap(), plain);
+}
