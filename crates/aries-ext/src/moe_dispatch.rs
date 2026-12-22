@@ -1216,16 +1216,12 @@ impl CachedExpertProgram {
             // Blob-by-blob writes left the gaps untouched. Read them once so a combined DMA
             // preserves any device padding bytes.
             let payload_bytes: usize = tmpl.inst_blobs.iter().map(|b| b.raw.len()).sum();
-            if payload_bytes < inst_len
-                && let Err(e) = dev.dma_read(addr, pin.as_mut_slice())
-            {
-                if e.dma_uncertain() {
-                    keep.keep_dma_buffers();
-                }
-                return Err(invalid(format!(
-                    "{}: reading DDR slot padding: {e}",
-                    tmpl.name
-                )));
+            if payload_bytes < inst_len {
+                guard_staged_dma(&keep, || {
+                    dev.dma_read(addr, pin.as_mut_slice()).map_err(|e| {
+                        e.with_context(format!("{}: reading DDR slot padding", tmpl.name))
+                    })
+                })?;
             }
             Some(pin)
         } else {

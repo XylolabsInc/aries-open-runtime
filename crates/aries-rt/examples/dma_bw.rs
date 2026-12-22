@@ -21,7 +21,7 @@
 //! the next, so a skipped transfer cannot pass. Any mismatch exits nonzero before the next size.
 
 use aries_ioctl::{AriesDevice, DmaDirection, LinuxDevice, MockDevice};
-use aries_rt::{DdrAllocation, PinnedHostBuffer};
+use aries_rt::{DdrAllocation, DdrKeepSwitch, PinnedHostBuffer};
 use std::error::Error;
 use std::sync::{Arc, Barrier};
 use std::time::Instant;
@@ -52,12 +52,17 @@ fn gbps(bytes: usize, iters: usize, secs: f64) -> f64 {
     (bytes as f64 * iters as f64) / secs / 1e9
 }
 
-fn pin(dev: &Arc<dyn AriesDevice>, len: usize, dir: DmaDirection) -> BoxResult<PinnedHostBuffer> {
+fn pin(
+    dev: &Arc<dyn AriesDevice>,
+    len: usize,
+    dir: DmaDirection,
+    keep: &DdrKeepSwitch,
+) -> BoxResult<PinnedHostBuffer> {
     let buf = PinnedHostBuffer::new(dev.clone(), len, dir)?;
     if !buf.is_pinned() {
         return Err(format!("pin of {len} B failed").into());
     }
-    Ok(buf)
+    Ok(buf.with_keep_switch(keep.clone()))
 }
 
 /// Write `tx[..len]` to `addr`, `iters` times on each of `threads` disjoint halves at once.
@@ -115,16 +120,19 @@ fn timed_reads(parts: &mut [(&mut PinnedHostBuffer, u64, usize)], iters: usize) 
 fn run_size(dev: &Arc<dyn AriesDevice>, size: usize, iters: usize) -> BoxResult<()> {
     let half = (size / 2) / PAGE * PAGE;
     let rest = size - half;
-    let ddr_a = DdrAllocation::alloc(dev.clone(), size as u64, 12, None)?;
-    let ddr_b = DdrAllocation::alloc(dev.clone(), size as u64, 12, None)?;
+    let mut ddr_a = DdrAllocation::alloc(dev.clone(), size as u64, 12, None)?;
+    let mut ddr_b = DdrAllocation::alloc(dev.clone(), size as u64, 12, None)?;
+    let keep = DdrKeepSwitch::new();
+    ddr_a.attach_keep_switch(keep.clone());
+    ddr_b.attach_keep_switch(keep.clone());
     let (a, b) = (ddr_a.phy_addr(), ddr_b.phy_addr());
 
-    let mut tx = pin(dev, size, DmaDirection::ToDevice)?;
-    let mut rx = pin(dev, size, DmaDirection::FromDevice)?;
-    let mut tx0 = pin(dev, half, DmaDirection::ToDevice)?;
-    let mut tx1 = pin(dev, rest, DmaDirection::ToDevice)?;
-    let mut rx0 = pin(dev, half, DmaDirection::FromDevice)?;
-    let mut rx1 = pin(dev, rest, DmaDirection::FromDevice)?;
+    let mut tx = pin(dev, size, DmaDirection::ToDevice, &keep)?;
+    let mut rx = pin(dev, size, DmaDirection::FromDevice, &keep)?;
+    let mut tx0 = pin(dev, half, DmaDirection::ToDevice, &keep)?;
+    let mut tx1 = pin(dev, rest, DmaDirection::ToDevice, &keep)?;
+    let mut rx0 = pin(dev, half, DmaDirection::FromDevice, &keep)?;
+    let mut rx1 = pin(dev, rest, DmaDirection::FromDevice, &keep)?;
 
     // w1 / r1: one thread, whole buffer, region A.
     fill(tx.as_mut_slice(), size as u32);
@@ -241,4 +249,45 @@ fn main() -> BoxResult<()> {
     }
     println!("DMA_BW_DONE");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dma_fault_bandwidth_main_and_worker_transfers() {
+        for completed in 0..=3 {
+            for (uncertain, panic) in [(false, false), (true, false), (true, true)] {
+                let mock = Arc::new(MockDevice::with_strict_dma());
+                let device: Arc<dyn AriesDevice> = mock.clone();
+                if panic {
+                    mock.panic_dma_after(completed);
+                } else if uncertain {
+                    mock.fail_dma_stop_after(completed);
+                } else {
+                    mock.timeout_dma_after(completed);
+                }
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run_size(&device, 65_536, 1)
+                }));
+                if panic && completed < 2 {
+                    let payload = result.unwrap_err();
+                    assert_eq!(
+                        payload.downcast_ref::<&str>().copied(),
+                        Some("mock panic with DMA in flight")
+                    );
+                } else {
+                    let error = result.unwrap().unwrap_err();
+                    assert!(!error.to_string().is_empty());
+                }
+                let stats = mock.stats();
+                assert_eq!(stats.dma_inflight, usize::from(uncertain));
+                assert_eq!(stats.dma_writes + stats.dma_reads, completed as u64);
+                assert_eq!(mock.ddr_free_attempts(), if uncertain { 0 } else { 2 });
+                assert_eq!(stats.ddr_free_count, mock.ddr_free_attempts());
+                assert_eq!(stats.dma_host_releases, if uncertain { 0 } else { 6 });
+            }
+        }
+    }
 }

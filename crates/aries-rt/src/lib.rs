@@ -72,7 +72,7 @@ mod tests {
     use aries_mxq::{CoreMode, MXQ_MAGIC, MXQ_SENTINEL, mxq_byte_sum};
     use std::sync::Arc;
 
-    fn write_test_mxq(path: &std::path::Path, weight_len: usize) {
+    pub(crate) fn write_test_mxq(path: &std::path::Path, weight_len: usize) {
         let mut out = Vec::new();
         out.extend_from_slice(&MXQ_MAGIC);
         out.extend_from_slice(&0u16.to_le_bytes());

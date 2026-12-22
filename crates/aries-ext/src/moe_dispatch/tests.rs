@@ -623,6 +623,81 @@ fn mixed_layer_pack(arch: ArchFamily, writable_slot: bool) -> (TempPack, MoeDims
     (pack, dims)
 }
 
+#[test]
+fn dma_fault_moe_slot_padding_read() {
+    let (pack, dims) = mixed_layer_pack(ArchFamily::NemotronH, false);
+    let reader = MxqPackArchive::open(&pack.0).unwrap();
+    for (uncertain, panic) in [(false, false), (true, false), (true, true)] {
+        let plan = MoeLayerPlan::read_relu2(&reader, 0, dims, &mut BTreeSet::new()).unwrap();
+        let group = plan.up.groups.into_iter().next().unwrap();
+        let name = group.tmpl.name.clone();
+        assert!(group.tmpl.inst_blobs.windows(2).any(|pair| {
+            pair[0].slot_offset + (pair[0].raw.len() as u64) < pair[1].slot_offset
+        }));
+        let slab_jobs = group.meta.weg_entries.iter().flatten().count() + 1;
+        let mock = Arc::new(MockDevice::with_strict_dma());
+        let dev: Arc<dyn AriesDevice> = mock.clone();
+        let mut alloc = BankAllocator::new(4);
+        let io = SharedIoArena::new(&dev, &mut alloc, 65_536, 65_536, false, true).unwrap();
+        let before = mock.stats();
+        if panic {
+            mock.panic_dma_after(slab_jobs);
+        } else if uncertain {
+            mock.fail_dma_stop_after(slab_jobs);
+        } else {
+            mock.timeout_dma_after(slab_jobs);
+        }
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            MoeExpertGroup::load(
+                &reader,
+                group,
+                &PackBackend::Mock,
+                Some(&dev),
+                &mut alloc,
+                Some(&io),
+            )
+        }));
+        if panic {
+            let payload = result.err().expect("DMA panic should propagate");
+            assert_eq!(
+                payload.downcast_ref::<&str>().copied(),
+                Some("mock panic with DMA in flight")
+            );
+        } else {
+            let err = result
+                .unwrap()
+                .err()
+                .expect("slot padding read should fail");
+            assert!(matches!(&err, ExtRuntimeError::Ioctl(e) if e.dma_uncertain() == uncertain));
+            let message = err.to_string();
+            assert!(
+                message.contains(&name)
+                    && message.contains("reading DDR slot padding")
+                    && message.contains("DMA_TRANSACTION"),
+                "{message}"
+            );
+        }
+        drop(io);
+        let stats = mock.stats();
+        assert_eq!(stats.dma_writes - before.dma_writes, slab_jobs as u64);
+        assert_eq!(stats.dma_reads, before.dma_reads);
+        assert_eq!(stats.dma_inflight, usize::from(uncertain));
+        assert_eq!(
+            mock.ddr_free_attempts(),
+            if uncertain { 0 } else { stats.ddr_alloc_count }
+        );
+        assert_eq!(stats.ddr_free_count, mock.ddr_free_attempts());
+        if uncertain {
+            assert_eq!(
+                stats.dma_host_releases - before.dma_host_releases,
+                slab_jobs as u64
+            );
+        } else {
+            assert_eq!(stats.dma_pin_count, stats.dma_unpin_count);
+        }
+    }
+}
+
 fn device_experts(group: &MoeExpertGroup) -> &DeviceExperts {
     let ExpertStore::Device(store) = &group.store else {
         panic!("device expert store")

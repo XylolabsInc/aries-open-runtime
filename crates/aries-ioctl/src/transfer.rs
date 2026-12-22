@@ -6,6 +6,7 @@
 use crate::device::{AriesDevice, DmaDirection};
 use crate::error::{IoctlError, Result};
 use std::io::Write;
+use std::mem::ManuallyDrop;
 use std::time::Duration;
 
 pub(crate) const DEFAULT_CHUNK_BYTES: usize = 64 * 1024 * 1024;
@@ -125,14 +126,17 @@ impl<B: TransferBackend> Registration<'_, B> {
     fn release(&mut self, uncertain: bool) -> Result<()> {
         // DMA_FREE can consume the registration even on error. Never retry it in Drop.
         self.active = false;
+        // Keep the backing storage if unregister panics before confirming release.
+        let storage = ManuallyDrop::new(std::mem::take(self.storage));
         let result = self.backend.unregister(self.ptr, self.size, self.direction);
         if uncertain || result.is_err() {
-            let bytes = self.storage.len();
-            std::mem::forget(std::mem::take(self.storage));
+            let bytes = storage.len();
             let _ = writeln!(
                 std::io::stderr(),
                 "aries-ioctl: leaking {bytes}-byte staging allocation after unconfirmed DMA or DMA_FREE failure"
             );
+        } else {
+            *self.storage = ManuallyDrop::into_inner(storage);
         }
         result
     }

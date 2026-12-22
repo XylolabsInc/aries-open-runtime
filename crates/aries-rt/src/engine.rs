@@ -376,7 +376,7 @@ impl IoBuffer {
     }
 
     fn write_to_npu(&self, model: &LoadedModel, npu_phy_addr: u64, len: usize) -> Result<()> {
-        match self {
+        model.guard_dma("inference input DMA", || match self {
             Self::Pinned(g) => g.write_to_npu(npu_phy_addr, len),
             Self::Pooled(v) => {
                 let slice = &v[..len.min(v.len())];
@@ -387,12 +387,11 @@ impl IoBuffer {
                 }
                 .map_err(RuntimeError::Ioctl)
             }
-        }
-        .inspect_err(|e| model.fault_guard.poison_dma(e, None))
+        })
     }
 
     fn read_from_npu(&mut self, model: &LoadedModel, npu_phy_addr: u64, len: usize) -> Result<()> {
-        match self {
+        model.guard_dma("inference output DMA", || match self {
             Self::Pinned(g) => g.read_from_npu(npu_phy_addr, len),
             Self::Pooled(v) => {
                 let n = len.min(v.len());
@@ -404,8 +403,7 @@ impl IoBuffer {
                 }
                 .map_err(RuntimeError::Ioctl)
             }
-        }
-        .inspect_err(|e| model.fault_guard.poison_dma(e, None))
+        })
     }
 
     fn release(self, pool: &DmaBufferPool) {
@@ -544,7 +542,6 @@ impl LoadedModel {
     }
 
     pub(crate) fn guard_dma<T>(&self, operation: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
-        self.check_device_fault(operation)?;
         self.fault_guard.guard_dma(operation, f)
     }
 
@@ -2005,6 +2002,11 @@ impl LoadedModel {
         let dispatch = lease.dispatch_selection();
         let leased_cores = lease.selection();
 
+        let mut lease = Some(lease);
+        let quarantine_lease = |lease: &mut Option<CoreLease>| {
+            self.imem_tracker.invalidate_rmi_for_selection(leased_cores);
+            lease.take()
+        };
         let mut dma_fault = false;
         let run_res = (|| -> Result<Vec<u8>> {
             if let Err(err) = self.memory_plan.ensure_imem_active(
@@ -2025,17 +2027,25 @@ impl LoadedModel {
                 };
                 let _pg =
                     TraceGuard::dma_h2d(self.prof(), &self.model_name, input_bytes.len(), kind);
-                let wr = if input_bytes.len() <= 65_536 {
-                    self.device.dma_write_fast(in_addr, input_bytes, 20_000)
-                } else {
-                    self.device.dma_write(in_addr, input_bytes)
-                };
-                if let Err(err) = wr {
-                    dma_fault = true;
-                    return Err(err.into());
-                }
+                self.fault_guard
+                    .guard_dma_with_lease(
+                        "raw inference input DMA",
+                        || quarantine_lease(&mut lease),
+                        || {
+                            if input_bytes.len() <= 65_536 {
+                                self.device.dma_write_fast(in_addr, input_bytes, 20_000)
+                            } else {
+                                self.device.dma_write(in_addr, input_bytes)
+                            }
+                            .map_err(RuntimeError::Ioctl)
+                        },
+                    )
+                    .inspect_err(|_| dma_fault = true)?;
             }
-            self.prepare_bar4_regs_for_lease(&lease, &[])?;
+            self.prepare_bar4_regs_for_lease(
+                lease.as_ref().expect("active raw inference lease"),
+                &[],
+            )?;
             let exec_res = (|| -> Result<()> {
                 let _pg =
                     TraceGuard::npu_exec(self.prof(), &self.model_name, self.mode, core_seq, None);
@@ -2054,15 +2064,20 @@ impl LoadedModel {
                     DmaTransferKind::PldaSg
                 };
                 let _pg = TraceGuard::dma_d2h(self.prof(), &self.model_name, out.len(), kind);
-                let rd = if out.len() <= 65_536 {
-                    self.device.dma_read_fast(out_addr, &mut out, 20_000)
-                } else {
-                    self.device.dma_read(out_addr, &mut out)
-                };
-                if let Err(err) = rd {
-                    dma_fault = true;
-                    return Err(err.into());
-                }
+                self.fault_guard
+                    .guard_dma_with_lease(
+                        "raw inference output DMA",
+                        || quarantine_lease(&mut lease),
+                        || {
+                            if out.len() <= 65_536 {
+                                self.device.dma_read_fast(out_addr, &mut out, 20_000)
+                            } else {
+                                self.device.dma_read(out_addr, &mut out)
+                            }
+                            .map_err(RuntimeError::Ioctl)
+                        },
+                    )
+                    .inspect_err(|_| dma_fault = true)?;
             }
             Ok(out)
         })();
@@ -2070,8 +2085,10 @@ impl LoadedModel {
         match run_res {
             Ok(out) => Ok(out),
             Err(err) => {
-                self.imem_tracker.invalidate_rmi_for_selection(leased_cores);
-                self.fault_guard.handle_lease_error(&err, lease, dma_fault);
+                if let Some(lease) = lease {
+                    self.imem_tracker.invalidate_rmi_for_selection(leased_cores);
+                    self.fault_guard.handle_lease_error(&err, lease, dma_fault);
+                }
                 Err(err)
             }
         }
@@ -2331,5 +2348,99 @@ fn output_dma_len(d: &TensorDesc) -> usize {
             .max(sg.max_src_end())
     } else {
         d.logical_elements().saturating_mul(d.elem_bytes())
+    }
+}
+
+#[cfg(test)]
+mod dma_fault_tests {
+    use super::*;
+    use crate::tests::{DmaFault, write_test_mxq};
+
+    fn assert_inference_dma_fault(raw: bool, pooled: bool, completed: usize) {
+        let path = std::env::temp_dir().join(format!(
+            "aries-inference-dma-{}-{}.mxq",
+            std::process::id(),
+            std::thread::current().name().unwrap()
+        ));
+        write_test_mxq(&path, 512);
+        for fault in DmaFault::CASES {
+            let mock = Arc::new(MockDevice::with_strict_dma());
+            let rt = AriesRuntime::from_device(mock.clone());
+            let mut model = rt.load_mxq(&path, Some(CoreMode::Single)).unwrap();
+            if pooled {
+                let model = Arc::get_mut(&mut model).unwrap();
+                model.in_pools.clear();
+                model.out_pools.clear();
+            }
+            let before = mock.stats();
+            let infer = || match raw {
+                true => model.infer_raw(&[0; 192]).map(|_| ()),
+                false => model
+                    .infer_f32_into(&[0.0; 192], &mut [0.0; 10])
+                    .map(|_| ()),
+            };
+            fault.arm(&mock, completed);
+            fault.expect_failure(infer);
+            let after = mock.stats();
+            assert_eq!(after.dma_inflight, usize::from(fault.uncertain()));
+            assert_eq!(after.dma_writes - before.dma_writes, completed as u64);
+            assert_eq!(after.dma_reads, before.dma_reads);
+            assert_eq!(after.infer_count - before.infer_count, completed as u64);
+            if fault.uncertain() {
+                let retry = infer().unwrap_err();
+                assert!(retry.to_string().contains("poisoned"), "{retry}");
+                assert_eq!(mock.stats().dma_pin_attempts, after.dma_pin_attempts);
+                assert_eq!(
+                    after.dma_host_releases - before.dma_host_releases,
+                    if raw || pooled { completed as u64 } else { 0 }
+                );
+            }
+            assert_eq!(rt.try_quiesce_quarantine(1).is_err(), fault.uncertain());
+            drop(model);
+            let stats = mock.stats();
+            assert_eq!(
+                mock.ddr_free_attempts(),
+                if fault.uncertain() {
+                    0
+                } else {
+                    stats.ddr_alloc_count
+                }
+            );
+            assert_eq!(stats.ddr_free_count, mock.ddr_free_attempts());
+            if !fault.uncertain() {
+                assert_eq!(stats.dma_pin_count, stats.dma_unpin_count);
+            }
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn dma_fault_pinned_input() {
+        assert_inference_dma_fault(false, false, 0);
+    }
+
+    #[test]
+    fn dma_fault_pinned_output() {
+        assert_inference_dma_fault(false, false, 1);
+    }
+
+    #[test]
+    fn dma_fault_pooled_input() {
+        assert_inference_dma_fault(false, true, 0);
+    }
+
+    #[test]
+    fn dma_fault_pooled_output() {
+        assert_inference_dma_fault(false, true, 1);
+    }
+
+    #[test]
+    fn dma_fault_raw_input() {
+        assert_inference_dma_fault(true, false, 0);
+    }
+
+    #[test]
+    fn dma_fault_raw_output() {
+        assert_inference_dma_fault(true, false, 1);
     }
 }

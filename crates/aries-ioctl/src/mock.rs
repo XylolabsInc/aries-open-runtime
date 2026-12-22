@@ -153,6 +153,8 @@ struct MockState {
     wait_for_dma: usize,
     #[cfg(test)]
     register_failures: std::collections::VecDeque<i32>,
+    #[cfg(test)]
+    panic_unregister: bool,
     submit_failures: std::collections::VecDeque<i32>,
     telemetry: HardwareTelemetry,
     stats: MockStats,
@@ -234,6 +236,8 @@ impl MockDevice {
                 wait_for_dma: 0,
                 #[cfg(test)]
                 register_failures: std::collections::VecDeque::new(),
+                #[cfg(test)]
+                panic_unregister: false,
                 submit_failures: std::collections::VecDeque::new(),
                 telemetry: HardwareTelemetry {
                     temperature_c: 44,
@@ -518,6 +522,11 @@ impl TransferBackend for MockDevice {
     }
 
     fn unregister(&self, ptr: u64, size: usize, direction: DmaDirection) -> Result<()> {
+        #[cfg(test)]
+        {
+            let panic = std::mem::take(&mut self.state.lock().unwrap().panic_unregister);
+            assert!(!panic, "mock panic during DMA_FREE");
+        }
         self.unregister_dma(ptr, size as u64, direction)
     }
 
@@ -1169,6 +1178,23 @@ mod dma_tests {
         assert!(dev.dma_write(ARIES_DRAM_BASE_ADDR, &[1; 64]).is_err());
         assert_eq!(dev.stats().dma_unpin_count, 1);
         assert_eq!(dev.stats().dma_host_releases, 0);
+    }
+
+    #[test]
+    fn dma_fault_staging_unregister_panic_keeps_storage() {
+        let dev = MockDevice::with_strict_dma();
+        dev.fail_next_dma_stop();
+        dev.state.lock().unwrap().panic_unregister = true;
+        let panic = std::panic::catch_unwind(|| dev.dma_write(ARIES_DRAM_BASE_ADDR, &[1; 64]));
+        let payload = panic.unwrap_err();
+        assert_eq!(
+            payload.downcast_ref::<&str>().copied(),
+            Some("mock panic during DMA_FREE")
+        );
+        let stats = dev.stats();
+        assert_eq!(stats.dma_inflight, 1);
+        assert_eq!(stats.dma_unpin_count, 0);
+        assert_eq!(stats.dma_host_releases, 0);
     }
 
     #[test]

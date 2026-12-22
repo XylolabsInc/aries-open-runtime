@@ -392,10 +392,22 @@ impl DeviceFaultGuard {
     }
 
     pub(crate) fn guard_dma<T>(&self, operation: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.guard_dma_with_lease(operation, || None, f)
+    }
+
+    pub(crate) fn guard_dma_with_lease<T>(
+        &self,
+        operation: &str,
+        quarantine_lease: impl FnOnce() -> Option<CoreLease>,
+        f: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        self.check(operation)?;
         catch_staged_dma(
             |error| match error {
-                Some(error) => self.poison_dma(error, None),
-                None => self.poison_inner(format!("{operation} panicked"), None, true),
+                Some(error) => self.poison_dma(error, quarantine_lease()),
+                None => {
+                    self.poison_inner(format!("{operation} panicked"), quarantine_lease(), true)
+                }
             },
             f,
         )
@@ -519,15 +531,15 @@ impl DeviceFaultGuard {
 /// Arm only after local validation. An ioctl error or a panic during the transfer
 /// retires the buffer and holds any attached arena, including on a worker unwind.
 struct DmaTransferGuard<'a> {
-    leak_storage: &'a AtomicBool,
+    transfer_uncertain: &'a AtomicBool,
     keep: Option<&'a DdrKeepSwitch>,
     pending: bool,
 }
 
 impl<'a> DmaTransferGuard<'a> {
-    fn new(leak_storage: &'a AtomicBool, keep: Option<&'a DdrKeepSwitch>) -> Self {
+    fn new(transfer_uncertain: &'a AtomicBool, keep: Option<&'a DdrKeepSwitch>) -> Self {
         Self {
-            leak_storage,
+            transfer_uncertain,
             keep,
             pending: true,
         }
@@ -544,7 +556,7 @@ impl<'a> DmaTransferGuard<'a> {
 impl Drop for DmaTransferGuard<'_> {
     fn drop(&mut self) {
         if self.pending {
-            self.leak_storage.store(true, Ordering::Release);
+            self.transfer_uncertain.store(true, Ordering::Release);
             if let Some(keep) = self.keep {
                 keep.keep_dma_buffers();
             }
@@ -568,6 +580,7 @@ pub struct PinnedHostBuffer {
     pinned_chunks: Vec<(usize, usize)>,
     /// A failed DMA_FREE can have consumed the registration. A cleanup retry cannot undo it.
     leak_storage: AtomicBool,
+    transfer_uncertain: AtomicBool,
     keep_switch: Option<DdrKeepSwitch>,
 }
 
@@ -592,6 +605,7 @@ impl PinnedHostBuffer {
             dir,
             pinned_chunks: Vec::new(),
             leak_storage: AtomicBool::new(false),
+            transfer_uncertain: AtomicBool::new(false),
             keep_switch: None,
         }
     }
@@ -724,6 +738,7 @@ impl PinnedHostBuffer {
             dir,
             pinned_chunks,
             leak_storage: AtomicBool::new(false),
+            transfer_uncertain: AtomicBool::new(false),
             keep_switch: None,
         };
         if !pin_ok && let Err(unpin_err) = buf.try_unpin() {
@@ -737,13 +752,9 @@ impl PinnedHostBuffer {
     /// Failed chunks remain tracked for explicit cleanup. The buffer stays cleanup-only even
     /// if a later attempt releases all the remaining registrations.
     pub fn try_unpin(&mut self) -> Result<()> {
-        if self
-            .keep_switch
-            .as_ref()
-            .is_some_and(DdrKeepSwitch::dma_uncertain)
-        {
+        if self.dma_uncertain() {
             return Err(RuntimeError::InvalidConfig(
-                "cannot unpin buffers after an unconfirmed arena DMA".into(),
+                "cannot unpin buffers after an unconfirmed DMA".into(),
             ));
         }
         if self.pinned_chunks.is_empty() {
@@ -775,12 +786,16 @@ impl PinnedHostBuffer {
         }
     }
 
-    fn cleanup_only(&self) -> bool {
-        self.leak_storage.load(Ordering::Acquire)
+    fn dma_uncertain(&self) -> bool {
+        self.transfer_uncertain.load(Ordering::Acquire)
             || self
                 .keep_switch
                 .as_ref()
                 .is_some_and(DdrKeepSwitch::dma_uncertain)
+    }
+
+    fn cleanup_only(&self) -> bool {
+        self.leak_storage.load(Ordering::Acquire) || self.dma_uncertain()
     }
 
     pub fn is_pinned(&self) -> bool {
@@ -844,7 +859,7 @@ impl PinnedHostBuffer {
     pub fn write_to_npu(&self, npu_phy_addr: u64, len: usize) -> Result<()> {
         let n = self.verify_dma_coverage(len)?;
         check_npu_range(npu_phy_addr, n)?;
-        let dma = DmaTransferGuard::new(&self.leak_storage, self.keep_switch.as_ref());
+        let dma = DmaTransferGuard::new(&self.transfer_uncertain, self.keep_switch.as_ref());
         let slice = self.as_slice();
         let result = if !self.pinned_chunks.is_empty() {
             let base_ptr = slice.as_ptr() as u64;
@@ -872,7 +887,7 @@ impl PinnedHostBuffer {
     pub fn read_from_npu(&mut self, npu_phy_addr: u64, len: usize) -> Result<()> {
         let n = self.verify_dma_coverage(len)?;
         check_npu_range(npu_phy_addr, n)?;
-        let dma = DmaTransferGuard::new(&self.leak_storage, self.keep_switch.as_ref());
+        let dma = DmaTransferGuard::new(&self.transfer_uncertain, self.keep_switch.as_ref());
         let base_ptr = self.as_slice().as_ptr() as u64;
         let slice = &mut self.storage[self.align_off..self.align_off + n];
         let result = if !self.pinned_chunks.is_empty() {
@@ -920,7 +935,7 @@ impl PinnedHostBuffer {
         if pieces.len() < 2 {
             return self.write_to_npu(npu_phy_addr, len);
         }
-        let dma = DmaTransferGuard::new(&self.leak_storage, self.keep_switch.as_ref());
+        let dma = DmaTransferGuard::new(&self.transfer_uncertain, self.keep_switch.as_ref());
         let slice = self.as_slice();
         let base_ptr = slice.as_ptr() as u64;
         let jobs = JobLedger::new(pieces.len());
@@ -959,7 +974,7 @@ impl PinnedHostBuffer {
         if pieces.len() < 2 {
             return self.read_from_npu(npu_phy_addr, len);
         }
-        let dma = DmaTransferGuard::new(&self.leak_storage, self.keep_switch.as_ref());
+        let dma = DmaTransferGuard::new(&self.transfer_uncertain, self.keep_switch.as_ref());
         let device = self.device.clone();
         let base_ptr = self.as_slice().as_ptr() as u64;
         let mut rest = &mut self.storage[self.align_off..self.align_off + n];
@@ -1018,7 +1033,7 @@ struct JobLedger {
     failed: AtomicBool,
     done: Vec<AtomicBool>,
     misrun: AtomicBool,
-    first_err: Mutex<Option<RuntimeError>>,
+    first_err: Mutex<Option<IoctlError>>,
 }
 
 impl JobLedger {
@@ -1051,17 +1066,22 @@ impl JobLedger {
             }
             Err(e) => {
                 self.failed.store(true, Ordering::Release);
-                self.first_err
-                    .lock()
-                    .expect("dma error slot")
-                    .get_or_insert(RuntimeError::Ioctl(e));
+                let mut first = self.first_err.lock().expect("dma error slot");
+                // A sibling job can fail after a timeout. Its unconfirmed transfer still
+                // owns its registration and DDR range.
+                if first
+                    .as_ref()
+                    .is_none_or(|previous| e.dma_uncertain() && !previous.dma_uncertain())
+                {
+                    *first = Some(e);
+                }
             }
         }
     }
 
     fn finish(self) -> Result<()> {
         if let Some(e) = self.first_err.into_inner().expect("dma error slot") {
-            return Err(e);
+            return Err(e.into());
         }
         let jobs = self.done.len();
         if self.misrun.into_inner() {
@@ -1391,9 +1411,9 @@ impl PinnedBufferGuard {
 
 impl Drop for PinnedBufferGuard {
     fn drop(&mut self) {
-        if let Some(mut buf) = self.buf.take() {
+        if let Some(buf) = self.buf.take() {
             let mut st = self.pool.state.lock().expect("pinned pool lock");
-            if *buf.leak_storage.get_mut() {
+            if buf.cleanup_only() {
                 st.allocated -= 1;
             } else {
                 st.free.push(buf);
@@ -1507,15 +1527,15 @@ impl DdrAllocation {
         self.fault_guard = Some(fault_guard);
     }
 
-    /// Free the region now and report the result; `Drop` then does nothing. A region whose keep
-    /// switch is set stays allocated and returns `Ok`. On an error `Drop` tries once more.
+    /// Free the region now and report the result; `Drop` then does nothing. A region held by its
+    /// keep switch or fault guard stays allocated and returns `Ok`. On an error `Drop` tries again.
     pub fn try_free(&mut self) -> Result<()> {
         if self.keep_switch.as_ref().is_some_and(DdrKeepSwitch::is_set) {
             return Ok(());
         }
-        self.device
-            .free_ddr(self.phy_addr)
-            .map_err(RuntimeError::Ioctl)?;
+        if !self.quarantine_if_poisoned() {
+            self.device.free_ddr(self.phy_addr)?;
+        }
         let done = DdrKeepSwitch::new();
         done.keep_allocated();
         self.keep_switch = Some(done);
@@ -1535,15 +1555,18 @@ impl DdrAllocation {
     pub fn byte_size(&self) -> u64 {
         self.byte_size
     }
+
+    fn quarantine_if_poisoned(&self) -> bool {
+        self.fault_guard.as_ref().is_some_and(|guard| {
+            guard.quarantine_ddr_if_poisoned(self.device.clone(), self.phy_addr, self.byte_size)
+        })
+    }
 }
 
 impl Drop for DdrAllocation {
     fn drop(&mut self) {
-        if self.keep_switch.as_ref().is_some_and(DdrKeepSwitch::is_set) {
-            return;
-        }
-        if let Some(fg) = self.fault_guard.take()
-            && fg.quarantine_ddr_if_poisoned(self.device.clone(), self.phy_addr, self.byte_size)
+        if self.keep_switch.as_ref().is_some_and(DdrKeepSwitch::is_set)
+            || self.quarantine_if_poisoned()
         {
             return;
         }
@@ -3821,10 +3844,71 @@ mod keep_switch_tests {
         drop(failed);
         drop(peer);
         let stats = mock.stats();
-        assert_eq!(stats.dma_free_errors, 2);
+        assert_eq!(stats.dma_free_errors, 1);
         assert_eq!(stats.dma_unpin_count, 0);
         assert_eq!(stats.dma_host_releases, 0);
         assert_eq!(Arc::strong_count(&mock), 1);
+    }
+
+    #[test]
+    fn dma_fault_split_transfer_reports_uncertain_sibling_after_a_timeout() {
+        let mock = Arc::new(MockDevice::with_strict_dma());
+        let keep = DdrKeepSwitch::new();
+        let mut region = DdrAllocation::alloc(mock.clone(), 8192, 12, None).unwrap();
+        region.attach_keep_switch(keep.clone());
+        let buf =
+            PinnedHostBuffer::new_split_or_retain(mock.clone(), 8192, DmaDirection::ToDevice, 2)
+                .map_err(|boxed| boxed.1)
+                .unwrap()
+                .with_keep_switch(keep.clone());
+        let dma = DmaTransferGuard::new(&buf.transfer_uncertain, Some(&keep));
+        let jobs = JobLedger::new(2);
+        let (first_chunk, second_chunk) = buf.as_slice().split_at(4096);
+        let submit = |i: u64, bytes: &[u8]| {
+            mock.dma_write_pinned(
+                region.phy_addr() + i * 4096,
+                bytes.as_ptr() as u64,
+                0,
+                bytes,
+            )
+        };
+        // Both jobs can be admitted before the first failure reaches the ledger.
+        mock.timeout_next_dma();
+        let first = submit(0, first_chunk);
+        mock.fail_next_dma_stop();
+        let later = submit(1, second_chunk);
+        jobs.record(0, first);
+        jobs.record(1, later);
+        assert!(
+            matches!(dma.finish(jobs.finish()), Err(RuntimeError::Ioctl(e)) if e.dma_uncertain())
+        );
+        drop(buf);
+        drop(region);
+        assert!(keep.dma_uncertain());
+        assert_eq!(mock.stats().dma_inflight, 1);
+        assert_eq!(mock.stats().dma_host_releases, 0);
+        assert_eq!(mock.ddr_free_attempts(), 0);
+    }
+
+    #[test]
+    fn dma_fault_explicit_ddr_free_checks_the_fault_guard() {
+        use crate::tests::DmaFault;
+        for fault in DmaFault::CASES {
+            let mock = Arc::new(MockDevice::with_strict_dma());
+            let guard = Arc::new(DeviceFaultGuard::new());
+            let mut region = DdrAllocation::alloc(mock.clone(), 4096, 12, None).unwrap();
+            region.attach_fault_guard(guard.clone());
+            fault.arm(&mock, 0);
+            fault.expect_failure(|| {
+                guard.guard_dma("test upload", || {
+                    Ok(mock.dma_write(region.phy_addr(), &[1; 64])?)
+                })
+            });
+            region.try_free().unwrap();
+            drop(region);
+            assert_eq!(mock.ddr_free_attempts(), u64::from(!fault.uncertain()));
+            assert_eq!(mock.stats().ddr_free_count, u64::from(!fault.uncertain()));
+        }
     }
 
     #[test]
