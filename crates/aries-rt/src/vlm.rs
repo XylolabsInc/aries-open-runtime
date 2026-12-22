@@ -1169,7 +1169,9 @@ mod tests {
             std::fs::write(&path, fits).unwrap();
             RgbImage::from_file_within(&path, 100).unwrap();
             std::fs::write(&path, over).unwrap();
-            let err = RgbImage::from_file_within(&path, 100).unwrap_err().to_string();
+            let err = RgbImage::from_file_within(&path, 100)
+                .unwrap_err()
+                .to_string();
             assert!(err.contains("exceed limit 100x100"), "{err}");
             RgbImage::from_file(&path).unwrap();
         }

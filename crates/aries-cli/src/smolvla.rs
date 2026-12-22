@@ -298,7 +298,8 @@ impl Target {
             _ => {}
         }
         let mut temp = real.as_os_str().to_owned();
-        temp.push(".partial");
+        // Two runs with the same result must not share it.
+        temp.push(format!(".{}.partial", std::process::id()));
         Ok(Self {
             path: real,
             temp: Some(temp.into()),
@@ -330,7 +331,7 @@ impl Target {
                 return Err(format!("{error}; {} {what}", name.display()));
             }
         }
-        for path in targets.iter().flat_map(Self::names) {
+        for path in targets.iter().filter(|t| t.temp.is_some()).map(|t| &t.path) {
             match std::fs::remove_file(path) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                     return Err(format!("removing {}: {e}", path.display()));
@@ -458,7 +459,7 @@ pub fn run(args: &Args) -> Result<(), String> {
     match &sums {
         Some(sums) if sums.lists(stats) => sums.check(stats, &raw).map_err(text)?,
         Some(_) => eprintln!(
-            "note: {} is not listed in {FILE_SUMS}; make sure it belongs to your robot",
+            "note: {} is not in {FILE_SUMS} and was not checked; make sure it belongs to your robot",
             stats.display()
         ),
         None => {}
@@ -633,12 +634,13 @@ mod tests {
     fn a_result_gets_its_name_at_the_end() {
         let dir = std::env::temp_dir().join(format!("aries_output_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let (path, temp) = (dir.join("o"), dir.join("o.partial"));
+        let path = dir.join("o");
+        let temp = dir.join(format!("o.{}.partial", std::process::id()));
         let create = || Output::create(Target::of(&path).unwrap()).unwrap();
         let mut output = create();
         output.file.write_all(b"new").unwrap();
         assert!(!path.exists() && temp.exists());
-        // Another run with the same name may not write into it.
+        // It is never opened twice.
         assert!(Output::create(Target::of(&path).unwrap()).is_err());
         output.finish().unwrap();
         assert!(std::fs::read(&path).unwrap() == b"new" && !temp.exists());

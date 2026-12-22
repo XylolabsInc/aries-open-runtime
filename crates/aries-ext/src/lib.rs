@@ -52,6 +52,7 @@ pub use archive::{
 pub use dyn_params::{DynParamValues, DynParamWriter};
 pub use error::{ExtRuntimeError, Result};
 pub use expert_cache::{ExpertCacheManager, ExpertCacheStats, ExpertResidency};
+pub use file_sums::{FILE_SUMS, FileSums};
 pub use mesh::{CardPartition, MAX_MESH_CARDS, MeshCoordinator, MeshPlan};
 pub use mma::{
     extract_xylo_ext_from_archive, extract_xylo_ext_from_bytes, extract_xylo_ext_from_file,
@@ -65,7 +66,6 @@ pub use ops::{
     AriesSubgraphRunner, HybridGraphExecutor, PrePostProcessor, RoutedExpert, SubgraphRunner,
     YoloDetection,
 };
-pub use file_sums::{FILE_SUMS, FileSums};
 pub use pack_linears::{LINEARS_MANIFEST, LinearInfo, LinearsPack};
 pub use pack_llm::core_steps::{CoreStep, CoreStepRecord, run_core_steps};
 pub use pack_llm::{

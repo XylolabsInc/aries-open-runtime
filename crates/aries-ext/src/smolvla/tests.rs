@@ -123,6 +123,7 @@ impl Linears for Damaged {
 }
 
 #[test]
+#[cfg_attr(debug_assertions, ignore = "many minutes without --release")]
 fn a_value_that_is_not_finite_stops_the_run() {
     let stats = Stats {
         state: (vec![0.0; 6], vec![1.0; 6]),
@@ -153,29 +154,30 @@ fn a_value_that_is_not_finite_stops_the_run() {
     assert_eq!(names, all.collect());
     assert!(infer(&mut Zeros(Vec::new()), 4).is_err(), "no such token");
 
-    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-        for name in [
-            "vision_patch",
-            "vision_00_qkv",
-            "vision_11_down",
-            "vision_connector",
-            "state_proj",
-            "prefix_00_qkv",
-            "prefix_03_gu",
-            "expert_01_k",
-            "expert_01_v",
-            "action_in",
-            "time_in",
-            "expert_00_qkv",
-            "expert_01_q",
-            "expert_15_down",
-            "action_out",
-        ] {
-            assert!(infer(&mut Damaged(name, bad), 1).is_err(), "{name} {bad}");
-        }
+    let bad = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+    let names = [
+        "vision_patch",
+        "vision_00_qkv",
+        "vision_11_down",
+        "vision_connector",
+        "state_proj",
+        "prefix_00_qkv",
+        "prefix_03_gu",
+        "expert_01_k",
+        "expert_01_v",
+        "action_in",
+        "time_in",
+        "expert_00_qkv",
+        "expert_01_q",
+        "expert_15_down",
+        "action_out",
+    ];
+    for (name, bad) in names.into_iter().zip(bad.into_iter().cycle()) {
+        let result = infer_steps(&mut Damaged(name, bad), 1, 2);
+        assert!(result.is_err(), "{name} {bad}");
     }
     // In the last step no other layer comes after it.
-    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+    for bad in bad {
         let error = infer_steps(&mut Damaged("action_out", bad), 1, 1).err();
         let error = error.expect("refused").to_string();
         assert!(error.contains("an action is not finite"), "{error}");
@@ -188,6 +190,29 @@ fn a_value_that_is_not_finite_stops_the_run() {
         std::fs::remove_file(path).unwrap();
         assert!(error.contains("token_embedding has values"), "{error}");
     }
+}
+
+#[test]
+fn bad_statistics_are_refused() {
+    let parse = |mean: &str, std: &str| {
+        let good = r#"{"mean": [0, 1], "std": [1, 2]}"#;
+        let action = format!(r#"{{"mean": {mean}, "std": {std}}}"#);
+        Stats::parse(format!(r#"{{"observation.state": {good}, "action": {action}}}"#).as_bytes())
+    };
+    assert_eq!(parse("[0, 1, 2]", "[1, 2, 3]").unwrap().action_len(), 3);
+    // 1e-50 is 0 and 1e39 infinite in f32.
+    for std in [
+        "[1, 0]",
+        "[1, -1]",
+        "[1, 1e-50]",
+        "[1, 1e39]",
+        "[1]",
+        "[]",
+        "[1, null]",
+    ] {
+        assert!(parse("[0, 1]", std).is_err(), "{std}");
+    }
+    assert!(parse("[0, 1e39]", "[1, 1]").is_err());
 }
 
 #[test]

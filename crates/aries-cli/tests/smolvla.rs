@@ -135,7 +135,10 @@ fn a_file_missing_from_the_manifest_is_an_error() {
         if file == "stats.json" {
             // It belongs to the user's robot.
             let (note, error) = error.split_once('\n').unwrap();
-            assert!(note.starts_with("note: stats.json is not listed"), "{note}");
+            assert!(
+                note.contains("stats.json is not in SHA256SUMS and was not checked"),
+                "{note}"
+            );
             assert!(code == 1 && parsed(error), "{error}");
         } else {
             let want = format!("{file} is not listed in");
@@ -227,12 +230,21 @@ fn a_stopped_run_leaves_no_results() {
         model.write("o.json", "old");
         model.write("r.bin", "old");
     };
-    let left =
-        || ["o.json", "r.bin", "o.json.partial", "r.bin.partial"].map(|f| model.path(f).exists());
+    // The two results, and anything under a temporary name.
+    let left = || {
+        let names = std::fs::read_dir(&model.0)
+            .unwrap()
+            .map(|f| f.unwrap().file_name());
+        let partial = names
+            .filter(|n| n.to_string_lossy().ends_with(".partial"))
+            .count();
+        let results = ["o.json", "r.bin"].map(|f| model.path(f).exists());
+        (results, partial)
+    };
     for state in ["1,2", "1", "1,inf"] {
         old();
         let (code, error) = model.run(state, &outputs);
-        assert!(code == 1 && left() == [false; 4], "{state}: {error}");
+        assert!(code == 1 && left() == ([false; 2], 0), "{state}: {error}");
     }
     // A usage error comes before everything.
     old();
@@ -240,7 +252,7 @@ fn a_stopped_run_leaves_no_results() {
         model.run("1,2", &["--out", "o.json", "--no-such-option"]).0,
         2
     );
-    assert_eq!(left(), [true, true, false, false]);
+    assert_eq!(left(), ([true; 2], 0));
 
     // A result never replaces an input or the other result.
     for path in [
@@ -277,15 +289,13 @@ fn a_stopped_run_leaves_no_results() {
     let (code, error) = model.run("1,2", &["--out", "none/o.json"]);
     assert!(code == 1 && error.contains("none/o.json: "), "{error}");
     assert_eq!(model.read("o.json"), b"old");
-    // The temporary name counts as well.
-    model.write("d.json.partial", "an image");
-    let both = ["--out", "d.json", "--record", "d.json.partial"];
-    let image = ["--out", "d.json", "--image", "d.json.partial"];
-    for more in [&both, &image] {
-        let (code, error) = model.run("1,2", more);
-        assert!(code == 1 && error.contains("is used twice"), "{error}");
-        assert_eq!(model.read("d.json.partial"), b"an image");
-    }
+    // Only the result itself is an old result.
+    let image = model.read("a.ppm");
+    model.write("d.json.partial", &image);
+    let more = ["--out", "d.json", "--image", "d.json.partial"];
+    let (code, error) = model.run("1,2", &more);
+    assert!(code == 1 && parsed(&error), "{error}");
+    assert_eq!(model.read("d.json.partial"), image);
 }
 
 #[test]

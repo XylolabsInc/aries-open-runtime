@@ -98,7 +98,10 @@ impl Stats {
         };
         let pair = |key: &str, widest: usize| -> Result<(Vec<f32>, Vec<f32>)> {
             let (mean, std) = (read(key, "mean")?, read(key, "std")?);
-            if mean.len() != std.len() || mean.len() > widest || std.iter().any(|&s| s < 0.0) {
+            if std.iter().any(|&s| s <= 0.0) {
+                return Err(bad(format!("{key}.std has a value that is not over 0")));
+            }
+            if mean.len() != std.len() || mean.len() > widest {
                 return Err(bad(format!(
                     "{key} has {} means and {} deviations, expected 1 to {widest} of each",
                     mean.len(),
