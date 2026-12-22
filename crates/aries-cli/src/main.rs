@@ -26,7 +26,7 @@ use std::time::Instant;
 #[derive(Parser)]
 #[command(
     name = "aries-rt",
-    version,
+    version = aries_ext::VERSION_WITH_COMMIT,
     about = "Community open-source Rust runtime CLI for Mobilint ARIES / MLA100"
 )]
 struct Cli {

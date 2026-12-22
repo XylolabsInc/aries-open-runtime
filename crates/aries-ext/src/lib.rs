@@ -62,7 +62,7 @@ pub use ops::{
 };
 pub use pack_llm::{
     ArenaArgs, DispatchPhase, Gemma4PackRunner, LoadPoint, PackBackend, PackGenReport,
-    PackLlmOptions, PackLlmRunner, PlacementTrace, format_gemma4_chat_prompt, runtime_build_info,
+    PackLlmOptions, PackLlmRunner, PlacementTrace, VERSION_WITH_COMMIT, format_gemma4_chat_prompt, runtime_build_info,
     trace_pack_placement, with_cpu_sim_device_order,
 };
 pub use pack_minicpm5::{MiniCpm5MoEPackConfig, MiniCpm5MoEPackRunner};

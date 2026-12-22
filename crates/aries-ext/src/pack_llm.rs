@@ -116,6 +116,14 @@ pub fn runtime_build_info() -> (&'static str, &'static str) {
     (env!("CARGO_PKG_VERSION"), env!("ARIES_RUNTIME_GIT_SHA"))
 }
 
+/// Version and commit for `--version`, such as `0.2.0 (commit 0123456789ab)`.
+pub const VERSION_WITH_COMMIT: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " (commit ",
+    env!("ARIES_RUNTIME_GIT_SHA"),
+    ")"
+);
+
 /// Format compiler version and embedded build components from an `.mxq` header and optional
 /// `.mxqpack` manifest `xylo_arch.extra` metadata.
 pub(crate) fn extract_pack_compiler_info(
