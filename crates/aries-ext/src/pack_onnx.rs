@@ -315,6 +315,7 @@ impl OnnxPackRunner {
     pub fn load(pack_path: &Path, opts: PackLlmOptions) -> Result<Self> {
         let t0 = Instant::now();
         let reader = MxqPackArchive::open(pack_path)?;
+        crate::pack_llm::check_pack_relocs(&reader, &opts.backend)?;
         let raw_plan = reader.read_entry(ONNX_PACK_PLAN_ENTRY)?;
         let plan: OnnxPackPlan = serde_json::from_slice(&raw_plan)
             .map_err(|e| ExtRuntimeError::Validation(format!("{ONNX_PACK_PLAN_ENTRY}: {e}")))?;

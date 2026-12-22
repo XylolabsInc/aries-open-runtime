@@ -913,6 +913,7 @@ impl Gemma4MmEncoder {
     pub fn load(pack_path: &Path, opts: PackLlmOptions) -> Result<Self> {
         let t0 = Instant::now();
         let reader = MxqPackArchive::open(pack_path)?;
+        crate::pack_llm::check_pack_relocs(&reader, &opts.backend)?;
         let raw_cfg = reader.read_entry("gemma4_mm_config.json")?;
         let cfg_val: serde_json::Value = serde_json::from_slice(&raw_cfg)
             .map_err(|e| ExtRuntimeError::Validation(format!("gemma4_mm_config.json: {e}")))?;

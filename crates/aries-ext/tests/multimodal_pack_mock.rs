@@ -705,3 +705,107 @@ fn qwen25_vl_vision_pack_window_unshuffle_and_qwen3_asr_audio_pack_mock_e2e() {
     let _ = std::fs::remove_file(&vis_path);
     let _ = std::fs::remove_file(&aud_path);
 }
+
+/// The vision and audio encoders of a sidecar pack refuse a program whose DMA has no bank patch,
+/// before device memory is allocated.
+#[test]
+fn encoders_refuse_an_incomplete_patch_table() {
+    let tensor = |name, addr| TensorSpec {
+        name,
+        addr,
+        shape: [1, 1, 64],
+        dynamic: false,
+        scale: 1.0,
+    };
+    let empty = build_synthetic_mxq(
+        &[tensor("input", ARIES_DRAM_BASE_ADDR)],
+        &[tensor("output", ARIES_DRAM_BASE_ADDR + 0x1000)],
+    );
+    let code_at = ARIES_DRAM_BASE_ADDR + 0x2000;
+    // MOVI r8, input; load from r8 with length r4; halt.
+    let code: Vec<u8> = [
+        0x2000_0008_0000_0000u64,
+        0x0c04_0020_0000_0800,
+        0x7c00_0000_0000_0000,
+    ]
+    .iter()
+    .flat_map(|w| w.to_le_bytes())
+    .collect();
+    let mut blob = 0xFF40u32.to_le_bytes().to_vec();
+    blob.extend_from_slice(&1u32.to_le_bytes());
+    blob.extend_from_slice(&(-2i16).to_le_bytes());
+    blob.extend_from_slice(&1u16.to_le_bytes());
+    for v in [0x04u32, 0x3f, 0] {
+        blob.extend_from_slice(&v.to_le_bytes());
+    }
+    blob.extend_from_slice(&code_at.to_le_bytes());
+    blob.extend_from_slice(&(code.len() as u64).to_le_bytes());
+    blob.extend_from_slice(&code);
+    blob.extend_from_slice(&mxq_byte_sum(&code).to_le_bytes());
+    blob.extend_from_slice(&MXQ_SENTINEL);
+    for complete in [true, false] {
+        // No region, one patch with its bank word or without, one target.
+        let mut group = 0u32.to_le_bytes().to_vec();
+        group.extend_from_slice(&1u32.to_le_bytes());
+        group.extend_from_slice(&ARIES_DRAM_BASE_ADDR.to_le_bytes());
+        let lists: &[u32] = if complete {
+            &[1, 0, 1, 1, 0]
+        } else {
+            &[1, 0, 0, 0]
+        };
+        for v in lists {
+            group.extend_from_slice(&v.to_le_bytes());
+        }
+        group.extend_from_slice(&MXQ_SENTINEL);
+        group.extend_from_slice(&1u32.to_le_bytes());
+        group.extend_from_slice(&code_at.to_le_bytes());
+        group.extend_from_slice(&4u32.to_le_bytes());
+
+        let mut mxq = Vec::new();
+        let mut at = 0;
+        for (tag, body) in [(b"@BIN", &blob), (b"@RLC", &group)] {
+            let pos = empty.windows(4).position(|w| w == tag).unwrap() + 4;
+            mxq.extend_from_slice(&empty[at..pos]);
+            mxq.extend_from_slice(&1u32.to_le_bytes());
+            mxq.extend_from_slice(body);
+            at = pos + 4;
+        }
+        mxq.extend_from_slice(&empty[at..]);
+        let payload = |name| PackPayload {
+            name,
+            kind: EntryKind::MxqSubgraph,
+            dtype: None,
+            shape: Vec::new(),
+            data: &mxq,
+        };
+        let path = std::env::temp_dir().join(format!(
+            "aries_enc_patch_{}_{complete}.mxqpack",
+            std::process::id()
+        ));
+        let pack = build_mxqpack(
+            "Qwen3-VL-2B-Instruct-vision",
+            XyloExt::default(),
+            &[payload("vision_encoder.mxq"), payload("audio_encoder.mxq")],
+        );
+        std::fs::write(&path, pack).unwrap();
+        let mock = Arc::new(MockDevice::new());
+        let rt = AriesRuntime::from_device(mock.clone());
+        let mode = Some(CoreMode::Global8);
+        let errors = [
+            VisionPackEncoder::load(&rt, &path, mode).err(),
+            AudioPackEncoder::load(&rt, &path, mode).err(),
+        ];
+        std::fs::remove_file(&path).unwrap();
+        for e in errors {
+            let why = e.map_or_else(String::new, |e| e.to_string());
+            assert_eq!(
+                why.contains("relocation table"),
+                !complete,
+                "{complete}: {why}"
+            );
+        }
+        if !complete {
+            assert_eq!(mock.stats().ddr_alloc_count, 0);
+        }
+    }
+}

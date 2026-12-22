@@ -1911,10 +1911,10 @@ impl QwenLlamaPackRunner {
 
     pub fn load(pack_path: &Path, opts: PackLlmOptions) -> Result<Self> {
         let trace_file = opts.create_dispatch_trace_file()?;
-        crate::pack_llm::check_lm_head_bank_spans(
-            &MxqPackArchive::open(pack_path)?,
-            &opts.backend,
-        )?;
+        let reader = MxqPackArchive::open(pack_path)?;
+        crate::pack_llm::check_lm_head_bank_spans(&reader, &opts.backend)?;
+        crate::pack_llm::check_pack_relocs(&reader, &opts.backend)?;
+        drop(reader);
         Self::load_with_trace_file(pack_path, opts, trace_file)
     }
 

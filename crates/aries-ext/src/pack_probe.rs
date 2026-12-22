@@ -720,6 +720,7 @@ pub(crate) fn probe_with_inputs(
         })
         .collect::<Result<Vec<_>>>()?;
     let reader = MxqPackArchive::open(pack)?;
+    crate::pack_llm::check_pack_relocs(&reader, &opts.backend)?;
     let digest = pack_digest(&reader);
     // MmExec::run_batch applies the optional block rotation to each incoming row.
     let (mm_block, mm_arena) = if opts.m1_stages

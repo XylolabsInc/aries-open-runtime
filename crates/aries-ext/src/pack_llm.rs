@@ -21,6 +21,7 @@ use aries_ioctl::{
     ARIES_OPEN_OP_WAIT_DONE, AriesDevice, CoreSelection, CqBatchOp, DmaDirection, LockCoreMode,
     MockDevice,
 };
+use aries_mxq::reloc::{GroupRule, Placement, verify_archive};
 use aries_mxq::{
     ARIES_DRAM_BASE, ARIES_MAX_DDR_BANKS, BlobKind, CoreMode, GemmInputLayout, GemmOutputLayout,
     MxqArchive, RelocGroup, TensorDesc,
@@ -5179,6 +5180,8 @@ fn load_subgraph_archive(
         Vec::new()
     };
 
+    check_subgraph_relocs(name, archive, exec_mode)?;
+
     // Enforce the whole-resident 56 MiB per-bank / 224 MiB 4-bank allocation cap (including
     // weights, params, all variant instruction streams, and 64 KiB BankAllocator rounding) BEFORE
     // allocating device DDR. Published pre-budget packs use the legacy cap (see `BankCap`).
@@ -5420,6 +5423,70 @@ fn load_subgraph_archive(
             .push(uploads.placement(&shard));
     }
     Ok(shard)
+}
+
+/// Refuse a subgraph whose address patches are not complete. A pack loader always moves its
+/// subgraphs, so one without any patch is refused too.
+fn check_subgraph_relocs(name: &str, archive: &MxqArchive, exec_mode: CoreMode) -> Result<()> {
+    match verify_archive(archive, exec_mode, GroupRule::FirstOfAddress) {
+        Ok(Placement::Movable) => Ok(()),
+        Ok(Placement::Fixed) => Err(ExtRuntimeError::Validation(format!(
+            "{name}: no relocation table, so the subgraph cannot be moved to its place in device memory"
+        ))),
+        Err(e) => Err(ExtRuntimeError::Validation(format!("{name}: {e}"))),
+    }
+}
+
+/// Check the address patches of every subgraph of a pack before the device is opened or any
+/// device memory is allocated. `load_subgraph_archive` checks each subgraph again on the bytes it
+/// uploads.
+pub(crate) fn check_pack_relocs(reader: &MxqPackArchive, backend: &PackBackend) -> Result<()> {
+    if matches!(backend, PackBackend::CpuSim) {
+        return Ok(());
+    }
+    let entries: Vec<&str> = reader
+        .manifest()
+        .entries
+        .iter()
+        .filter(|e| e.kind == EntryKind::MxqSubgraph)
+        .map(|e| e.name.as_str())
+        .collect();
+    let check = |name: &str| -> Result<()> {
+        let owned;
+        // Without copying the weights, where the entry is stored in one piece.
+        let bytes = match reader.entry_contiguous_slice(name) {
+            Some(slice) => slice,
+            None => {
+                owned = reader.read_entry(name)?;
+                owned.as_slice()
+            }
+        };
+        let archive = MxqArchive::parse(bytes)?;
+        check_subgraph_relocs(name, &archive, select_pack_exec_mode(&archive))
+    };
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                scope.spawn(|| -> Result<()> {
+                    while let Some(name) =
+                        entries.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                    {
+                        check(name)?;
+                    }
+                    Ok(())
+                })
+            })
+            .collect();
+        workers.into_iter().try_for_each(|w| {
+            w.join().unwrap_or_else(|_| {
+                Err(ExtRuntimeError::Validation(
+                    "relocation check panicked".into(),
+                ))
+            })
+        })
+    })
 }
 
 /// Relocate one blob of `bundle` loaded at compiled `target_addr`, using its inline reloc group
@@ -10491,7 +10558,10 @@ impl Drop for Gemma4PackRunner {
 impl Gemma4PackRunner {
     pub fn load(pack_path: &Path, opts: PackLlmOptions) -> Result<Self> {
         let trace_file = opts.create_dispatch_trace_file()?;
-        check_lm_head_bank_spans(&MxqPackArchive::open(pack_path)?, &opts.backend)?;
+        let reader = MxqPackArchive::open(pack_path)?;
+        check_lm_head_bank_spans(&reader, &opts.backend)?;
+        check_pack_relocs(&reader, &opts.backend)?;
+        drop(reader);
         Self::load_with_trace_file(pack_path, opts, trace_file)
     }
 
@@ -14010,8 +14080,11 @@ impl PackLlmRunner {
         prepare: impl FnOnce(&PackLlmOptions) -> Result<()>,
     ) -> Result<Self> {
         let trace_file = opts.create_dispatch_trace_file()?;
-        // `prepare` may put sidecars on the device, so refuse an over-budget LLM pack first.
-        check_lm_head_bank_spans(&MxqPackArchive::open(pack_path)?, &opts.backend)?;
+        // `prepare` may put sidecars on the device, so refuse an over-budget or broken LLM pack first.
+        let reader = MxqPackArchive::open(pack_path)?;
+        check_lm_head_bank_spans(&reader, &opts.backend)?;
+        check_pack_relocs(&reader, &opts.backend)?;
+        drop(reader);
         prepare(&opts)?;
         Self::load_with_trace_file(pack_path, opts, trace_file)
     }
@@ -15970,6 +16043,15 @@ pub(crate) mod tests {
         features: &[&str],
         xylo_quant: Option<crate::schema::XyloQuant>,
     ) -> MxqPackArchive {
+        MxqPackArchive::from_bytes(synthetic_mxqpack_bytes(entries, features, xylo_quant))
+            .expect("parse synthetic mxqpack")
+    }
+
+    fn synthetic_mxqpack_bytes(
+        entries: &[(&str, Vec<u8>)],
+        features: &[&str],
+        xylo_quant: Option<crate::schema::XyloQuant>,
+    ) -> Vec<u8> {
         use crate::archive::{
             BundleEntryMeta, CompressionKind, EntryKind, FLAG_HAS_A16_ACTIVATIONS,
             FLAG_HAS_XYLO_EXT, MXQP_MAGIC, MXQP_VERSION, MXQP_VERSION_EXTENDED, MxqPackManifest,
@@ -16100,7 +16182,7 @@ pub(crate) mod tests {
         hdr[0x3C..0x40].copy_from_slice(&h_crc.to_le_bytes());
         buf[0..64].copy_from_slice(&hdr);
 
-        MxqPackArchive::from_bytes(buf).expect("parse synthetic mxqpack")
+        buf
     }
 
     #[test]
@@ -17934,7 +18016,7 @@ pub(crate) mod tests {
             isa_bytes.extend_from_slice(&lo_movi.to_le_bytes());
             isa_bytes.extend_from_slice(&hi_movi.to_le_bytes());
             let bs = (8 + b as u32) << 8;
-            let hi_dma = 0x0c20_0000u32;
+            let hi_dma = 0x0c20_0000u32 | (0x22 << 15) | (4 << 3); // source r34, length r4
             isa_bytes.extend_from_slice(&bs.to_le_bytes());
             isa_bytes.extend_from_slice(&hi_dma.to_le_bytes());
         }
@@ -18837,7 +18919,8 @@ pub(crate) mod tests {
             isa_bytes.extend_from_slice(&((wa & 0xFFFF_FFFF) as u32).to_le_bytes());
             isa_bytes.extend_from_slice(&0x2000_0022u32.to_le_bytes());
             isa_bytes.extend_from_slice(&((8 + b as u32) << 8).to_le_bytes());
-            isa_bytes.extend_from_slice(&0x0c20_0000u32.to_le_bytes());
+            // Source r34, length r4.
+            isa_bytes.extend_from_slice(&(0x0c20_0000u32 | (0x22 << 15) | (4 << 3)).to_le_bytes());
         }
         let write_regions = |buf: &mut Vec<u8>| {
             let n_reg = 3 + w_addrs.len();
@@ -19627,11 +19710,11 @@ pub(crate) mod tests {
                     if SYNTH_FULL_RELOC.with(std::cell::Cell::get) {
                         out.extend_from_slice(&2u32.to_le_bytes());
                         if SYNTH_MISBASED_IN.with(std::cell::Cell::get) {
-                            push_patch(&mut out, in_addr, &[]);
-                            push_patch(&mut out, out_addr, &[9, 15]);
+                            push_patch(&mut out, in_addr, [&[], &[], &[]]);
+                            push_patch(&mut out, out_addr, [&[9, 15], &[13], &[18]]);
                         } else {
-                            push_patch(&mut out, in_addr, &[9]);
-                            push_patch(&mut out, out_addr, &[15]);
+                            push_patch(&mut out, in_addr, [&[9], &[13], &[]]);
+                            push_patch(&mut out, out_addr, [&[15], &[], &[18]]);
                         }
                     } else {
                         out.extend_from_slice(&0u32.to_le_bytes()); // 0 patches
@@ -19688,7 +19771,8 @@ pub(crate) mod tests {
                 if SYNTH_FULL_RELOC.with(std::cell::Cell::get) {
                     out.extend_from_slice(&4u32.to_le_bytes());
                     for c in 0..4usize {
-                        push_patch(&mut out, local_addrs[cl * 4 + c], &[10 + 3 * c as u32]);
+                        let at = 10 + 3 * c as u32;
+                        push_patch(&mut out, local_addrs[cl * 4 + c], [&[at], &[at + 2], &[]]);
                     }
                 } else {
                     out.extend_from_slice(&0u32.to_le_bytes());
@@ -19708,12 +19792,7 @@ pub(crate) mod tests {
                 out.extend_from_slice(&3u32.to_le_bytes());
                 out.extend_from_slice(&MXQ_SENTINEL);
                 out.extend_from_slice(&1u32.to_le_bytes());
-                out.extend_from_slice(&gaddr.to_le_bytes());
-                out.extend_from_slice(&1u32.to_le_bytes());
-                out.extend_from_slice(&1u32.to_le_bytes()); // movi word[1]
-                out.extend_from_slice(&0u32.to_le_bytes());
-                out.extend_from_slice(&0u32.to_le_bytes());
-                out.extend_from_slice(&MXQ_SENTINEL);
+                push_patch(&mut out, gaddr, [&[1], &[6], &[]]); // MOVI and DMA of the boot
                 out.extend_from_slice(&vid.to_le_bytes());
             }
         }
@@ -19761,13 +19840,10 @@ pub(crate) mod tests {
         assert_send_sync::<crate::pack_qwen::QwenLlamaPackRunner>();
     }
 
-    /// Compiled output offset of `synthetic_mxqv8_qwen3_pack` projections (half the I/O hole).
-    const SYNTH_OUT_OFF: u64 = 0x8_0000;
-
     thread_local! {
         /// Make `build_synthetic_gemm_variants_global8_mxq` emit reloc patches for every address
         /// a stream holds (input, output, local streams), as compiled packs do.
-        static SYNTH_FULL_RELOC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static SYNTH_FULL_RELOC: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
         /// Let the tests that check the copy and trace logic past the IMEM-handoff refusal
         /// (tests only).
         pub(crate) static ALLOW_IMEM_HANDOFF: std::cell::Cell<bool> =
@@ -19787,20 +19863,20 @@ pub(crate) mod tests {
             const { std::cell::Cell::new(None) };
     }
 
-    /// Write one reloc patch (`base`, list-0 words) in the MXQ layout.
-    fn push_patch(out: &mut Vec<u8>, base: u64, words: &[u32]) {
+    /// Write one reloc patch (`base`, words of the three lists) in the MXQ layout.
+    fn push_patch(out: &mut Vec<u8>, base: u64, lists: [&[u32]; 3]) {
         out.extend_from_slice(&base.to_le_bytes());
-        out.extend_from_slice(&(words.len() as u32).to_le_bytes());
-        for w in words {
-            out.extend_from_slice(&w.to_le_bytes());
+        for words in lists {
+            out.extend_from_slice(&(words.len() as u32).to_le_bytes());
+            for w in words {
+                out.extend_from_slice(&w.to_le_bytes());
+            }
         }
-        out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
         out.extend_from_slice(&aries_mxq::MXQ_SENTINEL);
     }
 
-    /// [`synthetic_gemm_hook`] for packs built with [`SYNTH_FULL_RELOC`]: every address comes
-    /// from the relocated MOVI words themselves (bootstrap -> controller -> local streams ->
+    /// Fills every local core's output range with bytes derived from the exact input bytes its
+    /// stream loads. Every address comes from the relocated MOVI words themselves (bootstrap -> controller -> local streams ->
     /// input/output), so a stream copy that still pointed at slot 0 would read or write slot 0.
     fn synthetic_gemm_hook_reloc(
         inputs_seen: Arc<Mutex<BTreeSet<u64>>>,
@@ -19848,51 +19924,15 @@ pub(crate) mod tests {
     }
 
     /// Global8 stand-in for the compute of `build_synthetic_gemm_variants_global8_mxq`
-    /// projections: decodes each dispatched cluster's bootstrap, controller, and local streams from
-    /// simulated memory and fills every local core's output range with bytes derived from the exact
-    /// input bytes that stream loads.
-    fn synthetic_gemm_hook((in_base, out_base): (u64, u64)) -> aries_ioctl::MockComputeHook {
-        fn lo_word(mem: &aries_ioctl::MockMemorySpace, addr: u64, word: u64) -> u32 {
-            let mut b = [0u8; 4];
-            mem.read(addr + word * 8, &mut b);
-            u32::from_le_bytes(b)
-        }
-        Arc::new(move |sel, _cq, mem| {
-            for seq in [0usize, 5] {
-                if !sel.cores[seq] {
-                    continue;
-                }
-                let boot = core_seq_to_imem_addr(seq).unwrap();
-                let ctrl = ARIES_DRAM_BASE + u64::from(lo_word(mem, boot, 1));
-                for c in 0..4u64 {
-                    // The builder lays out each cluster's four local streams in the pages
-                    // just below its controller; relocation keeps that layout.
-                    let local = ctrl - (4 - c) * 0x1000;
-                    let rows = lo_word(mem, local, 8);
-                    let in_off = lo_word(mem, local, 9);
-                    let in_row = lo_word(mem, local, 10);
-                    let out_off = lo_word(mem, local, 15);
-                    let out_tile = lo_word(mem, local, 16);
-                    let lines = lo_word(mem, local, 17);
-                    // The streams carry compiled offsets (input at 0, output at half the
-                    // I/O hole); the runtime places the I/O buffers in the shared arena.
-                    let mut input = vec![0u8; (in_row * rows) as usize];
-                    mem.read(in_base + u64::from(in_off), &mut input);
-                    let mut h = 0xcbf2_9ce4_8422_2325u64;
-                    for &b in &input {
-                        h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
-                    }
-                    let salt = (seq as u64 * 4 + c) << 56;
-                    let out: Vec<u8> = (0..(out_tile * lines) as u64)
-                        .map(|j| {
-                            let v = h.rotate_left((j % 61) as u32)
-                                ^ j.wrapping_mul(0x9e37_79b9_7f4a_7c15)
-                                ^ salt;
-                            (v >> 29) as u8
-                        })
-                        .collect();
-                    mem.write(out_base + u64::from(out_off) - SYNTH_OUT_OFF, &out);
-                }
+    /// projections, see [`synthetic_gemm_hook_reloc`]. Every stream has to use the input and
+    /// output buffers `io`.
+    fn synthetic_gemm_hook((in_base, _): (u64, u64)) -> aries_ioctl::MockComputeHook {
+        let inputs_seen = Arc::new(Mutex::new(BTreeSet::new()));
+        let hook = synthetic_gemm_hook_reloc(inputs_seen.clone());
+        Arc::new(move |sel, cq, mem| {
+            hook(sel, cq, mem);
+            for at in std::mem::take(&mut *inputs_seen.lock().unwrap()) {
+                assert_eq!(at, in_base, "a stream reads outside the input buffer");
             }
         })
     }
@@ -21892,9 +21932,7 @@ pub(crate) mod tests {
     #[test]
     fn two_prefill_slots_match_one_slot_bit_for_bit() {
         ALLOW_IMEM_HANDOFF.with(|f| f.set(true));
-        SYNTH_FULL_RELOC.with(|f| f.set(true));
         let pack = synthetic_mxqv8_qwen3_pack_with(&[4, 8], false);
-        SYNTH_FULL_RELOC.with(|f| f.set(false));
         let prompt: Vec<u32> = (0..21).map(|i| ((i * 37 + 11) % 509) as u32).collect();
         let run = |slots: usize, defer: bool, lag: usize| {
             let mock = Arc::new(MockDevice::new());
@@ -21947,9 +21985,7 @@ pub(crate) mod tests {
         // (phase, token, site, name, m_rows, input bytes, output bytes).
         type DispatchIo = (String, u64, String, String, u64, u64, u64);
         ALLOW_IMEM_HANDOFF.with(|f| f.set(true));
-        SYNTH_FULL_RELOC.with(|f| f.set(true));
         let pack = synthetic_mxqv8_qwen3_pack_with(&[4, 8], false);
-        SYNTH_FULL_RELOC.with(|f| f.set(false));
         let prompt: Vec<u32> = (0..21).map(|i| ((i * 37 + 11) % 509) as u32).collect();
         let text = |line: &Value, field: &str| line[field].as_str().unwrap().to_owned();
         let int = |line: &Value, field: &str| line[field].as_u64().unwrap();
@@ -22138,9 +22174,7 @@ pub(crate) mod tests {
     #[test]
     fn second_slot_leaves_slot0_placement_unchanged() {
         ALLOW_IMEM_HANDOFF.with(|f| f.set(true));
-        SYNTH_FULL_RELOC.with(|f| f.set(true));
         let pack = synthetic_mxqv8_qwen3_pack_with(&[4, 8], false);
-        SYNTH_FULL_RELOC.with(|f| f.set(false));
         let fingerprint = |slots: usize| {
             let mock = Arc::new(MockDevice::new());
             TEST_MOCK_DEVICE.with(|d| *d.borrow_mut() = Some(mock.clone()));
@@ -22355,11 +22389,9 @@ pub(crate) mod tests {
     #[test]
     fn second_slot_refuses_misbased_references() {
         ALLOW_IMEM_HANDOFF.with(|f| f.set(true));
-        SYNTH_FULL_RELOC.with(|f| f.set(true));
         SYNTH_MISBASED_IN.with(|f| f.set(true));
         let pack = synthetic_mxqv8_qwen3_pack_with(&[4, 8], false);
         SYNTH_MISBASED_IN.with(|f| f.set(false));
-        SYNTH_FULL_RELOC.with(|f| f.set(false));
         let mock = Arc::new(MockDevice::new());
         TEST_MOCK_DEVICE.with(|d| *d.borrow_mut() = Some(mock.clone()));
         let res = PackLlmRunner::load(
@@ -22372,22 +22404,138 @@ pub(crate) mod tests {
             },
         );
         TEST_MOCK_DEVICE.with(|d| *d.borrow_mut() = None);
-        assert!(
-            res.is_ok(),
-            "the projection keeps one slot; the load goes on"
-        );
-        let why = LAST_SLOT_REFUSAL
-            .with(|r| r.borrow_mut().take())
-            .expect("a refusal");
-        assert!(why.contains("patched against"), "{why}");
+        let why = res.err().expect("must be refused").to_string();
+        assert!(why.contains("OutsideRegion"), "{why}");
+        assert_eq!(mock.stats().ddr_alloc_count, 0);
     }
 
-    /// A copy whose input or output is not relocated by a MOVI patch is refused; that projection
-    /// keeps one slot.
+    /// An entry without a chunk list is checked against its stored checksum when it is read.
     #[test]
-    fn second_slot_refuses_streams_without_io_relocation() {
-        ALLOW_IMEM_HANDOFF.with(|f| f.set(true));
+    fn damaged_entry_without_a_chunk_list_is_refused() {
+        let good = synthetic_mxqpack_bytes(&[("p.mxq", vec![7; 100])], &[], None);
+        let pack = MxqPackArchive::from_bytes(good.clone()).unwrap();
+        assert!(pack.manifest().chunks_for_entry("p.mxq").is_empty());
+        assert_eq!(pack.read_entry("p.mxq").unwrap(), [7; 100]);
+        let mut bad = good;
+        bad[pack.toc()[0].file_offset as usize + 50] ^= 1;
+        let err = MxqPackArchive::from_bytes(bad)
+            .unwrap()
+            .read_entry("p.mxq")
+            .unwrap_err();
+        assert!(
+            matches!(err, ExtRuntimeError::Crc32Mismatch { .. }),
+            "{err}"
+        );
+    }
+
+    /// Every pack path refuses a compiler-built subgraph with one broken patch before it allocates
+    /// device memory, and gets past the check with the intact one.
+    #[test]
+    fn every_pack_path_refuses_each_patch_fault() {
+        use edit_patches::{Fault, broken};
+        let features = [
+            FEATURE_A16_S8S8_V1,
+            FEATURE_BATCHED_GEMM_V1,
+            FEATURE_W6_PLANES_V1,
+        ];
+        let faults = [
+            None,
+            Some(Fault::MissingAddress),
+            Some(Fault::MissingBank),
+            Some(Fault::Duplicate),
+            Some(Fault::PastEnd),
+            Some(Fault::NoTable),
+        ];
+        for fault in faults {
+            let mxq = fault.map_or_else(|| W6_FIXTURE_MXQ.to_vec(), |f| broken(W6_FIXTURE_MXQ, f));
+            let bytes = synthetic_mxqpack_bytes(&[("p.mxq", mxq.clone())], &features, None);
+            let path = std::env::temp_dir().join(format!(
+                "aries_patch_fault_{}_{fault:?}.mxqpack",
+                std::process::id()
+            ));
+            std::fs::write(&path, &bytes).unwrap();
+            let opts = || PackLlmOptions {
+                backend: PackBackend::Mock,
+                ..PackLlmOptions::default()
+            };
+            let mock = Arc::new(MockDevice::new());
+            TEST_MOCK_DEVICE.with(|d| *d.borrow_mut() = Some(mock.clone()));
+            let mut results = vec![
+                ("pack-llm", PackLlmRunner::load(&path, opts()).err()),
+                (
+                    "pack-llm qwen",
+                    crate::pack_qwen::QwenLlamaPackRunner::load(&path, opts()).err(),
+                ),
+                ("sidecar", crate::Gemma4MmEncoder::load(&path, opts()).err()),
+                (
+                    "pack-onnx",
+                    crate::pack_onnx::OnnxPackRunner::load(&path, opts()).err(),
+                ),
+            ];
+            TEST_MOCK_DEVICE.with(|d| *d.borrow_mut() = None);
+            let probe = crate::pack_probe::ProbeOptions {
+                dump_failed_dir: None,
+                backend: PackBackend::Mock,
+                rows: 1,
+                m1_stages: false,
+                timeout_ms: 1000,
+                num_banks: 4,
+                seed: 1,
+                repeats: 1,
+                dma_noise_bytes: 0,
+                dma_noise_reps: 0,
+                scratch_bank: None,
+                modes: vec!["seq".into()],
+                reference_dir: None,
+                write_reference: false,
+                placement: None,
+            };
+            results.push((
+                "pack-probe",
+                crate::pack_probe::probe_pack_projections(&path, &["none".into()], &probe).err(),
+            ));
+            // The loader itself, on the bytes it would upload.
+            let archive = MxqPackArchive::from_bytes(bytes).unwrap();
+            let dev: Arc<dyn AriesDevice> = mock.clone();
+            let mut alloc = BankAllocator::new(4);
+            results.push((
+                "loader",
+                load_sharded_proj(
+                    &archive,
+                    "p",
+                    &PackBackend::Mock,
+                    Some(&dev),
+                    &mut alloc,
+                    None,
+                    false,
+                )
+                .err(),
+            ));
+            std::fs::remove_file(&path).unwrap();
+            for (what, err) in results {
+                let why = err.map_or_else(String::new, |e| e.to_string());
+                assert_eq!(
+                    why.contains("relocation"),
+                    fault.is_some(),
+                    "{what} {fault:?}: {why}"
+                );
+                if what == "loader" && fault.is_none() {
+                    assert_eq!(why, "");
+                }
+            }
+            if fault.is_some() {
+                assert_eq!(mock.stats().ddr_alloc_count, 0, "{fault:?}");
+            }
+        }
+    }
+
+    /// A pack whose streams do not patch their input and output is refused before any device
+    /// memory is allocated, so no second-slot copy is ever made from it.
+    #[test]
+    fn streams_without_io_relocation_are_refused_at_load() {
+        SYNTH_FULL_RELOC.with(|f| f.set(false));
         let pack = synthetic_mxqv8_qwen3_pack_with(&[4, 8], false);
+        SYNTH_FULL_RELOC.with(|f| f.set(true));
         let mock = Arc::new(MockDevice::new());
         TEST_MOCK_DEVICE.with(|d| *d.borrow_mut() = Some(mock.clone()));
         let res = PackLlmRunner::load(
@@ -22400,15 +22548,9 @@ pub(crate) mod tests {
             },
         );
         TEST_MOCK_DEVICE.with(|d| *d.borrow_mut() = None);
-        assert!(
-            res.is_ok(),
-            "the projection keeps one slot; the load goes on"
-        );
-        let why = LAST_SLOT_REFUSAL
-            .with(|r| r.borrow_mut().take())
-            .expect("a refusal");
-        // The DMA trace sees the copy still reaching the slot-0 I/O.
-        assert!(why.contains("expected the slot-1"), "{why}");
+        let why = res.err().expect("must be refused").to_string();
+        assert!(why.contains("NotPatched"), "{why}");
+        assert_eq!(mock.stats().ddr_alloc_count, 0);
     }
 
     /// Without `dispatch_stats`, the report JSON keeps its previous fields.
@@ -25430,6 +25572,10 @@ pub(crate) mod tests {
     /// W6 fixture written by the compiler (`aries-open-compiler`, `mxcc-sim` test
     /// `write_runtime_cpu_sim_fixture`): a Single A16/O16 W6 GEMM with `K = 256`, `N = 128` and an
     /// M=4 prefill variant, the f32 inputs, the planar M=4 input bytes and the `AriesVm` O16 codes.
+    mod edit_patches {
+        include!("../../aries-mxq/testdata/edit_patches.rs");
+    }
+
     const W6_FIXTURE_MXQ: &[u8] = include_bytes!("../tests/fixtures/w6_k256_n128.mxq");
     const W6_FIXTURE_IO: &[u8] = include_bytes!("../tests/fixtures/w6_k256_n128.io");
 

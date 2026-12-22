@@ -6,6 +6,7 @@
 use crate::error::{Result, RuntimeError};
 use crate::scheduler::{CoreLease, CoreScheduler};
 use aries_ioctl::{ARIES_OPEN_OP_WAIT_DONE, AriesDevice, CoreSelection, CqBatchOp, DmaDirection};
+use aries_mxq::reloc::{GroupRule, Placement, verify_archive};
 use aries_mxq::{
     ARIES_DRAM_BASE, ARIES_INTERNAL_END, ARIES_INTERNAL_START, ARIES_MAX_DDR_BANKS, BlobKind,
     CoreMode, MxqArchive, RelocGroup, RmiEntry, SubgraphBundle,
@@ -2549,6 +2550,9 @@ impl MxqMemoryPlan {
         fault_guard: Arc<DeviceFaultGuard>,
     ) -> Result<Self> {
         let bundle = archive.bundles.first().ok_or(RuntimeError::EmptyModel)?;
+        // Checked before any device memory is allocated.
+        archive.verify_checksums()?;
+        let placement = verify_archive(archive, mode, GroupRule::AllOfMode)?;
         let legacy_local_rmi =
             archive.header.compiler_major == 1 && archive.header.compiler_minor < 4;
         let bank_spans = archive.ddr_bank_spans(mode);
@@ -2636,6 +2640,7 @@ impl MxqMemoryPlan {
                     Some(tpl) => tpl.instantiate(ddr_region.phy_addr(), original_base),
                     None => AddressMap::FlatDelta(relocation_delta),
                 };
+                check_placement(placement, &addr_map)?;
                 let mut imem_blobs = Vec::new();
 
                 for blob in &bundle.static_blobs {
@@ -2783,6 +2788,8 @@ impl MxqMemoryPlan {
                     };
                     (ddr_region, Vec::new(), relocation_delta, addr_map)
                 };
+
+                check_placement(placement, &addr_map)?;
 
                 // Upload static blobs (@BIN) matching `mode` ONLY (never overwrite with other modes)
                 for blob in &bundle.static_blobs {
@@ -3533,6 +3540,18 @@ fn build_aligned_region_template(
         entries,
         total_span,
     })
+}
+
+/// Refuse a file without address patches at any address but the one it was compiled for. There its
+/// programs would run on whatever the first model has at those addresses.
+fn check_placement(placement: Placement, addr_map: &AddressMap) -> Result<()> {
+    if placement == Placement::Fixed && addr_map.needs_reloc() {
+        return Err(RuntimeError::InvalidConfig(
+            "this model has no relocation table, so it cannot be moved in device memory: it must be the first model on the card. Unload the other models, or close the programs that use the card, and load it again"
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 fn apply_matching_relocs(

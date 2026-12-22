@@ -331,7 +331,6 @@ impl LlmRunner {
         let (model, mut plan) =
             runtime.load_checked(&package.mxq_path, Some(mode), |archive, mode| {
                 let plan = DecoderPlan::validate(archive, &config, mode, hidden, vocab)?;
-                archive.verify_checksums()?;
                 Ok(plan)
             })?;
         for region in &mut plan.cache.regions {

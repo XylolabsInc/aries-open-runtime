@@ -641,6 +641,83 @@ mod tests {
         std::fs::write(path, out).expect("write relocatable mxq");
     }
 
+    mod edit_patches {
+        include!("../../aries-mxq/testdata/edit_patches.rs");
+    }
+
+    /// Every mode of a plain `.mxq` with one broken patch, or with a damaged block, is refused
+    /// before device memory is allocated.
+    #[test]
+    fn broken_patch_tables_and_blocks_are_refused_before_device_memory() {
+        use edit_patches::{Fault, broken};
+        let path = std::env::temp_dir().join(format!("aries_patch_rt_{}.mxq", std::process::id()));
+        write_relocatable_test_mxq(&path);
+        let good = std::fs::read(&path).unwrap();
+        let archive = aries_mxq::MxqArchive::parse(&good).unwrap();
+        let mut damaged = good.clone();
+        damaged[archive.bundles[0].static_blobs[0].data_offset] ^= 1;
+        let mut cases: Vec<(String, Vec<u8>, &str)> = [
+            Fault::MissingAddress,
+            Fault::MissingBank,
+            Fault::Duplicate,
+            Fault::PastEnd,
+        ]
+        .map(|f| (format!("{f:?}"), broken(&good, f), "relocation table"))
+        .into();
+        cases.push(("damaged".into(), damaged, "checksum mismatch"));
+        for (what, bytes, want) in cases {
+            std::fs::write(&path, bytes).unwrap();
+            for mode in archive.supported_modes() {
+                let mock = Arc::new(MockDevice::new());
+                let rt = AriesRuntime::from_device(mock.clone());
+                let err = rt.load_mxq(&path, Some(mode)).err().expect(&what);
+                assert!(err.to_string().contains(want), "{what} {mode}: {err}");
+                assert_eq!(mock.stats().ddr_alloc_count, 0, "{what} {mode}");
+            }
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// A file without a relocation table runs as the first model on the card and is refused as
+    /// the second, where its programs would run on the first model's memory.
+    #[test]
+    fn a_model_without_a_table_loads_only_at_its_own_address() {
+        use edit_patches::{Fault, broken};
+        let dir = std::env::temp_dir();
+        let movable = dir.join(format!("aries_movable_{}.mxq", std::process::id()));
+        let fixed = dir.join(format!("aries_fixed_{}.mxq", std::process::id()));
+        write_relocatable_test_mxq(&movable);
+        let good = std::fs::read(&movable).unwrap();
+        std::fs::write(&fixed, broken(&good, Fault::NoTable)).unwrap();
+        for mode in aries_mxq::MxqArchive::parse(&good)
+            .unwrap()
+            .supported_modes()
+        {
+            let mock = Arc::new(MockDevice::new());
+            let rt = AriesRuntime::from_device(mock.clone());
+            let first = rt.load_mxq(&fixed, Some(mode)).expect("first model");
+            assert_eq!(
+                first.translate_addr(ARIES_DRAM_BASE_ADDR),
+                ARIES_DRAM_BASE_ADDR
+            );
+            let held = mock.active_ddr_allocations();
+            // A second model that can move loads beside it, one that cannot is refused.
+            let second = rt.load_mxq(&movable, Some(mode)).expect("movable model");
+            drop(second);
+            let err = rt.load_mxq(&fixed, Some(mode)).err().expect("second model");
+            assert!(
+                err.to_string()
+                    .contains("must be the first model on the card"),
+                "{mode}: {err}"
+            );
+            assert_eq!(mock.active_ddr_allocations(), held, "{mode}");
+            drop(first);
+            rt.load_mxq(&fixed, Some(mode)).expect("first model again");
+        }
+        std::fs::remove_file(movable).unwrap();
+        std::fs::remove_file(fixed).unwrap();
+    }
+
     #[test]
     fn a16_o16_mxq_rejects_float_inference_and_preserves_raw_tiles() {
         let path = std::env::temp_dir().join(format!("aries_rt_a16_{}.mxq", std::process::id()));
@@ -2161,9 +2238,15 @@ mod tests {
         // Word 1 holds wt_orig lo + 0x100 inner offset; Word 2 holds L1 bank=0x8
         instr_data[8..12].copy_from_slice(&((wt_orig as u32) + 0x100).to_le_bytes());
         instr_data[16..20].copy_from_slice(&0x0000_0800u32.to_le_bytes());
+        // MOVI r8, then a DMA from r8 with length r4.
+        let (movi, dma) = (0x2000_0008u32, 0x0c04_0020u32);
+        instr_data[12..16].copy_from_slice(&movi.to_le_bytes());
+        instr_data[20..24].copy_from_slice(&dma.to_le_bytes());
         let mut imem_data = vec![0u8; 64];
         imem_data[8..12].copy_from_slice(&(instr_orig as u32).to_le_bytes());
         imem_data[16..20].copy_from_slice(&0x0000_0800u32.to_le_bytes());
+        imem_data[12..16].copy_from_slice(&movi.to_le_bytes());
+        imem_data[20..24].copy_from_slice(&dma.to_le_bytes());
 
         for (bid, addr, payload) in [
             (0xFF4Cu32, wt_orig, wt_data.as_slice()),

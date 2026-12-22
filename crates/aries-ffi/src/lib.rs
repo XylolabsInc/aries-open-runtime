@@ -691,6 +691,37 @@ mod tests {
         unsafe { aries_open_rt_close(rt) };
     }
 
+    mod edit_patches {
+        include!("../../aries-mxq/testdata/edit_patches.rs");
+    }
+
+    #[test]
+    fn ffi_load_refuses_a_broken_patch_table() {
+        use edit_patches::{Fault, broken};
+        let good = include_bytes!("../../aries-ext/tests/fixtures/w6_k256_n128.mxq");
+        let path = std::env::temp_dir().join(format!("aries_ffi_patch_{}.mxq", std::process::id()));
+        let c_path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        let rt = aries_open_rt_open_mock();
+        std::fs::write(&path, good).unwrap();
+        let model = unsafe { aries_open_rt_load_model(rt, c_path.as_ptr(), 0) };
+        assert!(!model.is_null());
+        unsafe { aries_open_rt_unload_model(model) };
+        for fault in [
+            Fault::MissingAddress,
+            Fault::MissingBank,
+            Fault::Duplicate,
+            Fault::PastEnd,
+        ] {
+            std::fs::write(&path, broken(good, fault)).unwrap();
+            assert!(unsafe { aries_open_rt_load_model(rt, c_path.as_ptr(), 0) }.is_null());
+            let why = unsafe { CStr::from_ptr(aries_open_rt_last_error()) };
+            let why = why.to_str().unwrap();
+            assert!(why.contains("relocation table"), "{fault:?}: {why}");
+        }
+        std::fs::remove_file(path).unwrap();
+        unsafe { aries_open_rt_close(rt) };
+    }
+
     #[test]
     fn ffi_profiler_start_stop_export_and_summary() {
         let rt = aries_open_rt_open_mock();
