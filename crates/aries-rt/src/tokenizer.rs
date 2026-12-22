@@ -40,6 +40,9 @@ enum SplitMode {
     Raon,
     /// Standard GPT-2 `ByteLevel { use_regex: true }`.
     Gpt2,
+    /// `Sequence[Digits { individual_digits: true }, ByteLevel { use_regex: true }]` (SmolLM2,
+    /// SmolVLM2): every number character alone, then the GPT-2 split on each span between them.
+    DigitsThenGpt2,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,6 +131,16 @@ fn split_profile(pre: &Value) -> Result<SplitMode> {
         Some("Sequence") => {
             let parts = pre["pretokenizers"].as_array().map(Vec::as_slice);
             let (mode, bytes) = match parts {
+                Some([digits, bytes])
+                    if digits["type"] == "Digits"
+                        && digits["individual_digits"] == true
+                        && bytes["use_regex"] == true =>
+                {
+                    if bytes["type"] != "ByteLevel" || bytes["add_prefix_space"] != false {
+                        return Err(unsupported("unsupported ByteLevel settings"));
+                    }
+                    return Ok(SplitMode::DigitsThenGpt2);
+                }
                 Some([split, bytes]) => {
                     if split["type"] != "Split"
                         || split["behavior"] != "Isolated"
@@ -834,6 +847,19 @@ impl SimpleTokenizer {
                     let len = split_len_gpt2(plain);
                     self.encode_piece_opts(&plain[..len], out, allow_added)?;
                     plain = &plain[len..];
+                }
+            }
+            SplitMode::DigitsThenGpt2 => {
+                while let Some(first) = plain.chars().next() {
+                    let end = if first.is_numeric() {
+                        first.len_utf8()
+                    } else {
+                        // The split sees one span at a time: spaces before a digit are at its end.
+                        let span = plain.find(char::is_numeric).unwrap_or(plain.len());
+                        split_len_gpt2(&plain[..span])
+                    };
+                    self.encode_piece_opts(&plain[..end], out, allow_added)?;
+                    plain = &plain[end..];
                 }
             }
         }
@@ -1983,6 +2009,28 @@ mod tests {
         assert_eq!(&kr[..len1], "안녕");
         let len2 = split_len_tiktoken(&kr[len1..], 1, false);
         assert_eq!(&kr[len1..len1 + len2], " 세계");
+    }
+
+    #[test]
+    fn single_digits_then_gpt2_split() {
+        let mut file = fixture();
+        file["normalizer"] = Value::Null;
+        file["pre_tokenizer"] = json!({"type": "Sequence", "pretokenizers": [
+            {"type": "Digits", "individual_digits": true},
+            {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true}
+        ]});
+        assert!(matches!(
+            split_profile(&file["pre_tokenizer"]),
+            Ok(SplitMode::DigitsThenGpt2)
+        ));
+        // "11" is one token under the plain GPT-2 split, two here.
+        let tok = tokenizer(file.clone());
+        assert_eq!(tok.encode("abc 11").unwrap(), [0, 4, 6, 10, 10]);
+        for (part, key) in [(0, "individual_digits"), (1, "use_regex")] {
+            let mut other = file["pre_tokenizer"].clone();
+            other["pretokenizers"][part][key] = json!(false);
+            assert!(split_profile(&other).is_err(), "{key}");
+        }
     }
 
     #[test]
