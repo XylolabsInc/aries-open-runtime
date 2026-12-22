@@ -17,6 +17,7 @@
 //! the entry sizes can show without touching the device, and [`MoeLayerDispatch::load`] places the
 //! layer. A runner reads the plans of all its layers before it opens the device.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use aries_ioctl::AriesDevice;
@@ -32,7 +33,7 @@ use crate::error::{ExtRuntimeError, Result};
 use crate::pack_llm::{
     BANK_STRIDE, BankAllocator, BankWindow, CpuSimLinear, DynamicExpertCall, MlpGateUp,
     PackBackend, ShardedProj, SharedIoArena, apply_prep_inplace, apply_reloc_redirected,
-    checked_dimension, fwht_blocks_inplace, has_proj_entry, load_sharded_proj,
+    checked_dimension, dma_banks, fwht_blocks_inplace, has_proj_entry, load_sharded_proj,
     quantize_input_dynamic_a16_i32, quantize_input_dynamic_a16_w6_i32, read_host_f32,
     read_host_f32_opt, run_sharded_proj, select_pack_exec_mode, upload_ddr_init,
     validate_imem_boots_for_mode, validate_length, validate_proj_entry,
@@ -42,6 +43,8 @@ use crate::pack_llm::{
 /// DDR banks an expert's weights may be spread over.
 const MOE_DDR_BANKS: usize = 4;
 const SLAB_ALIGN: usize = 64;
+/// Bank field of the first DDR bank in a DMA word; lower values are on-chip memory.
+const FIRST_DDR_BANK: u8 = 8;
 /// Bytes of requantization parameters per 64 output channels.
 const PRM_TILE_BYTES: usize = 512;
 
@@ -485,41 +488,88 @@ impl ExpertTemplate {
         Ok(tmpl)
     }
 
-    /// Every DDR address the streams patch must be one [`Self::redirects`] moves, and every
-    /// patched word must lie inside its blob: anything else would leave a compiled address in a
-    /// relocated stream.
+    /// Refuse a template that a dispatch could not move completely. A compiled address left in a
+    /// relocated stream reads or writes whatever memory is there, so:
+    ///
+    /// - the addresses [`Self::redirects`] moves are distinct, and each is patched somewhere;
+    /// - a patch moves one of those addresses, and patches both the address word and the bank
+    ///   field of the DMA word that uses it;
+    /// - every DMA word with a DDR side has its bank field patched;
+    /// - no word is patched twice, and none lies past the end of its stream.
+    ///
+    /// Register flow is not followed: a stream that loads one address twice and patches it once
+    /// passes. Packs are code and have to be trusted.
     fn check_relocations(&self) -> Result<()> {
+        let name = &self.name;
         let sources: Vec<u64> = self
             .redirects(0, 0, &[Some(0); MOE_DDR_BANKS], 0, 0)
             .iter()
             .map(|&(src, _)| src)
             .collect();
+        let mut unpatched: BTreeSet<u64> = sources.iter().copied().collect();
+        if unpatched.len() != sources.len() {
+            return Err(invalid(format!(
+                "{name}: two of the input, output, weight, parameter and instruction addresses are equal"
+            )));
+        }
         let blobs = self
             .inst_blobs
             .iter()
             .map(|b| (&b.raw, &b.reloc))
             .chain(self.boot_blobs.iter().map(|b| (&b.raw, &b.reloc)));
         for (raw, reloc) in blobs {
+            let words = raw.as_chunks::<8>().0;
+            // Patched words: the address words, then the source and destination bank fields.
+            let mut patched: [BTreeSet<u32>; 3] = Default::default();
             for patch in reloc.iter().flat_map(|rg| &rg.patches) {
-                if patch.base_addr >= ARIES_DRAM_BASE && !sources.contains(&patch.base_addr) {
+                let base = patch.base_addr;
+                if base < ARIES_DRAM_BASE || !sources.contains(&base) {
                     return Err(invalid(format!(
-                        "{}: relocation base 0x{:010x} is not an input, output, weight, parameter or instruction address",
-                        self.name, patch.base_addr
+                        "{name}: relocation base 0x{base:010x} is not an input, output, weight, parameter or instruction address"
                     )));
                 }
-                let words = raw.len() / 8;
-                if let Some(w) = patch
-                    .offset_lists
-                    .iter()
-                    .flatten()
-                    .find(|&&w| w as usize >= words)
+                let [address, source_bank, dest_bank] = &patch.offset_lists;
+                if address.is_empty() || (source_bank.is_empty() && dest_bank.is_empty()) {
+                    return Err(invalid(format!(
+                        "{name}: relocation of 0x{base:010x} patches only its address or only its bank"
+                    )));
+                }
+                for (seen, list) in patched.iter_mut().zip(&patch.offset_lists) {
+                    for &w in list {
+                        if w as usize >= words.len() {
+                            return Err(invalid(format!(
+                                "{name}: relocation of word {w} is past the end of a {}-word stream",
+                                words.len()
+                            )));
+                        }
+                        if !seen.insert(w) {
+                            return Err(invalid(format!("{name}: word {w} is relocated twice")));
+                        }
+                    }
+                }
+                unpatched.remove(&base);
+            }
+            for (w, word) in words.iter().enumerate() {
+                let [lo, hi] = [0, 4].map(|at| {
+                    u32::from_le_bytes([word[at], word[at + 1], word[at + 2], word[at + 3]])
+                });
+                let Some((src, dst)) = dma_banks(hi, lo) else {
+                    continue;
+                };
+                let w = w as u32;
+                if (src >= FIRST_DDR_BANK && !patched[1].contains(&w))
+                    || (dst >= FIRST_DDR_BANK && !patched[2].contains(&w))
                 {
                     return Err(invalid(format!(
-                        "{}: relocation of word {w} is past the end of a {words}-word stream",
-                        self.name
+                        "{name}: DMA word {w} uses a DDR address that is not relocated"
                     )));
                 }
             }
+        }
+        if let Some(addr) = unpatched.first() {
+            return Err(invalid(format!(
+                "{name}: no stream relocates address 0x{addr:010x}"
+            )));
         }
         Ok(())
     }

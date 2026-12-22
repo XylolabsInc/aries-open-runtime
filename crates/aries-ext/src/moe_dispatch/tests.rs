@@ -1,10 +1,10 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use aries_ioctl::{CoreSelection, LockCoreMode, MockDevice};
+use aries_mxq::RelocPatch;
 use serde_json::{Value, json};
 
 use super::*;
@@ -95,8 +95,8 @@ fn two_group_bank() -> (Value, Vec<SynthEntry>) {
     let mut groups = Vec::new();
     for (g, ids) in [vec![4usize, 0, 2], vec![3, 1]].into_iter().enumerate() {
         let name = |s: &str| format!("g{g}_{s}");
-        // Shift 15 for one group and 14 for the other: the parameters matter too.
-        let prm = |e: usize| synthetic_gemm_params(N, 14 + (e % 2) as u8);
+        // The shift differs between experts: the parameters matter too.
+        let prm = |e: usize| synthetic_gemm_params(N, 30 + (e % 2) as u8);
         let tmpl = synthetic_global8_gemm(K, N, &expert_weights(ids[0]), &prm(ids[0]), 0.002);
         entries.push(SynthEntry::mxq(name("tmpl.mxq"), tmpl));
         for b in 0..4 {
@@ -117,7 +117,7 @@ fn two_group_bank() -> (Value, Vec<SynthEntry>) {
             vec![scales.len() as u64],
             &scales,
         ));
-        let norms: Vec<f32> = ids.iter().map(|&e| 1400.0 + e as f32).collect();
+        let norms: Vec<f32> = ids.iter().map(|&e| 2000.0 + e as f32).collect();
         entries.push(SynthEntry::tensor(
             name("l2"),
             vec![norms.len() as u64],
@@ -395,36 +395,75 @@ fn malformed_banks_are_refused_by_the_plan() {
     );
 }
 
-/// A stream that keeps an address no slab replaces would run on whatever is there.
+/// A stream that keeps a compiled address would use whatever memory is there. Every way of
+/// leaving one, in every kind of stream, is refused.
 #[test]
-fn relocations_outside_the_group_are_refused() {
+fn incomplete_relocations_are_refused() {
     let (meta, entries) = two_group_bank();
     let pack = write_pack(&entries);
     let reader = MxqPackArchive::open(&pack.0).unwrap();
     let mut p = plan(&reader, &meta, (K, N), 5).unwrap();
     let tmpl = &mut p.groups[0].tmpl;
-    let bases: BTreeSet<u64> = tmpl.inst_blobs[0]
-        .reloc
-        .iter()
-        .flat_map(|rg| rg.patches.iter().map(|p| p.base_addr))
-        .collect();
-    assert_eq!(
-        bases.len(),
-        7,
-        "input, output, four weight banks, parameters"
-    );
     tmpl.check_relocations().unwrap();
+    let n_streams = tmpl.inst_blobs.len();
+    assert_eq!((n_streams, tmpl.boot_blobs.len()), (10, 2));
 
-    let patch = &mut tmpl.inst_blobs[0].reloc.as_mut().unwrap().patches[3];
-    patch.base_addr += 64;
-    let err = tmpl.check_relocations().unwrap_err().to_string();
-    assert!(err.contains("relocation base"), "{err}");
+    let mut refused = |what: &str, stream: usize, edit: &dyn Fn(&mut Vec<RelocPatch>)| {
+        fn patches(t: &mut ExpertTemplate, stream: usize) -> &mut Vec<RelocPatch> {
+            let n = t.inst_blobs.len();
+            let reloc = if stream < n {
+                &mut t.inst_blobs[stream].reloc
+            } else {
+                &mut t.boot_blobs[stream - n].reloc
+            };
+            &mut reloc.as_mut().unwrap().patches
+        }
+        let saved = patches(tmpl, stream).clone();
+        edit(patches(tmpl, stream));
+        let err = tmpl
+            .check_relocations()
+            .err()
+            .unwrap_or_else(|| panic!("{what}, stream {stream}: accepted"))
+            .to_string();
+        *patches(tmpl, stream) = saved;
+        err
+    };
 
-    let patch = &mut tmpl.inst_blobs[0].reloc.as_mut().unwrap().patches[3];
-    patch.base_addr -= 64;
-    patch.offset_lists[0][0] = 512;
+    // Streams 0 to 3 are local (input, output, four weight banks, parameters), 4 is a controller
+    // (four local streams), and the bootstraps come last (one controller each).
+    for (stream, count) in [(0, 7), (3, 7), (4, 4), (n_streams, 1), (n_streams + 1, 1)] {
+        for i in 0..count {
+            refused("patch removed", stream, &|p| {
+                assert_eq!(p.len(), count);
+                p.remove(i);
+            });
+            refused("patch base cleared", stream, &|p| p[i].base_addr = 0);
+            refused("patch of another address", stream, &|p| {
+                p[i].base_addr += 64
+            });
+            refused("address not patched", stream, &|p| {
+                p[i].offset_lists[0].clear()
+            });
+            refused("bank not patched", stream, &|p| {
+                p[i].offset_lists[1].clear();
+                p[i].offset_lists[2].clear();
+            });
+            let err = refused("patched twice", stream, &|p| p.push(p[i].clone()));
+            assert!(err.contains("relocated twice"), "{err}");
+            let err = refused("past the end", stream, &|p| p[i].offset_lists[0][0] = 512);
+            assert!(err.contains("past the end"), "{err}");
+        }
+    }
+
+    // All streams agree, but nothing moves the parameters.
+    let prm = tmpl.prm_compiled;
+    tmpl.prm_compiled += 1 << 20;
+    assert!(tmpl.check_relocations().is_err());
+    tmpl.prm_compiled = tmpl.in_compiled;
     let err = tmpl.check_relocations().unwrap_err().to_string();
-    assert!(err.contains("past the end"), "{err}");
+    assert!(err.contains("are equal"), "{err}");
+    tmpl.prm_compiled = prm;
+    tmpl.check_relocations().unwrap();
 }
 
 #[test]

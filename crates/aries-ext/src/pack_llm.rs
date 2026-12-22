@@ -3821,6 +3821,11 @@ struct Dma2dWord {
     bank_dst: u8,
 }
 
+/// `(source, destination)` bank fields of a DMA word, `None` for any other instruction.
+pub(crate) fn dma_banks(hi: u32, lo: u32) -> Option<(u8, u8)> {
+    decode_dma_2d_word(hi, lo).map(|w| (w.bank_src, w.bank_dst))
+}
+
 fn decode_dma_2d_word(hi: u32, lo: u32) -> Option<Dma2dWord> {
     if (hi >> 24) != 0x0c || (lo & 0x0001_0000) != 0 {
         return None;
@@ -20095,6 +20100,7 @@ pub(crate) mod tests {
                     || SYNTH_WEIGHT_REFS.with(std::cell::Cell::get)
                 {
                     out.extend_from_slice(&4u32.to_le_bytes());
+                    let banks = SYNTH_WEIGHT_REFS.with(std::cell::Cell::get);
                     for c in 0..4usize {
                         let at = 10 + 3 * c as u32;
                         push_patch(&mut out, local_addrs[cl * 4 + c], [&[at], &[at + 2], &[]]);
