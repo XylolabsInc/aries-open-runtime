@@ -1669,48 +1669,63 @@ const MAX_BANK_RESIDENT_BYTES: u64 = 56 * 1024 * 1024;
 const LEGACY_BANK_RESIDENT_BYTES: u64 = 512 * 1024 * 1024;
 /// Setting this to `1` applies the legacy cap to any pack, for local bundles built before the budget.
 pub(crate) const LEGACY_BANK_SPAN_ENV: &str = "ARIES_ALLOW_LEGACY_BANK_SPAN";
+/// A published pack that may exceed the per-bank budget.
+struct LegacyBankSpanPack {
+    name: &'static str,
+    /// SHA-256 of the first MiB ([`MxqPackArchive::head_fingerprint`]) of every published revision
+    /// of the file, oldest first. A new revision is added here only after it has run on a card.
+    heads: &'static [&'static str],
+}
+
 /// Published `Xylolabs/*-Mobilint-ARIES` 4-core bundles built before the budget whose single-bank
-/// `lm_head` shards exceed it (the Qwen3 and Llama ones; the Gemma 4-core shards fit), keyed by the
-/// SHA-256 of their first MiB ([`MxqPackArchive::head_fingerprint`]). They load with the legacy cap
-/// without any flag.
-const LEGACY_BANK_SPAN_PACKS: &[(&str, &str)] = &[
-    (
-        "1a99e959a21703c592a8d834bf3d457b2f08260ffcd7645bd3940dead13642b9",
-        "Xylolabs/Llama-3.1-8B-Instruct-Mobilint-ARIES/llama31_8b_w8a16_4core.mxqpack",
-    ),
-    (
-        "ed931451bd81aa75a400f34aa7ea38a631bfb1b6dd60a322200add30538fd91b",
-        "Xylolabs/Llama-3.1-8B-Instruct-Mobilint-ARIES/w8a8/llama31_8b_w8a8_4core.mxqpack",
-    ),
-    (
-        "b38d5b34bb906c042e7c838861cda3823822b7ea641c4f3cb4f37efd7fe0a2e8",
-        "Xylolabs/Llama-3.2-1B-Instruct-Mobilint-ARIES/w8a8/llama32_1b_w8a8_4core.mxqpack",
-    ),
-    (
-        "5f02c79b7a695c8ac1ff91d43dcb989a28f1a8d1a98527e72452391b0f6de794",
-        "Xylolabs/Llama-3.2-3B-Instruct-Mobilint-ARIES/llama32_3b_w8a16_4core.mxqpack",
-    ),
-    (
-        "eacd39d2cc717d5d869e17d24e1b55e9305b0df4d4b86ec974020057da37419e",
-        "Xylolabs/Qwen3-1.7B-Mobilint-ARIES/w8a8/qwen3_1p7b_w8a8_4core.mxqpack",
-    ),
-    (
-        "6153f85f5cd54da3cbafb8c098ebcc8a2bc4f6145c65ce7250b09d728c21b8b7",
-        "Xylolabs/Qwen3-4B-Mobilint-ARIES/qwen3_4b_w8a16_4core.mxqpack",
-    ),
-    (
-        "682b7d900f4121ef5e5a42c4efc804c0348b968b0c2cd32744835d8602cfb4c0",
-        "Xylolabs/Qwen3-4B-Mobilint-ARIES/w8a8/qwen3_4b_w8a8_4core.mxqpack",
-    ),
-    (
-        "2440bbc6cab1a2fb4013cd78d9ed1226c7340792a69599d3285fca6bd55b17cd",
-        "Xylolabs/Qwen3-8B-Mobilint-ARIES/qwen3_8b_w8a16_4core.mxqpack",
-    ),
-    (
-        "5ee14a641ccaf26d0850fd72d111ee935a0b6f247ed454f276098b7dcaa9cfd4",
-        "Xylolabs/Qwen3-8B-Mobilint-ARIES/w8a8/qwen3_8b_w8a8_4core.mxqpack",
-    ),
+/// `lm_head` shards exceed it (the Qwen3 and Llama ones; the Gemma 4-core shards fit). They load
+/// with the legacy cap without any flag.
+const LEGACY_BANK_SPAN_PACKS: &[LegacyBankSpanPack] = &[
+    LegacyBankSpanPack {
+        name: "Xylolabs/Llama-3.1-8B-Instruct-Mobilint-ARIES/llama31_8b_w8a16_4core.mxqpack",
+        heads: &["1a99e959a21703c592a8d834bf3d457b2f08260ffcd7645bd3940dead13642b9"],
+    },
+    LegacyBankSpanPack {
+        name: "Xylolabs/Llama-3.1-8B-Instruct-Mobilint-ARIES/w8a8/llama31_8b_w8a8_4core.mxqpack",
+        heads: &["ed931451bd81aa75a400f34aa7ea38a631bfb1b6dd60a322200add30538fd91b"],
+    },
+    LegacyBankSpanPack {
+        name: "Xylolabs/Llama-3.2-1B-Instruct-Mobilint-ARIES/w8a8/llama32_1b_w8a8_4core.mxqpack",
+        heads: &["b38d5b34bb906c042e7c838861cda3823822b7ea641c4f3cb4f37efd7fe0a2e8"],
+    },
+    LegacyBankSpanPack {
+        name: "Xylolabs/Llama-3.2-3B-Instruct-Mobilint-ARIES/llama32_3b_w8a16_4core.mxqpack",
+        heads: &["5f02c79b7a695c8ac1ff91d43dcb989a28f1a8d1a98527e72452391b0f6de794"],
+    },
+    LegacyBankSpanPack {
+        name: "Xylolabs/Qwen3-1.7B-Mobilint-ARIES/w8a8/qwen3_1p7b_w8a8_4core.mxqpack",
+        heads: &["eacd39d2cc717d5d869e17d24e1b55e9305b0df4d4b86ec974020057da37419e"],
+    },
+    LegacyBankSpanPack {
+        name: "Xylolabs/Qwen3-4B-Mobilint-ARIES/qwen3_4b_w8a16_4core.mxqpack",
+        heads: &["6153f85f5cd54da3cbafb8c098ebcc8a2bc4f6145c65ce7250b09d728c21b8b7"],
+    },
+    LegacyBankSpanPack {
+        name: "Xylolabs/Qwen3-4B-Mobilint-ARIES/w8a8/qwen3_4b_w8a8_4core.mxqpack",
+        heads: &["682b7d900f4121ef5e5a42c4efc804c0348b968b0c2cd32744835d8602cfb4c0"],
+    },
+    LegacyBankSpanPack {
+        name: "Xylolabs/Qwen3-8B-Mobilint-ARIES/qwen3_8b_w8a16_4core.mxqpack",
+        heads: &["2440bbc6cab1a2fb4013cd78d9ed1226c7340792a69599d3285fca6bd55b17cd"],
+    },
+    LegacyBankSpanPack {
+        name: "Xylolabs/Qwen3-8B-Mobilint-ARIES/w8a8/qwen3_8b_w8a8_4core.mxqpack",
+        heads: &["5ee14a641ccaf26d0850fd72d111ee935a0b6f247ed454f276098b7dcaa9cfd4"],
+    },
 ];
+
+/// Name of the pack in `packs` that has a revision with this head fingerprint (lowercase hex).
+fn legacy_pack_name(packs: &[LegacyBankSpanPack], head: &str) -> Option<&'static str> {
+    packs
+        .iter()
+        .find(|pack| pack.heads.contains(&head))
+        .map(|pack| pack.name)
+}
 
 fn hex32(bytes: &[u8; 32]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -1720,7 +1735,7 @@ fn hex32(bytes: &[u8; 32]) -> String {
 /// pre-budget pack or under the opt-in variable, else the 56 MiB budget.
 fn bank_cap_for(head_fingerprint: &[u8; 32], env_opt_in: bool) -> BankCap {
     let fp = hex32(head_fingerprint);
-    if let Some((_, name)) = LEGACY_BANK_SPAN_PACKS.iter().find(|(head, _)| *head == fp) {
+    if let Some(name) = legacy_pack_name(LEGACY_BANK_SPAN_PACKS, &fp) {
         BankCap::Legacy(name)
     } else if env_opt_in {
         BankCap::Legacy(LEGACY_BANK_SPAN_ENV)
@@ -25745,17 +25760,38 @@ mod legacy_bank_span_tests {
             BankCap::Legacy(LEGACY_BANK_SPAN_ENV)
         );
         let mut seen = std::collections::BTreeSet::new();
-        for (head, name) in LEGACY_BANK_SPAN_PACKS {
-            assert_eq!(head.len(), 64, "{name}");
-            assert!(
-                head.bytes()
-                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
-                "{name}"
-            );
-            assert!(seen.insert(*head), "duplicate fingerprint for {name}");
-            assert_eq!(bank_cap_for(&unhex(head), false), BankCap::Legacy(name));
+        let mut names = std::collections::BTreeSet::new();
+        for LegacyBankSpanPack { name, heads } in LEGACY_BANK_SPAN_PACKS {
+            assert!(names.insert(*name), "{name} is listed twice");
+            assert!(!heads.is_empty(), "{name}");
+            for head in *heads {
+                assert_eq!(head.len(), 64, "{name}");
+                assert!(
+                    head.bytes()
+                        .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+                    "{name}"
+                );
+                assert!(seen.insert(*head), "duplicate fingerprint for {name}");
+                assert_eq!(bank_cap_for(&unhex(head), false), BankCap::Legacy(name));
+            }
         }
         assert_eq!(BankCap::Budget.per_bank(), 56 * 1024 * 1024);
         assert!(BankCap::Legacy("x").per_bank() > MAX_BANK_RESIDENT_BYTES);
+    }
+
+    #[test]
+    fn every_revision_of_a_listed_pack_is_recognized() {
+        let (old, new, other) = ("a1".repeat(32), "b2".repeat(32), "c3".repeat(32));
+        let heads: &'static [&'static str] = Vec::leak(vec![
+            &*String::leak(old.clone()),
+            &*String::leak(new.clone()),
+        ]);
+        let packs = [LegacyBankSpanPack {
+            name: "patched",
+            heads,
+        }];
+        assert_eq!(legacy_pack_name(&packs, &old), Some("patched"));
+        assert_eq!(legacy_pack_name(&packs, &new), Some("patched"));
+        assert_eq!(legacy_pack_name(&packs, &other), None);
     }
 }
