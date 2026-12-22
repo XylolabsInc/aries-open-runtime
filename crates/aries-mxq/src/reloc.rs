@@ -304,7 +304,7 @@ impl Dma {
 /// `groups` are all groups applied one after the other, so a word that two of them name counts as
 /// patched twice. Pass no group for a program that is loaded without patches.
 pub fn check_program(code: &[u8], groups: &[&RelocGroup]) -> (RelocStats, Vec<RelocIssue>) {
-    let a = analyse(code, groups, &[]);
+    let a = analyse(code, groups, &Ranges::new([]));
     (a.stats, a.issues)
 }
 
@@ -318,10 +318,48 @@ struct Analysis {
 /// Largest number of words in all address sets of one program. The largest published program
 /// needs a few hundred.
 const MAX_SET_WORDS: usize = 1 << 20;
+/// Largest number of blocks, each of which keeps 64 registers. Instruction memory holds 2^14 words.
+const MAX_BLOCKS: usize = 1 << 16;
+/// Largest number of words followed until the registers settle, with a visit to a block counted
+/// as 64.
+const MAX_STEPS: usize = 1 << 26;
 
-/// [`check_program`] with the blocks `(start, length)` of the file, which bound an address whose
-/// base lies in no region of its groups.
-fn analyse(code: &[u8], groups: &[&RelocGroup], blocks: &[(u64, u64)]) -> Analysis {
+/// Address ranges `(start, length)`, sorted once for many lookups.
+struct Ranges {
+    sorted: Vec<(u64, u64)>,
+    /// For each range, the one up to it that reaches furthest.
+    furthest: Vec<usize>,
+}
+
+impl Ranges {
+    fn new(ranges: impl IntoIterator<Item = (u64, u64)>) -> Self {
+        let mut sorted: Vec<(u64, u64)> = ranges.into_iter().collect();
+        sorted.sort_unstable();
+        let end = |i: usize| sorted[i].0.saturating_add(sorted[i].1);
+        let mut furthest: Vec<usize> = Vec::with_capacity(sorted.len());
+        for i in 0..sorted.len() {
+            let before = furthest.last().copied().unwrap_or(i);
+            furthest.push(if end(before) > end(i) { before } else { i });
+        }
+        Self { sorted, furthest }
+    }
+
+    /// A range that holds `addr`: the one that starts closest before it, else a wider one.
+    fn find(&self, addr: u64) -> Option<(u64, u64)> {
+        let i = self
+            .sorted
+            .partition_point(|r| r.0 <= addr)
+            .checked_sub(1)?;
+        [i, self.furthest[i]]
+            .into_iter()
+            .map(|i| self.sorted[i])
+            .find(|&(start, len)| addr - start < len)
+    }
+}
+
+/// [`check_program`] with the blocks of the file, which bound an address whose base lies in no
+/// region of its groups.
+fn analyse(code: &[u8], groups: &[&RelocGroup], blocks: &Ranges) -> Analysis {
     let (words, rest) = code.as_chunks::<8>();
     let words: Vec<(u32, u32)> = words
         .iter()
@@ -420,7 +458,8 @@ fn analyse(code: &[u8], groups: &[&RelocGroup], blocks: &[(u64, u64)]) -> Analys
     let mut used = vec![false; n];
     let mut reached = vec![false; n];
     let mut code_loads = Vec::new();
-    let mut followed = true;
+    let mut followed = starts.iter().filter(|&&s| s).count() <= MAX_BLOCKS;
+    let mut steps = 0usize;
     // Two rounds: reach the fixed point first, then report once from the final states.
     for report in [false, true] {
         if !followed {
@@ -439,13 +478,15 @@ fn analyse(code: &[u8], groups: &[&RelocGroup], blocks: &[(u64, u64)]) -> Analys
         while let Some(start) = work.pop().filter(|_| followed) {
             let mut r = before[&start];
             let mut pc = start;
+            steps += 64;
             let mut next: [Option<usize>; 2] = [None, None];
             loop {
                 if pc >= n {
                     break;
                 }
                 let (hi, lo) = words[pc];
-                if !is_decoded(hi, lo) || sets.size > MAX_SET_WORDS {
+                steps += 1;
+                if !is_decoded(hi, lo) || sets.size > MAX_SET_WORDS || steps > MAX_STEPS {
                     followed = false;
                     break;
                 }
@@ -633,6 +674,12 @@ fn analyse(code: &[u8], groups: &[&RelocGroup], blocks: &[(u64, u64)]) -> Analys
     }
 
     // The value a patch starts from has to lie in the region of its base.
+    let regions = Ranges::new(
+        groups
+            .iter()
+            .flat_map(|g| &g.regions)
+            .map(|r| (r.addr, r.size)),
+    );
     for (&w, &base) in l0 {
         if !used[w as usize] {
             fault(RelocFault::NotAnAddress, w as usize, Some(base));
@@ -640,12 +687,7 @@ fn analyse(code: &[u8], groups: &[&RelocGroup], blocks: &[(u64, u64)]) -> Analys
         }
         stats.address_words += 1;
         let at = (base & !0xffff_ffff) | u64::from(words[w as usize].1);
-        let region = groups
-            .iter()
-            .flat_map(|g| &g.regions)
-            .map(|r| (r.addr, r.size))
-            .chain(blocks.iter().copied())
-            .find(|&(start, len)| base >= start && base - start < len);
+        let region = regions.find(base).or_else(|| blocks.find(base));
         if region.is_some_and(|(start, len)| at < start || at - start >= len) {
             fault(RelocFault::OutsideRegion, w as usize, Some(at));
         }
@@ -766,6 +808,7 @@ pub fn check_archive(
             let addrs = blob.addrs_for_mode(mode);
             owned.extend(addrs.iter().map(|&a| (a, blob.data_len as u64)));
         }
+        let (io, owned) = (Ranges::new(io), Ranges::new(owned));
         let mut programs: Vec<(u64, u64)> = Vec::new();
         for blob in blobs() {
             let addrs = blob.addrs_for_mode(mode);
@@ -790,6 +833,7 @@ pub fn check_archive(
                 });
             }
         }
+        let programs = Ranges::new(programs);
         for blob in blobs() {
             if !matches!(blob.kind, BlobKind::Instruction | BlobKind::ImemBootstrap) {
                 continue;
@@ -810,25 +854,30 @@ pub fn check_archive(
                     code_loads,
                 } = analyse(archive.blob_bytes(blob), &groups, &owned);
                 stats.add(s);
-                let is_program = |a: u64| programs.iter().any(|&(s, len)| a >= s && a - s < len);
-                issues.extend(code_loads.into_iter().filter(|&(_, a)| !is_program(a)).map(
-                    |(word, a)| RelocIssue {
-                        fault: RelocFault::UnmarkedCode,
-                        word,
-                        addr: Some(a),
-                    },
-                ));
+                issues.extend(
+                    code_loads
+                        .into_iter()
+                        .filter(|&(_, a)| programs.find(a).is_none())
+                        .map(|(word, a)| RelocIssue {
+                            fault: RelocFault::UnmarkedCode,
+                            word,
+                            addr: Some(a),
+                        }),
+                );
+                let regions = Ranges::new(
+                    groups
+                        .iter()
+                        .flat_map(|g| &g.regions)
+                        .map(|r| (r.addr, r.size)),
+                );
                 for p in groups.iter().flat_map(|g| &g.patches) {
                     let a = p.base_addr;
-                    let inside = |&(s, len): &(u64, u64)| a >= s && a - s < len;
-                    let regions = groups.iter().flat_map(|g| &g.regions);
                     // The pack loader moves input and output by their exact address.
                     let inside_io = rule == GroupRule::FirstOfAddress
-                        && io.iter().any(|r| inside(r) && r.0 != a);
+                        && io.find(a).is_some_and(|(start, _)| start != a);
                     if a < ARIES_DRAM_BASE
                         || inside_io
-                        || !(owned.iter().any(inside)
-                            || regions.map(|r| (r.addr, r.size)).any(|r| inside(&r)))
+                        || (owned.find(a).is_none() && regions.find(a).is_none())
                     {
                         issues.push(RelocIssue {
                             fault: RelocFault::ForeignBase,
@@ -1090,7 +1139,7 @@ mod tests {
         assert_eq!(faults(&w, &g), [(RelocFault::NotReached, 23)]);
     }
 
-    /// Tables and programs made to be slow stay fast: 1 MiB of code in well under a second.
+    /// Tables and programs made to be slow or large stay cheap.
     #[test]
     fn crafted_programs_do_not_blow_up() {
         let n = 1usize << 17;
@@ -1123,7 +1172,61 @@ mod tests {
         let g = table(vec![patches(INPUT, l0, Vec::new())]);
         let (stats, _) = check_program(&code(&w), &[&g]);
         assert_eq!(stats.undecoded, 1);
+        // 16 MiB of branches: too many blocks to keep their registers.
+        let n = 1usize << 21;
+        let w: Vec<_> = (0..n)
+            .map(|i| (0x6b00_0000 | (20 << 6) | 21, ((i * 7919) % n) as u32 * 8))
+            .collect();
+        let (stats, _) = check_program(&code(&w), &[]);
+        assert_eq!(stats.undecoded, 1);
+        // Many regions and many patched words.
+        let n = 1u32 << 15;
+        let mut w = program();
+        w.truncate(8);
+        w.extend((0..n).flat_map(|_| [movi(10, INPUT), dma(0, 10, 11, 8, 0)]));
+        w.push((0x7c00_0000, 0));
+        let mut g = table(vec![patches(
+            INPUT,
+            (0..n).map(|i| 8 + 2 * i).collect(),
+            (0..n).map(|i| 9 + 2 * i).collect(),
+        )]);
+        g.regions = (0..1u64 << 16)
+            .map(|i| RelocRegion {
+                addr: INPUT + ((1 << 16) - i) * 0x1000,
+                size: 0x1000,
+                kind: 5,
+            })
+            .chain([RelocRegion {
+                addr: INPUT,
+                size: 0x1000,
+                kind: 1,
+            }])
+            .collect();
+        assert_eq!(faults(&w, &g), []);
         assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn ranges_find_the_closest_or_a_wider_one() {
+        let r = Ranges::new([(100, 1000), (200, 10), (300, 10), (2000, 5), (200, 4)]);
+        for (addr, want) in [
+            (99, None),
+            (100, Some((100, 1000))),
+            (205, Some((200, 10))),
+            (250, Some((100, 1000))),
+            (309, Some((300, 10))),
+            (1099, Some((100, 1000))),
+            (1100, None),
+            (2004, Some((2000, 5))),
+            (2005, None),
+        ] {
+            assert_eq!(r.find(addr), want, "{addr}");
+        }
+        assert_eq!(Ranges::new([]).find(0), None);
+        assert_eq!(
+            Ranges::new([(5, u64::MAX)]).find(u64::MAX),
+            Some((5, u64::MAX))
+        );
     }
 
     #[test]
