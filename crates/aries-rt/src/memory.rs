@@ -1155,14 +1155,19 @@ impl JobLedger {
         let unsettled = self.unsettled.load(Ordering::Relaxed);
         let result = self.result();
         if unsettled == 0 {
-            dma.finish(result)
-        } else {
-            result.and_then(|()| {
-                Err(RuntimeError::InvalidConfig(format!(
-                    "DMA runner left {unsettled} started jobs unsettled"
-                )))
-            })
+            return dma.finish(result);
         }
+        // Callers with their own guards only see the error, so it must count as uncertain.
+        let transfer = match result {
+            Err(RuntimeError::Ioctl(e)) if e.dma_uncertain() => return Err(e.into()),
+            Err(e) => e.to_string(),
+            Ok(()) => "no other error".into(),
+        };
+        Err(IoctlError::DmaCleanup {
+            transfer,
+            release: format!("not attempted, {unsettled} started jobs never returned"),
+        }
+        .into())
     }
 
     fn result(self) -> Result<()> {
@@ -4164,7 +4169,15 @@ mod keep_switch_tests {
         }
         drop(buf);
         drop(region);
-        assert!(matches!(result, Err(RuntimeError::Ioctl(e)) if e.dma_uncertain() != panics));
+        assert!(matches!(&result, Err(RuntimeError::Ioctl(e)) if e.dma_uncertain()));
+        if panics {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("1 started jobs never returned"), "{error}");
+            assert!(
+                error.contains("DMA_TRANSACTION"),
+                "the timeout is lost: {error}"
+            );
+        }
         assert!(retained);
         assert_eq!(mock.stats().dma_inflight, 1);
         assert_eq!(mock.stats().dma_host_releases, 0);
@@ -4206,7 +4219,7 @@ mod keep_switch_tests {
         drop(buf);
         drop(region);
 
-        assert!(matches!(result, Err(RuntimeError::InvalidConfig(_))));
+        assert!(matches!(result, Err(RuntimeError::Ioctl(e)) if e.dma_uncertain()));
         assert!(
             retained && retired,
             "DMA still owns the DDR and host buffer"
