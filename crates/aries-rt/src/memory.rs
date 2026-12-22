@@ -949,17 +949,19 @@ impl PinnedHostBuffer {
                 jobs.mark_bad_index();
                 return;
             };
+            let src = &slice[off..off + take];
+            jobs.start();
             jobs.record(
                 i,
                 self.device.dma_write_pinned(
                     npu_phy_addr + off as u64,
                     base_ptr + off as u64,
                     0,
-                    &slice[off..off + take],
+                    src,
                 ),
             );
         });
-        dma.finish(jobs.finish())
+        jobs.finish(dma)
     }
 
     /// Same transfer as [`Self::read_from_npu`], with the per-registration DMA jobs handed to
@@ -996,6 +998,7 @@ impl PinnedHostBuffer {
                 return;
             };
             let mut dst = slot.lock().expect("dma piece");
+            jobs.start();
             jobs.record(
                 i,
                 device.dma_read_pinned(
@@ -1006,7 +1009,7 @@ impl PinnedHostBuffer {
                 ),
             );
         });
-        dma.finish(jobs.finish())
+        jobs.finish(dma)
     }
 }
 
@@ -1034,6 +1037,7 @@ fn check_npu_range(npu_phy_addr: u64, len: usize) -> Result<()> {
 struct JobLedger {
     failed: AtomicBool,
     done: Vec<AtomicBool>,
+    unsettled: AtomicUsize,
     misrun: AtomicBool,
     first_err: Mutex<Option<IoctlError>>,
 }
@@ -1043,6 +1047,7 @@ impl JobLedger {
         Self {
             failed: AtomicBool::new(false),
             done: (0..jobs).map(|_| AtomicBool::new(false)).collect(),
+            unsettled: AtomicUsize::new(0),
             misrun: AtomicBool::new(false),
             first_err: Mutex::new(None),
         }
@@ -1056,6 +1061,10 @@ impl JobLedger {
     fn mark_bad_index(&self) {
         self.misrun.store(true, Ordering::Release);
         self.failed.store(true, Ordering::Release);
+    }
+
+    fn start(&self) {
+        self.unsettled.fetch_add(1, Ordering::Relaxed);
     }
 
     fn record(&self, i: usize, res: aries_ioctl::Result<()>) {
@@ -1079,9 +1088,26 @@ impl JobLedger {
                 }
             }
         }
+        self.unsettled.fetch_sub(1, Ordering::Relaxed);
     }
 
-    fn finish(self) -> Result<()> {
+    fn finish(self, dma: DmaTransferGuard<'_>) -> Result<()> {
+        // The runner has joined all jobs. A device call that panicked never reached record(),
+        // so keep the guard armed even if another job reported a confirmed timeout.
+        let unsettled = self.unsettled.load(Ordering::Relaxed);
+        let result = self.result();
+        if unsettled == 0 {
+            dma.finish(result)
+        } else {
+            result.and_then(|()| {
+                Err(RuntimeError::InvalidConfig(format!(
+                    "DMA runner left {unsettled} started jobs unsettled"
+                )))
+            })
+        }
+    }
+
+    fn result(self) -> Result<()> {
         if let Some(e) = self.first_err.into_inner().expect("dma error slot") {
             return Err(e.into());
         }
@@ -3871,6 +3897,15 @@ mod keep_switch_tests {
 
     #[test]
     fn dma_fault_split_transfer_reports_uncertain_sibling_after_a_timeout() {
+        assert_split_dma_sibling_after_timeout(false);
+    }
+
+    #[test]
+    fn split_transfer_keeps_unsettled_sibling_after_a_timeout() {
+        assert_split_dma_sibling_after_timeout(true);
+    }
+
+    fn assert_split_dma_sibling_after_timeout(panics: bool) {
         let mock = Arc::new(MockDevice::with_strict_dma());
         let keep = DdrKeepSwitch::new();
         let mut region = DdrAllocation::alloc(mock.clone(), 8192, 12, None).unwrap();
@@ -3884,6 +3919,7 @@ mod keep_switch_tests {
         let jobs = JobLedger::new(2);
         let (first_chunk, second_chunk) = buf.as_slice().split_at(4096);
         let submit = |i: u64, bytes: &[u8]| {
+            jobs.start();
             mock.dma_write_pinned(
                 region.phy_addr() + i * 4096,
                 bytes.as_ptr() as u64,
@@ -3894,19 +3930,84 @@ mod keep_switch_tests {
         // Both jobs can be admitted before the first failure reaches the ledger.
         mock.timeout_next_dma();
         let first = submit(0, first_chunk);
-        mock.fail_next_dma_stop();
-        let later = submit(1, second_chunk);
+        if panics {
+            mock.panic_dma_after(0);
+        } else {
+            mock.fail_next_dma_stop();
+        }
+        let later =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| submit(1, second_chunk)));
         jobs.record(0, first);
-        jobs.record(1, later);
-        assert!(
-            matches!(dma.finish(jobs.finish()), Err(RuntimeError::Ioctl(e)) if e.dma_uncertain())
-        );
+        if let Ok(later) = later {
+            jobs.record(1, later);
+        }
+        let result = jobs.finish(dma);
+        let retained = keep.dma_uncertain();
+        if !retained {
+            keep.keep_allocated();
+        }
         drop(buf);
         drop(region);
-        assert!(keep.dma_uncertain());
+        assert!(matches!(result, Err(RuntimeError::Ioctl(e)) if e.dma_uncertain() != panics));
+        assert!(retained);
         assert_eq!(mock.stats().dma_inflight, 1);
         assert_eq!(mock.stats().dma_host_releases, 0);
         assert_eq!(mock.ddr_free_attempts(), 0);
+    }
+
+    fn assert_swallowed_panic_retires_split_transfer(write: bool) {
+        let mock = Arc::new(MockDevice::with_strict_dma());
+        let keep = DdrKeepSwitch::new();
+        let mut region = DdrAllocation::alloc(mock.clone(), 8192, 12, None).unwrap();
+        region.attach_keep_switch(keep.clone());
+        let mut buf = PinnedHostBuffer::new_split_or_retain(
+            mock.clone(),
+            8192,
+            DmaDirection::Bidirectional,
+            2,
+        )
+        .map_err(|boxed| boxed.1)
+        .unwrap()
+        .with_keep_switch(keep.clone());
+        let run: ChunkRunner<'_> = &|n, job| {
+            assert_eq!(n, 2);
+            job(0);
+            assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(1))).is_err());
+        };
+
+        mock.panic_dma_after(1);
+        let result = if write {
+            buf.write_to_npu_with(region.phy_addr(), 8192, run)
+        } else {
+            buf.read_from_npu_with(region.phy_addr(), 8192, run)
+        };
+        let retained = keep.dma_uncertain();
+        let retired = buf.transfer_uncertain.load(Ordering::Acquire);
+        if !retained {
+            // Let a regression fail the assertion without a strict-mock panic during DDR drop.
+            keep.keep_allocated();
+        }
+        drop(buf);
+        drop(region);
+
+        assert!(matches!(result, Err(RuntimeError::InvalidConfig(_))));
+        assert!(
+            retained && retired,
+            "DMA still owns the DDR and host buffer"
+        );
+        assert_eq!(mock.stats().dma_inflight, 1);
+        assert_eq!(mock.stats().dma_host_releases, 0);
+        assert_eq!(mock.ddr_free_attempts(), 0);
+    }
+
+    #[test]
+    fn split_write_keeps_dma_buffers_after_a_swallowed_panic() {
+        assert_swallowed_panic_retires_split_transfer(true);
+    }
+
+    #[test]
+    fn split_read_keeps_dma_buffers_after_a_swallowed_panic() {
+        assert_swallowed_panic_retires_split_transfer(false);
     }
 
     #[test]
