@@ -165,25 +165,27 @@ impl ImemTracker {
     pub fn record_upload(&self, imem_addr: u64, tag: u64) {
         if let Some(seq) = imem_addr_to_core_seq(imem_addr) {
             let prev = self.core_tags[seq].swap(tag, Ordering::AcqRel);
-            let model_switched = prev == 0 || tag == 0 || (prev >> 32) != (tag >> 32);
-            if model_switched {
-                self.rmi_clean_uid[seq].store(0, Ordering::Release);
-            }
-            // A cluster's Global Core 0xFF40 program overwrites all 4 local cores' IMEMs and
-            // broadcasts its Global RMI table to the cluster's local cores.
-            if seq == 0 {
-                for loc in 1..5 {
-                    self.core_tags[loc].store(0, Ordering::Release);
-                    if model_switched {
-                        self.rmi_clean_uid[loc].store(0, Ordering::Release);
-                    }
-                }
-            } else if seq == 5 {
-                for loc in 6..10 {
-                    self.core_tags[loc].store(0, Ordering::Release);
-                    if model_switched {
-                        self.rmi_clean_uid[loc].store(0, Ordering::Release);
-                    }
+            self.record_upload_effects(seq, prev, tag);
+        }
+    }
+
+    fn take_tag(&self, imem_addr: u64) -> Option<(usize, u64)> {
+        imem_addr_to_core_seq(imem_addr)
+            .map(|seq| (seq, self.core_tags[seq].swap(0, Ordering::AcqRel)))
+    }
+
+    fn record_upload_effects(&self, seq: usize, prev: u64, tag: u64) {
+        let model_switched = prev == 0 || tag == 0 || (prev >> 32) != (tag >> 32);
+        if model_switched {
+            self.rmi_clean_uid[seq].store(0, Ordering::Release);
+        }
+        // A cluster's Global Core 0xFF40 program overwrites all 4 local cores' IMEMs and
+        // broadcasts its Global RMI table to the cluster's local cores.
+        if seq == 0 || seq == 5 {
+            for loc in seq + 1..seq + 5 {
+                self.core_tags[loc].store(0, Ordering::Release);
+                if model_switched {
+                    self.rmi_clean_uid[loc].store(0, Ordering::Release);
                 }
             }
         }
@@ -1175,6 +1177,22 @@ impl PinnedImemBlob {
             upload()
         }
     }
+
+    fn upload_tracked(
+        &self,
+        device: &dyn AriesDevice,
+        tracker: &ImemTracker,
+        tag: u64,
+    ) -> Result<()> {
+        let previous = tracker.take_tag(self.imem_addr);
+        self.upload(device)?;
+        if let Some((seq, prev)) = previous {
+            tracker.core_tags[seq].store(tag, Ordering::Release);
+            // Use the pre-upload tag so a successful same-model switch keeps its clean RMI.
+            tracker.record_upload_effects(seq, prev, tag);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1832,12 +1850,19 @@ impl PingPongInner {
         let mut batched_ok = false;
         if all_use_mmap && pending_len <= 10 {
             let mut batch: [(u64, &[u8]); 10] = [(0, &[]); 10];
+            let mut previous = [None; 10];
             for k in 0..pending_len {
                 let b = &blobs[pending[k]];
                 batch[k] = (b.imem_addr, b.buf.as_slice());
+                previous[k] = tracker.take_tag(b.imem_addr);
             }
-            if device.bar4_write_blocks_batch(&batch[..pending_len])? {
-                batched_ok = true;
+            batched_ok = device.bar4_write_blocks_batch(&batch[..pending_len])?;
+            // Under the core lease, replay the original tag updates in blob order on success.
+            // A declined batch wrote nothing. Restore its tags for the per-blob fallback too.
+            for &(seq, tag) in previous[..pending_len].iter().rev().flatten() {
+                tracker.core_tags[seq].store(tag, Ordering::Release);
+            }
+            if batched_ok {
                 if prof {
                     self.profile
                         .bar4_imem_hits
@@ -1852,17 +1877,8 @@ impl PingPongInner {
 
         if !batched_ok {
             for blob in blobs {
-                if blob.always_reload {
-                    blob.upload(device)?;
-                    tracker.record_upload(blob.imem_addr, 0);
-                    if prof {
-                        self.profile
-                            .bar4_imem_fallbacks
-                            .fetch_add(1, Ordering::Relaxed);
-                    }
-                } else if !tracker.is_resident(blob.imem_addr, tag) {
-                    blob.upload(device)?;
-                    tracker.record_upload(blob.imem_addr, tag);
+                if blob.always_reload || !tracker.is_resident(blob.imem_addr, tag) {
+                    blob.upload_tracked(device, tracker, if blob.always_reload { 0 } else { tag })?;
                     if prof {
                         self.profile
                             .bar4_imem_fallbacks
@@ -2785,12 +2801,15 @@ impl MxqMemoryPlan {
                                 PinnedImemBlob::new(device.clone(), dst_imem, &bytes)?
                                     .with_fault_guard(&fault_guard);
                             if spec.upload_imem_immediately {
-                                pinned_imem.upload(device.as_ref())?;
                                 let pp_tag = ImemTracker::make_tag(
                                     model_uid,
                                     0x8000_0000 | (ping_pong_arenas_vec.len() as u32),
                                 );
-                                imem_tracker.record_upload(dst_imem, pp_tag);
+                                pinned_imem.upload_tracked(
+                                    device.as_ref(),
+                                    imem_tracker,
+                                    pp_tag,
+                                )?;
                                 if let Some(seq) = imem_addr_to_core_seq(dst_imem) {
                                     dispatch_core_set.insert(seq);
                                 }
@@ -2935,8 +2954,11 @@ impl MxqMemoryPlan {
                             let pinned =
                                 PinnedImemBlob::new(device.clone(), dst_imem, &imem_bytes)?
                                     .with_fault_guard(&fault_guard);
-                            pinned.upload(device.as_ref())?;
-                            imem_tracker.record_upload(dst_imem, static_imem_tag);
+                            pinned.upload_tracked(
+                                device.as_ref(),
+                                imem_tracker,
+                                static_imem_tag,
+                            )?;
                             static_imem.push(pinned);
                             if let Some(seq) = imem_addr_to_core_seq(dst_imem) {
                                 dispatch_core_set.insert(seq);
@@ -2984,8 +3006,11 @@ impl MxqMemoryPlan {
                             }
                             let pinned = PinnedImemBlob::new(device.clone(), target_addr, bytes)?
                                 .with_fault_guard(&fault_guard);
-                            pinned.upload(device.as_ref())?;
-                            imem_tracker.record_upload(target_addr, static_imem_tag);
+                            pinned.upload_tracked(
+                                device.as_ref(),
+                                imem_tracker,
+                                static_imem_tag,
+                            )?;
                             static_imem.push(pinned);
                             imem_blobs_loaded += 1;
                         }
@@ -3017,8 +3042,7 @@ impl MxqMemoryPlan {
         {
             let tag = ImemTracker::make_tag(model_uid, first_vid);
             for blob in entries {
-                blob.upload(device.as_ref())?;
-                imem_tracker.record_upload(blob.imem_addr, tag);
+                blob.upload_tracked(device.as_ref(), imem_tracker, tag)?;
             }
         }
 
@@ -3123,8 +3147,7 @@ impl MxqMemoryPlan {
             let tag = ImemTracker::make_tag(model_uid, vid);
             for blob in entries {
                 if !tracker.is_resident(blob.imem_addr, tag) {
-                    blob.upload(device)?;
-                    tracker.record_upload(blob.imem_addr, tag);
+                    blob.upload_tracked(device, tracker, tag)?;
                 }
             }
             return Ok(());
@@ -3135,12 +3158,8 @@ impl MxqMemoryPlan {
                 if self.replicated && imem_addr_to_core_seq(blob.imem_addr) != Some(core_seq) {
                     continue;
                 }
-                if blob.always_reload {
-                    blob.upload(device)?;
-                    tracker.record_upload(blob.imem_addr, 0);
-                } else if !tracker.is_resident(blob.imem_addr, tag) {
-                    blob.upload(device)?;
-                    tracker.record_upload(blob.imem_addr, tag);
+                if blob.always_reload || !tracker.is_resident(blob.imem_addr, tag) {
+                    blob.upload_tracked(device, tracker, if blob.always_reload { 0 } else { tag })?;
                 }
             }
         } else if let Some(ref pp) = self.ping_pong {

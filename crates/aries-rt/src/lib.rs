@@ -3056,6 +3056,112 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn tag_imem(base: &[u8], marker: u8) -> Vec<u8> {
+        let mut raw = base.to_vec();
+        let archive = aries_mxq::MxqArchive::parse(base).unwrap();
+        for b in archive.bundles[0]
+            .static_blobs
+            .iter()
+            .filter(|b| b.kind == aries_mxq::BlobKind::ImemBootstrap)
+        {
+            // Leave the relocation words at bytes 8..32 intact.
+            let off = b.data_offset;
+            let len = b.data_len;
+            raw[off] = marker;
+            let ck = mxq_byte_sum(&raw[off..off + len]);
+            raw[off + len..off + len + 4].copy_from_slice(&ck.to_le_bytes());
+        }
+        let file_ck = mxq_byte_sum(&raw[..20]).wrapping_add(mxq_byte_sum(&raw[24..]));
+        raw[20..24].copy_from_slice(&file_ck.to_le_bytes());
+        raw
+    }
+
+    fn assert_imem_recovers_after_confirmed_timeout(ping_pong: bool, completed: usize) {
+        let raw = mxq_load_fault_fixture(write_relocatable_test_mxq);
+        let mock = Arc::new(MockDevice::with_strict_dma());
+        let executed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed = executed.clone();
+        mock.set_compute_hook(Arc::new(move |_, _, mem| {
+            let mut markers = [0; 2];
+            for (marker, core) in markers.iter_mut().zip([0, 5]) {
+                mem.read(
+                    core_seq_to_imem_addr(core).unwrap(),
+                    std::slice::from_mut(marker),
+                );
+            }
+            observed.lock().unwrap().push(markers);
+        }));
+
+        let mode = CoreMode::Global8;
+        let tracker = memory::ImemTracker::new();
+        let load = |uid, marker| {
+            let tagged = tag_imem(&raw, marker);
+            let mut archive = aries_mxq::MxqArchive::parse(&tagged).unwrap();
+            archive.bundles[0].has_dynamic_seq = !ping_pong;
+            let plan = MxqMemoryPlan::load(
+                mock.clone(),
+                &archive,
+                mode,
+                uid,
+                &tracker,
+                Arc::new(StageProfile::default()),
+            )
+            .unwrap();
+            assert_eq!(plan.ping_pong_pool().is_some(), ping_pong);
+            plan
+        };
+        let model_a = load(1, 0xA5);
+        let model_b = load(2, 0x5A);
+        let scheduler = CoreScheduler::new(mock.clone());
+        let lease = scheduler.acquire_topology(mode, &model_a.topology).unwrap();
+        let activate = |plan: &MxqMemoryPlan, uid| {
+            plan.ensure_imem_active(mock.as_ref(), None, lease.primary_core(), uid, &tracker)
+        };
+        let run_a = || {
+            activate(&model_a, 1).unwrap();
+            mock.post_infer(lease.dispatch_selection()).unwrap();
+            mock.wait_done(lease.dispatch_selection(), 100).unwrap();
+        };
+
+        run_a();
+        mock.timeout_partial_dma_write_after(completed);
+        let error = activate(&model_b, 2).unwrap_err();
+        assert!(matches!(
+            error,
+            RuntimeError::Ioctl(aries_ioctl::IoctlError::Sys { errno, .. })
+                if std::io::Error::from_raw_os_error(errno).kind() == std::io::ErrorKind::TimedOut
+        ));
+        assert_eq!(mock.stats().dma_inflight, 0);
+        let writes_before_a = mock.stats().dma_writes;
+        run_a();
+        run_a();
+        assert_eq!(*executed.lock().unwrap(), vec![[0xA5, 0xA5]; 3]);
+        assert_eq!(
+            mock.stats().dma_writes - writes_before_a,
+            (completed + 1) as u64
+        );
+    }
+
+    #[test]
+    fn static_imem_recovers_after_first_blob_times_out() {
+        assert_imem_recovers_after_confirmed_timeout(false, 0);
+    }
+
+    #[test]
+    fn static_imem_recovers_after_second_blob_times_out() {
+        assert_imem_recovers_after_confirmed_timeout(false, 1);
+    }
+
+    #[test]
+    fn ping_pong_imem_recovers_after_first_blob_times_out() {
+        assert_imem_recovers_after_confirmed_timeout(true, 0);
+    }
+
+    #[test]
+    fn ping_pong_imem_recovers_after_second_blob_times_out() {
+        assert_imem_recovers_after_confirmed_timeout(true, 1);
+    }
+
     #[test]
     fn multi_model_imem_switching_prevents_clobber() {
         let dir = std::env::temp_dir().join(format!("aries_multi_imem_{}", std::process::id()));
@@ -3064,31 +3170,10 @@ mod tests {
         write_relocatable_test_mxq(&base_path);
         let base_raw = std::fs::read(&base_path).unwrap();
 
-        let build_tagged_v7 = |imem_marker: u8| -> Vec<u8> {
-            let mut raw = base_raw.clone();
-            // Patch every 0xFF14 IMEM blob byte 0 so Model A and Model B have distinct IMEM payloads
-            // (preserving patched relocation words at bytes 8..32).
-            let archive = aries_mxq::MxqArchive::parse(&raw).unwrap();
-            for b in archive.bundles[0]
-                .static_blobs
-                .iter()
-                .filter(|b| b.kind == aries_mxq::BlobKind::ImemBootstrap)
-            {
-                let off = b.data_offset;
-                let len = b.data_len;
-                raw[off] = imem_marker;
-                let ck = mxq_byte_sum(&raw[off..off + len]);
-                raw[off + len..off + len + 4].copy_from_slice(&ck.to_le_bytes());
-            }
-            let file_ck = mxq_byte_sum(&raw[..20]).wrapping_add(mxq_byte_sum(&raw[24..]));
-            raw[20..24].copy_from_slice(&file_ck.to_le_bytes());
-            raw
-        };
-
         let path_a = dir.join("model_a.mxq");
         let path_b = dir.join("model_b.mxq");
-        std::fs::write(&path_a, build_tagged_v7(0xA5)).unwrap();
-        std::fs::write(&path_b, build_tagged_v7(0x5A)).unwrap();
+        std::fs::write(&path_a, tag_imem(&base_raw, 0xA5)).unwrap();
+        std::fs::write(&path_b, tag_imem(&base_raw, 0x5A)).unwrap();
 
         let mock = Arc::new(MockDevice::new());
         let seen_imem = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
@@ -3150,29 +3235,10 @@ mod tests {
         write_relocatable_test_mxq(&base_path);
         let base_raw = inject_static_rmi_16_17(&std::fs::read(&base_path).unwrap());
 
-        let build_tagged = |imem_marker: u8| -> Vec<u8> {
-            let mut raw = base_raw.clone();
-            let archive = aries_mxq::MxqArchive::parse(&raw).unwrap();
-            for b in archive.bundles[0]
-                .static_blobs
-                .iter()
-                .filter(|b| b.kind == aries_mxq::BlobKind::ImemBootstrap)
-            {
-                let off = b.data_offset;
-                let len = b.data_len;
-                raw[off] = imem_marker;
-                let ck = mxq_byte_sum(&raw[off..off + len]);
-                raw[off + len..off + len + 4].copy_from_slice(&ck.to_le_bytes());
-            }
-            let file_ck = mxq_byte_sum(&raw[..20]).wrapping_add(mxq_byte_sum(&raw[24..]));
-            raw[20..24].copy_from_slice(&file_ck.to_le_bytes());
-            raw
-        };
-
         let path_a = dir.join("rmi_a.mxq");
         let path_b = dir.join("rmi_b.mxq");
-        std::fs::write(&path_a, build_tagged(0xA5)).unwrap();
-        std::fs::write(&path_b, build_tagged(0x5A)).unwrap();
+        std::fs::write(&path_a, tag_imem(&base_raw, 0xA5)).unwrap();
+        std::fs::write(&path_b, tag_imem(&base_raw, 0x5A)).unwrap();
 
         let mock = Arc::new(MockDevice::new());
         let seen_imem = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));

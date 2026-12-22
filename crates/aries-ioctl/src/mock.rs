@@ -131,6 +131,7 @@ struct MockRegistration {
 enum MockDmaFault {
     FailedStop,
     Timeout,
+    PartialWriteTimeout,
     Panic,
 }
 
@@ -311,6 +312,11 @@ impl MockDevice {
     /// Report a confirmed timeout after `jobs` completed submissions.
     pub fn timeout_dma_after(&self, jobs: usize) {
         self.inject_dma_fault(jobs, MockDmaFault::Timeout);
+    }
+
+    /// Copy half of the next write after `jobs` submissions, then report a confirmed stop.
+    pub fn timeout_partial_dma_write_after(&self, jobs: usize) {
+        self.inject_dma_fault(jobs, MockDmaFault::PartialWriteTimeout);
     }
 
     /// Panic after starting the transfer following `jobs` submissions, leaving it in flight.
@@ -647,6 +653,14 @@ impl MockDevice {
             .ok_or_else(|| mock_errno("DMA_TRANSACTION", libc::EINVAL))?;
         if matches!(fault_after, Some((0, MockDmaFault::Timeout))) {
             st.dma_fault_after = None;
+            return Err(mock_errno("DMA_TRANSACTION", libc::ETIMEDOUT));
+        }
+        if matches!(fault_after, Some((0, MockDmaFault::PartialWriteTimeout))) {
+            let HostBuffer::Upload(buf) = host else {
+                panic!("partial DMA write timeout armed for a read");
+            };
+            st.dma_fault_after = None;
+            st.mem.write(addr, &buf[..len / 2]);
             return Err(mock_errno("DMA_TRANSACTION", libc::ETIMEDOUT));
         }
         reg.inflight = Some(addr..end);
