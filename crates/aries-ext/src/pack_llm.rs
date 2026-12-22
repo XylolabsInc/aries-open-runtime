@@ -213,6 +213,9 @@ pub struct PackLlmOptions {
     /// chunk's dispatch runs. Off by default: on an MLA100 such reads run at half speed and
     /// cancel the gain, so every output is read right after its own dispatch.
     pub prefill_slot_defer: bool,
+    /// Optional external Host PLE block-32 symmetric INT2 sidecar file (`Q4PLE2B0`) for
+    /// `ArchFamily::Qwen4MoE` packs when the PLE n-gram table is not embedded.
+    pub ple_file: Option<PathBuf>,
 }
 
 impl Default for PackLlmOptions {
@@ -233,6 +236,7 @@ impl Default for PackLlmOptions {
             kv_compact: false,
             prefill_slots: 1,
             prefill_slot_defer: false,
+            ple_file: None,
         }
     }
 }
@@ -922,7 +926,7 @@ fn w6_guard_row_l2(h: &[i8], l: &[i8], oc: usize, ic: usize) -> f32 {
     (max_sq as f64).sqrt() as f32
 }
 
-struct CpuSimLinear {
+pub(crate) struct CpuSimLinear {
     w_q: Vec<i8>,
     params: Vec<PostMacParam>,
     oc: usize,
@@ -931,35 +935,16 @@ struct CpuSimLinear {
 }
 
 impl CpuSimLinear {
-    /// Decode the subgraph's `@WEG` and `@PRM`. A W6 subgraph (`w6`, from its
-    /// `w6_planes_v1` record) keeps rows `[h | l]` of `2 * ic` codes, matching the
-    /// `[4q ; q]` input the MAC sees, in the same order.
-    fn from_archive(
-        archive: &MxqArchive,
-        mode: CoreMode,
+    /// Decode raw concatenated `@WEG` and `@PRM` bytes (used by both static subgraphs and
+    /// dynamically offset-dispatched MoE experts).
+    pub(crate) fn from_raw_weg_prm(
+        weg: &[u8],
+        prm: &[u8],
         oc: usize,
         ic: usize,
         out_is_16: bool,
         w6: bool,
     ) -> Result<Self> {
-        let bundle = archive
-            .bundles
-            .first()
-            .ok_or_else(|| ExtRuntimeError::Validation("empty MXQ bundle".into()))?;
-        let weg = collect_weight_bytes_for_mode(archive, mode)?;
-        let prm_blob = bundle
-            .static_blobs
-            .iter()
-            .find(|b| b.kind == BlobKind::Descriptor && b.addr_for_mode(mode).is_some())
-            .or_else(|| {
-                bundle
-                    .static_blobs
-                    .iter()
-                    .find(|b| b.kind == BlobKind::Descriptor)
-            })
-            .ok_or_else(|| ExtRuntimeError::Validation("MXQ missing Param blob".into()))?;
-        let prm = archive.blob_bytes(prm_blob);
-
         let oc_blocks = oc.div_ceil(ARIES_TILE_OC);
         let ic_blocks = ic.div_ceil(ARIES_TILE_IC);
         let unit = checked_dimension(
@@ -978,7 +963,7 @@ impl CpuSimLinear {
         let bank_interleave = ic_blocks * ARIES_TILE_IC >= 128;
         let (w_q, row_ic) = match bits {
             6 if w6 => {
-                let (h, l) = unpack_aries_w6_planes(&weg, oc, ic)?;
+                let (h, l) = unpack_aries_w6_planes(weg, oc, ic)?;
                 let mut rows = Vec::with_capacity(2 * oc * ic);
                 for (hr, lr) in h.chunks_exact(ic).zip(l.chunks_exact(ic)) {
                     rows.extend_from_slice(hr);
@@ -992,9 +977,9 @@ impl CpuSimLinear {
                     weg.len()
                 )));
             }
-            8 => (unpack_aries_i8_fc(&weg, oc, ic, bank_interleave), ic),
-            4 => (unpack_aries_w4_fc(&weg, oc, ic, bank_interleave), ic),
-            2 => (unpack_aries_w2_fc(&weg, oc, ic, bank_interleave), ic),
+            8 => (unpack_aries_i8_fc(weg, oc, ic, bank_interleave), ic),
+            4 => (unpack_aries_w4_fc(weg, oc, ic, bank_interleave), ic),
+            2 => (unpack_aries_w2_fc(weg, oc, ic, bank_interleave), ic),
             other => {
                 return Err(ExtRuntimeError::Validation(format!(
                     "unsupported ARIES weight bits={other}"
@@ -1031,7 +1016,38 @@ impl CpuSimLinear {
         })
     }
 
-    fn run_i8_into(&self, x_q: &[i8], out_scales: &[f32], inv_ratio: f32, dst: &mut [f32]) {
+    /// Decode the subgraph's `@WEG` and `@PRM`. A W6 subgraph (`w6`, from its
+    /// `w6_planes_v1` record) keeps rows `[h | l]` of `2 * ic` codes, matching the
+    /// `[4q ; q]` input the MAC sees, in the same order.
+    fn from_archive(
+        archive: &MxqArchive,
+        mode: CoreMode,
+        oc: usize,
+        ic: usize,
+        out_is_16: bool,
+        w6: bool,
+    ) -> Result<Self> {
+        let bundle = archive
+            .bundles
+            .first()
+            .ok_or_else(|| ExtRuntimeError::Validation("empty MXQ bundle".into()))?;
+        let weg = collect_weight_bytes_for_mode(archive, mode)?;
+        let prm_blob = bundle
+            .static_blobs
+            .iter()
+            .find(|b| b.kind == BlobKind::Descriptor && b.addr_for_mode(mode).is_some())
+            .or_else(|| {
+                bundle
+                    .static_blobs
+                    .iter()
+                    .find(|b| b.kind == BlobKind::Descriptor)
+            })
+            .ok_or_else(|| ExtRuntimeError::Validation("MXQ missing Param blob".into()))?;
+        let prm = archive.blob_bytes(prm_blob);
+        Self::from_raw_weg_prm(&weg, prm, oc, ic, out_is_16, w6)
+    }
+
+    pub(crate) fn run_i8_into(&self, x_q: &[i8], out_scales: &[f32], inv_ratio: f32, dst: &mut [f32]) {
         let per_ch = out_scales.len() >= self.oc;
         let fallback = out_scales.first().copied().unwrap_or(1.0);
         let ic = self.ic;
@@ -1095,7 +1111,7 @@ impl CpuSimLinear {
         }
     }
 
-    fn run_a16_into(&self, x_q: &[i32], out_scales: &[f32], inv_ratio: f32, dst: &mut [f32]) {
+    pub(crate) fn run_a16_into(&self, x_q: &[i32], out_scales: &[f32], inv_ratio: f32, dst: &mut [f32]) {
         let per_ch = out_scales.len() >= self.oc;
         let fallback = out_scales.first().copied().unwrap_or(1.0);
         let ic = self.ic;
@@ -1309,7 +1325,7 @@ impl BankAllocator {
 }
 
 /// Per-bank resident DDR window `(alloc_phy_base, compiled_win_start, win_len)`.
-type BankWindow = (u64, u64, u64);
+pub(crate) type BankWindow = (u64, u64, u64);
 
 fn translate_multibank_addr(
     compiled: u64,
@@ -1368,7 +1384,7 @@ fn apply_reloc_regions_multibank(
 
 /// Relocate `blob` like [`apply_reloc_regions_multibank`], with `redirects` as exact
 /// `(compiled base, new base)` overrides checked in order before the bank translation.
-fn apply_reloc_redirected(
+pub(crate) fn apply_reloc_redirected(
     blob: &mut [u8],
     rg: &RelocGroup,
     bank_windows: &[Option<BankWindow>; ARIES_MAX_DDR_BANKS],
@@ -1625,7 +1641,7 @@ fn placement_end(proj: &ShardedProj) {
     });
 }
 
-fn upload_ddr_init(dev: &dyn AriesDevice, addr: u64, data: &[u8]) -> Result<()> {
+pub(crate) fn upload_ddr_init(dev: &dyn AriesDevice, addr: u64, data: &[u8]) -> Result<()> {
     placement_upload(addr, data);
     if data.len() <= 65_536 {
         dev.dma_write_fast(addr, data, 20_000)
@@ -2033,6 +2049,11 @@ pub(crate) struct DispatchLedger {
 }
 
 impl SharedIoArena {
+    /// Physical `(input, output)` DDR bases of the arena.
+    pub(crate) fn io_phys_addrs(&self) -> (u64, u64) {
+        (self.in_phy, self.out_phy)
+    }
+
     /// Physical `(input, output)` DDR bases of the arena.
     #[cfg(test)]
     pub(crate) fn phys(&self) -> (u64, u64) {
@@ -2670,6 +2691,164 @@ impl SharedIoArena {
             }
         }
         Ok(())
+    }
+
+    /// Dispatch a single dynamically-relocated projection (e.g., an active MoE expert whose
+    /// weights and params live at runtime-selected 4-bank DDR offsets) through the shared Bank-0
+    /// I/O arena.
+    pub(crate) fn dispatch_dynamic_expert(
+        &mut self,
+        dev: &dyn AriesDevice,
+        call: &DynamicExpertCall<'_>,
+        x_f32: &[f32],
+        dst: &mut [f32],
+        npu_ns: &mut u64,
+    ) -> Result<()> {
+        self.ensure_usable()?;
+        if x_f32.len() < call.k {
+            return Err(ExtRuntimeError::Validation(format!(
+                "{}: input len {} < k={}",
+                call.name,
+                x_f32.len(),
+                call.k
+            )));
+        }
+        if dst.len() < call.n {
+            return Err(ExtRuntimeError::Validation(format!(
+                "{}: output len {} < n={}",
+                call.name,
+                dst.len(),
+                call.n
+            )));
+        }
+        if call.in_bytes > self.in_pin.len() || call.out_bytes > self.out_pin.len() {
+            return Err(ExtRuntimeError::Validation(format!(
+                "{}: dynamic transfer ({} in, {} out) exceeds SharedIoArena ({} in, {} out)",
+                call.name,
+                call.in_bytes,
+                call.out_bytes,
+                self.in_pin.len(),
+                self.out_pin.len(),
+            )));
+        }
+        let counters = self.counters.clone();
+        let in_phy = self.in_phy;
+        let out_phy = self.out_phy;
+        let (inv_ratio, dma_res) = {
+            let threads = self.dma_threads;
+            let in_buf = self.in_buf_for_len(call.in_bytes)?;
+            let buf_dst = &mut in_buf.as_mut_slice()[..call.in_bytes];
+            let t_quant = Instant::now();
+            let inv_ratio = if call.w6 {
+                quantize_input_dynamic_a16_w6(
+                    &x_f32[..call.k],
+                    call.in_scale,
+                    call.max_w_l2,
+                    buf_dst,
+                )
+            } else if call.in_is_16 {
+                quantize_input_dynamic_a16(
+                    &x_f32[..call.k],
+                    call.in_scale,
+                    call.max_w_l2,
+                    buf_dst,
+                )
+            } else {
+                quantize_input_dynamic(&x_f32[..call.k], call.in_scale, buf_dst)
+            };
+            counters.quant_since(t_quant);
+            let t_io = Instant::now();
+            let res = arena_write(in_buf, in_phy, call.in_bytes, threads);
+            counters.dma_in_since(t_io);
+            (inv_ratio, res)
+        };
+        if let Err(e) = dma_res {
+            let msg = format!("{}: dynamic input DMA write failed: {e}", call.name);
+            self.mark_aborted(msg.clone());
+            e.resume_panic();
+            return Err(ExtRuntimeError::Validation(msg));
+        }
+
+        let mut core_mask = 0u32;
+        let mut imem_writes: Vec<(u64, &[u8])> = Vec::with_capacity(call.imem_boots.len().max(2));
+        if matches!(call.exec_mode, CoreMode::Global4 | CoreMode::Global8) {
+            for &(seq, ref boot) in call.imem_boots {
+                let imem_addr = core_seq_to_imem_addr(seq).ok_or_else(|| {
+                    ExtRuntimeError::Validation(format!(
+                        "{}: invalid global core seq {seq}",
+                        call.name
+                    ))
+                })?;
+                imem_writes.push((imem_addr, boot.as_slice()));
+                if seq == 0 || seq == 5 {
+                    core_mask |= 1u32 << seq;
+                }
+            }
+        } else {
+            let seq = LOCAL_CORES[0];
+            let imem_addr = core_seq_to_imem_addr(seq).ok_or_else(|| {
+                ExtRuntimeError::Validation(format!("{}: invalid local core seq {seq}", call.name))
+            })?;
+            let boot = call.imem_boots.first().ok_or_else(|| {
+                ExtRuntimeError::Validation(format!("{}: missing local IMEM boot", call.name))
+            })?;
+            imem_writes.push((imem_addr, boot.1.as_slice()));
+            core_mask |= 1u32 << seq;
+        }
+        let t_imem = Instant::now();
+        self.upload_imem_batch(dev, &imem_writes)?;
+        counters.imem_since(t_imem);
+
+        let key = call.imem_boots.as_ptr() as usize;
+        self.submit_wave_then(
+            dev,
+            key,
+            core_mask,
+            call.timeout_ms,
+            call.name,
+            npu_ns,
+            &mut (),
+            |io, _| {
+                let t_io = Instant::now();
+                let dma_res = {
+                    let threads = io.dma_threads;
+                    let (buf, exact_len) = io.out_buf_for_len(call.out_bytes)?;
+                    arena_read(buf, out_phy, call.out_bytes, threads).map(|()| exact_len)
+                };
+                counters.dma_out_since(t_io);
+                let exact_len = match dma_res {
+                    Ok(el) => el,
+                    Err(e) => {
+                        let msg = format!("{}: dynamic output DMA read failed: {e}", call.name);
+                        io.mark_aborted(msg.clone());
+                        e.resume_panic();
+                        return Err(ExtRuntimeError::Validation(msg));
+                    }
+                };
+                let slice = match exact_len {
+                    Some(len) => io
+                        .out_exact_pins
+                        .get(&len)
+                        .map(PinnedHostBuffer::as_slice)
+                        .unwrap_or_else(|| io.out_pin.as_slice()),
+                    None => io.out_pin.as_slice(),
+                };
+                let raw = slice.get(..call.out_bytes).ok_or_else(|| {
+                    ExtRuntimeError::Validation(format!(
+                        "{}: dynamic output {} B exceeds out_pin",
+                        call.name, call.out_bytes
+                    ))
+                })?;
+                let t_deq = Instant::now();
+                if call.out_is_16 {
+                    dequant_o16_into(raw, call.n, call.out_scales, inv_ratio, &mut dst[..call.n]);
+                } else {
+                    dequant_into(raw, call.out_scales, inv_ratio, &mut dst[..call.n]);
+                }
+                counters.dequant_since(t_deq);
+                Ok(())
+            },
+        )
     }
 
     fn stage_wave(
@@ -3539,7 +3718,25 @@ fn validate_shared_batched_inputs(shards: &[ResidentSubgraph], m_rows: usize) ->
     Ok(())
 }
 
-fn validate_imem_boots_for_mode(
+/// Parameters for one dynamically-relocated NPU projection call (shared by all MoE models).
+pub(crate) struct DynamicExpertCall<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) exec_mode: CoreMode,
+    pub(crate) imem_boots: &'a [(usize, Vec<u8>)],
+    pub(crate) k: usize,
+    pub(crate) n: usize,
+    pub(crate) in_is_16: bool,
+    pub(crate) out_is_16: bool,
+    pub(crate) w6: bool,
+    pub(crate) in_bytes: usize,
+    pub(crate) out_bytes: usize,
+    pub(crate) in_scale: f32,
+    pub(crate) max_w_l2: f32,
+    pub(crate) out_scales: &'a [f32],
+    pub(crate) timeout_ms: u32,
+}
+
+pub(crate) fn validate_imem_boots_for_mode(
     name: &str,
     exec_mode: CoreMode,
     imem_boots: &[(usize, Vec<u8>)],
@@ -6195,7 +6392,7 @@ fn quantize_input_dynamic(x_f32: &[f32], in_scale: f32, dst_u8: &mut [u8]) -> f3
 }
 
 #[inline]
-fn quantize_input_dynamic_a16_i32(x_f32: &[f32], max_w_l2: f32, dst_i32: &mut [i32]) -> f32 {
+pub(crate) fn quantize_input_dynamic_a16_i32(x_f32: &[f32], max_w_l2: f32, dst_i32: &mut [i32]) -> f32 {
     let (amax, sum_sq) = crate::host_simd::amax_and_sum_sq_f64(x_f32);
     let l2 = sum_sq.sqrt() as f32;
     let guard_min = if max_w_l2 > 0.0 {
@@ -6303,7 +6500,7 @@ fn quantize_input_dynamic_a16_w6(
 }
 
 /// CPU-simulator form of [`quantize_input_dynamic_a16_w6`]: `dst_i32 = [4q ; q]` (`2K` codes).
-fn quantize_input_dynamic_a16_w6_i32(x_f32: &[f32], max_w_l2: f32, dst_i32: &mut [i32]) -> f32 {
+pub(crate) fn quantize_input_dynamic_a16_w6_i32(x_f32: &[f32], max_w_l2: f32, dst_i32: &mut [i32]) -> f32 {
     let k = x_f32.len();
     let (h4, q) = dst_i32[..2 * k].split_at_mut(k);
     let dyn_in = w6_dynamic_scale(x_f32, max_w_l2);
@@ -10167,10 +10364,20 @@ pub(crate) fn text_arena_requirements(reader: &MxqPackArchive) -> Result<(usize,
             let dims = gemma4_dimensions(reader)?;
             Ok((dims.max_in, dims.max_out))
         }
-        ArchFamily::Qwen2_5 | ArchFamily::Qwen3 | ArchFamily::Qwen3_5 | ArchFamily::Llama3 => {
+        ArchFamily::Qwen2_5
+        | ArchFamily::Qwen3
+        | ArchFamily::Qwen3_5
+        | ArchFamily::Llama3
+        | ArchFamily::MuseGlimmer => {
             crate::pack_qwen::qwen_llama_arena_requirements(reader, arch)
         }
         ArchFamily::Raon1Nano => crate::pack_raon::raon_arena_requirements(reader),
+        ArchFamily::MiniCpm5MoE => crate::pack_minicpm5::minicpm5_moe_arena_requirements(reader, arch),
+        ArchFamily::NemotronH => crate::pack_nemotron_h::nemotron_h_arena_requirements(reader, arch),
+        ArchFamily::Qwen4MoE => crate::pack_qwen4_moe::qwen4_moe_arena_requirements(reader, arch),
+        ArchFamily::Inkling2Loop => {
+            crate::pack_inkling2_loop::inkling2_loop_arena_requirements(reader, arch)
+        }
         other => Err(ExtRuntimeError::Validation(format!(
             "--m1-stages: unsupported pack-llm architecture {other:?}"
         ))),
@@ -13815,6 +14022,10 @@ pub enum PackLlmRunner {
     Gemma4(Box<Gemma4PackRunner>),
     QwenLlama(Box<crate::pack_qwen::QwenLlamaPackRunner>),
     Raon(Box<crate::pack_raon::RaonPackRunner>),
+    MiniCpm5MoE(Box<crate::pack_minicpm5::MiniCpm5MoEPackRunner>),
+    NemotronH(Box<crate::pack_nemotron_h::NemotronHPackRunner>),
+    Qwen4MoE(Box<crate::pack_qwen4_moe::Qwen4MoEPackRunner>),
+    Inkling2Loop(Box<crate::pack_inkling2_loop::Inkling2LoopPackRunner>),
 }
 
 impl PackLlmRunner {
@@ -13824,7 +14035,11 @@ impl PackLlmRunner {
         match self {
             Self::Gemma4(r) => r.io.as_mut(),
             Self::QwenLlama(r) => r.io_mut(),
-            Self::Raon(_) => None,
+            Self::Raon(_)
+            | Self::MiniCpm5MoE(_)
+            | Self::NemotronH(_)
+            | Self::Qwen4MoE(_)
+            | Self::Inkling2Loop(_) => None,
         }
     }
 
@@ -13835,6 +14050,10 @@ impl PackLlmRunner {
             Self::Gemma4(r) => r.io.as_ref().map(SharedIoArena::phys),
             Self::QwenLlama(r) => r.io_phys(),
             Self::Raon(r) => r.io_phys(),
+            Self::MiniCpm5MoE(r) => r.io_phys(),
+            Self::NemotronH(r) => r.io_phys(),
+            Self::Qwen4MoE(r) => r.io_phys(),
+            Self::Inkling2Loop(r) => r.io_phys(),
         }
     }
 
@@ -13869,7 +14088,11 @@ impl PackLlmRunner {
                 Gemma4PackRunner::load_with_trace_file(pack_path, opts, trace_file)?,
             ))),
             Some(
-                ArchFamily::Qwen2_5 | ArchFamily::Qwen3 | ArchFamily::Qwen3_5 | ArchFamily::Llama3,
+                ArchFamily::Qwen2_5
+                | ArchFamily::Qwen3
+                | ArchFamily::Qwen3_5
+                | ArchFamily::Llama3
+                | ArchFamily::MuseGlimmer,
             ) => Ok(Self::QwenLlama(Box::new(
                 crate::pack_qwen::QwenLlamaPackRunner::load_with_trace_file(
                     pack_path, opts, trace_file,
@@ -13880,8 +14103,28 @@ impl PackLlmRunner {
                     pack_path, opts, trace_file,
                 )?,
             ))),
+            Some(ArchFamily::MiniCpm5MoE) => Ok(Self::MiniCpm5MoE(Box::new(
+                crate::pack_minicpm5::MiniCpm5MoEPackRunner::load_with_trace_file(
+                    pack_path, opts, trace_file,
+                )?,
+            ))),
+            Some(ArchFamily::NemotronH) => Ok(Self::NemotronH(Box::new(
+                crate::pack_nemotron_h::NemotronHPackRunner::load_with_trace_file(
+                    pack_path, opts, trace_file,
+                )?,
+            ))),
+            Some(ArchFamily::Qwen4MoE) => Ok(Self::Qwen4MoE(Box::new(
+                crate::pack_qwen4_moe::Qwen4MoEPackRunner::load_with_trace_file(
+                    pack_path, opts, trace_file,
+                )?,
+            ))),
+            Some(ArchFamily::Inkling2Loop) => Ok(Self::Inkling2Loop(Box::new(
+                crate::pack_inkling2_loop::Inkling2LoopPackRunner::load_with_trace_file(
+                    pack_path, opts, trace_file,
+                )?,
+            ))),
             other => Err(ExtRuntimeError::Validation(format!(
-                "unsupported pack-llm ArchFamily {other:?} in {} (expected Gemma4, Qwen2_5, Qwen3, Qwen3_5, Llama3, or Raon1Nano)",
+                "unsupported pack-llm ArchFamily {other:?} in {} (expected Gemma4, Qwen2_5, Qwen3, Qwen3_5, Qwen4MoE, Llama3, Raon1Nano, MuseGlimmer, MiniCpm5MoE, NemotronH, or Inkling2Loop)",
                 pack_path.display()
             ))),
         }
@@ -13892,6 +14135,10 @@ impl PackLlmRunner {
             Self::Gemma4(_) => ArchFamily::Gemma4,
             Self::QwenLlama(r) => r.arch_family(),
             Self::Raon(_) => ArchFamily::Raon1Nano,
+            Self::MiniCpm5MoE(_) => ArchFamily::MiniCpm5MoE,
+            Self::NemotronH(_) => ArchFamily::NemotronH,
+            Self::Qwen4MoE(_) => ArchFamily::Qwen4MoE,
+            Self::Inkling2Loop(_) => ArchFamily::Inkling2Loop,
         }
     }
 
@@ -13900,6 +14147,10 @@ impl PackLlmRunner {
             Self::Gemma4(r) => r.pack_compiler(),
             Self::QwenLlama(r) => r.pack_compiler(),
             Self::Raon(r) => r.pack_compiler(),
+            Self::MiniCpm5MoE(r) => r.pack_compiler(),
+            Self::NemotronH(r) => r.pack_compiler(),
+            Self::Qwen4MoE(r) => r.pack_compiler(),
+            Self::Inkling2Loop(r) => r.pack_compiler(),
         }
     }
 
@@ -13908,6 +14159,10 @@ impl PackLlmRunner {
             Self::Gemma4(r) => r.tokenizer(),
             Self::QwenLlama(r) => r.tokenizer(),
             Self::Raon(r) => r.tokenizer(),
+            Self::MiniCpm5MoE(r) => r.tokenizer(),
+            Self::NemotronH(r) => r.tokenizer(),
+            Self::Qwen4MoE(r) => r.tokenizer(),
+            Self::Inkling2Loop(r) => r.tokenizer(),
         }
     }
 
@@ -13916,6 +14171,10 @@ impl PackLlmRunner {
             Self::Gemma4(r) => r.bos_token_id(),
             Self::QwenLlama(r) => r.bos_token_id(),
             Self::Raon(r) => r.bos_token_id(),
+            Self::MiniCpm5MoE(r) => r.bos_token_id(),
+            Self::NemotronH(r) => r.bos_token_id(),
+            Self::Qwen4MoE(r) => r.bos_token_id(),
+            Self::Inkling2Loop(r) => r.bos_token_id(),
         }
     }
 
@@ -13924,6 +14183,10 @@ impl PackLlmRunner {
             Self::Gemma4(r) => r.eos_token_ids(),
             Self::QwenLlama(r) => r.eos_token_ids(),
             Self::Raon(r) => r.eos_token_ids(),
+            Self::MiniCpm5MoE(r) => r.eos_token_ids(),
+            Self::NemotronH(r) => r.eos_token_ids(),
+            Self::Qwen4MoE(r) => r.eos_token_ids(),
+            Self::Inkling2Loop(r) => r.eos_token_ids(),
         }
     }
 
@@ -13932,6 +14195,10 @@ impl PackLlmRunner {
             Self::Gemma4(r) => r.load_ms(),
             Self::QwenLlama(r) => r.load_ms(),
             Self::Raon(r) => r.load_ms(),
+            Self::MiniCpm5MoE(r) => r.load_ms(),
+            Self::NemotronH(r) => r.load_ms(),
+            Self::Qwen4MoE(r) => r.load_ms(),
+            Self::Inkling2Loop(r) => r.load_ms(),
         }
     }
 
@@ -13941,6 +14208,10 @@ impl PackLlmRunner {
             Self::Gemma4(r) => r.prefill_overlap_lag(),
             Self::QwenLlama(r) => r.prefill_overlap_lag(),
             Self::Raon(r) => r.prefill_overlap_lag(),
+            Self::MiniCpm5MoE(r) => r.prefill_overlap_lag(),
+            Self::NemotronH(r) => r.prefill_overlap_lag(),
+            Self::Qwen4MoE(r) => r.prefill_overlap_lag(),
+            Self::Inkling2Loop(r) => r.prefill_overlap_lag(),
         }
     }
 
@@ -13949,6 +14220,10 @@ impl PackLlmRunner {
             Self::Gemma4(r) => r.ddr_allocated_bytes(),
             Self::QwenLlama(r) => r.ddr_allocated_bytes(),
             Self::Raon(r) => r.ddr_allocated_bytes(),
+            Self::MiniCpm5MoE(r) => r.ddr_allocated_bytes(),
+            Self::NemotronH(r) => r.ddr_allocated_bytes(),
+            Self::Qwen4MoE(r) => r.ddr_allocated_bytes(),
+            Self::Inkling2Loop(r) => r.ddr_allocated_bytes(),
         }
     }
 
@@ -13960,6 +14235,10 @@ impl PackLlmRunner {
             Self::Gemma4(r) => r.shutdown(),
             Self::QwenLlama(r) => r.shutdown(),
             Self::Raon(r) => r.shutdown(),
+            Self::MiniCpm5MoE(r) => r.shutdown(),
+            Self::NemotronH(r) => r.shutdown(),
+            Self::Qwen4MoE(r) => r.shutdown(),
+            Self::Inkling2Loop(r) => r.shutdown(),
         }
     }
 
@@ -13976,7 +14255,12 @@ impl PackLlmRunner {
     pub fn default_llama3_chat_date(&self) -> Option<String> {
         match self {
             Self::QwenLlama(runner) => runner.default_llama3_chat_date(),
-            Self::Gemma4(_) | Self::Raon(_) => None,
+            Self::Gemma4(_)
+            | Self::Raon(_)
+            | Self::MiniCpm5MoE(_)
+            | Self::NemotronH(_)
+            | Self::Qwen4MoE(_)
+            | Self::Inkling2Loop(_) => None,
         }
     }
 
@@ -13993,6 +14277,10 @@ impl PackLlmRunner {
                 r.format_chat_prompt_with_date(user_prompt, thought_stub, chat_date)
             }
             Self::Raon(r) => r.format_chat_prompt(user_prompt, thought_stub),
+            Self::MiniCpm5MoE(r) => r.format_chat_prompt(user_prompt, thought_stub),
+            Self::NemotronH(r) => r.format_chat_prompt(user_prompt, thought_stub),
+            Self::Qwen4MoE(r) => r.format_chat_prompt(user_prompt, thought_stub),
+            Self::Inkling2Loop(r) => r.format_chat_prompt(user_prompt, thought_stub),
         }
     }
 
@@ -14023,6 +14311,38 @@ impl PackLlmRunner {
                 tok.encode(&formatted)
                     .map_err(|e| ExtRuntimeError::Validation(e.to_string()))
             }
+            Self::MiniCpm5MoE(r) => {
+                let tok = r.tokenizer().ok_or_else(|| {
+                    ExtRuntimeError::Validation("pack missing tokenizer.json".into())
+                })?;
+                let formatted = r.format_chat_prompt(user_prompt, thought_stub);
+                tok.encode(&formatted)
+                    .map_err(|e| ExtRuntimeError::Validation(e.to_string()))
+            }
+            Self::NemotronH(r) => {
+                let tok = r.tokenizer().ok_or_else(|| {
+                    ExtRuntimeError::Validation("pack missing tokenizer.json".into())
+                })?;
+                let formatted = r.format_chat_prompt(user_prompt, thought_stub);
+                tok.encode(&formatted)
+                    .map_err(|e| ExtRuntimeError::Validation(e.to_string()))
+            }
+            Self::Qwen4MoE(r) => {
+                let tok = r.tokenizer().ok_or_else(|| {
+                    ExtRuntimeError::Validation("pack missing tokenizer.json".into())
+                })?;
+                let formatted = r.format_chat_prompt(user_prompt, thought_stub);
+                tok.encode(&formatted)
+                    .map_err(|e| ExtRuntimeError::Validation(e.to_string()))
+            }
+            Self::Inkling2Loop(r) => {
+                let tok = r.tokenizer().ok_or_else(|| {
+                    ExtRuntimeError::Validation("pack missing tokenizer.json".into())
+                })?;
+                let formatted = r.format_chat_prompt(user_prompt, thought_stub);
+                tok.encode(&formatted)
+                    .map_err(|e| ExtRuntimeError::Validation(e.to_string()))
+            }
         }
     }
 
@@ -14032,6 +14352,10 @@ impl PackLlmRunner {
             Self::Gemma4(r) => r.eval_prompt_logits(prompt_ids),
             Self::QwenLlama(r) => r.eval_prompt_logits(prompt_ids),
             Self::Raon(r) => r.eval_prompt_logits(prompt_ids),
+            Self::MiniCpm5MoE(r) => r.eval_prompt_logits(prompt_ids),
+            Self::NemotronH(r) => r.eval_prompt_logits(prompt_ids),
+            Self::Qwen4MoE(r) => r.eval_prompt_logits(prompt_ids),
+            Self::Inkling2Loop(r) => r.eval_prompt_logits(prompt_ids),
         }
     }
 
@@ -14042,6 +14366,10 @@ impl PackLlmRunner {
             Self::Gemma4(r) => r.eval_last_logits(prompt_ids),
             Self::QwenLlama(r) => r.eval_last_logits(prompt_ids),
             Self::Raon(r) => r.eval_last_logits(prompt_ids),
+            Self::MiniCpm5MoE(r) => r.eval_last_logits(prompt_ids),
+            Self::NemotronH(r) => r.eval_last_logits(prompt_ids),
+            Self::Qwen4MoE(r) => r.eval_last_logits(prompt_ids),
+            Self::Inkling2Loop(r) => r.eval_last_logits(prompt_ids),
         }
     }
 
@@ -14055,6 +14383,10 @@ impl PackLlmRunner {
             Self::Gemma4(r) => r.generate_ids(prompt_ids, max_new_tokens, stop_on_eos),
             Self::QwenLlama(r) => r.generate_ids(prompt_ids, max_new_tokens, stop_on_eos),
             Self::Raon(r) => r.generate_ids(prompt_ids, max_new_tokens, stop_on_eos),
+            Self::MiniCpm5MoE(r) => r.generate_ids(prompt_ids, max_new_tokens, stop_on_eos),
+            Self::NemotronH(r) => r.generate_ids(prompt_ids, max_new_tokens, stop_on_eos),
+            Self::Qwen4MoE(r) => r.generate_ids(prompt_ids, max_new_tokens, stop_on_eos),
+            Self::Inkling2Loop(r) => r.generate_ids(prompt_ids, max_new_tokens, stop_on_eos),
         }
     }
 }
@@ -20922,7 +21254,13 @@ pub(crate) mod tests {
                     r.step_token_with_phase(1, 0, true, &mut npu_ns, DispatchPhase::Prefill),
                     r.step_token(2, 1, true, &mut npu_ns),
                 ),
-                PackLlmRunner::Raon(_) => unreachable!("Gemma4/Qwen3 trace test"),
+                PackLlmRunner::Raon(_)
+                | PackLlmRunner::MiniCpm5MoE(_)
+                | PackLlmRunner::NemotronH(_)
+                | PackLlmRunner::Qwen4MoE(_)
+                | PackLlmRunner::Inkling2Loop(_) => {
+                    unreachable!("Gemma4/Qwen3 trace test")
+                }
             };
             assert_eq!(prefill.unwrap().unwrap().len(), 512);
             assert_eq!(decode.unwrap().unwrap().len(), 512);
@@ -21860,7 +22198,12 @@ pub(crate) mod tests {
             TEST_MOCK_DEVICE.with(|d| *d.borrow_mut() = None);
             match runner.unwrap() {
                 PackLlmRunner::QwenLlama(mut r) => r.slot0_fingerprint(),
-                PackLlmRunner::Gemma4(_) | PackLlmRunner::Raon(_) => unreachable!("Qwen3 pack"),
+                PackLlmRunner::Gemma4(_)
+                | PackLlmRunner::Raon(_)
+                | PackLlmRunner::MiniCpm5MoE(_)
+                | PackLlmRunner::NemotronH(_)
+                | PackLlmRunner::Qwen4MoE(_)
+                | PackLlmRunner::Inkling2Loop(_) => unreachable!("Qwen3 pack"),
             }
         };
         let one = fingerprint(1);

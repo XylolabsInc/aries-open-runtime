@@ -27,7 +27,7 @@ use crate::pack_llm::{
     prefill_flush, prefill_stage_slots, prefill_upload, prompt_logits_buffer, read_host_f32,
     read_host_table, rms_norm_heads_inplace, rms_norm_into, run_prefill_pair, run_sharded_argmax,
     run_sharded_proj, run_sharded_proj_batched, run_with_dispatch_trace, runtime_build_info,
-    split_rows, top5_logits, validate_length, zeroed_f32, zeroed_rows,
+    split_rows, top5_logits, v_norm_heads_inplace, validate_length, zeroed_f32, zeroed_rows,
 };
 use crate::schema::{ArchFamily, XyloArch};
 
@@ -620,6 +620,11 @@ struct QwenLlamaPackConfig {
     residual_multiplier: f32,
     attention_multiplier: Option<f32>,
     logits_scaling: f32,
+    layer_rope_theta: Vec<f64>,
+    post_norm_eps: Option<f32>,
+    qk_scale_factor: Option<f32>,
+    output_multiplier: f32,
+    final_logit_softcapping: Option<f32>,
     attn_output_gate: bool,
     layer_types: Vec<String>,
     conv_l_cache: usize,
@@ -970,12 +975,76 @@ impl QwenLlamaPackConfig {
                 None => None,
             };
         let logits_scaling = positive_f32("logits_scaling", 1.0)?;
+        let layer_rope_theta: Vec<f64> = match v.get("layer_rope_theta") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(arr)) => arr
+                .iter()
+                .map(|x| {
+                    let t = x.as_f64().ok_or_else(|| {
+                        ExtRuntimeError::Validation(
+                            "layer_rope_theta entries must be numbers".into(),
+                        )
+                    })?;
+                    if !t.is_finite() || t < 0.0 {
+                        return Err(ExtRuntimeError::Validation(
+                            "layer_rope_theta entries must be finite and non-negative".into(),
+                        ));
+                    }
+                    Ok(t)
+                })
+                .collect::<Result<Vec<f64>>>()?,
+            Some(_) => {
+                return Err(ExtRuntimeError::Validation(
+                    "layer_rope_theta must be an array".into(),
+                ));
+            }
+        };
+        let post_norm_eps = match config_f64(v.get("post_norm_eps"), "post_norm_eps")? {
+            Some(val) => {
+                let s = val as f32;
+                if !(s > 0.0 && s.is_finite()) {
+                    return Err(ExtRuntimeError::Validation(
+                        "post_norm_eps must be finite and positive".into(),
+                    ));
+                }
+                Some(s)
+            }
+            None if arch.family == ArchFamily::MuseGlimmer => Some(1e-8),
+            None => None,
+        };
+        let qk_scale_factor = match config_f64(v.get("qk_scale_factor"), "qk_scale_factor")? {
+            Some(val) => {
+                let s = val as f32;
+                if !(s > 0.0 && s.is_finite()) {
+                    return Err(ExtRuntimeError::Validation(
+                        "qk_scale_factor must be finite and positive".into(),
+                    ));
+                }
+                Some(s)
+            }
+            None => None,
+        };
+        let output_multiplier = positive_f32("output_multiplier", 1.0)?;
+        let final_logit_softcapping =
+            match config_f64(v.get("final_logit_softcapping"), "final_logit_softcapping")? {
+                Some(val) => {
+                    let s = val as f32;
+                    if !(s > 0.0 && s.is_finite()) {
+                        return Err(ExtRuntimeError::Validation(
+                            "final_logit_softcapping must be finite and positive".into(),
+                        ));
+                    }
+                    Some(s)
+                }
+                None => None,
+            };
 
         let is_q35 = arch.family == ArchFamily::Qwen3_5;
-        let attn_output_gate = v
-            .get("attn_output_gate")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(is_q35);
+        let has_separate_attn_gate = has_proj_entry(reader, "layer_00_attn_gate_proj");
+        let attn_output_gate = !has_separate_attn_gate
+            && v.get("attn_output_gate")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(is_q35);
         let layer_types: Vec<String> = v
             .get("layer_types")
             .map(|value| serde_json::from_value(value.clone()))
@@ -1090,6 +1159,11 @@ impl QwenLlamaPackConfig {
             residual_multiplier,
             attention_multiplier,
             logits_scaling,
+            layer_rope_theta,
+            post_norm_eps,
+            qk_scale_factor,
+            output_multiplier,
+            final_logit_softcapping,
             attn_output_gate,
             layer_types,
             conv_l_cache,
@@ -1120,6 +1194,14 @@ impl QwenLlamaPackConfig {
             .is_some_and(|t| t == "sliding_attention")
     }
 
+    fn is_nope_layer(&self, l: usize) -> bool {
+        self.layer_rope_theta.get(l).is_some_and(|&t| t <= 0.0)
+    }
+
+    fn effective_post_norm_eps(&self) -> f32 {
+        self.post_norm_eps.unwrap_or(self.rms_norm_eps)
+    }
+
     fn sliding_window_for_layer(&self, l: usize) -> Option<usize> {
         if self.is_sliding_attn_layer(l) {
             self.sliding_window
@@ -1134,8 +1216,36 @@ impl QwenLlamaPackConfig {
     }
 
     fn attn_scale(&self) -> f32 {
-        self.attention_multiplier
-            .unwrap_or_else(|| (self.head_dim as f32).sqrt().recip())
+        if let Some(m) = self.attention_multiplier {
+            m
+        } else if let Some(s) = self.qk_scale_factor {
+            s * (self.head_dim as f32).sqrt().recip()
+        } else {
+            (self.head_dim as f32).sqrt().recip()
+        }
+    }
+
+    fn apply_logit_postproc(&self, logits: &mut [f32]) {
+        if self.logits_scaling != 1.0 {
+            let inv = self.logits_scaling.recip();
+            for v in logits.iter_mut() {
+                *v *= inv;
+            }
+        }
+        if self.output_multiplier != 1.0 {
+            let mul = self.output_multiplier;
+            for v in logits.iter_mut() {
+                *v *= mul;
+            }
+        }
+        if let Some(cap) = self.final_logit_softcapping
+            && cap > 0.0
+        {
+            let inv = cap.recip();
+            for v in logits.iter_mut() {
+                *v = cap * crate::portable_math::portable_tanh_f32(*v * inv);
+            }
+        }
     }
 
     fn sliding_rotary_dim(&self) -> usize {
@@ -1299,6 +1409,8 @@ struct FullAttnBlock {
     q_norm: Option<Vec<f32>>,
     k_norm: Option<Vec<f32>>,
     head_gate: Option<Vec<f32>>,
+    attn_gate_proj: Option<ShardedProj>,
+    attn_gate_bias: Option<Vec<f32>>,
     o_proj: ShardedProj,
     o_smooth_inv: Option<Vec<f32>>,
 }
@@ -1820,6 +1932,9 @@ impl QwenLlamaLayer {
                         v.push(vp);
                     }
                 }
+                if let Some(ref mut gate) = attn.attn_gate_proj {
+                    v.push(gate);
+                }
                 v.push(&mut attn.o_proj);
             }
         }
@@ -1878,6 +1993,8 @@ pub struct QwenLlamaPackRunner {
     lm_head: ShardedProj,
     rope: PartialRopeTable,
     rope_sliding: Option<PartialRopeTable>,
+    extra_ropes: Vec<PartialRopeTable>,
+    layer_extra_rope_idx: Vec<Option<usize>>,
     scratch: QwenLlamaScratch,
     ddr_allocated_bytes: u64,
     load_ms: f64,
@@ -1933,10 +2050,14 @@ impl QwenLlamaPackRunner {
             .ok_or_else(|| ExtRuntimeError::Validation("mxqpack missing xylo_arch".into()))?;
         if !matches!(
             arch.family,
-            ArchFamily::Qwen2_5 | ArchFamily::Qwen3 | ArchFamily::Qwen3_5 | ArchFamily::Llama3
+            ArchFamily::Qwen2_5
+                | ArchFamily::Qwen3
+                | ArchFamily::Qwen3_5
+                | ArchFamily::Llama3
+                | ArchFamily::MuseGlimmer
         ) {
             return Err(ExtRuntimeError::Validation(format!(
-                "expected Qwen2_5/Qwen3/Qwen3_5/Llama3 in {}, got {:?}",
+                "expected Qwen2_5/Qwen3/Qwen3_5/Llama3/MuseGlimmer in {}, got {:?}",
                 pack_path.display(),
                 arch.family
             )));
@@ -2091,6 +2212,13 @@ impl QwenLlamaPackRunner {
                         v: proj(&name("v_proj"), h, kv_dim)?,
                     }
                 };
+                let ag_name = name("attn_gate_proj");
+                let attn_gate_proj = if has_proj_entry(&reader, &ag_name) {
+                    Some(proj(&ag_name, h, q_dim)?)
+                } else {
+                    None
+                };
+                let attn_gate_bias = optional_tensor(&name("attn_gate_bias"), q_dim)?;
                 MixerBlock::FullAttn(FullAttnBlock {
                     qkv,
                     q_bias: optional_tensor(&name("q_bias"), cfg.q_proj_out_dim)?,
@@ -2105,6 +2233,8 @@ impl QwenLlamaPackRunner {
                             "attention head gate",
                         )?,
                     )?,
+                    attn_gate_proj,
+                    attn_gate_bias,
                     o_proj: proj(&name("o_proj"), q_dim, h)?,
                     o_smooth_inv: optional_tensor(&name("o_in_smooth_inv"), q_dim)?,
                 })
@@ -2264,6 +2394,58 @@ impl QwenLlamaPackRunner {
         } else {
             None
         };
+        let mut extra_ropes: Vec<PartialRopeTable> = Vec::new();
+        let mut extra_keys: Vec<(u64, usize)> = Vec::new();
+        let mut layer_extra_rope_idx: Vec<Option<usize>> = Vec::new();
+        if !cfg.layer_rope_theta.is_empty() {
+            layer_extra_rope_idx.resize(cfg.num_hidden_layers, None);
+            for (l, slot) in layer_extra_rope_idx.iter_mut().enumerate() {
+                let Some(&theta) = cfg.layer_rope_theta.get(l) else {
+                    continue;
+                };
+                if theta <= 0.0 {
+                    continue;
+                }
+                let is_sliding = cfg.is_sliding_attn_layer(l);
+                let default_theta = if is_sliding {
+                    cfg.sliding_rope_theta.unwrap_or(cfg.rope_theta)
+                } else {
+                    cfg.rope_theta
+                };
+                if (theta - default_theta).abs() <= 1e-9 {
+                    continue;
+                }
+                let rdim = if is_sliding {
+                    cfg.sliding_rotary_dim()
+                } else {
+                    cfg.rotary_dim()
+                };
+                let key = (theta.to_bits(), rdim);
+                if let Some(pos) = extra_keys.iter().position(|&k| k == key) {
+                    *slot = Some(pos);
+                } else {
+                    let table = PartialRopeTable::new(
+                        opts.max_seq_len,
+                        cfg.head_dim,
+                        rdim,
+                        theta,
+                        if is_sliding {
+                            cfg.sliding_rope_scaling
+                        } else {
+                            cfg.rope_scaling
+                        },
+                    )?;
+                    let idx = extra_ropes.len();
+                    extra_ropes.push(table);
+                    extra_keys.push(key);
+                    *slot = Some(idx);
+                }
+            }
+        }
+        let need_q_gate_buf = cfg.attn_output_gate
+            || layers
+                .iter()
+                .any(|l| matches!(&l.mixer, MixerBlock::FullAttn(a) if a.attn_gate_proj.is_some()));
         let scratch = QwenLlamaScratch {
             hidden: zeroed_f32(h, "hidden state")?,
             xn_raw: zeroed_f32(h, "normalized hidden state")?,
@@ -2271,7 +2453,7 @@ impl QwenLlamaPackRunner {
             qkv_buf: zeroed_f32(qkv_buf_len, "mixer projection output")?,
             q_split: zeroed_f32(q_dim, "query")?,
             q_gate: zeroed_f32(
-                if cfg.attn_output_gate { q_dim } else { 0 },
+                if need_q_gate_buf { q_dim } else { 0 },
                 "attention gate",
             )?,
             attn_buf: zeroed_f32(q_dim.max(gdn_dims.val_dim).max(h), "mixer output")?,
@@ -2317,6 +2499,8 @@ impl QwenLlamaPackRunner {
             lm_head,
             rope,
             rope_sliding,
+            extra_ropes,
+            layer_extra_rope_idx,
             scratch,
             ddr_allocated_bytes: alloc.total_allocated,
             load_ms,
@@ -2444,6 +2628,9 @@ impl QwenLlamaPackRunner {
                 )
             }
             ArchFamily::Qwen2_5 => format_qwen25_chat_prompt(user_prompt),
+            ArchFamily::MuseGlimmer => {
+                format_qwen_chat_prompt(user_prompt, thought_stub.unwrap_or(false))
+            }
             _ => format_qwen_chat_prompt(user_prompt, thought_stub.unwrap_or(true)),
         }
     }
@@ -2496,6 +2683,9 @@ impl QwenLlamaPackRunner {
         let sc = &mut self.scratch;
         self.embed_tokens
             .decode_row_scaled(token_id, self.cfg.embedding_multiplier, &mut sc.hidden);
+        if self.cfg.arch_family == ArchFamily::MuseGlimmer {
+            v_norm_heads_inplace(&mut sc.hidden[..h], h, eps);
+        }
 
         let n_layers = self.layers.len();
         let num_loops = self.cfg.num_loops.max(1);
@@ -2646,6 +2836,19 @@ impl QwenLlamaPackRunner {
                             )?;
                         }
                     }
+                    if let Some(ref ag) = attn.attn_gate_proj {
+                        run_sharded_proj::<TRACE>(
+                            ag,
+                            &sc.xn_rot,
+                            &self.opts.backend,
+                            self.dev.as_ref(),
+                            self.io.as_mut(),
+                            self.opts.timeout_ms,
+                            &mut sc.q_gate[..q_dim],
+                            npu_ns,
+                        )?;
+                        add_bias_inplace(&mut sc.q_gate[..q_dim], attn.attn_gate_bias.as_deref());
+                    }
 
                     let (q_raw, kv_rest) = sc.qkv_buf.split_at_mut(q_proj_dim);
                     let (k_part, v_rest) = kv_rest.split_at_mut(kv_dim);
@@ -2669,13 +2872,25 @@ impl QwenLlamaPackRunner {
 
                     if let Some(ref qn) = attn.q_norm {
                         rms_norm_heads_inplace(q_slice, qn, eps);
+                    } else if self.cfg.arch_family == ArchFamily::MuseGlimmer {
+                        v_norm_heads_inplace(q_slice, hd, eps);
                     }
                     if let Some(ref kn) = attn.k_norm {
                         rms_norm_heads_inplace(k_part, kn, eps);
+                    } else if self.cfg.arch_family == ArchFamily::MuseGlimmer {
+                        v_norm_heads_inplace(k_part, hd, eps);
                     }
-                    let rope_l = if self.cfg.is_sliding_attn_layer(l) { self.rope_sliding.as_ref().unwrap_or(&self.rope) } else { &self.rope };
-                    rope_l.apply_inplace(q_slice, pos);
-                    rope_l.apply_inplace(k_part, pos);
+                    if let Some(rope_l) = rope_for_layer(
+                        &self.cfg,
+                        &self.rope,
+                        self.rope_sliding.as_ref(),
+                        &self.extra_ropes,
+                        &self.layer_extra_rope_idx,
+                        l,
+                    ) {
+                        rope_l.apply_inplace(q_slice, pos);
+                        rope_l.apply_inplace(k_part, pos);
+                    }
                     state.kv().write_pos(pos, k_part, v_part);
                     state.kv().attend_into(
                         q_slice,
@@ -2687,7 +2902,7 @@ impl QwenLlamaPackRunner {
                         &mut sc.attn_buf[..q_dim],
                         kv_compact,
                     );
-                    if attn_output_gate {
+                    if attn_output_gate || attn.attn_gate_proj.is_some() {
                         for i in 0..q_dim {
                             sc.attn_buf[i] *= sigmoid_f32(sc.q_gate[i]);
                         }
@@ -2719,11 +2934,12 @@ impl QwenLlamaPackRunner {
                 }
             }
 
+            let post_eps = self.cfg.effective_post_norm_eps();
             add_post_norm_residual_rows(
                 &mut sc.hidden[..h],
                 &sc.o_buf[..h],
                 layer.post_op_norm.as_deref(),
-                eps,
+                post_eps,
                 res_mult,
                 &mut sc.xn_raw[..h],
             );
@@ -2793,7 +3009,7 @@ impl QwenLlamaPackRunner {
                 &mut sc.hidden[..h],
                 &sc.down_buf[..h],
                 layer.post_ffn_norm.as_deref(),
-                eps,
+                post_eps,
                 res_mult,
                 &mut sc.xn_raw[..h],
             );
@@ -2869,12 +3085,7 @@ impl QwenLlamaPackRunner {
             &mut self.scratch.logits,
             npu_ns,
         )?;
-        if self.cfg.logits_scaling != 1.0 {
-            let inv = self.cfg.logits_scaling.recip();
-            for v in &mut self.scratch.logits {
-                *v *= inv;
-            }
-        }
+        self.cfg.apply_logit_postproc(&mut self.scratch.logits);
         Ok(())
     }
 
@@ -2900,6 +3111,9 @@ impl QwenLlamaPackRunner {
                     }
                     MixerBlock::FullAttn(attn) => {
                         m = m.max(attn.o_proj.max_prefill_rows());
+                        if let Some(ref ag) = attn.attn_gate_proj {
+                            m = m.max(ag.max_prefill_rows());
+                        }
                         match &attn.qkv {
                             QkvProj::Fused(f) => m = m.max(f.max_prefill_rows()),
                             QkvProj::Separate { q, k, v } => {
@@ -3016,11 +3230,15 @@ impl QwenLlamaPackRunner {
             let mut act_rows = vec![0.0f32; c * inter];
 
             for (r, &tid) in chunk_ids.iter().enumerate() {
+                let row = &mut h_rows[r * h..(r + 1) * h];
                 self.embed_tokens.decode_row_scaled(
                     tid as usize,
                     self.cfg.embedding_multiplier,
-                    &mut h_rows[r * h..(r + 1) * h],
+                    row,
                 );
+                if self.cfg.arch_family == ArchFamily::MuseGlimmer {
+                    v_norm_heads_inplace(row, h, eps);
+                }
             }
 
             let _sc = &mut self.scratch;
@@ -3232,11 +3450,33 @@ impl QwenLlamaPackRunner {
                             }
                         };
 
-                        let mut q_gate_rows = if attn_output_gate {
-                            vec![0.0f32; c * q_dim]
-                        } else {
-                            Vec::new()
-                        };
+                        let mut q_gate_rows =
+                            if attn_output_gate || attn.attn_gate_proj.is_some() {
+                                vec![0.0f32; c * q_dim]
+                            } else {
+                                Vec::new()
+                            };
+                        if let Some(ref ag) = attn.attn_gate_proj {
+                            run_sharded_proj_batched::<TRACE>(
+                                ag,
+                                c,
+                                &xn_rot_rows,
+                                &self.opts.backend,
+                                self.dev.as_ref(),
+                                self.io.as_mut(),
+                                self.opts.timeout_ms,
+                                &mut q_gate_rows,
+                                npu_ns,
+                            )?;
+                            if let Some(ref b) = attn.attn_gate_bias {
+                                for r in 0..c {
+                                    add_bias_inplace(
+                                        &mut q_gate_rows[r * q_dim..(r + 1) * q_dim],
+                                        Some(b),
+                                    );
+                                }
+                            }
+                        }
                         let mut q_split_rows = if attn_output_gate {
                             vec![0.0f32; c * q_dim]
                         } else {
@@ -3279,13 +3519,25 @@ impl QwenLlamaPackRunner {
 
                             if let Some(ref qn) = attn.q_norm {
                                 rms_norm_heads_inplace(q_slice, qn, eps);
+                            } else if self.cfg.arch_family == ArchFamily::MuseGlimmer {
+                                v_norm_heads_inplace(q_slice, hd, eps);
                             }
                             if let Some(ref kn) = attn.k_norm {
                                 rms_norm_heads_inplace(k_part, kn, eps);
+                            } else if self.cfg.arch_family == ArchFamily::MuseGlimmer {
+                                v_norm_heads_inplace(k_part, hd, eps);
                             }
-                            let rope_l = if self.cfg.is_sliding_attn_layer(l) { self.rope_sliding.as_ref().unwrap_or(&self.rope) } else { &self.rope };
-                            rope_l.apply_inplace(q_slice, pos);
-                            rope_l.apply_inplace(k_part, pos);
+                            if let Some(rope_l) = rope_for_layer(
+                                &self.cfg,
+                                &self.rope,
+                                self.rope_sliding.as_ref(),
+                                &self.extra_ropes,
+                                &self.layer_extra_rope_idx,
+                                l,
+                            ) {
+                                rope_l.apply_inplace(q_slice, pos);
+                                rope_l.apply_inplace(k_part, pos);
+                            }
                             state.kv().write_pos(pos, k_part, v_part);
                         }
                         let sw = self.cfg.sliding_window_for_layer(l);
@@ -3325,7 +3577,7 @@ impl QwenLlamaPackRunner {
                         }
                         for r in 0..c {
                             let attn_r = &mut attn_rows[r * q_dim..(r + 1) * q_dim];
-                            if attn_output_gate {
+                            if attn_output_gate || attn.attn_gate_proj.is_some() {
                                 let qg = &q_gate_rows[r * q_dim..(r + 1) * q_dim];
                                 for i in 0..q_dim {
                                     attn_r[i] *= sigmoid_f32(qg[i]);
@@ -3356,11 +3608,12 @@ impl QwenLlamaPackRunner {
                     }
                 }
 
+                let post_eps = self.cfg.effective_post_norm_eps();
                 add_post_norm_residual_rows(
                     &mut h_rows,
                     &o_rows,
                     layer.post_op_norm.as_deref(),
-                    eps,
+                    post_eps,
                     res_mult,
                     &mut xn_raw_rows,
                 );
@@ -3510,7 +3763,7 @@ impl QwenLlamaPackRunner {
                     &mut h_rows,
                     &down_rows,
                     layer.post_ffn_norm.as_deref(),
-                    eps,
+                    post_eps,
                     res_mult,
                     &mut xn_raw_rows,
                 );
@@ -3592,6 +3845,8 @@ impl QwenLlamaPackRunner {
             loop_final_norm,
             rope,
             rope_sliding,
+            extra_ropes,
+            layer_extra_rope_idx,
             scratch,
             ..
         } = self;
@@ -3688,6 +3943,8 @@ impl QwenLlamaPackRunner {
             layers,
             rope,
             rope_sliding: rope_sliding.as_ref(),
+            extra_ropes,
+            layer_extra_rope_idx,
             final_norm,
             loop_final_norm: loop_final_norm.as_deref(),
             prompt_len: prompt_ids.len(),
@@ -4109,6 +4366,7 @@ enum QwenBuf {
     Mix,
     K,
     V,
+    Gate,
     Attn,
     O,
     Gu,
@@ -4128,6 +4386,7 @@ impl PrefillChunk<QwenBuf> for QwenPrefillChunk {
             QwenBuf::Mix => &mut self.mix_rows,
             QwenBuf::K => &mut self.k_rows,
             QwenBuf::V => &mut self.v_rows,
+            QwenBuf::Gate => &mut self.q_gate_rows,
             QwenBuf::Attn => &mut self.attn_rows,
             QwenBuf::O => &mut self.o_rows,
             QwenBuf::Gu => &mut self.gu_rows,
@@ -4176,6 +4435,30 @@ impl QwenPrefillChunk {
     }
 }
 
+/// Resolve the RoPE table for `layer`, returning `None` for NoPE layers (`layer_rope_theta[l] <= 0`).
+fn rope_for_layer<'a>(
+    cfg: &QwenLlamaPackConfig,
+    rope: &'a PartialRopeTable,
+    rope_sliding: Option<&'a PartialRopeTable>,
+    extra_ropes: &'a [PartialRopeTable],
+    layer_extra_rope_idx: &[Option<usize>],
+    l: usize,
+) -> Option<&'a PartialRopeTable> {
+    if cfg.is_nope_layer(l) {
+        return None;
+    }
+    if let Some(Some(idx)) = layer_extra_rope_idx.get(l) {
+        return extra_ropes.get(*idx);
+    }
+    if cfg.is_sliding_attn_layer(l)
+        && let Some(rs) = rope_sliding
+    {
+        Some(rs)
+    } else {
+        Some(rope)
+    }
+}
+
 /// Read-only model state used by the host phases of overlapped prefill.
 struct QwenPrefillHost<'a> {
     cfg: &'a QwenLlamaPackConfig,
@@ -4187,6 +4470,8 @@ struct QwenPrefillHost<'a> {
     layers: &'a [QwenLlamaLayer],
     rope: &'a PartialRopeTable,
     rope_sliding: Option<&'a PartialRopeTable>,
+    extra_ropes: &'a [PartialRopeTable],
+    layer_extra_rope_idx: &'a [Option<usize>],
     final_norm: &'a [f32],
     loop_final_norm: Option<&'a [f32]>,
     prompt_len: usize,
@@ -4210,11 +4495,15 @@ impl QwenPrefillHost<'_> {
         if k == 0 {
             let rows = zeroed_rows(&mut st.h_rows, c * h);
             for (r, &tid) in prompt_ids[st.start..st.start + c].iter().enumerate() {
+                let row = &mut rows[r * h..(r + 1) * h];
                 self.embed_tokens.decode_row_scaled(
                     tid as usize,
                     self.cfg.embedding_multiplier,
-                    &mut rows[r * h..(r + 1) * h],
+                    row,
                 );
+                if self.cfg.arch_family == ArchFamily::MuseGlimmer {
+                    v_norm_heads_inplace(row, h, self.cfg.rms_norm_eps);
+                }
             }
             self.pre_layer(st, 0);
             return Ok(());
@@ -4251,12 +4540,13 @@ impl QwenPrefillHost<'_> {
             0 => self.mixer(st, phys_l, layer, &mut states[log_l], sc),
             1 => {
                 let eps = self.cfg.rms_norm_eps;
+                let post_eps = self.cfg.effective_post_norm_eps();
                 zeroed_rows(&mut st.xn_raw_rows, c * h);
                 add_post_norm_residual_rows(
                     &mut st.h_rows,
                     &st.o_rows,
                     layer.post_op_norm.as_deref(),
-                    eps,
+                    post_eps,
                     self.cfg.residual_multiplier,
                     &mut st.xn_raw_rows,
                 );
@@ -4276,7 +4566,7 @@ impl QwenPrefillHost<'_> {
                     &mut st.h_rows,
                     &st.down_rows,
                     layer.post_ffn_norm.as_deref(),
-                    self.cfg.rms_norm_eps,
+                    self.cfg.effective_post_norm_eps(),
                     self.cfg.residual_multiplier,
                     &mut st.xn_raw_rows,
                 );
@@ -4427,19 +4717,25 @@ impl QwenPrefillHost<'_> {
                     };
                     if let Some(ref qn) = attn.q_norm {
                         rms_norm_heads_inplace(q_slice, qn, eps);
+                    } else if self.cfg.arch_family == ArchFamily::MuseGlimmer {
+                        v_norm_heads_inplace(q_slice, hd, eps);
                     }
                     if let Some(ref kn) = attn.k_norm {
                         rms_norm_heads_inplace(k_part, kn, eps);
+                    } else if self.cfg.arch_family == ArchFamily::MuseGlimmer {
+                        v_norm_heads_inplace(k_part, hd, eps);
                     }
-                    let rope_l = if self.cfg.is_sliding_attn_layer(l)
-                        && let Some(rs) = self.rope_sliding
-                    {
-                        rs
-                    } else {
-                        self.rope
-                    };
-                    rope_l.apply_inplace(q_slice, pos);
-                    rope_l.apply_inplace(k_part, pos);
+                    if let Some(rope_l) = rope_for_layer(
+                        self.cfg,
+                        self.rope,
+                        self.rope_sliding,
+                        self.extra_ropes,
+                        self.layer_extra_rope_idx,
+                        l,
+                    ) {
+                        rope_l.apply_inplace(q_slice, pos);
+                        rope_l.apply_inplace(k_part, pos);
+                    }
                     kv.write_pos(pos, k_part, v_part);
                 }
                 let attn_rows = zeroed_rows(&mut st.attn_rows, c * q_dim);
@@ -4462,10 +4758,16 @@ impl QwenPrefillHost<'_> {
                 );
                 for r in 0..c {
                     let attn_r = &mut attn_rows[r * q_dim..(r + 1) * q_dim];
-                    if gated {
+                    if gated || attn.attn_gate_proj.is_some() {
                         let qg = &st.q_gate_rows[r * q_dim..(r + 1) * q_dim];
-                        for i in 0..q_dim {
-                            attn_r[i] *= sigmoid_f32(qg[i]);
+                        if let Some(ref b) = attn.attn_gate_bias {
+                            for i in 0..q_dim {
+                                attn_r[i] *= sigmoid_f32(qg[i] + b[i]);
+                            }
+                        } else {
+                            for i in 0..q_dim {
+                                attn_r[i] *= sigmoid_f32(qg[i]);
+                            }
                         }
                     }
                     if let Some(ref gate_w) = attn.head_gate {
@@ -4617,14 +4919,20 @@ fn qwen_prefill_jobs(layers: &[QwenLlamaLayer], k: usize) -> Vec<PrefillJob<'_, 
                     job(z, QwenBuf::XnRot, QwenBuf::K),
                 ],
             },
-            MixerBlock::FullAttn(attn) => match &attn.qkv {
-                QkvProj::Fused(qkv) => vec![job(qkv, QwenBuf::XnRot, QwenBuf::Mix)],
-                QkvProj::Separate { q, k, v } => vec![
-                    job(q, QwenBuf::XnRot, QwenBuf::Mix),
-                    job(k, QwenBuf::XnRot, QwenBuf::K),
-                    job(v, QwenBuf::XnRot, QwenBuf::V),
-                ],
-            },
+            MixerBlock::FullAttn(attn) => {
+                let mut jobs = match &attn.qkv {
+                    QkvProj::Fused(qkv) => vec![job(qkv, QwenBuf::XnRot, QwenBuf::Mix)],
+                    QkvProj::Separate { q, k, v } => vec![
+                        job(q, QwenBuf::XnRot, QwenBuf::Mix),
+                        job(k, QwenBuf::XnRot, QwenBuf::K),
+                        job(v, QwenBuf::XnRot, QwenBuf::V),
+                    ],
+                };
+                if let Some(ref ag) = attn.attn_gate_proj {
+                    jobs.push(job(ag, QwenBuf::XnRot, QwenBuf::Gate));
+                }
+                jobs
+            }
         },
         1 => {
             let proj = match &layer.mixer {
@@ -4961,6 +5269,20 @@ pub(crate) mod tests {
                 kind: EntryKind::MxqSubgraph,
                 meta: None,
                 data,
+            }
+        }
+
+        pub(crate) fn raw_bytes(name: impl Into<String>, data: Vec<u8>) -> Self {
+            let len = data.len() as u64;
+            Self::raw_tensor(name, HostTensorDtype::RawBytes, vec![len], data)
+        }
+
+        pub(crate) fn config_json(name: impl Into<String>, value: &serde_json::Value) -> Self {
+            Self {
+                name: name.into(),
+                kind: EntryKind::Config,
+                meta: None,
+                data: serde_json::to_vec(value).expect("serialize config json"),
             }
         }
 
@@ -7143,6 +7465,173 @@ pub(crate) mod tests {
             );
         }
         assert!(step_logits.iter().all(|v| v.is_finite()));
+
+        let mut r_chunk = QwenLlamaPackRunner::load(
+            &pack.0,
+            PackLlmOptions {
+                backend: PackBackend::CpuSim,
+                max_seq_len: 32,
+                prefill_overlap: false,
+                ..PackLlmOptions::default()
+            },
+        )
+        .unwrap();
+        let chunk_xns = r_chunk
+            .forward_prompt_batched_chunked::<false>(&prompt_ids, true, &mut ns, 3)
+            .unwrap();
+        let mut chunk_logits = Vec::with_capacity(prompt_ids.len() * vocab);
+        for xn in chunk_xns {
+            r_chunk.scratch.xn_rot.copy_from_slice(&xn);
+            r_chunk.compute_logits::<false>(&mut ns).unwrap();
+            chunk_logits.extend_from_slice(&r_chunk.scratch.logits);
+        }
+        assert_eq!(chunk_logits, step_logits);
+
+        let mut r_ov = QwenLlamaPackRunner::load(
+            &pack.0,
+            PackLlmOptions {
+                backend: PackBackend::CpuSim,
+                max_seq_len: 32,
+                prefill_overlap: true,
+                ..PackLlmOptions::default()
+            },
+        )
+        .unwrap();
+        let ov_xns = r_ov
+            .forward_prompt_batched_overlap::<false>(&prompt_ids, true, &mut ns, 3)
+            .unwrap();
+        let mut ov_logits = Vec::with_capacity(prompt_ids.len() * vocab);
+        for xn in ov_xns {
+            r_ov.scratch.xn_rot.copy_from_slice(&xn);
+            r_ov.compute_logits::<false>(&mut ns).unwrap();
+            ov_logits.extend_from_slice(&r_ov.scratch.logits);
+        }
+        assert_eq!(ov_logits, step_logits);
+    }
+
+    #[test]
+    fn muse_glimmer_swa_nope_sandwich_and_softcap_prefill_matches_step_token() {
+        let (h, inter, n_heads, n_kv, hd, vocab) = (64usize, 128usize, 2usize, 1usize, 32usize, 64usize);
+        let q_dim = n_heads * hd;
+        let kv_dim = n_kv * hd;
+        let embed: Vec<f32> = (0..vocab * h)
+            .map(|i| (((i * 31 + 7) % 101) as f32 - 50.0) * 0.025)
+            .collect();
+        let ones_h = vec![1.0f32; h];
+        let post_op: Vec<f32> = (0..h).map(|i| 0.85 + (i % 7) as f32 * 0.04).collect();
+        let post_ffn: Vec<f32> = (0..h).map(|i| 0.90 + (i % 5) as f32 * 0.03).collect();
+        let build_varied_i8_mxq = |ic: usize, oc: usize, seed: u64| -> Vec<u8> {
+            let n_oc_blocks = oc.div_ceil(64);
+            let n_ic_blocks = ic.div_ceil(64);
+            let mut s = seed ^ 0x517c_c1b7_2722_0a95;
+            let mut weg_bytes = vec![0u8; n_oc_blocks * n_ic_blocks * 64 * 64];
+            for b in &mut weg_bytes {
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                *b = ((((s >> 48) as i32 % 127) - 63) as i8) as u8;
+            }
+            let mut prm_bytes = vec![0u8; n_oc_blocks * 512];
+            for blk in 0..n_oc_blocks {
+                let base = blk * 512;
+                for lane in 0..64 {
+                    prm_bytes[base + 192 + lane] = 1;
+                    prm_bytes[base + 320 + lane] = 1;
+                }
+                prm_bytes[base + 496] = 15;
+            }
+            build_synthetic_i8_mxq(ic, oc, &weg_bytes, &prm_bytes, &[0.05])
+        };
+        let cfg = json!({
+            "architectures": ["MuseGlimmerForConditionalGeneration"],
+            "model_type": "muse_glimmer",
+            "text_config": {
+                "model_type": "muse_glimmer_text",
+                "hidden_size": h,
+                "intermediate_size": inter,
+                "num_hidden_layers": 2,
+                "num_attention_heads": n_heads,
+                "num_key_value_heads": n_kv,
+                "head_dim": hd,
+                "vocab_size": vocab,
+                "rms_norm_eps": 1e-5,
+                "post_norm_eps": 1e-8,
+                "qk_scale_factor": 3.87,
+                "output_multiplier": 0.19611613513818404,
+                "final_logit_softcapping": 20.0,
+                "sliding_window": 3,
+                "layer_rope_theta": [500000.0, 0],
+                "layer_types": ["sliding_attention", "full_attention"],
+                "rope_parameters": {
+                    "rope_theta": 500000.0,
+                    "rope_type": "default"
+                }
+            }
+        });
+        let entries = vec![
+            SynthEntry::tensor("embed_tokens", vec![vocab as u64, h as u64], &embed),
+            SynthEntry::tensor("layer_00_input_layernorm", vec![h as u64], &ones_h),
+            SynthEntry::mxq("layer_00_qkv_proj.mxq", build_varied_i8_mxq(h, q_dim + 2 * kv_dim, 0x5101)),
+            SynthEntry::mxq("layer_00_attn_gate_proj.mxq", build_varied_i8_mxq(h, q_dim, 0x5111)),
+            SynthEntry::mxq("layer_00_o_proj.mxq", build_varied_i8_mxq(q_dim, h, 0x5102)),
+            SynthEntry::tensor("layer_00_post_operator_norm", vec![h as u64], &post_op),
+            SynthEntry::tensor("layer_00_post_attention_layernorm", vec![h as u64], &ones_h),
+            SynthEntry::mxq("layer_00_gate_up_proj.mxq", build_varied_i8_mxq(h, 2 * inter, 0x5103)),
+            SynthEntry::mxq("layer_00_down_proj.mxq", build_varied_i8_mxq(inter, h, 0x5104)),
+            SynthEntry::tensor("layer_00_post_ffn_norm", vec![h as u64], &post_ffn),
+            SynthEntry::tensor("layer_01_input_layernorm", vec![h as u64], &ones_h),
+            SynthEntry::mxq("layer_01_qkv_proj.mxq", build_varied_i8_mxq(h, q_dim + 2 * kv_dim, 0x5105)),
+            SynthEntry::mxq("layer_01_attn_gate_proj.mxq", build_varied_i8_mxq(h, q_dim, 0x5112)),
+            SynthEntry::mxq("layer_01_o_proj.mxq", build_varied_i8_mxq(q_dim, h, 0x5106)),
+            SynthEntry::tensor("layer_01_post_operator_norm", vec![h as u64], &post_op),
+            SynthEntry::tensor("layer_01_post_attention_layernorm", vec![h as u64], &ones_h),
+            SynthEntry::mxq("layer_01_gate_up_proj.mxq", build_varied_i8_mxq(h, 2 * inter, 0x5107)),
+            SynthEntry::mxq("layer_01_down_proj.mxq", build_varied_i8_mxq(inter, h, 0x5108)),
+            SynthEntry::tensor("layer_01_post_ffn_norm", vec![h as u64], &post_ffn),
+            SynthEntry::tensor("final_norm", vec![h as u64], &ones_h),
+            SynthEntry::mxq("lm_head.mxq", build_varied_i8_mxq(h, vocab, 0x5109)),
+        ];
+        let pack = write_synthetic_pack(ArchFamily::MuseGlimmer, cfg, 64, &entries);
+        let prompt_ids: Vec<u32> = vec![1, 5, 11, 17, 23, 29, 31, 37];
+
+        // Load through PackLlmRunner to verify top-level ArchFamily::MuseGlimmer dispatch.
+        let mut unified = PackLlmRunner::load(
+            &pack.0,
+            PackLlmOptions {
+                backend: PackBackend::CpuSim,
+                max_seq_len: 32,
+                ..PackLlmOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(unified.arch_family(), ArchFamily::MuseGlimmer);
+        let unified_logits = unified.eval_prompt_logits(&prompt_ids).unwrap();
+        assert_eq!(unified_logits.len(), prompt_ids.len() * vocab);
+        assert!(unified_logits.iter().all(|&v| v.is_finite() && v.abs() < 20.0));
+
+        let mut r_step = QwenLlamaPackRunner::load(
+            &pack.0,
+            PackLlmOptions {
+                backend: PackBackend::CpuSim,
+                max_seq_len: 32,
+                ..PackLlmOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(!r_step.cfg.is_nope_layer(0));
+        assert!(r_step.cfg.is_nope_layer(1));
+        assert_eq!(r_step.cfg.effective_post_norm_eps(), 1e-8);
+        let mut step_logits = Vec::with_capacity(prompt_ids.len() * vocab);
+        let mut ns = 0u64;
+        for (pos, &tid) in prompt_ids.iter().enumerate() {
+            step_logits.extend_from_slice(
+                &r_step
+                    .step_token(tid as usize, pos, true, &mut ns)
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        assert_eq!(unified_logits, step_logits);
 
         let mut r_chunk = QwenLlamaPackRunner::load(
             &pack.0,

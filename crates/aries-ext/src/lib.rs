@@ -19,13 +19,18 @@ pub mod expert_cache;
 pub(crate) mod host_simd;
 pub mod mesh;
 pub mod mma;
+pub mod moe_dispatch;
 pub mod multimodal_pack;
 pub mod ops;
+pub mod pack_inkling2_loop;
 pub mod pack_llm;
+pub mod pack_minicpm5;
 pub mod pack_mm;
+pub mod pack_nemotron_h;
 pub mod pack_onnx;
 pub mod pack_probe;
 pub mod pack_qwen;
+pub mod pack_qwen4_moe;
 pub mod pack_raon;
 pub mod portable_math;
 pub mod schema;
@@ -48,6 +53,10 @@ pub use mesh::{CardPartition, MAX_MESH_CARDS, MeshCoordinator, MeshPlan};
 pub use mma::{
     extract_xylo_ext_from_archive, extract_xylo_ext_from_bytes, extract_xylo_ext_from_file,
 };
+pub use moe_dispatch::{
+    MoeActivation, MoeBankMeta, MoeExpertBank, MoeExpertGroup, MoeGroupMeta, MoeLayerDispatch,
+    MoeLayerMeta, MoeRouter, MoeScratch, RouterScoring,
+};
 pub use multimodal_pack::{
     AudioPackEncoder, EncodedAudioOutput, EncodedVisionOutput, MultimodalPackFamily,
     MultimodalPromptSplice, MultimodalSpecialTokens, VisionPackEncoder,
@@ -57,12 +66,15 @@ pub use ops::{
     AriesSubgraphRunner, HybridGraphExecutor, PrePostProcessor, RoutedExpert, SubgraphRunner,
     YoloDetection,
 };
+pub use pack_inkling2_loop::{Inkling2LoopPackConfig, Inkling2LoopPackRunner};
 pub use pack_llm::{
     ArenaArgs, DispatchPhase, Gemma4PackRunner, LoadPoint, PackBackend, PackGenReport,
     PackLlmOptions, PackLlmRunner, PlacementTrace, format_gemma4_chat_prompt, runtime_build_info,
     trace_pack_placement, with_cpu_sim_device_order,
 };
+pub use pack_minicpm5::{MiniCpm5MoEPackConfig, MiniCpm5MoEPackRunner};
 pub use pack_mm::Gemma4MmEncoder;
+pub use pack_nemotron_h::{NemotronHBlockKind, NemotronHPackConfig, NemotronHPackRunner};
 pub use pack_onnx::{
     ONNX_PACK_PLAN_ENTRY, ONNX_PACK_PLAN_VERSION, OnnxPackInferResult, OnnxPackOp, OnnxPackOpKind,
     OnnxPackOutput, OnnxPackPlan, OnnxPackRunner, OnnxPackTensorInfo, PackFusedAct, PackPadMode,
@@ -74,6 +86,9 @@ pub use pack_probe::{
 pub use pack_qwen::{
     QwenLlamaPackRunner, current_llama3_chat_date, format_llama3_chat_prompt,
     format_llama3_chat_prompt_with_date, format_qwen_chat_prompt, format_qwen25_chat_prompt,
+};
+pub use pack_qwen4_moe::{
+    PLE_INT2_SIDECAR_HEADER_BYTES, PLE_INT2_SIDECAR_MAGIC, Qwen4MoEPackConfig, Qwen4MoEPackRunner,
 };
 pub use pack_raon::RaonPackRunner;
 pub use schema::{

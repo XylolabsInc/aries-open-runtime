@@ -366,6 +366,9 @@ enum Command {
         /// Maximum KV sequence length
         #[arg(long, default_value_t = 2048)]
         max_seq_len: usize,
+        /// Optional external Host PLE INT2-b32 sidecar file (`Q4PLE2B0`) for `qwen4_moe` packs
+        #[arg(long, value_name = "PATH")]
+        ple_file: Option<PathBuf>,
         /// Print JSON report
         #[arg(long)]
         json: bool,
@@ -1776,6 +1779,7 @@ fn main() -> ExitCode {
             dispatch_trace,
             banks,
             max_seq_len,
+            ple_file,
             json,
             verbose,
         } => {
@@ -1810,6 +1814,7 @@ fn main() -> ExitCode {
                     dispatch_trace,
                     banks,
                     max_seq_len,
+                    ple_file,
                     json,
                     verbose,
                 )
@@ -2947,6 +2952,7 @@ fn cmd_pack_llm(
     dispatch_trace: Option<PathBuf>,
     banks: usize,
     max_seq_len: usize,
+    ple_file: Option<PathBuf>,
     json: bool,
     verbose: bool,
 ) -> Result<(), String> {
@@ -2972,6 +2978,7 @@ fn cmd_pack_llm(
         dispatch_trace,
         mock_exec_us: mock_npu_us,
         kv_compact,
+        ple_file,
         ..PackLlmOptions::default()
     };
 
