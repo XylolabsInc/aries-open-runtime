@@ -23789,6 +23789,91 @@ pub(crate) mod tests {
         ));
     }
 
+    #[test]
+    fn every_pack_load_dma_keeps_ddr_when_its_stop_fails() {
+        use crate::archive::{FLAG_HAS_A16_ACTIVATIONS, FLAG_HAS_BATCHED_PREFILL};
+        use crate::pack_qwen::tests::write_synthetic_pack_full;
+
+        // A head-only Gemma pack exercises the full loader with a small relocated @INB image.
+        const WIDTH: usize = 64;
+        const VOCAB: usize = 512;
+        let cfg = json!({
+            "model_name": "synthetic-dma-load-sweep",
+            "hidden_size": WIDTH, "intermediate_size": WIDTH, "vocab_size": VOCAB,
+            "num_hidden_layers": 0, "layer_types": [],
+            "num_attention_heads": 2, "num_key_value_heads": 1, "num_global_key_value_heads": 1,
+            "head_dim": 32, "global_head_dim": 32, "sliding_window": 16,
+            "sliding_rope_theta": 10_000.0, "full_rope_theta": 1_000_000.0,
+            "full_partial_rotary_factor": 0.5, "rms_norm_eps": 1e-6, "final_logit_softcapping": 30.0,
+        });
+        let head = build_synthetic_gemm_variants_global8_mxq(
+            WIDTH as u32,
+            VOCAB as u32,
+            &[1; WIDTH * VOCAB],
+            &synthetic_gemm_params(VOCAB, 30),
+            &[0.002; VOCAB],
+            &[4, 8],
+            (0, "decode_m1", CoreMode::Global8),
+            "planar_tile_major",
+            0x10_0000,
+            true,
+        );
+        let pack = write_synthetic_pack_full(
+            ArchFamily::Gemma4,
+            cfg,
+            false,
+            None,
+            &[
+                SynthEntry::tensor(
+                    "embed_tokens",
+                    vec![VOCAB as u64, WIDTH as u64],
+                    &[1.0; WIDTH * VOCAB],
+                ),
+                SynthEntry::tensor("final_norm", vec![WIDTH as u64], &[1.0; WIDTH]),
+                SynthEntry::mxq("lm_head.mxq", head),
+            ],
+            &[FEATURE_A16_S8S8_V1, FEATURE_BATCHED_GEMM_V1],
+            FLAG_HAS_A16_ACTIVATIONS | FLAG_HAS_BATCHED_PREFILL,
+        );
+        let load = |mock: &Arc<MockDevice>| {
+            TEST_MOCK_DEVICE.with(|device| *device.borrow_mut() = Some(mock.clone()));
+            let runner = PackLlmRunner::load(
+                &pack.0,
+                PackLlmOptions {
+                    backend: PackBackend::Mock,
+                    max_seq_len: 32,
+                    ..PackLlmOptions::default()
+                },
+            );
+            TEST_MOCK_DEVICE.with(|device| *device.borrow_mut() = None);
+            runner
+        };
+        let baseline = Arc::new(MockDevice::with_strict_dma());
+        drop(load(&baseline).unwrap());
+        let stats = baseline.stats();
+        let transfers = (stats.dma_writes + stats.dma_reads) as usize;
+        assert!(transfers > 0);
+        assert_eq!(stats.ddr_free_count, stats.ddr_alloc_count);
+
+        for completed in 0..transfers {
+            let mock = Arc::new(MockDevice::with_strict_dma());
+            mock.fail_dma_stop_after(completed);
+            let err = load(&mock)
+                .err()
+                .unwrap_or_else(|| panic!("load DMA {completed} should fail"));
+            assert!(
+                matches!(&err, ExtRuntimeError::Ioctl(e) if e.dma_uncertain()),
+                "load DMA {completed}: {err}"
+            );
+            let stats = mock.stats();
+            assert_eq!(stats.dma_writes + stats.dma_reads, completed as u64);
+            assert_eq!(stats.dma_inflight, 1);
+            assert_eq!(mock.ddr_free_attempts(), 0);
+            assert_eq!(stats.ddr_free_count, 0);
+            assert_eq!(mock.active_ddr_allocations() as u64, stats.ddr_alloc_count);
+        }
+    }
+
     /// A dispatch whose completion cannot be confirmed keeps its cores locked and its DDR
     /// allocated through runner teardown, which still drops every device reference so the device
     /// can close; once a later wait confirms completion, teardown releases them as usual. The
