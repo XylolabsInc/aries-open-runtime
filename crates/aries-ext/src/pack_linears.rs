@@ -14,7 +14,9 @@
 //! name, `u32` rows, `u32` K, then `rows * K` `f32`. Reply: `b"LNRS"`, `u32` rows, `u32` N, then
 //! `rows * N` `f32`; on error `b"LNER"`, `u32` length and the UTF-8 message. A zero-length name
 //! asks for the list of projections as JSON (`b"LNLS"`, `u32` length, the JSON). All integers
-//! and floats are little-endian.
+//! and floats are little-endian. An unknown name or a wrong K gets an error reply, and the next
+//! request is served. A stream that ends inside a request, a bad tag or an impossible size is an
+//! error, and serving stops.
 
 #![deny(unsafe_code)]
 
@@ -438,11 +440,9 @@ impl LinearsPack {
             .get(name)
             .ok_or_else(|| ExtRuntimeError::Validation(format!("no projection {name}")))?;
         let (k, n) = (self.linears[i].entry.k, self.linears[i].entry.n);
-        if x.len() != rows * k || y.len() != rows * n {
+        if rows.checked_mul(k) != Some(x.len()) || rows.checked_mul(n) != Some(y.len()) {
             return Err(ExtRuntimeError::Validation(format!(
-                "{name}: {rows} rows need {} inputs and {} outputs, got {} and {}",
-                rows * k,
-                rows * n,
+                "{name}: {rows} rows need {k} inputs and {n} outputs each, got {} and {}",
                 x.len(),
                 y.len()
             )));
@@ -563,15 +563,48 @@ fn read_u32(r: &mut impl Read) -> std::io::Result<u32> {
     Ok(u32::from_le_bytes(b))
 }
 
-fn read_f32s(r: &mut impl Read, n: usize) -> std::io::Result<Vec<f32>> {
-    let mut raw = vec![0u8; n * 4];
-    r.read_exact(&mut raw)?;
+/// Read a request's tag; `None` when the stream ends between requests. An end inside the tag is an
+/// error like one anywhere else in a request.
+fn read_tag(r: &mut impl Read) -> std::io::Result<Option<[u8; 4]>> {
+    let mut tag = [0u8; 4];
+    loop {
+        match r.read(&mut tag[..1]) {
+            Ok(0) => return Ok(None),
+            Ok(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    r.read_exact(&mut tag[1..])?;
+    Ok(Some(tag))
+}
+
+/// Read `bytes` bytes of `f32`. The buffer grows with the data that arrives, so a request that
+/// declares more than it sends cannot allocate the declared size.
+fn read_f32s(r: &mut impl Read, bytes: u64) -> std::io::Result<Vec<f32>> {
+    let mut raw = Vec::new();
+    if r.take(bytes).read_to_end(&mut raw)? as u64 != bytes {
+        return Err(std::io::ErrorKind::UnexpectedEof.into());
+    }
     Ok(raw
         .as_chunks::<4>()
         .0
         .iter()
         .map(|b| f32::from_le_bytes(*b))
         .collect())
+}
+
+/// Skip the payload of a refused request, so that the next one can be read.
+fn skip(r: &mut impl Read, bytes: u64) -> std::io::Result<()> {
+    if std::io::copy(&mut r.take(bytes), &mut std::io::sink())? != bytes {
+        return Err(std::io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(())
+}
+
+fn write_error(w: &mut impl Write, e: &ExtRuntimeError) -> std::io::Result<()> {
+    let msg = e.to_string().into_bytes();
+    write_frame(w, b"LNER", &[msg.len() as u32], &msg)
 }
 
 fn write_frame(
@@ -598,12 +631,9 @@ pub fn serve(
     let io_err = |e: std::io::Error| ExtRuntimeError::Validation(format!("linears stream: {e}"));
     let mut served = 0u64;
     loop {
-        let mut tag = [0u8; 4];
-        match input.read_exact(&mut tag) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(served),
-            Err(e) => return Err(io_err(e)),
-        }
+        let Some(tag) = read_tag(input).map_err(io_err)? else {
+            return Ok(served);
+        };
         if &tag != b"LNRQ" {
             return Err(ExtRuntimeError::Validation(format!(
                 "linears stream: bad request tag {tag:?}"
@@ -616,7 +646,7 @@ pub fn serve(
             write_frame(output, b"LNLS", &[json.len() as u32], &json).map_err(io_err)?;
             continue;
         }
-        if name_len > 4096 {
+        if name_len > MAX_NAME_BYTES {
             return Err(ExtRuntimeError::Validation(
                 "linears stream: name too long".into(),
             ));
@@ -624,22 +654,39 @@ pub fn serve(
         let mut name = vec![0u8; name_len];
         input.read_exact(&mut name).map_err(io_err)?;
         let name = String::from_utf8_lossy(&name).into_owned();
-        let rows = read_u32(input).map_err(io_err)? as usize;
-        let k = read_u32(input).map_err(io_err)? as usize;
-        let x = read_f32s(input, rows * k).map_err(io_err)?;
-        let n = pack
-            .index
-            .get(&name)
-            .map(|&i| (pack.linears[i].entry.k, pack.linears[i].entry.n));
-        let result = match n {
-            Some((pk, _)) if pk != k => Err(ExtRuntimeError::Validation(format!(
-                "{name}: K = {k}, expected {pk}"
+        let rows = read_u32(input).map_err(io_err)?;
+        let k = read_u32(input).map_err(io_err)?;
+        // Check the header before the payload is read.
+        let known = match pack.index.get(&name) {
+            Some(&i) if pack.linears[i].entry.k == k as usize => Ok(pack.linears[i].entry.n),
+            Some(&i) => Err(ExtRuntimeError::Validation(format!(
+                "{name}: K = {k}, expected {}",
+                pack.linears[i].entry.k
             ))),
-            Some((_, n)) => {
-                let mut y = vec![0.0f32; rows * n];
-                pack.run(&name, rows, &x, &mut y).map(|()| (n, y))
-            }
             None => Err(ExtRuntimeError::Validation(format!("no projection {name}"))),
+        };
+        let Some(bytes) = (u64::from(rows) * u64::from(k)).checked_mul(4) else {
+            let e = ExtRuntimeError::Validation(format!(
+                "linears stream: {rows} rows of K = {k} is not a possible size"
+            ));
+            write_error(output, &e).map_err(io_err)?;
+            return Err(e);
+        };
+        let result = match known {
+            Ok(n) => {
+                let x = read_f32s(input, bytes).map_err(io_err)?;
+                (rows as usize)
+                    .checked_mul(n)
+                    .ok_or_else(|| ExtRuntimeError::Validation(format!("{name}: {rows} rows")))
+                    .and_then(|len| {
+                        let mut y = vec![0.0f32; len];
+                        pack.run(&name, rows as usize, &x, &mut y).map(|()| (n, y))
+                    })
+            }
+            Err(e) => {
+                skip(input, bytes).map_err(io_err)?;
+                Err(e)
+            }
         };
         match result {
             Ok((n, y)) => {
@@ -647,13 +694,10 @@ pub fn serve(
                 for v in &y {
                     bytes.extend_from_slice(&v.to_le_bytes());
                 }
-                write_frame(output, b"LNRS", &[rows as u32, n as u32], &bytes).map_err(io_err)?;
+                write_frame(output, b"LNRS", &[rows, n as u32], &bytes).map_err(io_err)?;
                 served += 1;
             }
-            Err(e) => {
-                let msg = e.to_string().into_bytes();
-                write_frame(output, b"LNER", &[msg.len() as u32], &msg).map_err(io_err)?;
-            }
+            Err(e) => write_error(output, &e).map_err(io_err)?,
         }
     }
 }
@@ -790,5 +834,83 @@ mod tests {
         lp.run("a", 2, &[0.5; 120], &mut a).unwrap();
         lp.run("b", 2, &[0.5; 120], &mut b).unwrap();
         assert!(a.iter().zip(&b).all(|(a, b)| a + 2.5 == *b));
+    }
+
+    fn request(name: &str, rows: u32, k: u32, values: usize) -> Vec<u8> {
+        let mut r = b"LNRQ".to_vec();
+        r.extend((name.len() as u32).to_le_bytes());
+        r.extend(name.as_bytes());
+        r.extend(rows.to_le_bytes());
+        r.extend(k.to_le_bytes());
+        r.extend(std::iter::repeat_n(0.5f32.to_le_bytes(), values).flatten());
+        r
+    }
+
+    /// Serve `input` on the simulator: the result and the tags of the replies.
+    fn exchange(input: &[u8]) -> (Result<u64>, Vec<String>) {
+        let p = pack(json!([proj("a")]), vec![]);
+        let mut lp = load(&p, PackBackend::CpuSim).1.unwrap();
+        let mut out = Vec::new();
+        let result = serve(&mut lp, &mut &input[..], &mut out);
+        let (mut tags, mut at) = (Vec::new(), 0);
+        while at < out.len() {
+            let word = |i: usize| {
+                u32::from_le_bytes(out[at + 4 * i..at + 4 * i + 4].try_into().unwrap()) as usize
+            };
+            let tag = String::from_utf8(out[at..at + 4].to_vec()).unwrap();
+            at += if tag == "LNRS" {
+                12 + 4 * word(1) * word(2)
+            } else {
+                8 + word(1)
+            };
+            tags.push(tag);
+        }
+        assert_eq!(at, out.len());
+        (result, tags)
+    }
+
+    #[test]
+    fn serve_answers_a_refused_request_and_goes_on() {
+        let good = request("a", 2, 60, 120);
+        for refused in [request("x", 3, 7, 21), request("a", 2, 61, 122)] {
+            let stream = [good.clone(), refused, good.clone()].concat();
+            let (result, tags) = exchange(&stream);
+            assert_eq!(result.unwrap(), 2);
+            assert_eq!(tags, ["LNRS", "LNER", "LNRS"]);
+        }
+        let (result, tags) = exchange(&[request("a", 0, 60, 0), good].concat());
+        assert_eq!((result.unwrap(), tags.len()), (2, 2));
+    }
+
+    #[test]
+    fn serve_reports_a_stream_cut_anywhere_inside_a_request() {
+        let good = request("a", 1, 60, 60);
+        assert_eq!(exchange(&good).0.unwrap(), 1);
+        for cut in 1..good.len() {
+            let stream = [&good[..], &good[..cut]].concat();
+            let (result, tags) = exchange(&stream);
+            assert!(result.is_err(), "cut after {cut} bytes");
+            assert_eq!(tags, ["LNRS"], "cut after {cut} bytes");
+        }
+    }
+
+    #[test]
+    fn serve_refuses_impossible_sizes_without_allocating_them() {
+        let max = u32::MAX;
+        // More than 2^64 bytes: an error reply, then the end.
+        for name in ["a", "x"] {
+            let (result, tags) = exchange(&request(name, max, max, 0));
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("not a possible size")
+            );
+            assert_eq!(tags, ["LNER"]);
+        }
+        // About 1 TB declared, four values sent: the stream is cut.
+        for k in [60, 61] {
+            assert!(exchange(&request("a", max, k, 4)).0.is_err());
+        }
     }
 }
