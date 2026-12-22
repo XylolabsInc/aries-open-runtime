@@ -1394,6 +1394,35 @@ mod tests {
     }
 
     #[test]
+    fn raw_inference_dma_panic_keeps_its_core_lease() {
+        let path =
+            std::env::temp_dir().join(format!("aries-raw-dma-panic-{}.mxq", std::process::id()));
+        write_test_mxq(&path, 256);
+        for completed in [0, 1] {
+            let mock = Arc::new(MockDevice::with_strict_dma());
+            let runtime = AriesRuntime::from_device(mock.clone());
+            let model = runtime.load_mxq(&path, Some(CoreMode::Single)).unwrap();
+            let fault = DmaFault::Panic;
+            fault.arm(&mock, completed);
+            fault.expect_failure(|| model.infer_raw(&[0; 192]));
+            assert_eq!(mock.stats().infer_count, completed as u64);
+            assert_eq!(mock.stats().dma_inflight, 1);
+            let scheduler = CoreScheduler::new(mock.clone());
+            assert!(matches!(
+                scheduler.acquire(CoreMode::Single),
+                Err(RuntimeError::Ioctl(aries_ioctl::IoctlError::CoreBusy))
+            ));
+            drop(model);
+            drop(runtime);
+            assert!(matches!(
+                scheduler.acquire(CoreMode::Single),
+                Err(RuntimeError::Ioctl(aries_ioctl::IoctlError::CoreBusy))
+            ));
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn infer_raw_with_timeout_poisons_model_and_retains_core_lease_on_wait_timeout() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
