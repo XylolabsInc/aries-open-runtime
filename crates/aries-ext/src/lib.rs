@@ -71,6 +71,7 @@ pub use pack_onnx::{
     ONNX_PACK_PLAN_ENTRY, ONNX_PACK_PLAN_VERSION, OnnxPackInferResult, OnnxPackOp, OnnxPackOpKind,
     OnnxPackOutput, OnnxPackPlan, OnnxPackRunner, OnnxPackTensorInfo, PackFusedAct, PackPadMode,
 };
+pub use pack_llm::core_steps::{CoreStep, CoreStepRecord, run_core_steps};
 pub use pack_probe::{
     ProbeDdrRegion, ProbeDispatch, ProbeImem, ProbeOptions, ProbeRecord, ProbeReport,
     ProbeShardPlacement, probe_pack_projections,

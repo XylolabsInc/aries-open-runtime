@@ -275,33 +275,53 @@ impl ShardedProj {
             assert_eq!(cq, None, "one-row dispatch does not use a CQ");
             let wave = next.fetch_add(1, Ordering::Relaxed) % addresses.len();
             let (input, output) = addresses[wave];
-            let sh = &cpu.shards[wave];
-            let sim = sh.cpu_sim.as_ref().expect("CpuSim projection");
-            let mut bytes = vec![0; sh.in_bytes];
-            mem.read(input, &mut bytes);
-            let mut codes = vec![0.0; sh.n];
-            if sh.in_is_16 {
-                let x: Vec<_> = bytes
-                    .as_chunks::<128>()
-                    .0
-                    .iter()
-                    .flat_map(|tile| {
-                        (0..64).map(|i| decode_a16_s8s8_lane(tile[i] as i8, tile[64 + i] as i8))
-                    })
-                    .take(if sh.w6 { 2 * sh.k } else { sh.k })
-                    .collect();
-                sim.run_a16_into(&x, &[], 1.0, &mut codes);
-            } else {
-                let x: Vec<_> = bytes.into_iter().map(|b| b as i8).collect();
-                sim.run_i8_into(&x, &[], 1.0, &mut codes);
-            }
-            let mut raw = vec![0; sh.out_bytes];
-            for (i, &code) in codes.iter().enumerate() {
-                for (offset, byte) in code_bytes(i, code as i32, sh.out_is_16) {
-                    raw[offset] = byte;
-                }
-            }
-            mem.write(output, &raw);
+            run_shard(&cpu.shards[wave], input, output, mem);
         })
     }
+}
+
+/// One shard's addresses on the mock and its simulator, for `pack-cores`.
+pub(super) struct MockShard {
+    pub(super) input: u64,
+    pub(super) output: u64,
+    pub(super) cpu: ResidentSubgraph,
+}
+
+pub(super) fn mock_run_shard(s: &MockShard, mem: &mut aries_ioctl::MockMemorySpace) {
+    run_shard(&s.cpu, s.input, s.output, mem);
+}
+
+/// Read a shard's staged input from mock DDR, run its simulator to integer codes and store them.
+fn run_shard(
+    sh: &ResidentSubgraph,
+    input: u64,
+    output: u64,
+    mem: &mut aries_ioctl::MockMemorySpace,
+) {
+    let sim = sh.cpu_sim.as_ref().expect("CpuSim projection");
+    let mut bytes = vec![0; sh.in_bytes];
+    mem.read(input, &mut bytes);
+    let mut codes = vec![0.0; sh.n];
+    if sh.in_is_16 {
+        let x: Vec<_> = bytes
+            .as_chunks::<128>()
+            .0
+            .iter()
+            .flat_map(|tile| {
+                (0..64).map(|i| decode_a16_s8s8_lane(tile[i] as i8, tile[64 + i] as i8))
+            })
+            .take(if sh.w6 { 2 * sh.k } else { sh.k })
+            .collect();
+        sim.run_a16_into(&x, &[], 1.0, &mut codes);
+    } else {
+        let x: Vec<_> = bytes.into_iter().map(|b| b as i8).collect();
+        sim.run_i8_into(&x, &[], 1.0, &mut codes);
+    }
+    let mut raw = vec![0; sh.out_bytes];
+    for (i, &code) in codes.iter().enumerate() {
+        for (offset, byte) in code_bytes(i, code as i32, sh.out_is_16) {
+            raw[offset] = byte;
+        }
+    }
+    mem.write(output, &raw);
 }

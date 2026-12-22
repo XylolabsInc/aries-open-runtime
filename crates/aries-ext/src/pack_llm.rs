@@ -42,6 +42,7 @@ use crate::archive::{
 use crate::error::{ExtRuntimeError, Result};
 use crate::schema::ArchFamily;
 
+pub(crate) mod core_steps;
 mod dispatch_trace;
 pub(crate) mod m1_probe;
 pub use dispatch_trace::DispatchPhase;

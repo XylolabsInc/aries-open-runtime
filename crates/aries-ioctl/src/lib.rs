@@ -80,3 +80,14 @@ mod tests {
         dev.unlock_cores(grant.selection).expect("unlock cluster 0");
     }
 }
+
+/// `CLOCK_MONOTONIC` in seconds: the clock of Python's `time.monotonic()` on Linux.
+pub fn monotonic_seconds() -> f64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid timespec for the call to fill.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    ts.tv_sec as f64 + ts.tv_nsec as f64 / 1e9
+}

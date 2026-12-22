@@ -257,6 +257,27 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Keep a chosen subset of the local cores busy with one projection, for a set time per step,
+    /// to read the card's power per busy core. Prints one JSON line per step.
+    PackCores {
+        /// Path to a .mxqpack whose projection has one program per local core
+        pack: PathBuf,
+        /// Projection base name
+        #[arg(long, default_value = "lm_head")]
+        name: String,
+        /// Steps, one per line: label|shard,shard,...|seconds (no shards = loaded idle)
+        #[arg(long)]
+        steps: PathBuf,
+        #[arg(long, default_value = "/dev/aries0")]
+        device: PathBuf,
+        /// Use MockDevice, which computes from the staged input using CpuSim
+        #[arg(long)]
+        mock: bool,
+        #[arg(long, default_value_t = 4)]
+        banks: usize,
+        #[arg(long, default_value_t = 5000)]
+        timeout_ms: u32,
+    },
     /// Run a compiled .mxqpack LLM (Gemma 4, Qwen2.5, Qwen3, Qwen3.5, Llama 3) on MLA100 silicon, --mock, or --cpu-sim
     PackLlm {
         /// Path to the .mxqpack bundle
@@ -1745,6 +1766,46 @@ fn main() -> ExitCode {
             },
             json,
         ),
+        Command::PackCores {
+            pack,
+            name,
+            steps,
+            device,
+            mock,
+            banks,
+            timeout_ms,
+        } => {
+            let run = || -> Result<(), String> {
+                let text = std::fs::read_to_string(&steps)
+                    .map_err(|e| format!("reading {}: {e}", steps.display()))?;
+                let steps = text
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                    .map(aries_ext::CoreStep::parse)
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| e.to_string())?;
+                let backend = if mock {
+                    aries_ext::PackBackend::Mock
+                } else {
+                    aries_ext::PackBackend::Device(device)
+                };
+                aries_ext::run_core_steps(&pack, &name, &backend, banks, timeout_ms, &steps, |r| {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "index": r.index, "label": r.label, "shards": r.shards,
+                            "cores": r.cores, "weight_banks": r.weight_banks, "t_start": r.t_start, "t_end": r.t_end,
+                            "dispatches": r.dispatches, "npu_s": r.npu_s,
+                            "program_bytes": r.program_bytes, "checked": r.checked,
+                        })
+                    );
+                    Ok(())
+                })
+                .map_err(|e| e.to_string())
+            };
+            run()
+        }
         Command::PackLlm {
             pack,
             prompt,

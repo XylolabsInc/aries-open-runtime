@@ -238,6 +238,11 @@ fn try_zeroed(len: usize, what: &str) -> Result<Vec<f32>> {
     Ok(v)
 }
 
+/// The probe's default one-row input, shared with `pack-cores`.
+pub(crate) fn probe_input(k: usize) -> Result<Vec<f32>> {
+    input_rows(1, k, 20_261_219)
+}
+
 fn input_rows(rows: usize, k: usize, seed: u64) -> Result<Vec<f32>> {
     let len = rows
         .checked_mul(k)
