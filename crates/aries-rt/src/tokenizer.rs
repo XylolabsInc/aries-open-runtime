@@ -798,6 +798,18 @@ impl SimpleTokenizer {
             }
             SplitMode::Raon => {
                 while !plain.is_empty() {
+                    // Groups of three from the right: count a run of digits once, not once per group.
+                    let digits = plain.chars().take_while(|c| c.is_numeric()).count();
+                    let mut group = raon_digit_group(digits);
+                    for _ in 0..digits.div_ceil(3) {
+                        let end = plain.char_indices().nth(group).map_or(plain.len(), |x| x.0);
+                        self.encode_piece_opts(&plain[..end], out, allow_added)?;
+                        plain = &plain[end..];
+                        group = 3;
+                    }
+                    if digits > 0 {
+                        continue;
+                    }
                     let len = split_len_raon(plain);
                     self.encode_piece_opts(&plain[..len], out, allow_added)?;
                     plain = &plain[len..];
@@ -1653,6 +1665,15 @@ fn scan_raon_word(s: &str) -> usize {
     end
 }
 
+/// Digits in the first group of a run of `digits`: 1 to 3, so that the rest divides by 3.
+fn raon_digit_group(digits: usize) -> usize {
+    if digits.is_multiple_of(3) {
+        3
+    } else {
+        digits % 3
+    }
+}
+
 /// Match KRAFTON `Raon-1-nano` Split regex.
 fn split_len_raon(s: &str) -> usize {
     let is_nl = |c: char| matches!(c, '\r' | '\n');
@@ -1702,9 +1723,7 @@ fn split_len_raon(s: &str) -> usize {
                 break;
             }
         }
-        let rem = ends.len() % 3;
-        let take = if rem == 0 { 3 } else { rem };
-        return ends[take - 1];
+        return ends[raon_digit_group(ends.len()) - 1];
     }
 
     // Branch 4: ` ?[^\s\p{L}\p{N}]+[\r\n/]*`
@@ -1987,6 +2006,28 @@ mod tests {
             }
             assert_eq!(pieces, expected, "{text} include_marks={marks}");
         }
+    }
+
+    #[test]
+    fn raon_long_digit_runs_take_linear_time() {
+        let mut file = fixture();
+        let vocab: serde_json::Map<_, _> = byte_alphabet()
+            .into_iter()
+            .enumerate()
+            .map(|(byte, symbol)| (symbol.to_string(), json!(byte)))
+            .chain([("12".into(), json!(256)), ("23".into(), json!(257))])
+            .collect();
+        file["model"] = json!({"type": "BPE", "vocab": vocab, "merges": [["1", "2"], ["2", "3"]]});
+        file["added_tokens"] = json!([]);
+        file["pre_tokenizer"]["pretokenizers"][0]["pattern"]["Regex"] = json!(RAON);
+        let tok = tokenizer(file);
+        // Groups 1|231|231: the merges show where they end.
+        assert_eq!(tok.encode("1231231").unwrap(), [49, 257, 49, 257, 49]);
+        assert_eq!(tok.encode("12a123").unwrap(), [256, 97, 256, 51]);
+        let start = std::time::Instant::now();
+        // When every group counted the rest of the run again, a release build took 18 s.
+        assert_eq!(tok.encode(&"7".repeat(200_000)).unwrap().len(), 200_000);
+        assert!(start.elapsed() < std::time::Duration::from_secs(10));
     }
 
     #[test]
