@@ -3240,6 +3240,9 @@ impl MxqMemoryPlan {
     /// Fast-path costs a single lock-free `AtomicU64::load(Acquire)` per core (zero DMA calls on
     /// repeated single-model runs), while guaranteeing zero IMEM clobbering when multiple models
     /// (e.g. VLM vision + text, ASR encoder + decoder) are concurrently resident on the same card.
+    ///
+    /// Uploads only to the cores that a lease on `core_seq` holds. A file can have programs for
+    /// more clusters or cores than one run takes, and those may be running another model.
     pub fn ensure_imem_active(
         &self,
         device: &dyn AriesDevice,
@@ -3258,9 +3261,9 @@ impl MxqMemoryPlan {
 
         let tag = ImemTracker::make_tag(model_uid, u32::MAX);
         for blob in &self.static_imem {
-            let other_core =
-                self.replicated && imem_addr_to_core_seq(blob.imem_addr) != Some(core_seq);
-            if other_core || (named.is_some() && in_variant(blob.imem_addr)) {
+            if !self.leases_imem(blob.imem_addr, core_seq)
+                || (named.is_some() && in_variant(blob.imem_addr))
+            {
                 continue;
             }
             if blob.always_reload || !tracker.is_resident(blob.imem_addr, tag) {
@@ -3273,7 +3276,9 @@ impl MxqMemoryPlan {
         };
         // Without a named variant, the static blobs win and the cores that only variants use keep
         // the variant that ran last. On a first use they start with the lowest variant.
-        let wanted = |b: &&PinnedImemBlob| named.is_some() || !in_static(b.imem_addr);
+        let wanted = |b: &&PinnedImemBlob| {
+            self.leases_imem(b.imem_addr, core_seq) && (named.is_some() || !in_static(b.imem_addr))
+        };
         if named.is_none()
             && entries
                 .iter()
@@ -3289,6 +3294,20 @@ impl MxqMemoryPlan {
             }
         }
         Ok(())
+    }
+
+    /// True if a lease on `core_seq`, taken for this plan's topology, holds the core whose program
+    /// memory is at `imem_addr`. Each replica has its own program for exactly one core.
+    fn leases_imem(&self, imem_addr: u64, core_seq: usize) -> bool {
+        let Some(seq) = imem_addr_to_core_seq(imem_addr) else {
+            return !self.replicated;
+        };
+        match self.topology {
+            _ if self.replicated => seq == core_seq,
+            ScheduleTopology::GlobalAll => true,
+            ScheduleTopology::ClusterPool(_) => seq / 5 == core_seq / 5,
+            ScheduleTopology::SingleCorePool(_) => seq == core_seq,
+        }
     }
 
     pub fn translate_addr(&self, compiled_addr: u64) -> u64 {

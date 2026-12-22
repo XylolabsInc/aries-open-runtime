@@ -3522,6 +3522,107 @@ mod tests {
         }
     }
 
+    /// `archive` has programs for `cores` in `mode`, but a run leases only one of them. The run must
+    /// upload its own program and leave the core that another runtime holds alone.
+    fn assert_a_run_uploads_only_to_its_leased_cores(
+        archive: &aries_mxq::MxqArchive,
+        mode: CoreMode,
+        cores: [usize; 2],
+        variants: &[Option<u32>],
+    ) {
+        const FOREIGN: [u8; 64] = [0xEE; 64];
+        let pool = |cores: &[usize]| match mode {
+            CoreMode::Global4 => ScheduleTopology::ClusterPool(cores.to_vec()),
+            _ => ScheduleTopology::SingleCorePool(cores.to_vec()),
+        };
+        for &variant in variants {
+            for [mine, other] in [cores, [cores[1], cores[0]]] {
+                let mock = Arc::new(MockDevice::new());
+                let tracker = Arc::new(memory::ImemTracker::new());
+                let profile = Arc::new(StageProfile::default());
+                let plan =
+                    MxqMemoryPlan::load(mock.clone(), archive, mode, 1, &tracker, profile).unwrap();
+                assert!(plan.ping_pong_pool().is_none());
+                assert_eq!(plan.replica_count(), 1);
+                assert_eq!(plan.topology, pool(&cores));
+                let scheduler =
+                    CoreScheduler::new(mock.clone()).with_imem_tracker(Arc::clone(&tracker));
+
+                let other_runtime = CoreScheduler::new(mock.clone());
+                let theirs = other_runtime
+                    .acquire_topology(mode, &pool(&[other]))
+                    .unwrap();
+                let addr = memory::core_seq_to_imem_addr(other).unwrap();
+                mock.dma_write(addr, &FOREIGN).unwrap();
+                let run = |core: usize| {
+                    let lease = scheduler.acquire_topology(mode, &pool(&[core])).unwrap();
+                    assert_eq!(lease.primary_core(), core);
+                    plan.ensure_imem_active(mock.as_ref(), variant, core, 1, &tracker)
+                        .unwrap();
+                };
+                for _ in 0..2 {
+                    run(mine);
+                    assert_ne!(read_imem(&mock, mine), [0; 64]);
+                    assert_eq!(read_imem(&mock, other), FOREIGN, "{mode} {variant:?}");
+                }
+                drop(theirs);
+                run(other);
+                assert_ne!(read_imem(&mock, other), FOREIGN, "{mode} {variant:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_run_uploads_static_programs_only_to_its_leased_cores() {
+        let raw = mxq_load_fault_fixture(write_relocatable_test_mxq);
+        for (mode, cores) in [(CoreMode::Global4, [0, 5]), (CoreMode::Single, [1, 8])] {
+            let mut archive = aries_mxq::MxqArchive::parse(&raw).unwrap();
+            let bundle = &mut archive.bundles[0];
+            bundle.has_dynamic_seq = true; // Disable ping-pong.
+            // Give the program of the first core and its patches a second location.
+            let [first, second] = cores.map(|core| memory::core_seq_to_imem_addr(core).unwrap());
+            for blob in &mut bundle.static_blobs {
+                let own = |l: &&aries_mxq::TargetLocation| {
+                    l.core_mode() == Some(mode) && l.npu_addr == first
+                };
+                if let Some(&location) = blob.locations.iter().find(own) {
+                    blob.locations.push(aries_mxq::TargetLocation {
+                        cluster_id: 2,
+                        npu_addr: second,
+                        ..location
+                    });
+                }
+            }
+            for group in &mut bundle.reloc_groups {
+                let own = group.target_blobs.iter().find(|t| t.blob_addr == first);
+                if let Some(mut target) = own.cloned() {
+                    target.blob_addr = second;
+                    group.target_blobs.push(target);
+                }
+            }
+            assert_a_run_uploads_only_to_its_leased_cores(&archive, mode, cores, &[None]);
+        }
+    }
+
+    #[test]
+    fn a_run_uploads_variant_programs_only_to_its_leased_cores() {
+        let raw = mxq_load_fault_fixture(|path| write_ax31_light_bundle(path.parent().unwrap()));
+        let mut archive = aries_mxq::MxqArchive::parse(&raw).unwrap();
+        // Turn the programs of both clusters into Global4 programs.
+        for blob in &mut archive.bundles[0].instruction_blobs {
+            for location in blob.locations.iter_mut().filter(|l| l.is_internal_imem()) {
+                location.mode_mask = 0x03;
+            }
+        }
+        let variants = [None, Some(0), Some(1)];
+        assert_a_run_uploads_only_to_its_leased_cores(
+            &archive,
+            CoreMode::Global4,
+            [0, 5],
+            &variants,
+        );
+    }
+
     #[test]
     fn ping_pong_imem_recovers_after_a_batched_bar4_upload_fails() {
         let raw = mxq_load_fault_fixture(write_relocatable_test_mxq);
