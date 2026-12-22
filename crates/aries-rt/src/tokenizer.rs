@@ -6,11 +6,11 @@
 use crate::error::{Result, RuntimeError};
 use serde::Deserialize;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::path::Path;
-
-mod nfc;
+use unicode_normalization_alignments::UnicodeNormalization;
 
 const QWEN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const QWEN35: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
@@ -314,6 +314,7 @@ pub struct SimpleTokenizer {
     pieces: HashMap<u32, Vec<u8>>,
     ranks: HashMap<(u32, u32), (usize, u32)>,
     added: Vec<(String, u32)>,
+    normalized_added: NormalizedAdded,
     alphabet: [char; 256],
     split_mode: SplitMode,
     nfc: bool,
@@ -324,6 +325,43 @@ pub struct SimpleTokenizer {
     byte_fallback_ids: Option<[u32; 256]>,
     sp_prepend_first: bool,
     sp_strip_leading_space: bool,
+}
+
+/// NFC with the crate, and so the Unicode version, that Hugging Face `tokenizers` uses.
+fn to_nfc(text: &str) -> String {
+    text.nfc().map(|(c, _)| c).collect()
+}
+
+/// `added_tokens` with `normalized: true`, such as the gene names of cellgemma: looked for in the
+/// normalized text between the other added tokens, the leftmost and then longest one first.
+#[derive(Clone, Debug, Default)]
+struct NormalizedAdded {
+    /// Content to ID and `special`.
+    ids: HashMap<String, (u32, bool)>,
+    /// Distinct content lengths in bytes, longest first.
+    lengths: Vec<usize>,
+}
+
+impl NormalizedAdded {
+    fn insert(&mut self, content: String, id: u32, special: bool) {
+        if let Err(at) = self.lengths.binary_search_by(|l| content.len().cmp(l)) {
+            self.lengths.insert(at, content.len());
+        }
+        self.ids.insert(content, (id, special));
+    }
+
+    /// Position, length and ID of the first one in `text`.
+    fn find(&self, text: &str, specials: bool) -> Option<(usize, usize, u32)> {
+        if self.ids.is_empty() {
+            return None;
+        }
+        text.char_indices().find_map(|(at, _)| {
+            self.lengths.iter().find_map(|&len| {
+                let &(id, special) = self.ids.get(text.get(at..at + len)?)?;
+                (specials || !special).then_some((at, len, id))
+            })
+        })
+    }
 }
 
 impl SimpleTokenizer {
@@ -525,6 +563,7 @@ impl SimpleTokenizer {
             ranks.insert((id(a)?, id(b)?), (rank, id(&format!("{a}{b}"))?));
         }
         let mut added = Vec::new();
+        let mut normalized_added = NormalizedAdded::default();
         let mut special_bos: [Option<u32>; 3] = [None; 3];
         let mut gemma4_special_bos: Option<u32> = None;
         for t in raw.added_tokens {
@@ -553,6 +592,10 @@ impl SimpleTokenizer {
             }
             if !t.normalized {
                 added.push((t.content, t.id));
+            } else if nfc {
+                normalized_added.insert(to_nfc(&t.content), t.id, t.special);
+            } else {
+                normalized_added.insert(t.content, t.id, t.special);
             }
         }
         let sp_prepend_first = sp_bpe
@@ -577,6 +620,7 @@ impl SimpleTokenizer {
             pieces,
             ranks,
             added,
+            normalized_added,
             alphabet,
             split_mode,
             nfc,
@@ -598,7 +642,7 @@ impl SimpleTokenizer {
         self.pieces.keys().copied().max().unwrap_or(0)
     }
 
-    /// Encode text. Tokenizers with an NFC normalizer require NFC input.
+    /// Encode text. A tokenizer with an NFC normalizer normalizes it first, between special tokens.
     pub fn encode(&self, text: &str) -> Result<Vec<u32>> {
         self.encode_with_bos(text, self.bos)
     }
@@ -616,11 +660,17 @@ impl SimpleTokenizer {
         if text.is_empty() {
             return Ok(tokens);
         }
-        if self.nfc && !nfc::is_nfc(text) {
-            return Err(unsupported("input text requires NFC normalization"));
-        }
-        self.encode_plain_with_split(text, &mut tokens, false)?;
+        self.encode_normalized(&self.normalize(text), &mut tokens, false, false)?;
         Ok(tokens)
+    }
+
+    /// The `normalizer` of `tokenizer.json`: NFC, or none.
+    fn normalize<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        if self.nfc && !text.is_ascii() {
+            Cow::Owned(to_nfc(text))
+        } else {
+            Cow::Borrowed(text)
+        }
     }
 
     fn encode_with_bos(&self, mut text: &str, mut bos_prefix: Option<u32>) -> Result<Vec<u32>> {
@@ -650,22 +700,8 @@ impl SimpleTokenizer {
             {
                 tokens.push(bos);
             }
-            if self.nfc && !nfc::is_nfc(plain) {
-                return Err(unsupported("input text requires NFC normalization"));
-            }
-            if at_start
-                && self.sp_prepend_first
-                && !plain.is_empty()
-                && !plain.starts_with(' ')
-                && !plain.starts_with('\u{2581}')
-            {
-                let mut prefixed = String::with_capacity(plain.len() + 1);
-                prefixed.push(' ');
-                prefixed.push_str(plain);
-                self.encode_plain_with_split(&prefixed, &mut tokens, true)?;
-            } else {
-                self.encode_plain_with_split(plain, &mut tokens, true)?;
-            }
+            let plain = &*self.normalize(plain);
+            self.encode_normalized(plain, &mut tokens, at_start, true)?;
             at_start = false;
             if let Some((pos, std::cmp::Reverse(len), id)) = next {
                 tokens.push(id);
@@ -676,6 +712,31 @@ impl SimpleTokenizer {
         }
         tokens.extend(bos_prefix);
         Ok(tokens)
+    }
+
+    /// Encode normalized text without `added` tokens. `specials` allows special added tokens in it.
+    fn encode_normalized(
+        &self,
+        mut text: &str,
+        out: &mut Vec<u32>,
+        at_start: bool,
+        specials: bool,
+    ) -> Result<()> {
+        let mut prepend = at_start && self.sp_prepend_first;
+        while !text.is_empty() {
+            let next = self.normalized_added.find(text, specials);
+            let (plain, rest) = text.split_at(next.map_or(text.len(), |x| x.0));
+            if prepend && !plain.is_empty() && !plain.starts_with([' ', '\u{2581}']) {
+                self.encode_plain_with_split(&format!(" {plain}"), out, specials)?;
+            } else {
+                self.encode_plain_with_split(plain, out, specials)?;
+            }
+            prepend = false;
+            let Some((_, len, id)) = next else { break };
+            out.push(id);
+            text = &rest[len..];
+        }
+        Ok(())
     }
 
     fn encode_plain_with_split(
@@ -887,8 +948,9 @@ impl SimpleTokenizer {
     }
 }
 
-// Unicode 15.0.0 General_Category Mn | Mc | Me, as sorted inclusive ranges.
-const COMBINING_MARK_RANGES: [(u32, u32); 310] = [
+// Unicode 16.0.0 General_Category Mn | Mc | Me, as sorted inclusive ranges: the version of the regex
+// engine in Hugging Face `tokenizers` 0.23.
+const COMBINING_MARK_RANGES: [(u32, u32); 321] = [
     (0x0300, 0x036F),
     (0x0483, 0x0489),
     (0x0591, 0x05BD),
@@ -913,7 +975,7 @@ const COMBINING_MARK_RANGES: [(u32, u32); 310] = [
     (0x0825, 0x0827),
     (0x0829, 0x082D),
     (0x0859, 0x085B),
-    (0x0898, 0x089F),
+    (0x0897, 0x089F),
     (0x08CA, 0x08E1),
     (0x08E3, 0x0903),
     (0x093A, 0x093C),
@@ -1089,8 +1151,9 @@ const COMBINING_MARK_RANGES: [(u32, u32); 310] = [
     (0x10A3F, 0x10A3F),
     (0x10AE5, 0x10AE6),
     (0x10D24, 0x10D27),
+    (0x10D69, 0x10D6D),
     (0x10EAB, 0x10EAC),
-    (0x10EFD, 0x10EFF),
+    (0x10EFC, 0x10EFF),
     (0x10F46, 0x10F50),
     (0x10F82, 0x10F85),
     (0x11000, 0x11002),
@@ -1121,6 +1184,13 @@ const COMBINING_MARK_RANGES: [(u32, u32); 310] = [
     (0x11362, 0x11363),
     (0x11366, 0x1136C),
     (0x11370, 0x11374),
+    (0x113B8, 0x113C0),
+    (0x113C2, 0x113C2),
+    (0x113C5, 0x113C5),
+    (0x113C7, 0x113CA),
+    (0x113CC, 0x113D0),
+    (0x113D2, 0x113D2),
+    (0x113E1, 0x113E2),
     (0x11435, 0x11446),
     (0x1145E, 0x1145E),
     (0x114B0, 0x114C3),
@@ -1162,8 +1232,10 @@ const COMBINING_MARK_RANGES: [(u32, u32); 310] = [
     (0x11F03, 0x11F03),
     (0x11F34, 0x11F3A),
     (0x11F3E, 0x11F42),
+    (0x11F5A, 0x11F5A),
     (0x13440, 0x13440),
     (0x13447, 0x13455),
+    (0x1611E, 0x1612F),
     (0x16AF0, 0x16AF4),
     (0x16B30, 0x16B36),
     (0x16F4F, 0x16F4F),
@@ -1196,6 +1268,7 @@ const COMBINING_MARK_RANGES: [(u32, u32); 310] = [
     (0x1E2AE, 0x1E2AE),
     (0x1E2EC, 0x1E2EF),
     (0x1E4EC, 0x1E4EF),
+    (0x1E5EE, 0x1E5EF),
     (0x1E8D0, 0x1E8D6),
     (0x1E944, 0x1E94A),
     (0xE0100, 0xE01EF),
@@ -1226,7 +1299,7 @@ fn is_nl(c: char) -> bool {
 /// Unicode Split expressions in order, using Rust `std` Unicode categories (`\p{L}`, `\p{N}`,
 /// `\s`) and optional combining marks (`\p{M}`).
 fn split_len_tiktoken(s: &str, digits: usize, include_marks: bool) -> usize {
-    let is_word = |c: char| c.is_alphabetic() || (include_marks && is_combining_mark(c));
+    let is_word = |c: char| is_letter(c) || (include_marks && is_combining_mark(c));
     let bytes = s.as_bytes();
     for suffix in ["'s", "'t", "'re", "'ve", "'m", "'ll", "'d"] {
         if bytes
@@ -1359,14 +1432,45 @@ fn match_contraction_ci(s: &str) -> usize {
     0
 }
 
+/// Letters in Lm or Lo for which `char::is_lowercase` holds.
+const LOWERCASE_LM_LO: [(u32, u32); 23] = [
+    (0x00AA, 0x00AA),
+    (0x00BA, 0x00BA),
+    (0x02B0, 0x02B8),
+    (0x02C0, 0x02C1),
+    (0x02E0, 0x02E4),
+    (0x037A, 0x037A),
+    (0x10FC, 0x10FC),
+    (0x1D2C, 0x1D6A),
+    (0x1D78, 0x1D78),
+    (0x1D9B, 0x1DBF),
+    (0x2071, 0x2071),
+    (0x207F, 0x207F),
+    (0x2090, 0x209C),
+    (0x2C7C, 0x2C7D),
+    (0xA69C, 0xA69D),
+    (0xA770, 0xA770),
+    (0xA7F2, 0xA7F4),
+    (0xA7F8, 0xA7F9),
+    (0xAB5C, 0xAB5F),
+    (0xAB69, 0xAB69),
+    (0x10780, 0x10785),
+    (0x10787, 0x107BA),
+    (0x1E030, 0x1E06D),
+];
+
+/// `[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]`. U+0295 was still a lowercase letter in Unicode 16.
 #[inline]
 fn is_o200k_u(c: char) -> bool {
-    (c.is_alphabetic() && !c.is_lowercase()) || is_combining_mark(c)
+    let both = |&(start, end): &(u32, u32)| (start..=end).contains(&(c as u32));
+    (is_letter(c) && c != '\u{295}' && (!c.is_lowercase() || LOWERCASE_LM_LO.iter().any(both)))
+        || is_combining_mark(c)
 }
 
+/// `[\p{Ll}\p{Lm}\p{Lo}\p{M}]`.
 #[inline]
 fn is_o200k_l(c: char) -> bool {
-    (c.is_alphabetic() && !c.is_uppercase() && !is_titlecase_letter(c)) || is_combining_mark(c)
+    (is_letter(c) && !c.is_uppercase() && !is_titlecase_letter(c)) || is_combining_mark(c)
 }
 
 /// Match `U* L+ (?i:'s|'t|'re|'ve|'m|'ll|'d)?` at the start of `s`.
@@ -1430,7 +1534,7 @@ fn split_len_o200k(s: &str) -> usize {
         return 0;
     };
     let first_len = first.len_utf8();
-    let prefix_ok = !is_nl(first) && !first.is_alphabetic() && !first.is_numeric();
+    let prefix_ok = !is_nl(first) && !is_letter(first) && !first.is_numeric();
 
     // Branch 1: [^\r\n\p{L}\p{N}]? U* L+ contraction?
     if prefix_ok
@@ -1471,7 +1575,7 @@ fn split_len_o200k(s: &str) -> usize {
     let start = if first == ' ' { 1 } else { 0 };
     let mut end = start;
     for (idx, c) in s[start..].char_indices() {
-        if !c.is_whitespace() && !c.is_alphabetic() && !c.is_numeric() {
+        if !c.is_whitespace() && !is_letter(c) && !c.is_numeric() {
             end = start + idx + c.len_utf8();
         } else {
             break;
@@ -1522,7 +1626,7 @@ fn is_raon_cjk(c: char) -> bool {
 
 #[inline]
 fn is_raon_non_cjk_letter(c: char) -> bool {
-    c.is_alphabetic() && !is_raon_cjk(c)
+    is_letter(c) && !is_raon_cjk(c)
 }
 
 fn scan_raon_word(s: &str) -> usize {
@@ -1604,7 +1708,7 @@ fn split_len_raon(s: &str) -> usize {
     // Branch 4: ` ?[^\s\p{L}\p{N}]+[\r\n/]*`
     let mut end = start;
     for (idx, c) in s[start..].char_indices() {
-        if !c.is_whitespace() && !c.is_alphabetic() && !c.is_numeric() {
+        if !c.is_whitespace() && !is_letter(c) && !c.is_numeric() {
             end = start + idx + c.len_utf8();
         } else {
             break;
@@ -1645,6 +1749,15 @@ fn split_len_raon(s: &str) -> usize {
     }
 }
 
+/// `\p{L}`. `char::is_alphabetic` also holds for vowel signs, letter numbers and circled letters.
+/// `char` knows Unicode 18, Hugging Face's regex engine 16: letters added since then differ.
+fn is_letter(c: char) -> bool {
+    c.is_alphabetic()
+        && !c.is_numeric()
+        && !is_combining_mark(c)
+        && !matches!(c, '\u{24B6}'..='\u{24E9}' | '\u{1F130}'..='\u{1F189}')
+}
+
 /// Match standard GPT-2 `ByteLevel { use_regex: true }` pre-tokenization:
 /// `'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+`
 fn split_len_gpt2(s: &str) -> usize {
@@ -1659,10 +1772,10 @@ fn split_len_gpt2(s: &str) -> usize {
     };
     let start = if first == ' ' { 1 } else { 0 };
     if let Some(c0) = s[start..].chars().next() {
-        if c0.is_alphabetic() {
+        if is_letter(c0) {
             let mut end = start;
             for (idx, c) in s[start..].char_indices() {
-                if c.is_alphabetic() {
+                if is_letter(c) {
                     end = start + idx + c.len_utf8();
                 } else {
                     break;
@@ -1684,7 +1797,7 @@ fn split_len_gpt2(s: &str) -> usize {
         if !c0.is_whitespace() {
             let mut end = start;
             for (idx, c) in s[start..].char_indices() {
-                if !c.is_whitespace() && !c.is_alphabetic() && !c.is_numeric() {
+                if !c.is_whitespace() && !is_letter(c) && !c.is_numeric() {
                     end = start + idx + c.len_utf8();
                 } else {
                     break;
@@ -1835,6 +1948,46 @@ mod tests {
     }
 
     #[test]
+    fn gpt2_letters_leave_out_marks_and_letter_numbers() {
+        // A Devanagari vowel sign ends the word and takes the apostrophe with it.
+        for (text, expected) in [
+            ("की's", vec!["क", "ी'", "s"]),
+            ("xⅣ", vec!["x", "Ⅳ"]),
+            ("aⒶ", vec!["a", "Ⓐ"]),
+            ("don't", vec!["don", "'t"]),
+        ] {
+            let (mut rest, mut pieces) = (text, Vec::new());
+            while !rest.is_empty() {
+                let (piece, tail) = rest.split_at(split_len_gpt2(rest));
+                pieces.push(piece);
+                rest = tail;
+            }
+            assert_eq!(pieces, expected);
+        }
+    }
+
+    #[test]
+    fn qwen_and_llama_letters_leave_out_marks_and_letter_numbers() {
+        // `\p{L}+` ends at a vowel sign, which then starts the next word; `[\p{L}\p{M}]+` (Qwen3.5) goes on.
+        for (text, marks, expected) in [
+            ("कीर", false, vec!["क", "ीर"]),
+            ("कीर", true, vec!["कीर"]),
+            ("ที่", false, vec!["ท", "ี่"]),
+            ("ที่", true, vec!["ที่"]),
+            ("xⅣ", false, vec!["x", "Ⅳ"]),
+            ("aⒶ", true, vec!["a", "Ⓐ"]),
+        ] {
+            let (mut rest, mut pieces) = (text, Vec::new());
+            while !rest.is_empty() {
+                let (piece, tail) = rest.split_at(split_len_tiktoken(rest, 1, marks));
+                pieces.push(piece);
+                rest = tail;
+            }
+            assert_eq!(pieces, expected, "{text} include_marks={marks}");
+        }
+    }
+
+    #[test]
     fn contractions_spaces_and_newlines() {
         let mut s = "I'M  a  !\r\n  \nb1234 ";
         for expected in [
@@ -1883,7 +2036,7 @@ mod tests {
     }
 
     #[test]
-    fn qwen35_nfc_accepts_normalized_combining_marks() {
+    fn nfc_normalizer_composes_marks_and_jamo() {
         let mut file = fixture();
         let vocab: serde_json::Map<_, _> = byte_alphabet()
             .into_iter()
@@ -1901,19 +2054,40 @@ mod tests {
             let ids = tok.encode(word).unwrap();
             assert_eq!(tok.decode(&ids).unwrap(), word);
         }
-        for text in [
-            "e\u{0301}",
-            "\u{212b}",
-            "é\u{0323}",
-            "ก\u{0e48}\u{0e38}",
-            "\u{1100}\u{1161}",
-            "가\u{11a8}",
+        for (text, composed) in [
+            ("e\u{0301}", "é"),
+            ("\u{212b}", "Å"),
+            ("é\u{0323}", "ẹ\u{0301}"),
+            ("ก\u{0e48}\u{0e38}", "ก\u{0e38}\u{0e48}"),
+            ("\u{1100}\u{1161}", "가"),
+            ("가\u{11a8}", "각"),
+            ("\u{09df}", "\u{09af}\u{09bc}"),
+            // newer than the normalizer of Hugging Face `tokenizers`: left as it is
+            ("\u{105d2}\u{0307}", "\u{105d2}\u{0307}"),
         ] {
-            assert!(
-                matches!(tok.encode(text), Err(RuntimeError::Tokenizer(message))
-                    if message.contains("requires NFC normalization")),
-                "expected an NFC error for {text:?}"
-            );
+            assert_eq!(tok.encode(text).unwrap(), tok.encode(composed).unwrap());
+            let plain = tok.encode_plain_no_special(text).unwrap();
+            assert_eq!(tok.decode(&plain).unwrap(), composed);
+        }
+    }
+
+    /// Texts in many scripts, IDs from Hugging Face `tokenizers`: one small vocabulary under the
+    /// normalizer, pre-tokenizer and added tokens of each model family.
+    #[test]
+    fn unicode_texts_match_hugging_face_in_every_family() {
+        let data: Value =
+            serde_json::from_str(include_str!("../testdata/unicode_ids.json")).unwrap();
+        let texts = data["texts"].as_array().unwrap();
+        for (family, case) in data["families"].as_object().unwrap() {
+            let mut file = data["tokenizer"].clone();
+            file["normalizer"] = case["normalizer"].clone();
+            file["pre_tokenizer"] = case["pre_tokenizer"].clone();
+            file["added_tokens"] = case["added_tokens"].clone();
+            let tok = tokenizer(file);
+            for (text, ids) in texts.iter().zip(case["ids"].as_array().unwrap()) {
+                let text = text.as_str().unwrap();
+                assert_eq!(json!(tok.encode(text).unwrap()), *ids, "{family}: {text:?}");
+            }
         }
     }
 
