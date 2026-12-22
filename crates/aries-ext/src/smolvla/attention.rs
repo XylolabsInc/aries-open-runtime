@@ -281,6 +281,14 @@ fn score_span(
     }
 }
 
+/// The larger value, or NaN if `x` is NaN; `f32::max` would drop it. e^-87 is the smallest normal
+/// result, and anything below adds nothing to a sum.
+#[inline(always)]
+fn at_least(x: f32, low: f32) -> f32 {
+    if x < low { low } else { x }
+}
+
+/// A score that is not finite makes the whole row NaN.
 #[inline(always)]
 fn softmax(scores: &mut [f32]) {
     let peak = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
@@ -290,13 +298,12 @@ fn softmax(scores: &mut [f32]) {
         let (blocks, tail) = part.as_chunks_mut::<16>();
         for block in blocks {
             for (s, lane) in block.iter_mut().zip(&mut lanes) {
-                // e^-87 is the smallest normal result; anything below adds nothing to the sum.
-                *s = exp_normal((*s - peak).max(-87.0));
+                *s = exp_normal(at_least(*s - peak, -87.0));
                 *lane += *s;
             }
         }
         for s in tail {
-            *s = exp_normal((*s - peak).max(-87.0));
+            *s = exp_normal(at_least(*s - peak, -87.0));
             sum += f64::from(*s);
         }
         sum += lanes.iter().map(|&v| f64::from(v)).sum::<f64>();
@@ -385,6 +392,29 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn a_value_that_is_not_finite_is_not_lost() {
+        let heads = Heads { q: 1, kv: 1 };
+        for level in supported_simd_levels() {
+            with_simd_level(level, || {
+                for bad in [f32::NAN, f32::INFINITY, 1e30] {
+                    // In a query, a key and a value of row 3; 1e30 overflows in the product.
+                    for at in [5, 64 + 5, 128 + 5] {
+                        let mut x = seeded_noise(3, 40 * 192);
+                        x[3 * 192 + at] = bad;
+                        if at < 128 {
+                            x[3 * 192 + 5] = bad;
+                            x[3 * 192 + 64 + 5] = bad;
+                        }
+                        let (y, _) = attend_qkv(&mut x, heads, None, None, Mask::Full);
+                        let lost = y.iter().all(|v| v.is_finite() && v.abs() < 1e20);
+                        assert!(!lost, "{level:?} {bad} at {at}");
+                    }
+                }
+            });
+        }
     }
 
     #[test]

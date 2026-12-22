@@ -246,7 +246,18 @@ pub(super) fn rms_norm(x: &mut [f32], weight: &[f32], eps: f32) {
     });
 }
 
-/// `e^x` for results that are normal numbers (Cephes `expf`).
+simd_dispatch! {
+    /// Clear `finite` if a value of `x` is infinite or NaN.
+    pub(super) fn check_finite(x: &[f32], finite: &mut bool) {
+        let mut bad = 0u32;
+        for v in x {
+            bad |= u32::from(v.to_bits() & 0x7F80_0000 == 0x7F80_0000);
+        }
+        *finite &= bad == 0;
+    }
+}
+
+/// `e^x` for results that are normal numbers (Cephes `expf`). NaN stays NaN.
 #[inline(always)]
 pub(super) fn exp_normal(x: f32) -> f32 {
     let n = (x * std::f32::consts::LOG2_E).round_ties_even();

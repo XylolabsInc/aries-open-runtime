@@ -17,11 +17,11 @@ use aries_rt::safetensors::SafeTensorsReader;
 use aries_rt::tokenizer::SimpleTokenizer;
 use aries_rt::vlm::RgbImage;
 
-use crate::{ExtRuntimeError, LinearsPack, Result};
+use crate::{ExtRuntimeError, LinearInfo, LinearsPack, Result};
 use attention::{Heads, Kv, Mask, attend, attend_qkv};
 pub use math::seeded_noise;
 use math::{
-    Rope, add, gated, gelu, layer_norm, patches, rms_norm, rope_table, shuffle, silu,
+    Rope, add, check_finite, gated, gelu, layer_norm, patches, rms_norm, rope_table, shuffle, silu,
     time_embedding,
 };
 
@@ -33,6 +33,8 @@ pub const ACTION_PAD: usize = 32;
 pub const MAX_CAMERAS: usize = 3;
 /// Longest task, in tokens.
 pub const MAX_TOKENS: usize = 48;
+/// Widest and highest camera frame. The policy scales every frame to 512 x 512.
+pub const MAX_FRAME: usize = 4096;
 /// Denoising steps of the checkpoint.
 pub const STEPS: usize = 10;
 
@@ -257,18 +259,94 @@ impl SmolVla {
         Ok(ids)
     }
 
-    fn validate(&self, obs: &Observation, stats: &Stats, steps: usize) -> Result<()> {
+    /// Compare the projections of a pack with those the policy calls.
+    pub fn check_pack(infos: &[LinearInfo]) -> Result<()> {
+        let mut missing: std::collections::BTreeMap<String, (usize, usize)> = Self::projections()
+            .into_iter()
+            .map(|(n, k, m)| (n, (k, m)))
+            .collect();
+        let bad = |what: String| {
+            ExtRuntimeError::Validation(format!("this is not a SmolVLA pack: {what}"))
+        };
+        for info in infos {
+            match missing.remove(&info.name) {
+                Some(size) if size == (info.k, info.n) => {}
+                Some((k, n)) => {
+                    return Err(bad(format!(
+                        "{} is {} x {}, expected {k} x {n}",
+                        info.name, info.k, info.n
+                    )));
+                }
+                None => return Err(bad(format!("unknown projection {}", info.name))),
+            }
+        }
+        match missing.keys().next() {
+            Some(name) => Err(bad(format!("no projection {name}"))),
+            None => Ok(()),
+        }
+    }
+
+    /// Name, K and N of every projection the policy calls.
+    fn projections() -> Vec<(String, usize, usize)> {
+        let (query, width) = (HEADS.query(), HEADS.key_value());
+        let mut all = vec![
+            ("vision_patch".to_owned(), 3 * PATCH * PATCH, VISION),
+            (
+                "vision_connector".to_owned(),
+                SHUFFLE * SHUFFLE * VISION,
+                PREFIX,
+            ),
+            ("state_proj".to_owned(), STATE_PAD, PREFIX),
+            ("action_in".to_owned(), ACTION_PAD, EXPERT),
+            ("time_in".to_owned(), 2 * EXPERT, EXPERT),
+            ("time_out".to_owned(), EXPERT, EXPERT),
+            ("action_out".to_owned(), EXPERT, ACTION_PAD),
+        ];
+        for i in 0..VISION_LAYERS {
+            for (part, k, n) in [
+                ("qkv", VISION, 3 * VISION),
+                ("o", VISION, VISION),
+                ("up", VISION, 4 * VISION),
+                ("down", 4 * VISION, VISION),
+            ] {
+                all.push((format!("vision_{i:02}_{part}"), k, n));
+            }
+        }
+        for (tower, size, ffn) in [
+            ("prefix", PREFIX, PREFIX_FFN),
+            ("expert", EXPERT, EXPERT_FFN),
+        ] {
+            for i in 0..LAYERS {
+                let mut push =
+                    |part: &str, k, n| all.push((format!("{tower}_{i:02}_{part}"), k, n));
+                if tower == "expert" && i % 2 == 1 {
+                    push("q", size, query);
+                    push("k", width, width);
+                    push("v", width, width);
+                } else {
+                    push("qkv", size, query + 2 * width);
+                }
+                push("o", query, size);
+                push("gu", size, 2 * ffn);
+                push("down", ffn, size);
+            }
+        }
+        all
+    }
+
+    /// Check an observation without running it.
+    pub fn check(&self, obs: &Observation, stats: &Stats, steps: usize) -> Result<()> {
         let error = if !(1..=MAX_CAMERAS).contains(&obs.images.len()) {
             format!(
                 "expected 1 to {MAX_CAMERAS} images, got {}",
                 obs.images.len()
             )
-        } else if obs
-            .images
-            .iter()
-            .any(|i| i.width == 0 || i.height == 0 || i.data.len() != i.width * i.height * 3)
-        {
-            "an image is empty or incomplete".into()
+        } else if obs.images.iter().any(|i| {
+            !(1..=MAX_FRAME).contains(&i.width)
+                || !(1..=MAX_FRAME).contains(&i.height)
+                || i.data.len() != i.width * i.height * 3
+        }) {
+            format!("an image is empty, incomplete or over {MAX_FRAME} x {MAX_FRAME}")
         } else if obs.state.len() != stats.state_len() {
             format!(
                 "expected {} joint positions, got {}",
@@ -303,7 +381,7 @@ impl SmolVla {
         stats: &Stats,
         steps: usize,
     ) -> Result<Actions> {
-        self.validate(obs, stats, steps)?;
+        self.check(obs, stats, steps)?;
         let mut run = Run {
             host: self,
             linears,
@@ -374,6 +452,14 @@ struct Run<'a> {
 impl Run<'_> {
     fn linear(&mut self, name: &str, x: &[f32], k: usize, n: usize) -> Result<Vec<f32>> {
         let rows = x.len() / k;
+        // The quantized input of a linear layer cannot carry NaN or infinity on to the actions.
+        let mut finite = true;
+        check_finite(x, &mut finite);
+        if !finite {
+            return Err(ExtRuntimeError::Validation(format!(
+                "the input of {name} has values that are not finite; check the host file"
+            )));
+        }
         let mut y = vec![0.0; rows * n];
         let start = Instant::now();
         self.linears.run(name, rows, x, &mut y)?;

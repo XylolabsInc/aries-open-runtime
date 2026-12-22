@@ -62,6 +62,18 @@ struct ManifestEntry {
 }
 
 impl ManifestEntry {
+    fn info(&self, bias: bool) -> LinearInfo {
+        LinearInfo {
+            name: self.name.clone(),
+            role: self.role.clone(),
+            k: self.k,
+            k_compiled: self.k_compiled(),
+            n: self.n,
+            prefill_rows: self.prefill_rows,
+            bias,
+        }
+    }
+
     fn k_compiled(&self) -> usize {
         self.k_pad.unwrap_or(self.k).max(self.k)
     }
@@ -74,6 +86,12 @@ struct Manifest {
 }
 
 impl Manifest {
+    fn read(reader: &MxqPackArchive) -> Result<Self> {
+        let raw = read_verified(reader, LINEARS_MANIFEST)?;
+        serde_json::from_slice(&raw)
+            .map_err(|e| ExtRuntimeError::Validation(format!("{LINEARS_MANIFEST}: {e}")))
+    }
+
     /// Check every projection against its subgraphs and bias, so that a bad entry is refused
     /// before the device opens instead of after the entries ahead of it are on the card.
     /// Returns the biases in manifest order.
@@ -273,9 +291,7 @@ impl LinearsPack {
     /// is refused before the device opens.
     pub fn load(pack_path: &Path, opts: PackLlmOptions) -> Result<Self> {
         let reader = MxqPackArchive::open(pack_path)?;
-        let raw = read_verified(&reader, LINEARS_MANIFEST)?;
-        let manifest: Manifest = serde_json::from_slice(&raw)
-            .map_err(|e| ExtRuntimeError::Validation(format!("{LINEARS_MANIFEST}: {e}")))?;
+        let manifest = Manifest::read(&reader)?;
         let biases = manifest.validate(&reader, &opts.backend)?;
         let dev: Option<Arc<dyn AriesDevice>> = match &opts.backend {
             PackBackend::Device(path) => {
@@ -345,6 +361,18 @@ impl LinearsPack {
         })
     }
 
+    /// The projections a pack's manifest lists, without loading them or opening a device.
+    pub fn read_infos(pack_path: &Path) -> Result<Vec<LinearInfo>> {
+        let reader = MxqPackArchive::open(pack_path)?;
+        let manifest = Manifest::read(&reader)?;
+        let bias = |name: &str| {
+            let file = format!("{name}.bias");
+            reader.manifest().find_entry(&file).is_some()
+        };
+        let infos = manifest.projections.iter();
+        Ok(infos.map(|e| e.info(bias(&e.name))).collect())
+    }
+
     pub fn model_name(&self) -> &str {
         &self.model_name
     }
@@ -353,15 +381,7 @@ impl LinearsPack {
     pub fn infos(&self) -> Vec<LinearInfo> {
         self.linears
             .iter()
-            .map(|l| LinearInfo {
-                name: l.entry.name.clone(),
-                role: l.entry.role.clone(),
-                k: l.entry.k,
-                k_compiled: l.entry.k_compiled(),
-                n: l.entry.n,
-                prefill_rows: l.entry.prefill_rows,
-                bias: l.bias.is_some(),
-            })
+            .map(|l| l.entry.info(l.bias.is_some()))
             .collect()
     }
 

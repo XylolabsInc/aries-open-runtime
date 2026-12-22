@@ -53,6 +53,131 @@ impl Linears for Fp32 {
     }
 }
 
+/// Answers every call with zeros and keeps its name.
+struct Zeros(Vec<String>);
+
+impl Linears for Zeros {
+    fn run(&mut self, name: &str, _: usize, _: &[f32], y: &mut [f32]) -> Result<()> {
+        self.0.push(name.to_owned());
+        y.fill(0.0);
+        Ok(())
+    }
+}
+
+/// A host file with ones in every tensor and `embedding` as its table.
+fn host_file(embedding: &[f32]) -> PathBuf {
+    let mut tensors = vec![
+        (EMBEDDING.to_owned(), vec![embedding.len() / PREFIX, PREFIX]),
+        ("vision_position".to_owned(), vec![GRID * GRID, VISION]),
+        ("vision_norm.weight".to_owned(), vec![VISION]),
+        ("vision_norm.bias".to_owned(), vec![VISION]),
+        ("expert_norm.weight".to_owned(), vec![EXPERT]),
+    ];
+    for (tower, layers, width) in [
+        ("vision", VISION_LAYERS, VISION),
+        ("prefix", LAYERS, PREFIX),
+        ("expert", LAYERS, EXPERT),
+    ] {
+        for i in 0..layers {
+            for norm in ["attention_norm", "ffn_norm"] {
+                tensors.push((format!("{tower}_{i:02}.{norm}.weight"), vec![width]));
+                if tower == "vision" {
+                    tensors.push((format!("{tower}_{i:02}.{norm}.bias"), vec![width]));
+                }
+            }
+        }
+    }
+    let (mut header, mut data) = (serde_json::Map::new(), Vec::new());
+    for (name, shape) in tensors {
+        let from = data.len();
+        if name == EMBEDDING {
+            data.extend(embedding.iter().flat_map(|v| v.to_le_bytes()));
+        } else {
+            let count = shape.iter().product();
+            data.extend(std::iter::repeat_n(1f32.to_le_bytes(), count).flatten());
+        }
+        let entry =
+            serde_json::json!({"dtype": "F32", "shape": shape, "data_offsets": [from, data.len()]});
+        header.insert(name, entry);
+    }
+    let header = serde_json::to_vec(&header).unwrap();
+    static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("aries_smolvla_{}_{n}", std::process::id()));
+    let size = (header.len() as u64).to_le_bytes();
+    std::fs::write(&path, [&size[..], &header, &data].concat()).unwrap();
+    path
+}
+
+#[test]
+fn a_value_that_is_not_finite_stops_the_run() {
+    let stats = Stats {
+        state: (vec![0.0; 6], vec![1.0; 6]),
+        action: (vec![0.0; 6], vec![1.0; 6]),
+    };
+    let images = [RgbImage::synthetic(8, 8)];
+    let noise = seeded_noise(1, CHUNK * ACTION_PAD);
+    for bad in [f32::NAN, f32::INFINITY] {
+        let mut embedding = vec![0.5; 4 * PREFIX];
+        embedding[2 * PREFIX + 100] = bad;
+        let path = host_file(&embedding);
+        let policy = SmolVla::open(&path).unwrap();
+        for (token, fine) in [(1, true), (2, false)] {
+            let obs = Observation {
+                images: &images,
+                tokens: &[0, token, 3],
+                state: &[0.0; 6],
+                noise: &noise,
+            };
+            let mut linears = Zeros(Vec::new());
+            match policy.infer(&mut linears, &obs, &stats, STEPS) {
+                Ok(actions) => {
+                    assert!(fine && actions.values.len() == CHUNK * 6);
+                    // One camera, the state, the prefix with its cross-attention K and V, ten steps.
+                    assert_eq!(linears.0.len(), 50 + 1 + 16 * 4 + 8 * 2 + 10 * (16 * 4 + 4));
+                    let names: std::collections::BTreeSet<_> = linears.0.into_iter().collect();
+                    let all = SmolVla::projections()
+                        .into_iter()
+                        .map(|(name, _, _)| name)
+                        .collect();
+                    assert_eq!(names, all);
+                }
+                Err(e) => {
+                    let e = e.to_string();
+                    assert!(
+                        !fine && e.contains("prefix_00_qkv has values that are not finite"),
+                        "{e}"
+                    );
+                }
+            }
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
+fn a_pack_for_another_model_is_named_as_such() {
+    let info = |(name, k, n): (String, usize, usize)| LinearInfo {
+        name,
+        role: String::new(),
+        k,
+        k_compiled: k,
+        n,
+        prefill_rows: 0,
+        bias: false,
+    };
+    let all: Vec<_> = SmolVla::projections().into_iter().map(info).collect();
+    assert_eq!(all.len(), 199);
+    SmolVla::check_pack(&all).unwrap();
+    let message = |infos: &[LinearInfo]| SmolVla::check_pack(infos).unwrap_err().to_string();
+    assert!(message(&all[1..]).contains("no projection vision_patch"));
+    let mut other = all.clone();
+    other[3].n = 64;
+    assert!(message(&other).contains("action_in is 32 x 64, expected 32 x 720"));
+    other[3].name = "lm_head".into();
+    assert!(message(&other).contains("unknown projection lm_head"));
+}
+
 /// Whole chunks with FP32 linear layers against PyTorch's actions. Set
 /// `ARIES_SMOLVLA_REFS` to a folder with `host.safetensors`, `tokenizer.json`, `stats.json`,
 /// `linears/manifest.json`, `requests.jsonl` (the format of `aries-rt smolvla --requests`, paths
