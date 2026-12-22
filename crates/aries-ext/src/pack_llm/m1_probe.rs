@@ -113,6 +113,16 @@ impl SharedIoArena {
         });
         capture
     }
+
+    /// Stop recording: later one-row dispatches run untraced again.
+    pub(crate) fn untrace_m1_probes(&mut self) {
+        self.trace = None;
+    }
+
+    /// The switch that keeps this arena's DDR allocated after an uncertain transfer.
+    pub(crate) fn keep_switch(&self) -> DdrKeepSwitch {
+        self.keep.clone()
+    }
 }
 
 /// Recover the unique integer code for a reference value, including cached v3 references.
@@ -311,5 +321,22 @@ impl ShardedProj {
             }
             mem.write(output, &raw);
         })
+    }
+}
+
+#[cfg(test)]
+impl ShardedProj {
+    /// Output address and raw bytes of the one-row dispatch that decodes to `want`.
+    pub(crate) fn m1_expected_raw_for_test(&self, x: &[f32], want: &[f32]) -> (u64, Vec<u8>) {
+        let sh = &self.shards[0];
+        let inv_ratio = quantize_input_dynamic(x, sh.in_scale, &mut []);
+        assert!(!sh.in_is_16 && !sh.w6);
+        let mut raw = vec![0; sh.out_bytes];
+        for (i, &w) in want.iter().enumerate() {
+            for (at, byte) in code_bytes(i, reference_code(sh, i, w, inv_ratio).unwrap(), false) {
+                raw[at] = byte;
+            }
+        }
+        (sh.out_ddr_addr, raw)
     }
 }

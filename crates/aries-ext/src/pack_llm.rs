@@ -19888,6 +19888,158 @@ pub(crate) mod tests {
         assert_m1_refused(&bare, "p4", "Global4 MXQv8");
     }
 
+    /// A `compile-linears` bundle with a one-row and an M = 2 variant and a host bias, its CpuSim
+    /// reference, and a mock that stores the expected raw output of `rows` rows at every submit.
+    fn checked_linears_fixture(
+        rows: usize,
+        skip_from: Option<usize>,
+    ) -> (crate::LinearsPack, Arc<FaultDevice>, Vec<f32>, Vec<f32>) {
+        let mxq = build_synthetic_gemm_variants_global8_mxq(
+            64,
+            512,
+            &[1; 8 * 4096],
+            &[0; 8 * 512],
+            &[1.0; 512],
+            &[2],
+            (0, "decode_m1", CoreMode::Global8),
+            "planar_tile_major",
+            0x10_0000,
+            false,
+        );
+        let manifest = json!({
+            "model_name": "test",
+            "projections": [{ "name": "p", "role": "test", "n": 512, "k": 64, "prefill_rows": 2 }],
+        });
+        let pack = crate::pack_qwen::tests::write_synthetic_pack_full(
+            ArchFamily::Vlm,
+            json!({}),
+            false,
+            None,
+            &[
+                SynthEntry::mxq("p.mxq", mxq),
+                SynthEntry::tensor("p.bias", vec![512], &[0.25; 512]),
+                SynthEntry::config("linears_manifest.json", &manifest),
+            ],
+            &[FEATURE_BATCHED_GEMM_V1],
+            crate::archive::FLAG_HAS_BATCHED_PREFILL,
+        );
+        let x: Vec<f32> = (0..rows * 64).map(|i| (i % 61) as f32 * 0.03 - 0.7).collect();
+        let load = |backend| {
+            crate::LinearsPack::load(
+                &pack.0,
+                PackLlmOptions {
+                    backend,
+                    ..PackLlmOptions::default()
+                },
+            )
+            .unwrap()
+        };
+        let want = load(PackBackend::CpuSim).reference("p", rows, &x).unwrap();
+        let mut fault = FaultDevice::new(Arc::new(MockDevice::new()));
+        fault.skip_compute_from_submit = skip_from;
+        let dev = Arc::new(fault);
+        TEST_MOCK_DEVICE.with(|d| *d.borrow_mut() = Some(dev.clone()));
+        let linears = load(PackBackend::Mock);
+        TEST_MOCK_DEVICE.with(|d| *d.borrow_mut() = None);
+        let (out, raw) = linears.expected_raw_for_test("p", rows, &x, &want);
+        dev.inner
+            .set_compute_hook(Arc::new(move |_, _, mem| mem.write(out, &raw)));
+        (linears, dev, x, want)
+    }
+
+    #[test]
+    fn checked_linears_catch_a_skipped_store_cold_and_warm() {
+        for rows in [1, 2] {
+            // Every store present: both repeats pass.
+            let (mut p, _, x, want) = checked_linears_fixture(rows, None);
+            for _ in ["cold", "warm"] {
+                assert_eq!(p.run_checked("p", rows, &x, &want).unwrap(), want);
+            }
+            // The first dispatch stores nothing.
+            let (mut p, _, x, want) = checked_linears_fixture(rows, Some(1));
+            let err = p.run_checked("p", rows, &x, &want).unwrap_err().to_string();
+            assert!(err.contains("differ"), "cold, {rows} rows: {err}");
+            // The second one stores nothing while the first one's correct bytes were in place. The
+            // unchecked path cannot see that, which is why the fill exists.
+            let (mut p, _, x, want) = checked_linears_fixture(rows, Some(2));
+            p.run_checked("p", rows, &x, &want).unwrap();
+            let err = p.run_checked("p", rows, &x, &want).unwrap_err().to_string();
+            assert!(err.contains("differ"), "warm, {rows} rows: {err}");
+            let (mut p, _, x, want) = checked_linears_fixture(rows, Some(2));
+            let biased: Vec<f32> = want.iter().map(|v| v + 0.25).collect();
+            for _ in ["cold", "skipped warm"] {
+                let mut y = vec![0.0; want.len()];
+                p.run("p", rows, &x, &mut y).unwrap();
+                assert_eq!(y, biased);
+            }
+        }
+    }
+
+    #[test]
+    fn unchecked_linears_runs_ignore_the_verify_option() {
+        use crate::pack_linears::{ServeOptions, serve_with};
+        let events = |dev: &FaultDevice, from: usize| -> Vec<String> {
+            dev.events.lock().unwrap()[from..]
+                .iter()
+                .map(|e| match e {
+                    DeviceEvent::DmaWrite(w) => format!("{w:?}"),
+                    DeviceEvent::ImemBatch(w) => format!("{w:?}"),
+                    other => json!(other).to_string(),
+                })
+                .collect()
+        };
+        for rows in [1usize, 2] {
+            let frame = |tag: &[u8; 4], x: &[f32]| -> Vec<u8> {
+                let mut b = tag.to_vec();
+                b.extend_from_slice(&1u32.to_le_bytes());
+                b.push(b'p');
+                b.extend_from_slice(&(rows as u32).to_le_bytes());
+                b.extend_from_slice(&64u32.to_le_bytes());
+                b.extend(x.iter().flat_map(|v| v.to_le_bytes()));
+                b
+            };
+            let mut seen = Vec::new();
+            for verify_outputs in [false, true] {
+                let (mut p, dev, x, _) = checked_linears_fixture(rows, None);
+                let from = dev.events.lock().unwrap().len();
+                let mut out = Vec::new();
+                let opts = ServeOptions { verify_outputs };
+                serve_with(&mut p, &mut frame(b"LNRQ", &x).as_slice(), &mut out, opts).unwrap();
+                seen.push((out, events(&dev, from)));
+            }
+            assert_eq!(seen[0], seen[1], "{rows} rows");
+            assert!(!seen[0].1.is_empty());
+
+            // A checked call adds only the fill before the dispatch and, batched, one more read.
+            let (mut p, dev, x, want) = checked_linears_fixture(rows, None);
+            let from = dev.events.lock().unwrap().len();
+            p.run_checked("p", rows, &x, &want).unwrap();
+            let checked = events(&dev, from);
+            let plain = &seen[0].1;
+            assert_eq!(checked[1..=plain.len()], plain[..], "{rows} rows");
+            assert_eq!(checked.len(), plain.len() + if rows == 1 { 1 } else { 2 });
+            // Afterwards plain calls are unchanged.
+            let from = dev.events.lock().unwrap().len();
+            p.run("p", rows, &x, &mut vec![0.0; want.len()]).unwrap();
+            assert_eq!(&events(&dev, from), plain);
+
+            // Without the option a checked request ends the stream before any device work.
+            let (mut p, dev, x, _) = checked_linears_fixture(rows, None);
+            let from = dev.events.lock().unwrap().len();
+            let mut req = frame(b"LNRV", &x);
+            req.extend_from_slice(&0u32.to_le_bytes());
+            let err = serve_with(
+                &mut p,
+                &mut req.as_slice(),
+                &mut Vec::new(),
+                ServeOptions::default(),
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("bad request tag"), "{err}");
+            assert!(events(&dev, from).is_empty());
+        }
+    }
+
     fn m1_test_shard(a16: bool) -> ResidentSubgraph {
         let mxq =
             build_synthetic_global8_4bank_mxq(&[1; 8 * 4096], &[0; 8 * 512], &[1.0; 512], a16);

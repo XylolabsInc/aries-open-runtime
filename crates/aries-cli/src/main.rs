@@ -399,6 +399,10 @@ enum Command {
         /// Answer framed requests on stdin/stdout until stdin ends (see `aries_ext::pack_linears`)
         #[arg(long)]
         serve: bool,
+        /// With --serve: also answer checked requests, which overwrite the output region with the
+        /// complement of the expected bytes before the dispatch (parity runs; off in normal runs)
+        #[arg(long, requires = "serve")]
+        verify_outputs: bool,
         /// Write every projection's CPU-simulator tables to this directory and exit (--cpu-sim)
         #[arg(long)]
         dump_tables: Option<PathBuf>,
@@ -1857,6 +1861,7 @@ fn main() -> ExitCode {
             timeout_ms,
             list,
             serve,
+            verify_outputs,
             dump_tables,
             name,
             input,
@@ -1870,6 +1875,7 @@ fn main() -> ExitCode {
             timeout_ms,
             list,
             serve,
+            verify_outputs,
             dump_tables.as_deref(),
             name.as_deref(),
             input.as_deref(),
@@ -3675,6 +3681,7 @@ fn cmd_pack_linears(
     timeout_ms: u32,
     list: bool,
     serve: bool,
+    verify_outputs: bool,
     dump_tables: Option<&Path>,
     name: Option<&str>,
     input: Option<&Path>,
@@ -3716,7 +3723,12 @@ fn cmd_pack_linears(
         let stdin = std::io::stdin();
         let stdout = std::io::stdout();
         let mut out = BufWriter::new(stdout.lock());
-        let served = aries_ext::pack_linears::serve(&mut lp, &mut stdin.lock(), &mut out)
+        let served = aries_ext::pack_linears::serve_with(
+            &mut lp,
+            &mut stdin.lock(),
+            &mut out,
+            aries_ext::ServeOptions { verify_outputs },
+        )
             .map_err(|e| e.to_string())?;
         eprintln!(
             "pack-linears: served {served} requests ({} NPU ms)",

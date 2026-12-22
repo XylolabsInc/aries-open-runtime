@@ -15,6 +15,11 @@
 //! `rows * N` `f32`; on error `b"LNER"`, `u32` length and the UTF-8 message. A zero-length name
 //! asks for the list of projections as JSON (`b"LNLS"`, `u32` length, the JSON). All integers
 //! and floats are little-endian.
+//!
+//! A checked request ([`LinearsPack::run_checked`], only with [`ServeOptions::verify_outputs`]) is
+//! `b"LNRV"`, name, rows, K and inputs as above, then `u32` N and `rows * N` expected `f32`
+//! without the bias. Its reply also leaves the bias out. On the simulator N = 0 asks for that
+//! reference.
 
 #![deny(unsafe_code)]
 
@@ -33,6 +38,7 @@ use crate::pack_llm::{
     read_host_f32_opt, run_sharded_proj, run_sharded_proj_batched, with_cpu_sim_device_order,
     with_cpu_sim_serial_rows,
 };
+use crate::pack_probe::probe_output_dma;
 use crate::{ExtRuntimeError, MxqPackArchive, Result};
 
 /// Name of the manifest entry `mxcc compile-linears` writes.
@@ -450,6 +456,168 @@ impl LinearsPack {
     }
 }
 
+impl LinearsPack {
+    /// Run `rows` rows of `x` in one dispatch and check them against `want`, the simulator's
+    /// output without the bias. Returns the output without the bias.
+    ///
+    /// Before the dispatch the output region is overwritten with the bitwise complement of the
+    /// bytes that give `want`, so a byte the dispatch does not store fails the check, on a warm
+    /// repeat too. Staging, submit, wait and readback are those of [`LinearsPack::run`]. The
+    /// device moves two extra transfers for a batched call (the fill and a second read of the raw
+    /// output) and one for a one-row call (the fill). One-row calls accept the core modes
+    /// `pack-probe --m1-stages` accepts, so a Single-core projection is refused at one row.
+    pub fn run_checked(
+        &mut self,
+        name: &str,
+        rows: usize,
+        x: &[f32],
+        want: &[f32],
+    ) -> Result<Vec<f32>> {
+        let fail = |m: String| Err(ExtRuntimeError::Validation(format!("{name}: {m}")));
+        let Some(&i) = self.index.get(name) else {
+            return fail("no such projection".into());
+        };
+        let lin = &self.linears[i];
+        let (k, n, kc) = (lin.entry.k, lin.entry.n, lin.entry.k_compiled());
+        if rows == 0 || x.len() != rows * k || want.len() != rows * n {
+            return fail(format!(
+                "{rows} rows need {} inputs and {} expected outputs, got {} and {}",
+                rows * k,
+                rows * n,
+                x.len(),
+                want.len()
+            ));
+        }
+        let mut got = vec![0.0f32; rows * n];
+        let (Some(dev), Some(io)) = (self.dev.as_ref(), self.io.as_mut()) else {
+            self.run_unbiased(i, rows, x, &mut got)?;
+            return match differing(want, &got) {
+                0 => Ok(got),
+                d => fail(format!("{d} of {} outputs differ", got.len())),
+            };
+        };
+        let x = pad_rows(x, k, kc);
+        let backend = &self.opts.backend;
+        let timeout = self.opts.timeout_ms;
+        let raw_differs = if rows == 1 {
+            lin.proj.validate_m1_probe(false, true)?;
+            let capture = io.trace_m1_probes();
+            capture.lock().unwrap().reference = want.to_vec();
+            let res = run_sharded_proj::<true>(
+                &lin.proj,
+                &x,
+                backend,
+                Some(dev),
+                Some(&mut *io),
+                timeout,
+                &mut got,
+                &mut self.npu_ns,
+            );
+            io.untrace_m1_probes();
+            res?;
+            let capture = capture.lock().unwrap();
+            if capture.checked != n || capture.poison_bytes == 0 {
+                return fail(format!("checked {} of {n} outputs", capture.checked));
+            }
+            capture.raw_mismatches
+        } else {
+            let (expect, offsets) = lin.proj.expected_output_region(rows, &x, want)?;
+            let fill: Vec<u8> = expect.iter().map(|b| !b).collect();
+            let keep = io.keep_switch();
+            probe_output_dma(&keep, || lin.proj.write_output_region(dev, rows, &fill))?;
+            run_sharded_proj_batched::<false>(
+                &lin.proj,
+                rows,
+                &x,
+                backend,
+                Some(dev),
+                Some(&mut *io),
+                timeout,
+                &mut got,
+                &mut self.npu_ns,
+            )?;
+            let raw = probe_output_dma(&keep, || lin.proj.read_output_region(dev, rows))?;
+            offsets.iter().filter(|&&o| raw[o] != expect[o]).count()
+        };
+        match (differing(want, &got), raw_differs) {
+            (0, 0) => Ok(got),
+            (d, b) => fail(format!(
+                "{d} of {} outputs and {b} raw output bytes differ",
+                got.len()
+            )),
+        }
+    }
+
+    /// The simulator's output without the bias: the reference [`LinearsPack::run_checked`] takes.
+    pub fn reference(&mut self, name: &str, rows: usize, x: &[f32]) -> Result<Vec<f32>> {
+        let fail = |m: &str| Err(ExtRuntimeError::Validation(format!("{name}: {m}")));
+        let Some(&i) = self.index.get(name) else {
+            return fail("no such projection");
+        };
+        if !matches!(self.opts.backend, PackBackend::CpuSim) {
+            return fail("references come from the CPU simulator");
+        }
+        let (k, n) = (self.linears[i].entry.k, self.linears[i].entry.n);
+        if x.len() != rows * k {
+            return fail("wrong number of inputs");
+        }
+        let mut y = vec![0.0f32; rows * n];
+        self.run_unbiased(i, rows, x, &mut y)?;
+        Ok(y)
+    }
+
+    fn run_unbiased(&mut self, i: usize, rows: usize, x: &[f32], y: &mut [f32]) -> Result<()> {
+        let bias = self.linears[i].bias.take();
+        let name = self.linears[i].entry.name.clone();
+        let res = self.run(&name, rows, x, y);
+        self.linears[i].bias = bias;
+        res
+    }
+}
+
+#[cfg(test)]
+impl LinearsPack {
+    /// Output address and raw bytes that decode to `want`, for a mock compute hook.
+    pub(crate) fn expected_raw_for_test(
+        &self,
+        name: &str,
+        rows: usize,
+        x: &[f32],
+        want: &[f32],
+    ) -> (u64, Vec<u8>) {
+        let lin = &self.linears[self.index[name]];
+        let x = pad_rows(x, lin.entry.k, lin.entry.k_compiled());
+        if rows > 1 {
+            let (raw, _) = lin.proj.expected_output_region(rows, &x, want).unwrap();
+            (lin.proj.output_region(rows).unwrap().0, raw)
+        } else {
+            lin.proj.m1_expected_raw_for_test(&x, want)
+        }
+    }
+}
+
+/// Values whose bits differ.
+fn differing(want: &[f32], got: &[f32]) -> usize {
+    want.iter()
+        .zip(got)
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count()
+}
+
+/// `x` (`rows * k` values) with zeros appended to every row up to `kc` values.
+fn pad_rows(x: &[f32], k: usize, kc: usize) -> Vec<f32> {
+    x.chunks_exact(k)
+        .flat_map(|row| row.iter().copied().chain(std::iter::repeat_n(0.0, kc - k)))
+        .collect()
+}
+
+/// Options of [`serve_with`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ServeOptions {
+    /// Answer checked requests (`b"LNRV"`). Off: they are refused, and nothing else changes.
+    pub verify_outputs: bool,
+}
+
 /// Row workers of the simulator path: `ARIES_LINEARS_THREADS`, else the available parallelism.
 fn cpu_sim_row_threads() -> usize {
     std::env::var("ARIES_LINEARS_THREADS")
@@ -497,6 +665,16 @@ pub fn serve(
     input: &mut impl Read,
     output: &mut impl Write,
 ) -> Result<u64> {
+    serve_with(pack, input, output, ServeOptions::default())
+}
+
+/// [`serve`] with options.
+pub fn serve_with(
+    pack: &mut LinearsPack,
+    input: &mut impl Read,
+    output: &mut impl Write,
+    opts: ServeOptions,
+) -> Result<u64> {
     let io_err = |e: std::io::Error| ExtRuntimeError::Validation(format!("linears stream: {e}"));
     let mut served = 0u64;
     loop {
@@ -506,7 +684,8 @@ pub fn serve(
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(served),
             Err(e) => return Err(io_err(e)),
         }
-        if &tag != b"LNRQ" {
+        let checked = opts.verify_outputs && &tag == b"LNRV";
+        if &tag != b"LNRQ" && !checked {
             return Err(ExtRuntimeError::Validation(format!(
                 "linears stream: bad request tag {tag:?}"
             )));
@@ -529,6 +708,12 @@ pub fn serve(
         let rows = read_u32(input).map_err(io_err)? as usize;
         let k = read_u32(input).map_err(io_err)? as usize;
         let x = read_f32s(input, rows * k).map_err(io_err)?;
+        let want = if checked {
+            let want_n = read_u32(input).map_err(io_err)? as usize;
+            Some(read_f32s(input, rows * want_n).map_err(io_err)?)
+        } else {
+            None
+        };
         let n = pack
             .index
             .get(&name)
@@ -537,6 +722,11 @@ pub fn serve(
             Some((pk, _)) if pk != k => Err(ExtRuntimeError::Validation(format!(
                 "{name}: K = {k}, expected {pk}"
             ))),
+            Some((_, n)) if want.is_some() => match want.as_deref() {
+                Some([]) => pack.reference(&name, rows, &x),
+                want => pack.run_checked(&name, rows, &x, want.unwrap_or_default()),
+            }
+            .map(|y| (n, y)),
             Some((_, n)) => {
                 let mut y = vec![0.0f32; rows * n];
                 pack.run(&name, rows, &x, &mut y).map(|()| (n, y))
