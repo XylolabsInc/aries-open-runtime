@@ -6,7 +6,7 @@ set -euo pipefail
 
 HERE=$(cd -- "$(dirname -- "$0")/.." && pwd)
 REPO="Xylolabs/Qwen3-1.7B-Mobilint-ARIES"
-# The card's Global8 file (needs aries-rt >= 6217e32); --s8 picks the single-core S8 file.
+# The card's Global8 file (needs aries-rt >= v0.1.1); --s8 picks the single-core S8 file.
 GLOBAL8_FILE="qwen3_1p7b_w8a16o16_global8.mxqpack"
 S8_FILE="qwen3_1p7b_w8a16o16_s8.mxqpack"
 FILE="$GLOBAL8_FILE"
