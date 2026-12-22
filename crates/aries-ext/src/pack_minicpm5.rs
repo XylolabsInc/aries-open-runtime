@@ -21,9 +21,11 @@ use aries_ioctl::{AriesDevice, CoreSelection, LockCoreMode};
 use aries_rt::{AriesRuntime, SimpleTokenizer};
 use serde_json::Value;
 
-use crate::archive::{FEATURE_A16_S8S8_V1, FEATURE_W6_PLANES_V1, MxqPackArchive};
+use crate::archive::{EntryKind, FEATURE_A16_S8S8_V1, FEATURE_W6_PLANES_V1, MxqPackArchive};
 use crate::error::{ExtRuntimeError, Result};
-use crate::moe_dispatch::{MoeDims, MoeLayerDispatch, MoeLayerPlan, MoeScratch, sigmoid_f32};
+use crate::moe_dispatch::{
+    MoeDims, MoeLayerDispatch, MoeLayerPlan, MoeScratch, sigmoid_f32, unused_entry,
+};
 use crate::pack_llm::{
     BankAllocator, DispatchPhase, DispatchReport, DispatchTraceFile, FlatKvCache, HostTable,
     MlpGateUp, PackBackend, PackGenReport, PackLlmOptions, ShardedProj, SharedIoArena,
@@ -72,6 +74,9 @@ pub struct MiniCpm5MoEPackConfig {
     pub first_k_dense_replace: usize,
     pub n_routed_experts: usize,
     pub num_experts_per_tok: usize,
+    /// `routed_scaling_factor` and `norm_topk_prob` when the config has them. The layer metadata
+    /// gives the values that are used, and must agree.
+    routing: (Option<f32>, Option<bool>),
     pub n_shared_experts: usize,
     pub num_attention_heads: usize,
     pub num_key_value_heads: usize,
@@ -204,21 +209,68 @@ impl MiniCpm5MoEPackConfig {
             ));
         }
 
+        // Every layer has entries of its own, so this also bounds the allocations below.
+        if num_hidden_layers > reader.manifest().entries.len() {
+            return Err(ExtRuntimeError::Validation(format!(
+                "num_hidden_layers {num_hidden_layers} exceeds the pack's {} entries",
+                reader.manifest().entries.len()
+            )));
+        }
+
         // Settings the runner does not implement: running such a pack would give wrong text.
-        if v.get("rope_scaling").is_some_and(|r| !r.is_null()) {
+        let set = |v: &Value, key: &str| v.get(key).filter(|x| !x.is_null()).cloned();
+        for (key, supported) in [
+            ("hidden_act", serde_json::json!("silu")),
+            ("attention_bias", serde_json::json!(false)),
+            ("mlp_bias", serde_json::json!(false)),
+            ("n_group", serde_json::json!(1)),
+            ("topk_group", serde_json::json!(1)),
+        ] {
+            if let Some(got) = set(&v, key)
+                && got != supported
+            {
+                return Err(ExtRuntimeError::Validation(format!(
+                    "MiniCPM5: {key} {got} is not supported, only {supported}"
+                )));
+            }
+        }
+        if set(&v, "rope_scaling").is_some() {
             return Err(ExtRuntimeError::Validation(
                 "MiniCPM5: rope_scaling is not supported".into(),
             ));
         }
-        if let Some(act) = v.get("hidden_act")
-            && act != "silu"
+        let rope_parameters = set(&v, "rope_parameters").unwrap_or_default();
+        if let Some(kind) = set(&rope_parameters, "rope_type")
+            && kind != "default"
         {
             return Err(ExtRuntimeError::Validation(format!(
-                "MiniCPM5: hidden_act {act} is not supported"
+                "MiniCPM5: rope_type {kind} is not supported"
             )));
         }
+        if let Some(types) = set(&v, "mlp_layer_types") {
+            let want: Vec<&str> = (0..cfg_layers.min(num_hidden_layers))
+                .map(|l| {
+                    if l < first_k_dense_replace {
+                        "dense"
+                    } else {
+                        "sparse"
+                    }
+                })
+                .collect();
+            let got = types.as_array().map_or(&[][..], Vec::as_slice);
+            if got.len() < want.len() || want.iter().zip(got).any(|(w, g)| g != w) {
+                return Err(ExtRuntimeError::Validation(
+                    "MiniCPM5: mlp_layer_types does not match first_k_dense_replace".into(),
+                ));
+            }
+        }
+        let routing = (
+            config_f64(&v, "routed_scaling_factor")?.map(|x| x as f32),
+            set(&v, "norm_topk_prob").and_then(|x| x.as_bool()),
+        );
 
         let rope_theta = config_f64(&v, "rope_theta")?
+            .or(config_f64(&rope_parameters, "rope_theta")?)
             .or(arch.rope_theta)
             .unwrap_or(5_000_000.0);
         let rms_norm_eps = config_f64(&v, "rms_norm_eps")?
@@ -307,6 +359,7 @@ impl MiniCpm5MoEPackConfig {
             first_k_dense_replace,
             n_routed_experts,
             num_experts_per_tok,
+            routing,
             n_shared_experts,
             num_attention_heads,
             num_key_value_heads,
@@ -339,6 +392,38 @@ impl MiniCpm5MoEPackConfig {
                 .moe_intermediate_size
                 .saturating_mul(self.n_shared_experts),
         }
+    }
+
+    /// Refuse tensors and projections outside the layers this runner loads that it does not know.
+    /// Files such as `tokenizer_config.json` are left alone.
+    fn check_other_entries(&self, reader: &MxqPackArchive) -> Result<()> {
+        for entry in &reader.manifest().entries {
+            if !matches!(entry.kind, EntryKind::HostTensor | EntryKind::MxqSubgraph) {
+                continue;
+            }
+            let layer = entry
+                .name
+                .strip_prefix("layer_")
+                .and_then(|rest| rest.split_once('_'))
+                .and_then(|(l, _)| l.parse::<usize>().ok());
+            let known = match layer {
+                Some(l) => l < self.num_hidden_layers,
+                None => {
+                    matches!(
+                        entry.name.as_str(),
+                        "embed_tokens"
+                            | "embed_tokens_scales"
+                            | "hadamard_max_block"
+                            | "final_norm"
+                    ) || entry.name == "lm_head.mxq"
+                        || entry.name.starts_with("lm_head_s")
+                }
+            };
+            if !known {
+                return Err(unused_entry(&entry.name));
+            }
+        }
+        Ok(())
     }
 
     /// Check layer `l` on the host: every projection is there with the right dimensions, every
@@ -374,10 +459,7 @@ impl MiniCpm5MoEPackConfig {
                 _ => !dense && MoeLayerPlan::reads_entry(role),
             };
             if !known {
-                return Err(ExtRuntimeError::Validation(format!(
-                    "{}: not used by the MiniCPM5 runner; the pack needs a newer runtime",
-                    entry.name
-                )));
+                return Err(unused_entry(&entry.name));
             }
         }
 
@@ -405,7 +487,16 @@ impl MiniCpm5MoEPackConfig {
             proj("down_proj", inter, h)?;
             None
         } else {
-            Some(MoeLayerPlan::read(reader, l, self.moe_dims())?)
+            let plan = MoeLayerPlan::read(reader, l, self.moe_dims())?;
+            let (scale, normalize) = plan.routing();
+            if self.routing.0.is_some_and(|s| s != scale)
+                || self.routing.1.is_some_and(|n| n != normalize)
+            {
+                return Err(ExtRuntimeError::Validation(format!(
+                    "{prefix}moe_meta.json: routed_scaling_factor {scale} or norm_topk_prob {normalize} does not match the model config"
+                )));
+            }
+            Some(plan)
         };
 
         let optional = |role: &str, len| -> Result<Option<Vec<f32>>> {
@@ -644,6 +735,7 @@ impl MiniCpm5MoEPackRunner {
 
         // Check every layer before the device is opened.
         validate_proj_entry(&reader, "lm_head", h, cfg.vocab_size)?;
+        cfg.check_other_entries(&reader)?;
         let mut plans = Vec::with_capacity(cfg.num_hidden_layers);
         for l in 0..cfg.num_hidden_layers {
             let plan = cfg.plan_layer(&reader, l)?;
@@ -864,6 +956,16 @@ impl MiniCpm5MoEPackRunner {
     /// `thought_stub` is `Some(true)`, which puts an empty thought in the prompt.
     pub fn format_chat_prompt(&self, user_prompt: &str, thought_stub: Option<bool>) -> String {
         format_minicpm5_chat_prompt(user_prompt, thought_stub.unwrap_or(false))
+    }
+
+    fn check_prompt_len(&self, len: usize) -> Result<()> {
+        if len > self.opts.max_seq_len {
+            return Err(ExtRuntimeError::Validation(format!(
+                "prompt length {len} exceeds max_seq_len {}",
+                self.opts.max_seq_len
+            )));
+        }
+        Ok(())
     }
 
     fn dispatch_totals(&self) -> crate::pack_llm::DispatchTotals {
@@ -1207,13 +1309,7 @@ impl MiniCpm5MoEPackRunner {
         if prompt_ids.is_empty() {
             return Err(ExtRuntimeError::Validation("empty prompt_ids".into()));
         }
-        if prompt_ids.len() > self.opts.max_seq_len {
-            return Err(ExtRuntimeError::Validation(format!(
-                "prompt length {} exceeds max_seq_len {}",
-                prompt_ids.len(),
-                self.opts.max_seq_len
-            )));
-        }
+        self.check_prompt_len(prompt_ids.len())?;
         if TRACE && let Some(io) = &mut self.io {
             io.set_dispatch_context(DispatchPhase::Eval, 0);
         }
@@ -1252,6 +1348,7 @@ impl MiniCpm5MoEPackRunner {
         if prompt_ids.is_empty() {
             return Err(ExtRuntimeError::Validation("empty prompt_ids".into()));
         }
+        self.check_prompt_len(prompt_ids.len())?;
         if TRACE && let Some(io) = &mut self.io {
             io.set_dispatch_context(DispatchPhase::Prefill, 0);
         }

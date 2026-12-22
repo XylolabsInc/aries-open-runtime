@@ -52,6 +52,13 @@ fn invalid(msg: String) -> ExtRuntimeError {
     ExtRuntimeError::Validation(msg)
 }
 
+/// Refusal of a pack entry the runner would otherwise ignore.
+pub(crate) fn unused_entry(name: &str) -> ExtRuntimeError {
+    invalid(format!(
+        "{name}: this runtime does not use this entry; the pack may need a newer one"
+    ))
+}
+
 fn align_up_64(n: usize) -> usize {
     n.div_ceil(SLAB_ALIGN) * SLAB_ALIGN
 }
@@ -678,6 +685,13 @@ impl GroupPlan {
         };
         let out_scales = scales(&meta.out_scales_entry, meta.out_scales_per_expert)?;
         let max_w_l2 = scales(&meta.max_w_l2_entry, 1)?;
+        // 0 would turn off the guard that keeps the accumulator from overflowing.
+        if tmpl.in_is_16 && max_w_l2.contains(&0.0) {
+            return Err(invalid(format!(
+                "{}: weight norms must be positive",
+                meta.max_w_l2_entry
+            )));
+        }
         Ok(Self {
             meta,
             tmpl,
@@ -770,14 +784,38 @@ impl MoeLayerPlan {
         }
 
         let router_name = format!("{prefix}_moe_router_w");
+        let router_bias_name = format!("{prefix}_moe_router_bias");
         let router = MoeRouter::new(
             &router_name,
             read_host_f32(reader, &router_name)?,
-            read_host_f32_opt(reader, &format!("{prefix}_moe_router_bias"))?,
+            read_host_f32_opt(reader, &router_bias_name)?,
             dims,
             meta.routed_scaling_factor,
             meta.norm_topk_prob,
         )?;
+
+        let groups = || meta.up_bank.groups.iter().chain(&meta.down_bank.groups);
+        let used: BTreeSet<&str> = groups()
+            .flat_map(|g| {
+                g.weg_entries.iter().flatten().chain([
+                    &g.template_mxq,
+                    &g.prm_entry,
+                    &g.out_scales_entry,
+                    &g.max_w_l2_entry,
+                ])
+            })
+            .chain([&meta_name, &router_name, &router_bias_name])
+            .map(String::as_str)
+            .collect();
+        let moe_prefix = format!("{prefix}_moe_");
+        if let Some(entry) = reader
+            .manifest()
+            .entries
+            .iter()
+            .find(|e| e.name.starts_with(&moe_prefix) && !used.contains(e.name.as_str()))
+        {
+            return Err(unused_entry(&entry.name));
+        }
 
         let (h, si) = (dims.hidden, dims.shared_inter);
         let fused = format!("{prefix}_shared_gate_up_proj");
@@ -818,8 +856,8 @@ impl MoeLayerPlan {
         })
     }
 
-    /// Whether `suffix` of `layer_{l:02}_{suffix}` is an entry a MoE layer reads by name. The
-    /// expert groups' entries are named by the metadata and share the `moe_` prefix.
+    /// Whether `suffix` of `layer_{l:02}_{suffix}` can belong to a MoE layer. [`Self::read`] checks
+    /// the `moe_` entries against the names the metadata lists.
     pub(crate) fn reads_entry(suffix: &str) -> bool {
         matches!(
             suffix,
@@ -829,6 +867,14 @@ impl MoeLayerPlan {
                 | "shared_down_proj"
                 | "shared_down_in_smooth_inv"
         ) || suffix.starts_with("moe_")
+    }
+
+    /// `(routed_scaling_factor, norm_topk_prob)` of the router.
+    pub(crate) fn routing(&self) -> (f32, bool) {
+        (
+            self.router.routed_scaling_factor,
+            self.router.norm_topk_prob,
+        )
     }
 
     /// Largest `(input, output)` transfer of any expert dispatch.

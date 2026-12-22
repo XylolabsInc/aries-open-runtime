@@ -19,6 +19,11 @@ const INTER: usize = 256;
 const VOCAB: usize = 512;
 const HEAD_DIM: usize = 64;
 const EXPERTS: usize = 6;
+/// Rotation block of the packs: the projections' inputs are Walsh-Hadamard transformed.
+const HADAMARD: usize = 64;
+/// Output scale and shift that keep the outputs of [`weights`] in range: weight = code * 0.0025.
+const OUT_SCALE: f32 = 0.16;
+const SHIFT: u8 = 15 + 13;
 const PROMPT: [u32; 5] = [2, 77, 130, 401, 9];
 
 fn weights(k: usize, n: usize, seed: usize) -> Vec<u8> {
@@ -38,8 +43,8 @@ fn gemm(name: &str, k: usize, n: usize, seed: usize) -> SynthEntry {
         k,
         n,
         &weights(k, n, seed),
-        &synthetic_gemm_params(n, 16),
-        0.004,
+        &synthetic_gemm_params(n, SHIFT),
+        OUT_SCALE,
     );
     SynthEntry::mxq(name, mxq)
 }
@@ -59,13 +64,13 @@ fn expert_bank(role: &str, k: usize, n: usize, seed: usize) -> (Value, Vec<Synth
     }
     entries.push(SynthEntry::raw_bytes(
         name("prm"),
-        synthetic_gemm_params(n, 16).repeat(EXPERTS),
+        synthetic_gemm_params(n, SHIFT).repeat(EXPERTS),
     ));
     let e = EXPERTS as u64;
     entries.push(SynthEntry::tensor(
         name("out_scales"),
         vec![e],
-        &[0.004; EXPERTS],
+        &[OUT_SCALE; EXPERTS],
     ));
     entries.push(SynthEntry::tensor(
         name("max_w_l2"),
@@ -124,6 +129,7 @@ fn parts_with_gate(fused: bool) -> Parts {
 
     let wave =
         |len: usize, f: f32| -> Vec<f32> { (0..len).map(|i| (i as f32 * f).sin() * 0.5).collect() };
+    let router: Vec<f32> = wave(EXPERTS * H, 0.71).iter().map(|w| w * 0.2).collect();
     let h = H as u64;
     let q_dim = heads * HEAD_DIM;
     let qkv = q_dim * if fused { 2 } else { 1 } + 2 * kv_heads * HEAD_DIM;
@@ -137,15 +143,11 @@ fn parts_with_gate(fused: bool) -> Parts {
         gemm("lm_head.mxq", H, VOCAB, 1),
         gemm("layer_00_gate_up_proj.mxq", H, 2 * INTER, 2),
         gemm("layer_00_down_proj.mxq", INTER, H, 3),
-        SynthEntry::tensor(
-            "layer_01_moe_router_w",
-            vec![EXPERTS as u64, h],
-            &wave(EXPERTS * H, 0.71),
-        ),
+        SynthEntry::tensor("layer_01_moe_router_w", vec![EXPERTS as u64, h], &router),
         SynthEntry::tensor(
             "layer_01_moe_router_bias",
             vec![EXPERTS as u64],
-            &wave(EXPERTS, 1.3),
+            &[0.02, -0.03, 0.01, 0.0, -0.01, 0.03],
         ),
         gemm("layer_01_shared_gate_up_proj.mxq", H, 2 * INTER, 4),
         gemm("layer_01_shared_down_proj.mxq", INTER, H, 5),
@@ -179,8 +181,12 @@ fn write(mut p: Parts) -> TempPack {
     write_synthetic_pack_full(
         ArchFamily::MiniCpm5MoE,
         p.config,
-        false,
-        None,
+        true,
+        Some(&SynthEntry::tensor(
+            "hadamard_max_block",
+            vec![1],
+            &[HADAMARD as f32],
+        )),
         &p.entries,
         &[FEATURE_A16_S8S8_V1, FEATURE_BATCHED_GEMM_V1],
         FLAG_HAS_A16_ACTIVATIONS | FLAG_HAS_BATCHED_PREFILL,
@@ -325,11 +331,11 @@ fn malformed_packs_are_refused_before_device_memory_is_allocated() {
         ("layer_01_o_proj.mxq: input shape", |p| {
             entry(p, "layer_01_o_proj.mxq").data = gemm("x", INTER, H, 1).data;
         }),
-        ("layer_01_shared_expert_gate: not used", |p| {
+        ("layer_01_shared_expert_gate: this runtime", |p| {
             let gate = SynthEntry::tensor("layer_01_shared_expert_gate", vec![1], &[1.0]);
             p.entries.push(gate);
         }),
-        ("layer_00_att_gate_head: not used", |p| {
+        ("layer_00_att_gate_head: this runtime", |p| {
             let gate = SynthEntry::tensor("layer_00_att_gate_head", vec![1], &[1.0]);
             p.entries.push(gate);
         }),
@@ -351,6 +357,41 @@ fn malformed_packs_are_refused_before_device_memory_is_allocated() {
         ("hidden_act", |p| p.config["hidden_act"] = json!("gelu")),
         ("num_experts_per_tok must be positive", |p| {
             p.config["num_experts_per_tok"] = json!(0);
+        }),
+        ("n_group", |p| p.config["n_group"] = json!(4)),
+        ("topk_group", |p| p.config["topk_group"] = json!(2)),
+        ("attention_bias", |p| {
+            p.config["attention_bias"] = json!(true)
+        }),
+        ("rope_type", |p| {
+            p.config["rope_parameters"] = json!({"rope_type": "yarn", "rope_theta": 5e6});
+        }),
+        ("mlp_layer_types", |p| {
+            p.config["mlp_layer_types"] = json!(["dense", "dense"]);
+        }),
+        ("does not match the model config", |p| {
+            p.config["routed_scaling_factor"] = json!(1.0);
+        }),
+        ("does not match the model config", |p| {
+            p.config["norm_topk_prob"] = json!(false);
+        }),
+        ("exceeds the pack's", |p| {
+            p.config["num_hidden_layers"] = json!(1u64 << 60);
+        }),
+        ("layer_01_moe_down_in_smooth_inv: this runtime", |p| {
+            let extra = SynthEntry::tensor("layer_01_moe_down_in_smooth_inv", vec![1], &[1.0]);
+            p.entries.push(extra);
+        }),
+        ("moe_router_temperature: this runtime", |p| {
+            let extra = SynthEntry::tensor("moe_router_temperature", vec![1], &[1.0]);
+            p.entries.push(extra);
+        }),
+        ("layer_02_input_layernorm: this runtime", |p| {
+            let extra = SynthEntry::tensor("layer_02_input_layernorm", vec![1], &[1.0]);
+            p.entries.push(extra);
+        }),
+        ("weight norms must be positive", |p| {
+            entry(p, "layer_01_moe_down_g0_max_w_l2").data[..4].fill(0);
         }),
         ("'n_shared_experts'", |p| {
             p.config.as_object_mut().unwrap().remove("n_shared_experts");
@@ -382,6 +423,13 @@ fn positions_past_the_context_are_refused() {
     assert!(r.eval_prompt_logits(&long).is_err());
     assert!(r.eval_last_logits(&long).is_err());
     assert!(r.generate_ids(&long, 1, false).is_err());
+    // Refused before the first dispatch, not at position 16.
+    let mock = Arc::new(MockDevice::new());
+    let mut on_mock = load_on(&mock, &pack, PackLlmOptions::default()).unwrap();
+    assert!(on_mock.generate_ids(&long, 1, false).is_err());
+    assert!(on_mock.eval_last_logits(&long).is_err());
+    assert!(on_mock.eval_prompt_logits(&long).is_err());
+    assert_eq!(mock.stats().infer_count, 0);
     assert!(r.eval_last_logits(&[VOCAB as u32]).is_err());
     // The context holds 16 tokens: a 15-token prompt leaves room for one step.
     let ids = r.generate_ids(&long[..15], 8, false).unwrap().generated_ids;
@@ -398,4 +446,29 @@ fn chat_prompt_follows_the_model_template() {
         format_minicpm5_chat_prompt("Hi", true),
         "<s><|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
     );
+}
+
+/// Every 32nd logit of each prompt token, from `MiniCPM5MoeForCausalLM` of Transformers 5.27.1 in
+/// FP32 with the weights of [`parts`], the rotation folded back into them.
+#[rustfmt::skip]
+const REFERENCE: [[f32; 16]; PROMPT.len()] = [
+    [-1.39787, 0.61167, 1.67925, 0.46279, 0.46844, 1.06253, 0.89212, -0.53813, 0.04454, 1.18606, -0.47395, -0.32308, 0.68004, -1.34099, 0.10991, 1.11217],
+    [1.95727, -0.40932, -0.81914, 1.46043, 0.23707, -0.01083, 0.13070, 0.91920, -0.64416, 0.21727, 0.13071, 1.27224, -0.56129, -0.25867, -0.29910, 0.95658],
+    [1.22496, 0.41174, -1.00377, 1.14268, 0.15709, 0.24681, -1.83750, 0.89701, -0.12368, 0.18677, -1.33489, 1.95390, -1.22592, -0.61444, 0.29893, -1.68502],
+    [0.43477, 0.90931, 0.40761, 1.13106, -0.36434, 0.49852, -0.60868, 0.39292, -0.04978, 0.84983, -1.91537, 1.09329, -1.07000, -0.31475, 0.97492, -1.99429],
+    [3.02009, 1.39198, -1.77776, 2.11437, 0.01962, -0.55017, -0.64254, 2.09591, -1.87214, -1.00748, 0.67532, 0.05937, -0.97799, 0.88358, -1.21474, 0.85454],
+];
+
+/// The host math against another implementation: norms, rotation, RoPE, attention, the order of
+/// query and gate, the router's input and the expert sum. The device path runs the same host
+/// code as the CPU simulator, so comparing those two cannot find an error there.
+#[test]
+fn logits_match_transformers() {
+    let pack = write(parts());
+    let got = cpu_sim(&pack).eval_prompt_logits(&PROMPT).unwrap();
+    let worst = (0..PROMPT.len() * 16)
+        .map(|j| (got[j / 16 * VOCAB + j % 16 * 32] - REFERENCE[j / 16][j % 16]).abs())
+        .fold(0.0f32, f32::max);
+    // The projections round inputs and outputs to 16 bits; the logits reach 3.9.
+    assert!(worst < 0.015, "largest difference {worst}");
 }
