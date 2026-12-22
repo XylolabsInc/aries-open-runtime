@@ -396,6 +396,8 @@ enum Command {
         #[arg(long)]
         verbose: bool,
     },
+    /// Run the SmolVLA robot policy: camera frames, a task and joint positions in, 50 actions out
+    Smolvla(smolvla::Args),
     /// Run a `compile-linears` bundle of independent projections for an external host loop
     PackLinears {
         /// Path to the `.mxqpack` bundle (`linears_manifest.json`)
@@ -928,6 +930,7 @@ fn cmd_run(
 
 mod llm;
 mod profile;
+mod smolvla;
 
 #[allow(clippy::too_many_arguments)]
 fn cmd_bench(
@@ -1921,6 +1924,7 @@ fn main() -> ExitCode {
                 run()
             }
         }
+        Command::Smolvla(args) => smolvla::run(&args),
         Command::PackLinears {
             pack,
             device,
