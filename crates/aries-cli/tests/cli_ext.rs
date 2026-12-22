@@ -164,6 +164,10 @@ fn build_min_mxq_with_ext(a16: bool) -> Vec<u8> {
 }
 
 fn build_min_mxqpack(mxq: &[u8], declare_a16: bool) -> Vec<u8> {
+    build_min_mxqpack_with_arch(mxq, declare_a16, XyloArch::new(ArchFamily::Yolo))
+}
+
+fn build_min_mxqpack_with_arch(mxq: &[u8], declare_a16: bool, arch: XyloArch) -> Vec<u8> {
     let align = |v: u64, a: u64| (v + (a - 1)) & !(a - 1);
     let sha = sha256_bytes(mxq);
     let crc = crc32_hash(mxq);
@@ -180,7 +184,7 @@ fn build_min_mxqpack(mxq: &[u8], declare_a16: bool) -> Vec<u8> {
         default_chunk_bytes: 64 * 1024 * 1024,
         xylo_ext: XyloExt {
             xylo_dyn_params: Some(XyloDynParams::aries_mla100_default()),
-            xylo_arch: Some(XyloArch::new(ArchFamily::Yolo)),
+            xylo_arch: Some(arch),
             ..XyloExt::default()
         },
         entries: vec![BundleEntryMeta {
@@ -320,6 +324,31 @@ fn cli_ext_inspect_bundle_inspect_and_bundle_run_mock() {
     assert!(stdout.contains("bar4_writes=8"), "stdout: {stdout}");
 
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn pack_llm_chat_rejects_unknown_template() {
+    let mut arch = XyloArch::new(ArchFamily::Qwen3);
+    arch.model_name = Some("Qwen/Qwen3-4B".into());
+    arch.chat_template = Some("{{ messages[0].content }}".into());
+    let pack = build_min_mxqpack_with_arch(&build_min_mxq_with_ext(false), false, arch);
+    let path = std::env::temp_dir().join(format!(
+        "aries_cli_unknown_chat_{}.mxqpack",
+        std::process::id()
+    ));
+    std::fs::write(&path, pack).unwrap();
+    let output = Command::new(aries_rt_bin())
+        .arg("pack-llm")
+        .arg(&path)
+        .args(["--chat", "--mock"])
+        .output()
+        .unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("unsupported chat template"), "{stderr}");
+    assert!(stderr.contains("xylo_arch.chat_template"), "{stderr}");
+    assert!(stderr.contains("--prompt-ids"), "{stderr}");
 }
 
 #[test]

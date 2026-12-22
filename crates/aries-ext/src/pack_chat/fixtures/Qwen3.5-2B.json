@@ -1,0 +1,177 @@
+{
+  "arch": "Qwen3_5",
+  "model_name": "Qwen/Qwen3.5-2B",
+  "model_type": "qwen3_5_text",
+  "ple": null,
+  "pack_eos": [
+    248044
+  ],
+  "embedded_eos": null,
+  "source_eos": null,
+  "embedded_tokenizer_config": false,
+  "template_sha256": "273d8e0e683b885071fb17e08d71e5f2a5ddfb5309756181681de4f5a1822d80",
+  "embedded_sha256": null,
+  "runtime_default_off": false,
+  "date": null,
+  "prompts": [
+    {
+      "question": "What is 17 * 24?",
+      "default": {
+        "text": "<|im_start|>user\nWhat is 17 * 24?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+        "ids": [
+          248045,
+          846,
+          198,
+          3710,
+          369,
+          220,
+          16,
+          22,
+          348,
+          220,
+          17,
+          19,
+          30,
+          248046,
+          198,
+          248045,
+          74455,
+          198,
+          248068,
+          271,
+          248069,
+          271
+        ]
+      },
+      "thinking_off": {
+        "text": "<|im_start|>user\nWhat is 17 * 24?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+        "ids": [
+          248045,
+          846,
+          198,
+          3710,
+          369,
+          220,
+          16,
+          22,
+          348,
+          220,
+          17,
+          19,
+          30,
+          248046,
+          198,
+          248045,
+          74455,
+          198,
+          248068,
+          271,
+          248069,
+          271
+        ]
+      },
+      "thinking_on": {
+        "text": "<|im_start|>user\nWhat is 17 * 24?<|im_end|>\n<|im_start|>assistant\n<think>\n",
+        "ids": [
+          248045,
+          846,
+          198,
+          3710,
+          369,
+          220,
+          16,
+          22,
+          348,
+          220,
+          17,
+          19,
+          30,
+          248046,
+          198,
+          248045,
+          74455,
+          198,
+          248068,
+          198
+        ]
+      }
+    },
+    {
+      "question": "대한민국의 수도는 어디인가요?",
+      "default": {
+        "text": "<|im_start|>user\n대한민국의 수도는 어디인가요?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+        "ids": [
+          248045,
+          846,
+          198,
+          178031,
+          148928,
+          154735,
+          159951,
+          16072,
+          162634,
+          209495,
+          30,
+          248046,
+          198,
+          248045,
+          74455,
+          198,
+          248068,
+          271,
+          248069,
+          271
+        ]
+      },
+      "thinking_off": {
+        "text": "<|im_start|>user\n대한민국의 수도는 어디인가요?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+        "ids": [
+          248045,
+          846,
+          198,
+          178031,
+          148928,
+          154735,
+          159951,
+          16072,
+          162634,
+          209495,
+          30,
+          248046,
+          198,
+          248045,
+          74455,
+          198,
+          248068,
+          271,
+          248069,
+          271
+        ]
+      },
+      "thinking_on": {
+        "text": "<|im_start|>user\n대한민국의 수도는 어디인가요?<|im_end|>\n<|im_start|>assistant\n<think>\n",
+        "ids": [
+          248045,
+          846,
+          198,
+          178031,
+          148928,
+          154735,
+          159951,
+          16072,
+          162634,
+          209495,
+          30,
+          248046,
+          198,
+          248045,
+          74455,
+          198,
+          248068,
+          198
+        ]
+      }
+    }
+  ],
+  "tokenizer": {"version":"1.0","truncation":null,"padding":null,"added_tokens":[{"id":248044,"content":"<|endoftext|>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},{"id":248045,"content":"<|im_start|>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},{"id":248046,"content":"<|im_end|>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},{"id":248068,"content":"<think>","lstrip":false,"normalized":false,"rstrip":false,"single_word":false,"special":false},{"id":248069,"content":"</think>","lstrip":false,"normalized":false,"rstrip":false,"single_word":false,"special":false}],"normalizer":{"type":"NFC"},"pre_tokenizer":{"type":"Sequence","pretokenizers":[{"type":"Split","pattern":{"Regex":"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"},"behavior":"Isolated","invert":false},{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false}]},"post_processor":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},"decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},"model":{"type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":"","end_of_word_suffix":"","fuse_unk":false,"byte_fallback":false,"ignore_merges":false,"vocab":{"*":9,"1":16,"2":17,"4":19,"7":22,"?":30,"W":54,"a":64,"e":68,"h":71,"i":72,"n":77,"r":81,"s":82,"t":83,"u":84,"¯":107,"°":108,"´":112,"µ":113,"¸":116,"¼":120,"ê":166,"ë":167,"ì":168,"í":169,"Ċ":198,"Ġ":220,"Ģ":222,"Ħ":226,"Ī":230,"Ĭ":232,"Į":234,"ı":237,"Ķ":242,"ķ":243,"ĸ":244,"ĺ":246,"ļ":248,"ľ":250,"Ŀ":251,"Ń":255,"er":261,"at":266,"st":267,"ĊĊ":271,"an":276,"is":284,"as":299,"Ġ*":348,"us":350,"Ġis":369,"ist":375,"ass":389,"ant":505,"user":846,"Wh":1582,"Ġì":3206,"What":3710,"ìĿ":5719,"íķ":7084,"istant":10876,"ê°":13956,"ìļ":14491,"ëĬ":14686,"Īĺ":15434,"ëĬĶ":16072,"ê°Ģ":19360,"ìĿĺ":19779,"íķľ":22836,"ĠìĪĺ":27792,"ìĿ¸":30297,"ëı":31145,"ìļĶ":34530,"ĮĢ":38513,"ëıĦ":46384,"ë¯":47522,"ëĶ":64253,"ëĮĢ":64587,"assistant":74455,"Ġìĸ":76580,"êµ":84927,"ëĶĶ":86165,"êµŃ":148624,"Ġìĸ´":148816,"ë¯¼":148928,"êµŃìĿĺ":154735,"ìĿ¸ê°Ģ":156504,"ĠìĪĺëıĦ":159951,"Ġìĸ´ëĶĶ":162634,"ëĮĢíķľ":178031,"ìĿ¸ê°ĢìļĶ":209495},"merges":["e r","a t","s t","Ċ Ċ","a n","i s","a s","Ġ *","u s","Ġ is","i st","as s","an t","us er","W h","Ġ ì","Wh at","ì Ŀ","í ķ","ist ant","ê °","ì ļ","ë Ĭ","Ī ĺ","ëĬ Ķ","ê° Ģ","ìĿ ĺ","íķ ľ","Ġì Īĺ","ìĿ ¸","ë ı","ìļ Ķ","Į Ģ","ëı Ħ","ë ¯","ë Ķ","ë ĮĢ","ass istant","Ġì ĸ","ê µ","ëĶ Ķ","êµ Ń","Ġìĸ ´","ë¯ ¼","êµŃ ìĿĺ","ìĿ¸ ê°Ģ","ĠìĪĺ ëıĦ","Ġìĸ´ ëĶĶ","ëĮĢ íķľ","ìĿ¸ê°Ģ ìļĶ"]}}
+}

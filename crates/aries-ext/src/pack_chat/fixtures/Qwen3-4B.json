@@ -1,0 +1,132 @@
+{
+  "arch": "Qwen3",
+  "model_name": "Qwen/Qwen3-4B",
+  "model_type": "qwen3",
+  "ple": null,
+  "pack_eos": [
+    151645
+  ],
+  "embedded_eos": null,
+  "source_eos": [
+    151645,
+    151643
+  ],
+  "embedded_tokenizer_config": false,
+  "template_sha256": "a55ee1b1660128b7098723e0abcd92caa0788061051c62d51cbe87d9cf1974d8",
+  "embedded_sha256": null,
+  "runtime_default_off": true,
+  "date": null,
+  "prompts": [
+    {
+      "question": "What is 17 * 24?",
+      "default": {
+        "text": "<|im_start|>user\nWhat is 17 * 24?<|im_end|>\n<|im_start|>assistant\n",
+        "ids": [
+          151644,
+          872,
+          198,
+          3838,
+          374,
+          220,
+          16,
+          22,
+          353,
+          220,
+          17,
+          19,
+          30,
+          151645,
+          198,
+          151644,
+          77091,
+          198
+        ]
+      },
+      "thinking_off": {
+        "text": "<|im_start|>user\nWhat is 17 * 24?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+        "ids": [
+          151644,
+          872,
+          198,
+          3838,
+          374,
+          220,
+          16,
+          22,
+          353,
+          220,
+          17,
+          19,
+          30,
+          151645,
+          198,
+          151644,
+          77091,
+          198,
+          151667,
+          271,
+          151668,
+          271
+        ]
+      }
+    },
+    {
+      "question": "대한민국의 수도는 어디인가요?",
+      "default": {
+        "text": "<|im_start|>user\n대한민국의 수도는 어디인가요?<|im_end|>\n<|im_start|>assistant\n",
+        "ids": [
+          151644,
+          872,
+          198,
+          66845,
+          23573,
+          125496,
+          124785,
+          20401,
+          134013,
+          16560,
+          139740,
+          31328,
+          19969,
+          35711,
+          30,
+          151645,
+          198,
+          151644,
+          77091,
+          198
+        ]
+      },
+      "thinking_off": {
+        "text": "<|im_start|>user\n대한민국의 수도는 어디인가요?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+        "ids": [
+          151644,
+          872,
+          198,
+          66845,
+          23573,
+          125496,
+          124785,
+          20401,
+          134013,
+          16560,
+          139740,
+          31328,
+          19969,
+          35711,
+          30,
+          151645,
+          198,
+          151644,
+          77091,
+          198,
+          151667,
+          271,
+          151668,
+          271
+        ]
+      }
+    }
+  ],
+  "tokenizer": {"version":"1.0","truncation":null,"padding":null,"added_tokens":[{"id":151643,"content":"<|endoftext|>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},{"id":151644,"content":"<|im_start|>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},{"id":151645,"content":"<|im_end|>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},{"id":151667,"content":"<think>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":false},{"id":151668,"content":"</think>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":false}],"normalizer":{"type":"NFC"},"pre_tokenizer":{"type":"Sequence","pretokenizers":[{"type":"Split","pattern":{"Regex":"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"},"behavior":"Isolated","invert":false},{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false}]},"post_processor":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},"decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},"model":{"type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":"","end_of_word_suffix":"","fuse_unk":false,"byte_fallback":false,"ignore_merges":false,"vocab":{"*":9,"1":16,"2":17,"4":19,"7":22,"?":30,"W":54,"a":64,"e":68,"h":71,"i":72,"n":77,"r":81,"s":82,"t":83,"u":84,"¯":107,"°":108,"´":112,"µ":113,"¸":116,"¼":120,"ê":166,"ë":167,"ì":168,"í":169,"Ċ":198,"Ġ":220,"Ģ":222,"Ħ":226,"Ī":230,"Ĭ":232,"Į":234,"ı":237,"Ķ":242,"ķ":243,"ĸ":244,"ĺ":246,"ļ":248,"ľ":250,"Ŀ":251,"Ń":255,"er":261,"at":266,"st":267,"ĊĊ":271,"an":276,"is":285,"as":300,"Ġ*":353,"us":355,"Ġis":374,"ist":380,"ass":395,"ant":517,"user":872,"Wh":1639,"Ġì":3315,"What":3838,"ìĿ":5902,"íķ":7311,"istant":11202,"ê°":14368,"ìļ":14922,"ëĬ":15127,"Īĺ":15902,"ëĬĶ":16560,"ê°Ģ":19969,"ìĿĺ":20401,"íķľ":23573,"ĠìĪĺ":28733,"ìĿ¸":31328,"ëı":32208,"ìļĶ":35711,"ĮĢ":39834,"ëıĦ":47985,"ë¯":49173,"ëĶ":66498,"ëĮĢ":66845,"assistant":77091,"Ġìĸ":79302,"êµ":87959,"ëĶĶ":89235,"Ġìĸ´":124685,"êµŃ":124785,"ë¯¼":125496,"ĠìĪĺëıĦ":134013,"Ġìĸ´ëĶĶ":139740},"merges":[["e","r"],["a","t"],["s","t"],["Ċ","Ċ"],["a","n"],["i","s"],["a","s"],["Ġ","*"],["u","s"],["Ġ","is"],["i","st"],["as","s"],["an","t"],["us","er"],["W","h"],["Ġ","ì"],["Wh","at"],["ì","Ŀ"],["í","ķ"],["ist","ant"],["ê","°"],["ì","ļ"],["ë","Ĭ"],["Ī","ĺ"],["ëĬ","Ķ"],["ê°","Ģ"],["ìĿ","ĺ"],["íķ","ľ"],["Ġì","Īĺ"],["ìĿ","¸"],["ë","ı"],["ìļ","Ķ"],["Į","Ģ"],["ëı","Ħ"],["ë","¯"],["ë","Ķ"],["ë","ĮĢ"],["ass","istant"],["Ġì","ĸ"],["ê","µ"],["ëĶ","Ķ"],["Ġìĸ","´"],["êµ","Ń"],["ë¯","¼"],["ĠìĪĺ","ëıĦ"],["Ġìĸ´","ëĶĶ"]]}}
+}

@@ -17,6 +17,7 @@ use serde::Deserialize;
 
 use crate::archive::MxqPackArchive;
 use crate::error::{ExtRuntimeError, Result};
+use crate::pack_chat::{ChatTemplate, PackChatTemplate, extend_generation_eos};
 use crate::pack_llm::{
     BankAllocator, DispatchTraceFile, HostTable, PackBackend, PackGenReport, PackLlmOptions,
     ShardedProj, SharedIoArena, TokenSink, checked_dimension, extract_pack_compiler_info,
@@ -525,6 +526,7 @@ fn conv1d_step_silu(
 // ============================================================================
 
 pub struct RaonPackRunner {
+    chat_template: PackChatTemplate,
     cfg: RaonPackConfig,
     opts: PackLlmOptions,
     pack_compiler: String,
@@ -586,7 +588,9 @@ impl RaonPackRunner {
             None
         };
 
-        let cfg = RaonPackConfig::from_pack(&reader)?;
+        let mut cfg = RaonPackConfig::from_pack(&reader)?;
+        extend_generation_eos(&reader, &mut cfg.eos_token_ids)?;
+        let chat_template = ChatTemplate::for_pack(&reader);
         let hadamard_blk = parse_hadamard_max_block(&reader)?;
         let h = cfg.hidden_size;
         let inter = cfg.intermediate_size;
@@ -816,6 +820,7 @@ impl RaonPackRunner {
             chart_b: mhc_chart_b(n_s),
             logits_buf: zeroed_f32(cfg.vocab_size, "raon logits")?,
             cfg,
+            chat_template,
             opts,
             pack_compiler,
             tokenizer,
@@ -873,14 +878,12 @@ impl RaonPackRunner {
         self.io.as_mut().map_or(Ok(()), |io| io.shutdown())
     }
 
-    pub fn format_chat_prompt(&self, user_prompt: &str, thought_stub: Option<bool>) -> String {
-        if thought_stub.unwrap_or(true) {
-            format!(
-                "<|im_start|>user\n{user_prompt}<|im_end|>\n<|im_start|>assistant\n<think></think>\n\n"
-            )
-        } else {
-            format!("<|im_start|>user\n{user_prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n")
-        }
+    pub fn format_chat_prompt(
+        &self,
+        user_prompt: &str,
+        thought_stub: Option<bool>,
+    ) -> Result<String> {
+        Ok(ChatTemplate::require(&self.chat_template)?.render(user_prompt, thought_stub, None))
     }
 
     pub fn reset_state(&mut self) {

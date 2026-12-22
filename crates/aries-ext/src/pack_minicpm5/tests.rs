@@ -472,11 +472,11 @@ fn token_callback_sees_every_id_and_can_stop() {
 #[test]
 fn chat_prompt_follows_the_model_template() {
     assert_eq!(
-        format_minicpm5_chat_prompt("Hi", false),
+        ChatTemplate::MiniCpm5 { default_open: true }.render("Hi", Some(false), None),
         "<s><|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n"
     );
     assert_eq!(
-        format_minicpm5_chat_prompt("Hi", true),
+        ChatTemplate::MiniCpm5 { default_open: true }.render("Hi", Some(true), None),
         "<s><|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
     );
 }

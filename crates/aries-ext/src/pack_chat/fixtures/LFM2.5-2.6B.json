@@ -1,0 +1,121 @@
+{
+  "arch": "Qwen3",
+  "model_name": "LiquidAI/LFM2.5-2.6B",
+  "model_type": "lfm2",
+  "ple": null,
+  "pack_eos": [
+    124900
+  ],
+  "embedded_eos": null,
+  "source_eos": [
+    124900
+  ],
+  "embedded_tokenizer_config": false,
+  "template_sha256": "ab4196722fa6c171b500949d56b7285fd5d6086645ad5900a5e261abfb34d9cc",
+  "embedded_sha256": null,
+  "runtime_default_off": false,
+  "date": null,
+  "prompts": [
+    {
+      "question": "What is 17 * 24?",
+      "default": {
+        "text": "<|startoftext|><|im_start|>user\nWhat is 17 * 24?<|im_end|>\n<|im_start|>assistant\n<think>",
+        "ids": [
+          124894,
+          124899,
+          5922,
+          207,
+          2992,
+          355,
+          229,
+          916,
+          767,
+          229,
+          1325,
+          39,
+          124900,
+          207,
+          124899,
+          63514,
+          207,
+          124901
+        ]
+      },
+      "thinking_off": {
+        "text": "<|startoftext|><|im_start|>user\nWhat is 17 * 24?<|im_end|>\n<|im_start|>assistant\n<think>",
+        "ids": [
+          124894,
+          124899,
+          5922,
+          207,
+          2992,
+          355,
+          229,
+          916,
+          767,
+          229,
+          1325,
+          39,
+          124900,
+          207,
+          124899,
+          63514,
+          207,
+          124901
+        ]
+      }
+    },
+    {
+      "question": "대한민국의 수도는 어디인가요?",
+      "default": {
+        "text": "<|startoftext|><|im_start|>user\n대한민국의 수도는 어디인가요?<|im_end|>\n<|im_start|>assistant\n<think>",
+        "ids": [
+          124894,
+          124899,
+          5922,
+          207,
+          71103,
+          14989,
+          107281,
+          63125,
+          1727,
+          72656,
+          70405,
+          7484,
+          39,
+          124900,
+          207,
+          124899,
+          63514,
+          207,
+          124901
+        ]
+      },
+      "thinking_off": {
+        "text": "<|startoftext|><|im_start|>user\n대한민국의 수도는 어디인가요?<|im_end|>\n<|im_start|>assistant\n<think>",
+        "ids": [
+          124894,
+          124899,
+          5922,
+          207,
+          71103,
+          14989,
+          107281,
+          63125,
+          1727,
+          72656,
+          70405,
+          7484,
+          39,
+          124900,
+          207,
+          124899,
+          63514,
+          207,
+          124901
+        ]
+      }
+    }
+  ],
+  "tokenizer": {"version":"1.0","truncation":null,"padding":null,"added_tokens":[{"id":124894,"content":"<|startoftext|>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},{"id":124895,"content":"<|endoftext|>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},{"id":124899,"content":"<|im_start|>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},{"id":124900,"content":"<|im_end|>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},{"id":124901,"content":"<think>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":false}],"normalizer":null,"pre_tokenizer":{"type":"Sequence","pretokenizers":[{"type":"Split","pattern":{"Regex":"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"},"behavior":"Isolated","invert":false},{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":false}]},"post_processor":{"type":"ByteLevel","add_prefix_space":true,"trim_offsets":false,"use_regex":true},"decoder":{"type":"ByteLevel","add_prefix_space":true,"trim_offsets":true,"use_regex":true},"model":{"type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":null,"end_of_word_suffix":null,"fuse_unk":false,"byte_fallback":false,"ignore_merges":true,"vocab":{"*":18,"1":25,"2":26,"4":28,"7":31,"?":39,"W":63,"a":73,"e":77,"h":80,"i":81,"n":86,"r":90,"s":91,"t":92,"u":93,"¯":116,"°":117,"´":121,"µ":122,"¸":125,"¼":129,"ê":175,"ë":176,"ì":177,"í":178,"Ċ":207,"Ġ":229,"Ģ":231,"Ħ":235,"Ī":239,"Ĭ":241,"Į":243,"ı":246,"Ķ":251,"ķ":252,"ĸ":253,"ĺ":255,"ļ":257,"ľ":259,"Ŀ":260,"Ń":264,"er":269,"at":275,"an":279,"is":282,"as":301,"st":319,"Ġis":355,"us":367,"ist":392,"se":411,"ant":418,"ass":503,"Ġì":544,"nt":566,"Ġi":723,"ìĿ":730,"Ġ*":767,"17":916,"ss":931,"íķ":1001,"ta":1189,"24":1325,"Wh":1375,"ëĬ":1642,"ëĬĶ":1727,"use":1969,"ê°":1986,"ìĿĺ":2235,"ser":2314,"íķľ":2563,"ista":2771,"ëı":2816,"ìļ":2818,"ê°Ģ":2950,"What":2992,"ĮĢ":3442,"ìĸ":3659,"Īĺ":3693,"ëıĦ":3712,"êµ":3778,"ìĿ¸":4254,"ìĸ´":4692,"hat":5247,"ĠìĪĺ":5293,"stant":5448,"user":5922,"ëĮĢ":6103,"si":6587,"sta":6796,"ìļĶ":7484,"istan":7642,"ë¯":7765,"Ġìĸ":7866,"ìĪĺ":8097,"êµŃ":8190,"Ġìĸ´":12376,"istant":13374,"stan":13454,"sis":13609,"ë¯¼":14989,"ëĶ":16139,"ëĶĶ":20737,"ĠìĪ":25679,"tan":31709,"tant":39634,"assi":49830,"assis":52743,"ĠìĪĺëıĦ":63125,"assistant":63514,"ìĿ¸ê°Ģ":70405,"ëĮĢíķľ":71103,"Ġìĸ´ëĶĶ":72656,"ssi":77542,"êµŃìĿĺ":107281,"ssis":121811},"merges":[["e","r"],["a","t"],["a","n"],["i","s"],["a","s"],["s","t"],["Ġ","is"],["Ġi","s"],["u","s"],["i","st"],["is","t"],["s","e"],["a","nt"],["an","t"],["a","ss"],["as","s"],["Ġ","ì"],["n","t"],["ì","Ŀ"],["Ġ","*"],["1","7"],["í","ķ"],["t","a"],["2","4"],["W","h"],["ë","Ĭ"],["ëĬ","Ķ"],["u","se"],["us","e"],["ê","°"],["ìĿ","ĺ"],["s","er"],["se","r"],["íķ","ľ"],["i","sta"],["is","ta"],["ist","a"],["ë","ı"],["ì","ļ"],["ê°","Ģ"],["W","hat"],["Wh","at"],["Į","Ģ"],["ì","ĸ"],["Ī","ĺ"],["ëı","Ħ"],["ê","µ"],["ìĿ","¸"],["ìĸ","´"],["Ġ","ìĪĺ"],["Ġì","Īĺ"],["ĠìĪ","ĺ"],["s","tant"],["st","ant"],["sta","nt"],["stan","t"],["u","ser"],["us","er"],["use","r"],["ë","ĮĢ"],["s","i"],["ìļ","Ķ"],["i","stan"],["is","tan"],["ist","an"],["ista","n"],["ë","¯"],["Ġ","ìĸ"],["Ġì","ĸ"],["êµ","Ń"],["Ġ","ìĸ´"],["Ġìĸ","´"],["i","stant"],["is","tant"],["ist","ant"],["ista","nt"],["istan","t"],["s","is"],["si","s"],["ë¯","¼"],["ë","Ķ"],["ëĶ","Ķ"],["t","an"],["ta","n"],["t","ant"],["ta","nt"],["tan","t"],["a","ssi"],["as","si"],["ass","i"],["a","ssis"],["as","sis"],["ass","is"],["assi","s"],["ĠìĪĺ","ëıĦ"],["ass","istant"],["assi","stant"],["assis","tant"],["ìĿ¸","ê°Ģ"],["ëĮĢ","íķľ"],["Ġìĸ´","ëĶĶ"],["êµŃ","ìĿĺ"]]}}
+}

@@ -40,6 +40,7 @@ use crate::archive::{
     validate_subgraph_activations,
 };
 use crate::error::{ExtRuntimeError, Result};
+use crate::pack_chat::{ChatTemplate, PackChatTemplate, extend_generation_eos};
 use crate::schema::ArchFamily;
 
 pub(crate) mod core_steps;
@@ -10819,6 +10820,55 @@ pub fn format_gemma4_chat_prompt(user_prompt: &str, no_think: bool) -> String {
     }
 }
 
+pub(crate) fn encode_gemma4_chat(
+    tok: &SimpleTokenizer,
+    user_prompt: &str,
+    n_image_tokens: usize,
+    n_audio_tokens: usize,
+    use_thought_stub: bool,
+    bos_id: Option<u32>,
+) -> Result<Vec<u32>> {
+    let mut ids = tok
+        .encode("<bos><|turn>user\n")
+        .map_err(|e| ExtRuntimeError::Validation(e.to_string()))?;
+    if n_image_tokens > 0 {
+        ids.push(255_999); // <|image> (BOI)
+        ids.extend(std::iter::repeat_n(258_880u32, n_image_tokens)); // <|image|>
+        ids.push(258_882); // <image|> (EOI)
+    }
+    if n_audio_tokens > 0 {
+        ids.push(256_000); // <|audio> (BOA)
+        ids.extend(std::iter::repeat_n(258_881u32, n_audio_tokens)); // <|audio|>
+        ids.push(258_883); // <audio|> (EOA)
+    }
+    let user_ids = tok
+        .encode_plain_no_special(user_prompt)
+        .map_err(|e| ExtRuntimeError::Validation(e.to_string()))?;
+    ids.extend(user_ids);
+    let close = if use_thought_stub {
+        "<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+    } else {
+        "<turn|>\n<|turn>model\n"
+    };
+    let tail = tok
+        .encode_no_bos(close)
+        .map_err(|e| ExtRuntimeError::Validation(e.to_string()))?;
+    ids.extend(tail);
+    let bos_id = bos_id
+        .or_else(|| tok.declared_bos_token_id())
+        .ok_or_else(|| {
+            ExtRuntimeError::Validation(
+                "Gemma 4 pack tokenizer does not declare a <bos> token ID".into(),
+            )
+        })?;
+    if ids.first() != Some(&bos_id) || ids[1..].contains(&bos_id) {
+        return Err(ExtRuntimeError::Validation(format!(
+            "assembled Gemma 4 prompt must place a single begin-of-sequence token ({bos_id}) at index 0"
+        )));
+    }
+    Ok(ids)
+}
+
 struct Gemma4Scratch {
     hidden: Vec<f32>,
     xn: Vec<f32>,
@@ -10841,6 +10891,7 @@ struct Gemma4Scratch {
 /// Unified `.mxqpack` Gemma 4 LLM runner (`Device` / `Mock` / `CpuSim`).
 pub struct Gemma4PackRunner {
     cfg: Gemma4PackConfig,
+    chat_template: PackChatTemplate,
     opts: PackLlmOptions,
     dev: Option<Arc<dyn AriesDevice>>,
     io: Option<SharedIoArena>,
@@ -10907,7 +10958,7 @@ impl Gemma4PackRunner {
         }
 
         let Gemma4Dimensions {
-            cfg,
+            mut cfg,
             max_inter,
             max_q,
             gate_up_dim,
@@ -10916,6 +10967,8 @@ impl Gemma4PackRunner {
             max_in,
             max_out,
         } = gemma4_dimensions(&reader)?;
+        extend_generation_eos(&reader, &mut cfg.eos_token_ids)?;
+        let chat_template = ChatTemplate::for_pack(&reader);
         let h = cfg.hidden_size;
         let ple_dim = cfg.hidden_size_per_layer_input;
         let hadamard_blk = parse_hadamard_max_block(&reader)?;
@@ -11367,6 +11420,7 @@ impl Gemma4PackRunner {
 
         Ok(Self {
             cfg,
+            chat_template,
             opts,
             dev,
             io,
@@ -11446,12 +11500,13 @@ impl Gemma4PackRunner {
         Ok(())
     }
 
-    /// Format a user turn using the native Gemma 4 IT template:
-    /// E2B/E4B (`gemma4_text`, `has_ple() == true`) default to direct `<|turn>model\n`;
-    /// 12B (`gemma4_unified_text`, `has_ple() == false`) defaults to `<|channel>thought\n<channel|>`.
-    pub fn format_chat_prompt(&self, user_prompt: &str, empty_thought: Option<bool>) -> String {
-        let use_thought_stub = empty_thought.unwrap_or(!self.cfg.has_ple());
-        format_gemma4_chat_prompt(user_prompt, use_thought_stub)
+    /// Format one user turn using the Gemma 4 IT template.
+    pub fn format_chat_prompt(
+        &self,
+        user_prompt: &str,
+        empty_thought: Option<bool>,
+    ) -> Result<String> {
+        Ok(ChatTemplate::require(&self.chat_template)?.render(user_prompt, empty_thought, None))
     }
 
     /// Build a Gemma 4 IT multimodal prompt token sequence with `<|image>` / `<|audio>` spans.
@@ -11465,47 +11520,20 @@ impl Gemma4PackRunner {
         let tok = self.tokenizer.as_ref().ok_or_else(|| {
             ExtRuntimeError::Validation("pack missing tokenizer.json for multimodal prompt".into())
         })?;
-        let use_thought_stub = empty_thought.unwrap_or(!self.cfg.has_ple());
-        let mut ids = tok
-            .encode("<bos><|turn>user\n")
-            .map_err(|e| ExtRuntimeError::Validation(e.to_string()))?;
-        if n_image_tokens > 0 {
-            ids.push(255_999); // <|image> (BOI)
-            ids.extend(std::iter::repeat_n(258_880u32, n_image_tokens)); // <|image|>
-            ids.push(258_882); // <image|> (EOI)
-        }
-        if n_audio_tokens > 0 {
-            ids.push(256_000); // <|audio> (BOA)
-            ids.extend(std::iter::repeat_n(258_881u32, n_audio_tokens)); // <|audio|>
-            ids.push(258_883); // <audio|> (EOA)
-        }
-        let user_ids = tok
-            .encode_plain_no_special(user_prompt)
-            .map_err(|e| ExtRuntimeError::Validation(e.to_string()))?;
-        ids.extend(user_ids);
-        let close = if use_thought_stub {
-            "<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
-        } else {
-            "<turn|>\n<|turn>model\n"
+        let template = ChatTemplate::require(&self.chat_template)?;
+        let ChatTemplate::Gemma4 { default_stub } = template else {
+            return Err(ExtRuntimeError::Validation(
+                "expected a Gemma 4 chat template for multimodal prompt assembly".into(),
+            ));
         };
-        let tail = tok
-            .encode_no_bos(close)
-            .map_err(|e| ExtRuntimeError::Validation(e.to_string()))?;
-        ids.extend(tail);
-        let bos_id = self
-            .bos_token_id()
-            .or_else(|| tok.declared_bos_token_id())
-            .ok_or_else(|| {
-                ExtRuntimeError::Validation(
-                    "Gemma 4 pack tokenizer does not declare a <bos> token ID".into(),
-                )
-            })?;
-        if ids.first() != Some(&bos_id) || ids[1..].contains(&bos_id) {
-            return Err(ExtRuntimeError::Validation(format!(
-                "assembled Gemma 4 prompt must place a single begin-of-sequence token ({bos_id}) at index 0"
-            )));
-        }
-        Ok(ids)
+        encode_gemma4_chat(
+            tok,
+            user_prompt,
+            n_image_tokens,
+            n_audio_tokens,
+            empty_thought.unwrap_or(default_stub),
+            self.bos_token_id(),
+        )
     }
 
     /// Run the transformer stack for `token_id` (or injected multimodal embedding `embed`) at `pos`
@@ -14428,6 +14456,12 @@ impl PackLlmRunner {
         }
     }
 
+    /// Check whether the pack declares or identifies a supported chat template.
+    pub fn validate_chat_template(pack_path: &Path) -> Result<()> {
+        let reader = MxqPackArchive::open(pack_path)?;
+        ChatTemplate::require(&ChatTemplate::for_pack(&reader)).map(|_| ())
+    }
+
     /// Inspect `xylo_arch.family` in `pack_path` and load the matching architecture runner.
     pub fn load(pack_path: &Path, opts: PackLlmOptions) -> Result<Self> {
         Self::load_with_prepare(pack_path, opts, |_| Ok(()))
@@ -14572,13 +14606,17 @@ impl PackLlmRunner {
         }
     }
 
-    pub fn format_chat_prompt(&self, user_prompt: &str, thought_stub: Option<bool>) -> String {
+    pub fn format_chat_prompt(
+        &self,
+        user_prompt: &str,
+        thought_stub: Option<bool>,
+    ) -> Result<String> {
         self.format_chat_prompt_with_date(user_prompt, thought_stub, None)
     }
 
     /// Return whether this pack uses the Llama 3 Instruct template with a date.
     pub fn uses_llama3_chat_template(&self) -> bool {
-        matches!(self, Self::QwenLlama(runner) if runner.uses_llama3_chat_template())
+        matches!(self, Self::QwenLlama(runner) if matches!(runner.chat_template, Ok(ChatTemplate::Llama3 { .. })))
     }
 
     /// Return the model's default date for the Llama 3 Instruct template.
@@ -14595,7 +14633,7 @@ impl PackLlmRunner {
         user_prompt: &str,
         thought_stub: Option<bool>,
         chat_date: Option<&str>,
-    ) -> String {
+    ) -> Result<String> {
         match self {
             Self::Gemma4(r) => r.format_chat_prompt(user_prompt, thought_stub),
             Self::QwenLlama(r) => {
@@ -14614,33 +14652,15 @@ impl PackLlmRunner {
         thought_stub: Option<bool>,
         chat_date: Option<&str>,
     ) -> Result<Vec<u32>> {
-        match self {
-            Self::Gemma4(r) => r.build_multimodal_prompt_ids(user_prompt, 0, 0, thought_stub),
-            Self::QwenLlama(r) => {
-                let tok = r.tokenizer().ok_or_else(|| {
-                    ExtRuntimeError::Validation("pack missing tokenizer.json".into())
-                })?;
-                let formatted =
-                    r.format_chat_prompt_with_date(user_prompt, thought_stub, chat_date);
-                tok.encode(&formatted)
-                    .map_err(|e| ExtRuntimeError::Validation(e.to_string()))
-            }
-            Self::Raon(r) => {
-                let tok = r.tokenizer().ok_or_else(|| {
-                    ExtRuntimeError::Validation("pack missing tokenizer.json".into())
-                })?;
-                let formatted = r.format_chat_prompt(user_prompt, thought_stub);
-                tok.encode(&formatted)
-                    .map_err(|e| ExtRuntimeError::Validation(e.to_string()))
-            }
-            Self::MiniCpm5MoE(r) => {
-                let tok = r.tokenizer().ok_or_else(|| {
-                    ExtRuntimeError::Validation("pack missing tokenizer.json".into())
-                })?;
-                tok.encode(&r.format_chat_prompt(user_prompt, thought_stub))
-                    .map_err(|e| ExtRuntimeError::Validation(e.to_string()))
-            }
+        if let Self::Gemma4(runner) = self {
+            return runner.build_multimodal_prompt_ids(user_prompt, 0, 0, thought_stub);
         }
+        let formatted = self.format_chat_prompt_with_date(user_prompt, thought_stub, chat_date)?;
+        let tok = self
+            .tokenizer()
+            .ok_or_else(|| ExtRuntimeError::Validation("pack missing tokenizer.json".into()))?;
+        tok.encode_no_bos(&formatted)
+            .map_err(|err| ExtRuntimeError::Validation(err.to_string()))
     }
 
     /// Evaluate one logit row per prompt token in sequence order.

@@ -1,0 +1,400 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+
+// pack-llm accepts one user message and always opens an assistant turn. Each renderer
+// implements that part of the model template. The template digest lets packs declare
+// their source explicitly without requiring a template interpreter at run time.
+
+use aries_rt::SimpleTokenizer;
+use serde_json::Value;
+
+use crate::archive::{MxqPackArchive, hex_encode, sha256_bytes};
+use crate::error::{ExtRuntimeError, Result};
+use crate::pack_llm::format_gemma4_chat_prompt;
+use crate::pack_qwen::{
+    current_llama3_chat_date, format_llama3_chat_prompt_with_date, format_qwen_chat_prompt,
+    format_qwen25_chat_prompt,
+};
+use crate::schema::{ArchFamily, XyloArch};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChatTemplate {
+    Qwen25,
+    Qwen3,
+    Qwen35 { default_stub: bool },
+    Llama3 { local_date: bool },
+    Granite42,
+    Lfm25 { open_thought: bool },
+    Lfm3,
+    Kanana2,
+    MiMo,
+    MiniCpm5 { default_open: bool },
+    Ax31,
+    Gemma4 { default_stub: bool },
+    Raon,
+}
+
+pub(crate) type PackChatTemplate = std::result::Result<ChatTemplate, String>;
+
+fn read_json(reader: &MxqPackArchive, name: &str) -> Result<Option<Value>> {
+    if reader.manifest().find_entry(name).is_none() {
+        return Ok(None);
+    }
+    let bytes = reader.read_entry(name)?;
+    let value: Value = serde_json::from_slice(&bytes)
+        .map_err(|err| ExtRuntimeError::Validation(format!("{name}: {err}")))?;
+    if !value.is_object() {
+        return Err(ExtRuntimeError::Validation(format!(
+            "{name} must be an object"
+        )));
+    }
+    Ok(Some(value))
+}
+
+fn tokenizer_config_template(config: &Value) -> Result<Option<&str>> {
+    let template = &config["chat_template"];
+    if template.is_null() {
+        return Ok(None);
+    }
+    let default = template.as_str().or_else(|| {
+        template
+            .as_array()?
+            .iter()
+            .find(|entry| entry["name"] == "default")?["template"]
+            .as_str()
+    });
+    default.map(Some).ok_or_else(|| {
+        ExtRuntimeError::Validation("tokenizer_config.json has no default chat template".into())
+    })
+}
+
+impl ChatTemplate {
+    pub(crate) fn for_pack(reader: &MxqPackArchive) -> PackChatTemplate {
+        Self::resolve(reader)
+            .map_err(|err| err.to_string())
+            .and_then(|template| {
+                template
+                    .ok_or_else(|| "no known template for the model in the pack manifest".into())
+            })
+    }
+
+    pub(crate) fn require(template: &PackChatTemplate) -> Result<Self> {
+        template.as_ref().copied().map_err(|reason| {
+            ExtRuntimeError::Validation(format!(
+                "unsupported chat template: {reason}. Use --prompt with a fully formatted prompt or pass --prompt-ids"
+            ))
+        })
+    }
+
+    fn resolve(reader: &MxqPackArchive) -> Result<Option<Self>> {
+        let Some(arch) = reader.xylo_ext().xylo_arch.as_ref() else {
+            return Ok(None);
+        };
+        if reader
+            .manifest()
+            .find_entry("chat_template.jinja")
+            .is_some()
+        {
+            let bytes = reader.read_entry("chat_template.jinja")?;
+            let template = std::str::from_utf8(&bytes).map_err(|err| {
+                ExtRuntimeError::Validation(format!("chat_template.jinja: {err}"))
+            })?;
+            return Self::declared(template, "chat_template.jinja");
+        }
+        let tokenizer_config = read_json(reader, "tokenizer_config.json")?;
+        if let Some(config) = tokenizer_config.as_ref()
+            && let Some(template) = tokenizer_config_template(config)?
+        {
+            return Self::declared(template, "tokenizer_config.json");
+        }
+        if let Some(template) = arch.chat_template.as_deref() {
+            return Self::declared(template, "xylo_arch.chat_template");
+        }
+
+        if arch.family == ArchFamily::Gemma4 {
+            // The older IT packs can omit the template file but use the end-of-turn
+            // stop ID. Base packs with a template-free tokenizer config only use EOS.
+            let config = read_json(reader, "gemma4_config.json")?.unwrap_or_default();
+            if tokenizer_config.is_some()
+                && !arch.eos_token_ids.contains(&106)
+                && !config["eos_token_ids"]
+                    .as_array()
+                    .is_some_and(|ids| ids.contains(&Value::from(106)))
+            {
+                return Ok(None);
+            }
+            return Ok(Some(Self::Gemma4 {
+                default_stub: config["hidden_size_per_layer_input"]
+                    .as_u64()
+                    .unwrap_or_default()
+                    == 0,
+            }));
+        }
+
+        let config = read_json(reader, "config.json")?.unwrap_or_default();
+        Ok(Self::from_model(arch, &config))
+    }
+
+    fn from_model(arch: &XyloArch, config: &Value) -> Option<Self> {
+        let text = config
+            .get("text_config")
+            .filter(|value| value.is_object())
+            .unwrap_or(config);
+        let model_type = text["model_type"].as_str().unwrap_or_default();
+        let name = arch
+            .model_name
+            .as_deref()
+            .or_else(|| config["model_name"].as_str())
+            .or_else(|| config["_name_or_path"].as_str())
+            .unwrap_or_default()
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        match arch.family {
+            ArchFamily::Raon1Nano => Some(Self::Raon),
+            ArchFamily::MiniCpm5MoE => Some(Self::MiniCpm5 { default_open: true }),
+            ArchFamily::Llama3 if name.starts_with("minicpm5-") => Some(Self::MiniCpm5 {
+                default_open: false,
+            }),
+            ArchFamily::Llama3
+                if matches!(
+                    name.as_str(),
+                    "a.x-3.1-light" | "ax-3.1-light" | "ax31_light"
+                ) =>
+            {
+                Some(Self::Ax31)
+            }
+            ArchFamily::Llama3 if model_type == "granite" && name.starts_with("granite-4.2-") => {
+                Some(Self::Granite42)
+            }
+            ArchFamily::Llama3 if model_type == "llama" || model_type.is_empty() => {
+                let local_date = if name.starts_with("llama-3.2")
+                    || name.starts_with("meta-llama-3.2")
+                    || name.starts_with("llama32")
+                {
+                    true
+                } else if name.starts_with("llama-3.1")
+                    || name.starts_with("meta-llama-3.1")
+                    || name.starts_with("llama31")
+                {
+                    false
+                } else if name.is_empty() {
+                    text["rope_scaling"]["factor"]
+                        .as_f64()
+                        .is_some_and(|factor| factor >= 16.0)
+                } else {
+                    return None;
+                };
+                Some(Self::Llama3 { local_date })
+            }
+            ArchFamily::Qwen2_5 if matches!(model_type, "" | "qwen2") => Some(Self::Qwen25),
+            ArchFamily::Qwen3 if name.starts_with("kanana-2-") => Some(Self::Kanana2),
+            ArchFamily::Qwen3 if model_type == "lfm3" => Some(Self::Lfm3),
+            ArchFamily::Qwen3 if model_type == "lfm2" && name.starts_with("lfm2.5-1.2b-") => {
+                Some(Self::Lfm25 {
+                    open_thought: false,
+                })
+            }
+            ArchFamily::Qwen3 if model_type == "lfm2" && name == "lfm2.5-2.6b" => {
+                Some(Self::Lfm25 { open_thought: true })
+            }
+            ArchFamily::Qwen3 if name.starts_with("qwen3-") || name.starts_with("qwen3_") => {
+                Some(Self::Qwen3)
+            }
+            ArchFamily::Qwen3_5 if name.starts_with("mimo-v2.6-distill-qwen-") => Some(Self::MiMo),
+            ArchFamily::Qwen3_5 => match name.as_str() {
+                "qwen3.5-0.8b" | "qwen3.5-2b" => Some(Self::Qwen35 { default_stub: true }),
+                "qwen3.5-4b" | "qwen3.5-9b" => Some(Self::Qwen35 {
+                    default_stub: false,
+                }),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn declared(template: &str, source: &str) -> Result<Option<Self>> {
+        Self::from_digest(&hex_encode(&sha256_bytes(template.as_bytes())))
+            .map(Some)
+            .ok_or_else(|| {
+                ExtRuntimeError::Validation(format!(
+                    "{source} declares a template this runtime does not recognize"
+                ))
+            })
+    }
+
+    fn from_digest(digest: &str) -> Option<Self> {
+        // The exact template revisions used by the published models.
+        let template = match digest {
+            "cd8e9439f0570856fd70470bf8889ebd8b5d1107207f67a5efb46e342330527f" => Self::Qwen25,
+            "15f2d4a602c42c90a1f03e13fe353510d745422a5c61b9abdefe47d5b77b5113" => Self::Ax31,
+            "a55ee1b1660128b7098723e0abcd92caa0788061051c62d51cbe87d9cf1974d8" => Self::Qwen3,
+            "273d8e0e683b885071fb17e08d71e5f2a5ddfb5309756181681de4f5a1822d80" => {
+                Self::Qwen35 { default_stub: true }
+            }
+            "a4aee8afcf2e0711942cf848899be66016f8d14a889ff9ede07bca099c28f715" => Self::Qwen35 {
+                default_stub: false,
+            },
+            "e10ca381b1ccc5cf9db52e371f3b6651576caee0a630b452e2816b2d404d4b65" => {
+                Self::Llama3 { local_date: false }
+            }
+            "5816fce10444e03c2e9ee1ef8a4a1ea61ae7e69e438613f3b17b69d0426223a4" => {
+                Self::Llama3 { local_date: true }
+            }
+            "f0ba43f79b3cabca5e5a7584c77aec92f49feae45cdf7779c87d9fc54cd90258" => Self::Granite42,
+            "ba551d58630afa3190b1be3602e28301f3d2e9bbac978dfc49d6d825171648b6" => Self::Lfm25 {
+                open_thought: false,
+            },
+            "ab4196722fa6c171b500949d56b7285fd5d6086645ad5900a5e261abfb34d9cc" => {
+                Self::Lfm25 { open_thought: true }
+            }
+            "9587f19b9e5a7bff8fb919556267f33fa886c7dce6818a68fe074175b616a094" => Self::Lfm3,
+            "b8ee6b31575eada17ebbe73d3f1ac65d3efde64f0a25ff922031dec7e1cae3e3" => Self::Kanana2,
+            "59a64ebb4df6d1489d09a91267cf3ceb106162d4a893c4f84833cfb8c897ff63" => Self::MiMo,
+            "7451a05cf1e28a79d97d7c0bc951028c0b1915119bf9046acd06a0e3d931f47c"
+            | "bc1f78ef8a86b6bdf64a056cf89dd0ac506db4f198ab363d85168e2500ab44dd" => {
+                Self::MiniCpm5 {
+                    default_open: false,
+                }
+            }
+            "0a2c8073c878ab1da004bee933a998606537bbb62016310352c7285c3f01c5b5" => Self::Gemma4 {
+                default_stub: false,
+            },
+            "ae53464bf3be25802b3a5b37def7fd89667067d7577049b3b2d74c4d8de4c6d4" => {
+                Self::Gemma4 { default_stub: true }
+            }
+            "fea045381c5719db567f34771a4e7d1daefc33571b18898e6ff22be14522ddc8" => Self::Raon,
+            _ => return None,
+        };
+        Some(template)
+    }
+
+    pub(crate) fn llama_date(self) -> Option<String> {
+        match self {
+            Self::Llama3 { local_date: true } => Some(current_llama3_chat_date()),
+            Self::Llama3 { local_date: false } => Some("26 Jul 2024".into()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn render(
+        self,
+        user: &str,
+        thought_stub: Option<bool>,
+        date: Option<&str>,
+    ) -> String {
+        const OPEN: &str = "<think>\n";
+        const CLOSED: &str = "<think></think>";
+        let user = if matches!(self, Self::Qwen35 { .. }) {
+            user.trim()
+        } else {
+            user
+        };
+        let chatml = |prefix: &str, separator: &str, suffix: &str| {
+            format!(
+                "{prefix}<|im_start|>user\n{user}<|im_end|>{separator}<|im_start|>assistant\n{suffix}"
+            )
+        };
+        let stub = thought_stub.unwrap_or(false);
+        match self {
+            Self::Qwen25 => format_qwen25_chat_prompt(user),
+            Self::Qwen3 => format_qwen_chat_prompt(user, thought_stub.unwrap_or(true)),
+            Self::Qwen35 { default_stub } => {
+                if thought_stub.unwrap_or(default_stub) {
+                    format_qwen_chat_prompt(user, true)
+                } else {
+                    chatml("", "\n", OPEN)
+                }
+            }
+            Self::Llama3 { local_date } => {
+                let resolved;
+                let date = match date {
+                    Some(date) => date,
+                    None if local_date => {
+                        resolved = current_llama3_chat_date();
+                        &resolved
+                    }
+                    None => "26 Jul 2024",
+                };
+                format_llama3_chat_prompt_with_date(user, date)
+            }
+            Self::Granite42 => chatml(
+                "<|im_start|>system\n<|im_end|>\n",
+                "\n",
+                if stub { CLOSED } else { OPEN },
+            ),
+            Self::Lfm25 { open_thought } => chatml(
+                "<|startoftext|>",
+                "\n",
+                if open_thought { "<think>" } else { "" },
+            ),
+            Self::Lfm3 => chatml(
+                "<|startoftext|>",
+                "\n",
+                if stub { CLOSED } else { "<think>" },
+            ),
+            Self::Kanana2 => format_qwen_chat_prompt(user, true),
+            Self::MiMo => chatml("", "", if stub { CLOSED } else { "" }),
+            Self::Ax31 => format!("<|im_start|><|user|>{user}<|im_end|><|im_start|><|assistant|>"),
+            Self::MiniCpm5 { default_open } => chatml(
+                "<s>",
+                "\n",
+                match thought_stub {
+                    Some(true) => "<think>\n\n</think>\n\n",
+                    Some(false) => OPEN,
+                    None if default_open => OPEN,
+                    None => "",
+                },
+            ),
+            Self::Gemma4 { default_stub } => {
+                format_gemma4_chat_prompt(user, thought_stub.unwrap_or(default_stub))
+            }
+            Self::Raon => chatml(
+                "",
+                "\n",
+                if thought_stub.unwrap_or(true) {
+                    "<think></think>\n\n"
+                } else {
+                    OPEN
+                },
+            ),
+        }
+    }
+}
+
+/// Packs can carry stop IDs in both the runtime manifest and the HF generation config.
+pub(crate) fn extend_generation_eos(reader: &MxqPackArchive, ids: &mut Vec<u32>) -> Result<()> {
+    let Some(config) = read_json(reader, "generation_config.json")? else {
+        return Ok(());
+    };
+    let value = &config["eos_token_id"];
+    let values = value
+        .as_array()
+        .map_or(std::slice::from_ref(value), Vec::as_slice);
+    for id in values
+        .iter()
+        .filter_map(Value::as_u64)
+        .filter_map(|id| u32::try_from(id).ok())
+    {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    Ok(())
+}
+
+// Covers Qwen and the Llama-based runner, including legacy packs that carried
+// only the base model EOS in config.json.
+pub(crate) fn extend_text_eos(tokenizer: &SimpleTokenizer, ids: &mut Vec<u32>) {
+    for marker in ["<|im_end|>", "<|endoftext|>", "<|eot_id|>"] {
+        if let Some(id) = tokenizer.token_id(marker)
+            && !ids.contains(&id)
+        {
+            ids.push(id);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

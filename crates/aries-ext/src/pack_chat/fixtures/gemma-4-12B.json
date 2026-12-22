@@ -1,0 +1,53 @@
+{
+  "arch": "Gemma4",
+  "model_name": "1a2c7729392586f5ecddae8807ee2ef741eabb9a",
+  "model_type": "gemma4_unified_text",
+  "ple": 0,
+  "pack_eos": [
+    1
+  ],
+  "embedded_eos": [
+    1
+  ],
+  "source_eos": [
+    1
+  ],
+  "embedded_tokenizer_config": true,
+  "template_sha256": null,
+  "embedded_sha256": null,
+  "runtime_default_off": false,
+  "date": null,
+  "prompts": [
+    {
+      "question": "What is 17 * 24?",
+      "completion": [
+        2,
+        3689,
+        563,
+        236743,
+        236770,
+        236832,
+        808,
+        236743,
+        236778,
+        236812,
+        236881
+      ]
+    },
+    {
+      "question": "대한민국의 수도는 어디인가요?",
+      "completion": [
+        2,
+        146220,
+        239217,
+        127561,
+        79301,
+        237170,
+        110388,
+        110309,
+        237586,
+        236881
+      ]
+    }
+  ]
+}

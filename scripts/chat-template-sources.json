@@ -1,0 +1,134 @@
+{
+  "A.X-3.1-Light": {
+    "source": "skt/A.X-3.1-Light/resolve/9b41bb2406472634d8812c0b8931fa40fa9a6c3a",
+    "arch": "Llama3",
+    "model_type": "llama"
+  },
+  "LFM2.5-1.2B-Instruct": {
+    "pack": "Xylolabs/LFM2.5-1.2B-Instruct-Mobilint-ARIES/resolve/faa894bbb568c173a997481d5f8a27cd0b8aeebd/lfm25_1p2b_inst_w8a16o16_global8.mxqpack",
+    "source": "LiquidAI/LFM2.5-1.2B-Instruct/resolve/b9d816ab510f9a28dca37cb182e9da8b0226e13c"
+  },
+  "LFM2.5-1.2B-Thinking": {
+    "pack": "Xylolabs/LFM2.5-1.2B-Thinking-Mobilint-ARIES/resolve/ed4d7ed953b8a3d63c1fc2b3a8ab7007df3d12a2/lfm25_1p2b_think_w8a16o16_global8.mxqpack",
+    "source": "LiquidAI/LFM2.5-1.2B-Thinking/resolve/fa4681e33c27d2861d1eacc9d29ccb68840344a0"
+  },
+  "LFM2.5-2.6B": {
+    "pack": "Xylolabs/LFM2.5-2.6B-Mobilint-ARIES/resolve/528b20515727f963caf532ef01966b2e70d85272/lfm25_2p6b_w8a16o16_global8.mxqpack",
+    "source": "LiquidAI/LFM2.5-2.6B/resolve/3048f2902ed66200b45e63a9610e026785fc3607"
+  },
+  "LFM3-1.7B": {
+    "pack": "Xylolabs/LFM3-1.7B-Mobilint-ARIES/resolve/cccce5398112eab3edabff6bb30d4ecb22fc925c/lfm3_1p7b_w8a16o16_global8.mxqpack",
+    "source": "LiquidAI/LFM3-1.7B/resolve/f72dfe953f534820b0cbbbff63b003fd2d43ced5"
+  },
+  "Llama-3.1-8B-Instruct": {
+    "pack": "Xylolabs/Llama-3.1-8B-Instruct-Mobilint-ARIES/resolve/9b4e83c4ac09a525c4febf65544f0d62ff64f24d/llama31_8b_w8a16_4core.mxqpack",
+    "source": "Xylolabs/Llama-3.1-8B-Instruct-MLX-4bit/resolve/d16630408bd79687d7e8fb160dfa34cd42c1b1b9"
+  },
+  "Llama-3.2-1B-Instruct": {
+    "pack": "Xylolabs/Llama-3.2-1B-Instruct-Mobilint-ARIES/resolve/31618451fed558b5b43fc836febe105baca63775/llama32_1b_w8a16o16_global8_m64_h4.mxqpack",
+    "source": "Xylolabs/Llama-3.2-1B-Instruct-QC/resolve/b7d50ccee8e1a2d3d7c68430796933525c6fb80a",
+    "date_string": "28 Aug 2026"
+  },
+  "Llama-3.2-3B-Instruct": {
+    "pack": "Xylolabs/Llama-3.2-3B-Instruct-Mobilint-ARIES/resolve/943a45fe6cd01c980b9aea51722fbd39aba894ba/llama32_3b_w8a16o16_global8.mxqpack",
+    "source": "Xylolabs/Llama-3.2-3B-Instruct-MLX-4bit/resolve/4cf202e68436a18c704cf5f4ef760443deddc86d",
+    "date_string": "28 Aug 2026"
+  },
+  "MiMo-V2.6-Distill-Qwen-9B": {
+    "pack": "Xylolabs/MiMo-V2.6-Distill-Qwen-9B-Mobilint-ARIES/resolve/2eb3a085cb72cb6ce94ed5f6cd54fae103c8954d/mimo_v26_9b_w8a16o16_global8.mxqpack",
+    "source": "XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B/resolve/4ebd5043501b335f24e4968767f3995ab43e60a4"
+  },
+  "MiniCPM5-1B": {
+    "pack": "Xylolabs/MiniCPM5-1B-Mobilint-ARIES/resolve/54000c05cbbb06cd367a8feef64d6488da3aa11e/minicpm5_1b_w8a16o16_global8.mxqpack",
+    "source": "openbmb/MiniCPM5-1B/resolve/ac83f813ba7da263c51a9f3ec37c2072597e54af"
+  },
+  "MiniCPM5-2B": {
+    "pack": "Xylolabs/MiniCPM5-2B-Mobilint-ARIES/resolve/99bfabbc40be2c2abae209126c063b2b32ca1d1f/minicpm5_2b_w8a16o16_global8.mxqpack",
+    "source": "openbmb/MiniCPM5-2B/resolve/d51d4c66ed6602a87bb6db31e61f0517e04cac22"
+  },
+  "Qwen2.5-7B-Instruct": {
+    "source": "Qwen/Qwen2.5-7B-Instruct/resolve/a09a35458c702b33eeacc393d103063234e8bc28",
+    "arch": "Qwen2_5",
+    "model_type": "qwen2"
+  },
+  "Qwen3-1.7B": {
+    "pack": "Xylolabs/Qwen3-1.7B-Mobilint-ARIES/resolve/67c7a804a95eb561be065db99ff82fbb6750387c/qwen3_1p7b_w8a16o16_global8.mxqpack",
+    "source": "Qwen/Qwen3-1.7B/resolve/70d244cc86ccca08cf5af4e1e306ecf908b1ad5e",
+    "runtime_default_off": true
+  },
+  "Qwen3-4B": {
+    "pack": "Xylolabs/Qwen3-4B-Mobilint-ARIES/resolve/378887dd3d90ed00f13d128735c1dd66b9b8b5f4/qwen3_4b_w8a16o16_global8_m64_h4.mxqpack",
+    "source": "Qwen/Qwen3-4B/resolve/1cfa9a7208912126459214e8b04321603b3df60c",
+    "runtime_default_off": true
+  },
+  "Qwen3-8B": {
+    "pack": "Xylolabs/Qwen3-8B-Mobilint-ARIES/resolve/ba879f5a1815354db773b1a7d97d4c49ba966418/qwen3_8b_w8a16o16_global8_m64_h4.mxqpack",
+    "source": "Qwen/Qwen3-8B/resolve/b968826d9c46dd6066d109eabc6255188de91218",
+    "runtime_default_off": true
+  },
+  "Qwen3.5-0.8B": {
+    "pack": "Xylolabs/Qwen3.5-0.8B-Mobilint-ARIES/resolve/c9f0db0be9bda5155d882db84168aab23d482459/qwen35_0p8b_w8a16o16_global8.mxqpack",
+    "source": "Qwen/Qwen3.5-0.8B/resolve/2fc06364715b967f1860aea9cf38778875588b17"
+  },
+  "Qwen3.5-2B": {
+    "pack": "Xylolabs/Qwen3.5-2B-Mobilint-ARIES/resolve/f4d6f166979f3ea2587efa11fc2d2ef13c41b597/qwen35_2b_w8a16o16_global8.mxqpack",
+    "source": "Qwen/Qwen3.5-2B/resolve/15852e8c16360a2fea060d615a32b45270f8a8fc"
+  },
+  "Qwen3.5-4B": {
+    "pack": "Xylolabs/Qwen3.5-4B-Mobilint-ARIES/resolve/ef1c9756e45233a542b930b7d0efa77d4185b928/qwen35_4b_w8a16o16_global8.mxqpack",
+    "source": "Qwen/Qwen3.5-4B/resolve/851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a"
+  },
+  "Qwen3.5-9B": {
+    "pack": "Xylolabs/Qwen3.5-9B-Mobilint-ARIES/resolve/dfc303cf77855263421f9c1c27deb122f09b1777/qwen35_9b_w8a16o16_global8.mxqpack",
+    "source": "Qwen/Qwen3.5-9B/resolve/c202236235762e1c871ad0ccb60c8ee5ba337b9a"
+  },
+  "Raon-1-nano": {
+    "pack": "Xylolabs/Raon-1-nano-Mobilint-ARIES/resolve/64b48d2629153947fd65da34a30977e15c66df4e/raon1_nano_w8a16o16_global8.mxqpack",
+    "source": "KRAFTON/Raon-1-nano/resolve/b2ad9e4ba2e3462e903b9b60cb2068c5ecd63bbb",
+    "runtime_default_off": true
+  },
+  "cellgemma-e4b": {
+    "pack": "Xylolabs/cellgemma-e4b-Mobilint-ARIES/resolve/dcd1b297ff65e4df8775cc392c93daf378ba039f/cellgemma_e4b_w8a16o16_global8.mxqpack",
+    "source": "pack"
+  },
+  "gemma-4-12B": {
+    "pack": "Xylolabs/gemma-4-12B-Mobilint-ARIES/resolve/78151f95d86ef24a6cac042704ca4495f33d8893/gemma4_12b_w8a16o16_global8.mxqpack",
+    "source": "google/gemma-4-12B/resolve/1a2c7729392586f5ecddae8807ee2ef741eabb9a"
+  },
+  "gemma-4-12B-it": {
+    "pack": "Xylolabs/gemma-4-12B-it-Mobilint-ARIES/resolve/dbb8d5b84837bd07c1003cfa4dfff44dcb9e115b/gemma4_12b_w8a16o16_global8.mxqpack",
+    "source": "google/gemma-4-12B-it/resolve/43c9d014b231474fa7212dbb48a762566c2b255d"
+  },
+  "gemma-4-E2B": {
+    "pack": "Xylolabs/gemma-4-E2B-Mobilint-ARIES/resolve/3da04bdcb01296515d78551ac940785e68ce7ad1/gemma4_e2b_w8a16o16_global8.mxqpack",
+    "source": "google/gemma-4-E2B/resolve/433813a669639fd7eaa83155828e9000ed357d53"
+  },
+  "gemma-4-E2B-it": {
+    "pack": "Xylolabs/gemma-4-E2B-it-Mobilint-ARIES/resolve/8fa7a297bcac23be380730c6c208aac2905064ba/gemma4_e2b_w8a16o16_global8.mxqpack",
+    "source": "google/gemma-4-E2B-it/resolve/4adf15748de9e1a0097b6274cee9c15836c41c37"
+  },
+  "gemma-4-E4B": {
+    "pack": "Xylolabs/gemma-4-E4B-Mobilint-ARIES/resolve/b9f7399e155cb3e2862bc5e1592904f1f67817cb/gemma4_e4b_w8a16o16_global8.mxqpack",
+    "source": "google/gemma-4-E4B/resolve/11b8250ef59eb3ebc5dae7b21144d7b84f2c06dd"
+  },
+  "gemma-4-E4B-it": {
+    "pack": "Xylolabs/gemma-4-E4B-it-Mobilint-ARIES/resolve/8098b26994322150dc68735e65bf5027453ac42c/gemma4_e4b_w8a16o16_global8.mxqpack",
+    "source": "google/gemma-4-E4B-it/resolve/4ecc2ba63bcac23ba4a767fc87025b1450f84c9c"
+  },
+  "granite-4.2-8b": {
+    "pack": "Xylolabs/granite-4.2-8b-Mobilint-ARIES/resolve/4ab3551f08e2e14f26eb82bca4024c62066bc080/granite42_8b_w8a16o16_global8.mxqpack",
+    "source": "ibm-granite/granite-4.2-8b/resolve/a7042144125ce5ae64f89610e8289647fc000b9a"
+  },
+  "kanana-2-1.3b-instruct": {
+    "pack": "Xylolabs/kanana-2-1.3b-instruct-Mobilint-ARIES/resolve/24ec33332882f19e1f46d1d7f0b1becf0393d612/kanana2_1p3b_w8a16o16_global8.mxqpack",
+    "source": "kakaocorp/kanana-2-1.3b-instruct/resolve/bf4786aa2a1908adce942d53976270132732f720"
+  },
+  "kanana-2-3b-instruct": {
+    "pack": "Xylolabs/kanana-2-3b-instruct-Mobilint-ARIES/resolve/27206c9ac281a457629bc14db9012cbcee613676/kanana2_3b_w8a16o16_global8.mxqpack",
+    "source": "kakaocorp/kanana-2-3b-instruct/resolve/6a5d7889964c4c590299d16e309eabab1f73f8a9"
+  },
+  "medgemma-2-E4B-it": {
+    "pack": "Xylolabs/medgemma-2-E4B-it-Mobilint-ARIES/resolve/56fca578a2ec22281a365e1ef7b63a86192ebfc6/medgemma2_e4b_it_w8a16o16_global8.mxqpack",
+    "source": "pack"
+  }
+}

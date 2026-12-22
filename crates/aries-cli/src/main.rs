@@ -340,7 +340,7 @@ enum Command {
         /// Pin the date used by --chat for Llama 3 Instruct (e.g. "26 Jul 2024")
         #[arg(long, value_name = "DATE")]
         chat_date: Option<String>,
-        /// Override thought-channel stub (`true`/`false`); default auto-selects per model (Gemma4 E2B/E4B=false, 12B=true; Qwen3/3.5=true; Qwen2.5/Llama3=false)
+        /// Override the model's default thought stub (true to suppress thinking where supported)
         #[arg(long)]
         thought_stub: Option<bool>,
         /// Maximum new tokens to generate
@@ -3041,6 +3041,10 @@ fn cmd_pack_llm(
     }
     if audio.is_some() && audio_pack.is_none() {
         return Err("--audio requires --audio-pack <path>".into());
+    }
+
+    if chat && (prompt_ids.is_none() || prompts_file.is_some()) {
+        aries_ext::PackLlmRunner::validate_chat_template(pack).map_err(|err| err.to_string())?;
     }
 
     let mut image_embeds: Option<Vec<Vec<f32>>> = None;

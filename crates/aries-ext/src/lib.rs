@@ -23,6 +23,7 @@ pub mod mma;
 pub(crate) mod moe_dispatch;
 pub mod multimodal_pack;
 pub mod ops;
+mod pack_chat;
 pub mod pack_llm;
 pub mod pack_minicpm5;
 pub mod pack_mm;

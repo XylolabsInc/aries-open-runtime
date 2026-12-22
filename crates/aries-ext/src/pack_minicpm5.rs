@@ -27,6 +27,7 @@ use crate::error::{ExtRuntimeError, Result};
 use crate::moe_dispatch::{
     MoeDims, MoeLayerDispatch, MoeLayerPlan, MoeScratch, sigmoid_f32, unused_entry,
 };
+use crate::pack_chat::{ChatTemplate, PackChatTemplate, extend_generation_eos};
 use crate::pack_llm::{
     BankAllocator, DispatchPhase, DispatchReport, DispatchTraceFile, FlatKvCache, HostTable,
     MlpGateUp, PackBackend, PackGenReport, PackLlmOptions, ShardedProj, SharedIoArena, TokenSink,
@@ -578,15 +579,6 @@ impl RopeTable {
     }
 }
 
-fn format_minicpm5_chat_prompt(user_prompt: &str, empty_thought: bool) -> String {
-    let thought = if empty_thought {
-        "<think>\n\n</think>\n\n"
-    } else {
-        "<think>\n"
-    };
-    format!("<s><|im_start|>user\n{user_prompt}<|im_end|>\n<|im_start|>assistant\n{thought}")
-}
-
 enum QkvProj {
     Fused(ShardedProj),
     Separate {
@@ -637,6 +629,7 @@ struct MiniCpm5Scratch {
 
 /// Multi-core `.mxqpack` runner for `MiniCPM5-15B-A2.5B` (`ArchFamily::MiniCpm5MoE`).
 pub struct MiniCpm5MoEPackRunner {
+    chat_template: PackChatTemplate,
     cfg: MiniCpm5MoEPackConfig,
     opts: PackLlmOptions,
     dev: Option<Arc<dyn AriesDevice>>,
@@ -723,7 +716,9 @@ impl MiniCpm5MoEPackRunner {
             None
         };
 
-        let cfg = MiniCpm5MoEPackConfig::from_pack(&reader, arch, tokenizer.as_ref())?;
+        let mut cfg = MiniCpm5MoEPackConfig::from_pack(&reader, arch, tokenizer.as_ref())?;
+        extend_generation_eos(&reader, &mut cfg.eos_token_ids)?;
+        let chat_template = ChatTemplate::for_pack(&reader);
         let hadamard_blk = parse_hadamard_max_block(&reader)?;
         let (max_in, max_out) = cfg.arena_requirements(&reader)?;
         let h = cfg.hidden_size;
@@ -910,6 +905,7 @@ impl MiniCpm5MoEPackRunner {
 
         Ok(Self {
             cfg,
+            chat_template,
             opts,
             dev,
             io,
@@ -960,10 +956,13 @@ impl MiniCpm5MoEPackRunner {
         self.io.as_mut().map_or(Ok(()), SharedIoArena::shutdown)
     }
 
-    /// The model's chat template for one user message. The model thinks first unless
-    /// `thought_stub` is `Some(true)`, which puts an empty thought in the prompt.
-    pub fn format_chat_prompt(&self, user_prompt: &str, thought_stub: Option<bool>) -> String {
-        format_minicpm5_chat_prompt(user_prompt, thought_stub.unwrap_or(false))
+    /// The model's chat template for one user message.
+    pub fn format_chat_prompt(
+        &self,
+        user_prompt: &str,
+        thought_stub: Option<bool>,
+    ) -> Result<String> {
+        Ok(ChatTemplate::require(&self.chat_template)?.render(user_prompt, thought_stub, None))
     }
 
     fn check_prompt_len(&self, len: usize) -> Result<()> {

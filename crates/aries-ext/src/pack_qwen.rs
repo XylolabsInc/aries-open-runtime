@@ -18,6 +18,7 @@ use serde_json::Value;
 
 use crate::archive::{FEATURE_A16_S8S8_V1, FEATURE_W6_PLANES_V1, MxqPackArchive};
 use crate::error::{ExtRuntimeError, Result};
+use crate::pack_chat::{ChatTemplate, PackChatTemplate, extend_generation_eos, extend_text_eos};
 use crate::pack_llm::{
     BankAllocator, DispatchCounters, DispatchPhase, DispatchReport, DispatchTraceFile, FlatKvCache,
     HostTable, MlpGateUp, OverlapFn, PackBackend, PackGenReport, PackLlmOptions, PrefillChunk,
@@ -1045,15 +1046,10 @@ impl QwenLlamaPackConfig {
         for &id in &arch.eos_token_ids {
             push_eos(id);
         }
-        // Ensure ChatML turn-end and endoftext markers stop greedy decoding cleanly (e.g., Qwen3.5
-        // config.json sets eos_token_id=248044 <|endoftext|> while chat turns end at 248046 <|im_end|>).
         if let Some(tok) = tokenizer {
-            for marker in ["<|im_end|>", "<|endoftext|>", "<|eot_id|>"] {
-                if let Some(id) = tok.token_id(marker) {
-                    push_eos(id);
-                }
-            }
+            extend_text_eos(tok, &mut eos_token_ids);
         }
+        extend_generation_eos(reader, &mut eos_token_ids)?;
 
         let model_name = arch
             .model_name
@@ -1158,55 +1154,6 @@ pub fn format_qwen_chat_prompt(user_prompt: &str, empty_thought: bool) -> String
 }
 
 const FIXED_LLAMA3_CHAT_DATE: &str = "26 Jul 2024";
-
-#[derive(Clone, Copy)]
-enum Llama3ChatDateDefault {
-    Fixed26Jul2024,
-    LocalToday,
-}
-
-impl Llama3ChatDateDefault {
-    fn from_pack(reader: &MxqPackArchive, cfg: &QwenLlamaPackConfig) -> Self {
-        let tokenizer_config = reader
-            .read_entry("tokenizer_config.json")
-            .ok()
-            .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok());
-        if let Some(template) = tokenizer_config
-            .as_ref()
-            .and_then(|config| config.get("chat_template"))
-            .and_then(Value::as_str)
-        {
-            if template.contains("strftime_now") {
-                return Self::LocalToday;
-            }
-            if template.contains(FIXED_LLAMA3_CHAT_DATE) {
-                return Self::Fixed26Jul2024;
-            }
-        }
-
-        let model_name = cfg.model_name.to_ascii_lowercase();
-        if [
-            "3.2", "llama32", "llama-32", "llama_32", "llama3_2", "llama3-2",
-        ]
-        .into_iter()
-        .any(|marker| model_name.contains(marker))
-        {
-            return Self::LocalToday;
-        }
-        if [
-            "3.1", "llama31", "llama-31", "llama_31", "llama3_1", "llama3-1",
-        ]
-        .into_iter()
-        .any(|marker| model_name.contains(marker))
-        {
-            return Self::Fixed26Jul2024;
-        }
-        match cfg.rope_scaling {
-            RopeScaling::Llama3 { factor, .. } if factor >= 16.0 => Self::LocalToday,
-            _ => Self::Fixed26Jul2024,
-        }
-    }
-}
 
 fn is_llama3_chat_date(date: &str) -> bool {
     const MONTHS: [&[u8]; 12] = [
@@ -1861,7 +1808,7 @@ struct QwenLlamaScratch {
 /// MLA100 silicon (`Device`), `Mock`, or `CpuSim`.
 pub struct QwenLlamaPackRunner {
     cfg: QwenLlamaPackConfig,
-    llama3_chat_date_default: Option<Llama3ChatDateDefault>,
+    pub(crate) chat_template: PackChatTemplate,
     opts: PackLlmOptions,
     dev: Option<Arc<dyn AriesDevice>>,
     io: Option<SharedIoArena>,
@@ -1958,11 +1905,7 @@ impl QwenLlamaPackRunner {
         };
 
         let cfg = QwenLlamaPackConfig::from_pack(&reader, arch, tokenizer.as_ref())?;
-        let llama3_chat_date_default = (cfg.arch_family == ArchFamily::Llama3
-            && tokenizer
-                .as_ref()
-                .is_none_or(|tok| tok.token_id("<|start_header_id|>").is_some()))
-        .then(|| Llama3ChatDateDefault::from_pack(&reader, &cfg));
+        let chat_template = ChatTemplate::for_pack(&reader);
         if cfg.num_hidden_layers > reader.manifest().entries.len() {
             return Err(ExtRuntimeError::Validation(format!(
                 "num_hidden_layers {} exceeds the number of pack entries",
@@ -2306,7 +2249,7 @@ impl QwenLlamaPackRunner {
 
         Ok(Self {
             cfg,
-            llama3_chat_date_default,
+            chat_template,
             opts,
             dev,
             io,
@@ -2412,21 +2355,18 @@ impl QwenLlamaPackRunner {
         }
     }
 
-    /// Use the model's chat template. Qwen3 and Qwen3.5 include an empty thought block by default.
-    pub fn format_chat_prompt(&self, user_prompt: &str, thought_stub: Option<bool>) -> String {
+    /// Render the model's chat template for one user message.
+    pub fn format_chat_prompt(
+        &self,
+        user_prompt: &str,
+        thought_stub: Option<bool>,
+    ) -> Result<String> {
         self.format_chat_prompt_with_date(user_prompt, thought_stub, None)
-    }
-
-    pub(crate) fn uses_llama3_chat_template(&self) -> bool {
-        self.llama3_chat_date_default.is_some()
     }
 
     /// Return the model's fixed or local date for its Llama 3 Instruct template.
     pub fn default_llama3_chat_date(&self) -> Option<String> {
-        self.llama3_chat_date_default.map(|default| match default {
-            Llama3ChatDateDefault::Fixed26Jul2024 => FIXED_LLAMA3_CHAT_DATE.to_owned(),
-            Llama3ChatDateDefault::LocalToday => current_llama3_chat_date(),
-        })
+        self.chat_template.as_ref().ok()?.llama_date()
     }
 
     /// Use the model's chat template with an optional date for Llama 3 Instruct.
@@ -2435,22 +2375,14 @@ impl QwenLlamaPackRunner {
         user_prompt: &str,
         thought_stub: Option<bool>,
         chat_date: Option<&str>,
-    ) -> String {
-        match self.cfg.arch_family {
-            ArchFamily::Llama3 => {
-                if let Some(date) = chat_date
-                    && self.uses_llama3_chat_template()
-                {
-                    return format_llama3_chat_prompt_with_date(user_prompt, date);
-                }
-                self.default_llama3_chat_date().map_or_else(
-                    || format_qwen_chat_prompt(user_prompt, false),
-                    |date| format_llama3_chat_prompt_with_date(user_prompt, &date),
-                )
-            }
-            ArchFamily::Qwen2_5 => format_qwen25_chat_prompt(user_prompt),
-            _ => format_qwen_chat_prompt(user_prompt, thought_stub.unwrap_or(true)),
-        }
+    ) -> Result<String> {
+        Ok(
+            ChatTemplate::require(&self.chat_template)?.render(
+                user_prompt,
+                thought_stub,
+                chat_date,
+            ),
+        )
     }
 
     /// Reset all recurrent GDN state (conv1d history and recurrent matrices) before a new sequence.
@@ -5787,50 +5719,27 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn llama3_packs_resolve_default_dates_from_template_name_or_rope_scaling() {
+    fn llama3_packs_resolve_default_dates_from_model_name_or_rope_scaling() {
         const OVERRIDE: &str = "01 Jan 2000";
-        for (template, name, factor, local) in [
-            (
-                Some("{{ 'Today Date: 26 Jul 2024' }}"),
-                Some("Llama-3.2-1B-Instruct"),
-                32.0,
-                false,
-            ),
-            (
-                Some(
-                    "{{ strftime_now('%d %b %Y') if strftime_now is defined else '26 Jul 2024' }}",
-                ),
-                Some("Meta-Llama-3.1-8B-Instruct"),
-                8.0,
-                true,
-            ),
-            (None, Some("Meta-Llama-3.1-8B-Instruct"), 32.0, false),
-            (None, Some("llama31_8b"), 32.0, false),
-            (None, None, 8.0, false),
-            (None, Some("Llama-3.2-1B-Instruct"), 8.0, true),
-            (None, Some("llama32_1b"), 8.0, true),
-            (None, None, 32.0, true),
+        for (name, factor, local) in [
+            (Some("Meta-Llama-3.1-8B-Instruct"), 32.0, false),
+            (Some("llama31_8b"), 32.0, false),
+            (None, 8.0, false),
+            (Some("Llama-3.2-1B-Instruct"), 8.0, true),
+            (Some("llama32_1b"), 8.0, true),
+            (None, 32.0, true),
         ] {
             let mut config = tiny_config();
             if let Some(name) = name {
                 config["model_name"] = json!(name);
             }
             config["rope_scaling"] = json!({"rope_type": "llama3", "factor": factor});
-            let mut entries = tiny_weights();
-            if let Some(template) = template {
-                entries.push(SynthEntry {
-                    name: "tokenizer_config.json".into(),
-                    kind: EntryKind::Config,
-                    meta: None,
-                    data: serde_json::to_vec(&json!({"chat_template": template})).unwrap(),
-                });
-            }
-            let pack = write_synthetic_pack(ArchFamily::Llama3, config, 0, &entries);
+            let pack = write_synthetic_pack(ArchFamily::Llama3, config, 0, &tiny_weights());
             let runner = PackLlmRunner::load(&pack.0, cpu_opts()).unwrap();
 
             let before = current_llama3_chat_date();
             let default = runner.default_llama3_chat_date().unwrap();
-            let rendered = runner.format_chat_prompt("  hello  ", None);
+            let rendered = runner.format_chat_prompt("  hello  ", None).unwrap();
             let after = current_llama3_chat_date();
             let expected: &[&str] = if local {
                 &[&before, &after]
@@ -5839,69 +5748,22 @@ pub(crate) mod tests {
             };
             assert!(
                 expected.contains(&default.as_str()),
-                "{template:?}, {name:?}, factor={factor}: {default:?}"
+                "{name:?}, factor={factor}: {default:?}"
             );
             assert!(expected.iter().any(|date| {
                 rendered == PINNED_LLAMA3_CHAT.replace(FIXED_LLAMA3_CHAT_DATE, date)
             }));
             assert_eq!(
-                runner.format_chat_prompt_with_date("  hello  ", None, Some(OVERRIDE)),
+                runner
+                    .format_chat_prompt_with_date("  hello  ", None, Some(OVERRIDE))
+                    .unwrap(),
                 PINNED_LLAMA3_CHAT.replace(FIXED_LLAMA3_CHAT_DATE, OVERRIDE)
             );
         }
     }
 
     #[test]
-    fn chat_templates_follow_each_family() {
-        let chatml = "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n";
-        let qwen_thought =
-            "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
-        let qwen25 = "<|im_start|>system\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n";
-        for (family, prompt, default, without_thought, with_thought) in [
-            (
-                ArchFamily::Llama3,
-                "  hello  ",
-                PINNED_LLAMA3_CHAT,
-                PINNED_LLAMA3_CHAT,
-                PINNED_LLAMA3_CHAT,
-            ),
-            (ArchFamily::Qwen2_5, "Hi", qwen25, qwen25, qwen25),
-            (ArchFamily::Qwen3, "Hi", qwen_thought, chatml, qwen_thought),
-            (
-                ArchFamily::Qwen3_5,
-                "Hi",
-                qwen_thought,
-                chatml,
-                qwen_thought,
-            ),
-        ] {
-            let mut config = tiny_config();
-            config["num_hidden_layers"] = json!(0);
-            let entries: Vec<_> = tiny_weights()
-                .into_iter()
-                .filter(|e| !e.name.starts_with("layer_"))
-                .collect();
-            let pack = write_synthetic_pack(family, config, 0, &entries);
-            let runner = PackLlmRunner::load(&pack.0, cpu_opts()).unwrap();
-            assert_eq!(
-                runner.default_llama3_chat_date().as_deref(),
-                (family == ArchFamily::Llama3).then_some(FIXED_LLAMA3_CHAT_DATE)
-            );
-            for (thought_stub, expected) in [
-                (None, default),
-                (Some(false), without_thought),
-                (Some(true), with_thought),
-            ] {
-                assert_eq!(
-                    runner.format_chat_prompt_with_date(prompt, thought_stub, Some("26 Jul 2024")),
-                    expected
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn llama3_chat_template_uses_tokenizer_markers() {
+    fn llama_runner_uses_model_chat_template() {
         for (marker, name, uses_date) in [
             ("<|im_start|>", "A.X-3.1-Light", false),
             ("<|start_header_id|>", "Meta-Llama-3.1-8B-Instruct", true),
@@ -5929,12 +5791,16 @@ pub(crate) mod tests {
                 runner.default_llama3_chat_date().as_deref(),
                 uses_date.then_some(FIXED_LLAMA3_CHAT_DATE)
             );
-            let rendered =
-                runner.format_chat_prompt_with_date("  hello  ", Some(true), Some("26 Jul 2024"));
+            let rendered = runner
+                .format_chat_prompt_with_date("  hello  ", Some(true), Some("26 Jul 2024"))
+                .unwrap();
             if uses_date {
                 assert_eq!(rendered, PINNED_LLAMA3_CHAT);
             } else {
-                assert_eq!(rendered, format_qwen_chat_prompt("  hello  ", false));
+                assert_eq!(
+                    rendered,
+                    "<|im_start|><|user|>  hello  <|im_end|><|im_start|><|assistant|>"
+                );
             }
         }
     }
@@ -6167,6 +6033,7 @@ pub(crate) mod tests {
 
         let cfg = serde_json::json!({
             "model_type": "qwen3_5_text",
+            "model_name": "Qwen/Qwen3.5-2B",
             "hidden_size": h,
             "intermediate_size": inter,
             "num_hidden_layers": 2,
@@ -6278,6 +6145,7 @@ pub(crate) mod tests {
         assert!(
             runner
                 .format_chat_prompt("Hi", None)
+                .unwrap()
                 .contains("<think>\n\n</think>\n\n")
         );
         let rep1 = runner.generate_ids(&[1, 2, 3], 4, false).expect("gen 1");

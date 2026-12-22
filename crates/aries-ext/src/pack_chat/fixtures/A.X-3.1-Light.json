@@ -1,0 +1,92 @@
+{
+  "arch": "Llama3",
+  "model_type": "llama",
+  "model_name": "A.X-3.1-Light",
+  "pack_eos": [
+    27
+  ],
+  "source_eos": [
+    27
+  ],
+  "template_sha256": "15f2d4a602c42c90a1f03e13fe353510d745422a5c61b9abdefe47d5b77b5113",
+  "embedded_sha256": null,
+  "runtime_default_off": false,
+  "date": null,
+  "prompts": [
+    {
+      "question": "What is 17 * 24?",
+      "default": {
+        "text": "<|im_start|><|user|>What is 17 * 24?<|im_end|><|im_start|><|assistant|>",
+        "ids": [
+          25,
+          8,
+          7228,
+          499,
+          261,
+          1781,
+          656,
+          261,
+          1980,
+          71,
+          27,
+          25,
+          10
+        ]
+      },
+      "thinking_off": {
+        "text": "<|im_start|><|user|>What is 17 * 24?<|im_end|><|im_start|><|assistant|>",
+        "ids": [
+          25,
+          8,
+          7228,
+          499,
+          261,
+          1781,
+          656,
+          261,
+          1980,
+          71,
+          27,
+          25,
+          10
+        ]
+      }
+    },
+    {
+      "question": "대한민국의 수도는 어디인가요?",
+      "default": {
+        "text": "<|im_start|><|user|>대한민국의 수도는 어디인가요?<|im_end|><|im_start|><|assistant|>",
+        "ids": [
+          25,
+          8,
+          78182,
+          3082,
+          315,
+          3472,
+          17207,
+          71,
+          27,
+          25,
+          10
+        ]
+      },
+      "thinking_off": {
+        "text": "<|im_start|><|user|>대한민국의 수도는 어디인가요?<|im_end|><|im_start|><|assistant|>",
+        "ids": [
+          25,
+          8,
+          78182,
+          3082,
+          315,
+          3472,
+          17207,
+          71,
+          27,
+          25,
+          10
+        ]
+      }
+    }
+  ],
+  "tokenizer": {"version":"1.0","truncation":null,"padding":null,"added_tokens":[{"id":0,"content":"<|endoftext|>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},{"id":8,"content":"<|user|>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},{"id":10,"content":"<|assistant|>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},{"id":25,"content":"<|im_start|>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},{"id":27,"content":"<|im_end|>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}],"normalizer":null,"pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":true},"post_processor":{"type":"ByteLevel","add_prefix_space":true,"trim_offsets":false,"use_regex":true},"decoder":{"type":"ByteLevel","add_prefix_space":true,"trim_offsets":true,"use_regex":true},"model":{"type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":"","end_of_word_suffix":"","fuse_unk":false,"byte_fallback":false,"ignore_merges":false,"vocab":{"<|endoftext|>":0,"<|user|>":8,"<|assistant|>":10,"<|im_start|>":25,"<|im_end|>":27,"*":50,"1":57,"2":58,"4":60,"7":63,"?":71,"W":95,"a":105,"h":112,"i":113,"s":123,"t":124,"¯":148,"°":149,"´":153,"µ":154,"¸":157,"¼":161,"ê":207,"ë":208,"ì":209,"í":210,"Ġ":261,"Ģ":263,"Ħ":267,"Ī":271,"Ĭ":273,"Į":275,"ı":278,"Ķ":283,"ķ":284,"ĸ":285,"ĺ":287,"ļ":289,"ľ":291,"Ŀ":292,"Ń":296,"Ġì":297,"ìĿ":300,"íķ":301,"ëĬ":310,"ëĬĶ":315,"ê°":316,"at":322,"ìļ":327,"ëı":337,"ê°Ģ":344,"ìĿĺ":349,"is":351,"íķľ":353,"ëıĦ":367,"ìļĶ":387,"êµ":393,"Īĺ":398,"ĮĢ":403,"ìĿ¸":427,"ĠìĪĺ":472,"ëĮĢ":491,"Ġis":499,"Ġìĸ":522,"ë¯":554,"êµŃ":655,"Ġ*":656,"Ġìĸ´":683,"ëĶ":780,"ëĶĶ":1010,"ë¯¼":1027,"17":1781,"24":1980,"hat":2158,"ìĿ¸ê°Ģ":3003,"ĠìĪĺëıĦ":3082,"ëĮĢíķľ":3429,"Ġìĸ´ëĶĶ":3472,"êµŃìĿĺ":5826,"What":7228,"ìĿ¸ê°ĢìļĶ":17207,"ë¯¼êµŃìĿĺ":26967,"ëĮĢíķľë¯¼êµŃìĿĺ":78182},"merges":[["Ġ","ì"],["ì","Ŀ"],["í","ķ"],["ë","Ĭ"],["ëĬ","Ķ"],["ê","°"],["a","t"],["ì","ļ"],["ë","ı"],["ê°","Ģ"],["ìĿ","ĺ"],["i","s"],["íķ","ľ"],["ëı","Ħ"],["ìļ","Ķ"],["ê","µ"],["Ī","ĺ"],["Į","Ģ"],["ìĿ","¸"],["Ġì","Īĺ"],["ë","ĮĢ"],["Ġ","is"],["Ġì","ĸ"],["ë","¯"],["êµ","Ń"],["Ġ","*"],["Ġìĸ","´"],["ë","Ķ"],["ëĶ","Ķ"],["ë¯","¼"],["1","7"],["2","4"],["h","at"],["ìĿ¸","ê°Ģ"],["ĠìĪĺ","ëıĦ"],["ëĮĢ","íķľ"],["Ġìĸ´","ëĶĶ"],["êµŃ","ìĿĺ"],["W","hat"],["ìĿ¸ê°Ģ","ìļĶ"],["ë¯¼","êµŃìĿĺ"],["ëĮĢíķľ","ë¯¼êµŃìĿĺ"]]}}
+}
