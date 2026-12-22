@@ -273,7 +273,7 @@ impl LinearsPack {
     /// is refused before the device opens.
     pub fn load(pack_path: &Path, opts: PackLlmOptions) -> Result<Self> {
         let reader = MxqPackArchive::open(pack_path)?;
-        let raw = reader.read_entry(LINEARS_MANIFEST)?;
+        let raw = read_verified(&reader, LINEARS_MANIFEST)?;
         let manifest: Manifest = serde_json::from_slice(&raw)
             .map_err(|e| ExtRuntimeError::Validation(format!("{LINEARS_MANIFEST}: {e}")))?;
         let biases = manifest.validate(&reader, &opts.backend)?;
@@ -860,8 +860,8 @@ mod tests {
         assert_eq!(mock.stats().ddr_alloc_count, 0);
         load(&over, PackBackend::CpuSim).1.unwrap();
 
-        // One flipped weight bit in the last subgraph, or one in the last bias.
-        for damaged in ["b.mxq", "b.bias"] {
+        // One flipped bit in the last subgraph, in the last bias or in the manifest.
+        for damaged in ["b.mxq", "b.bias", LINEARS_MANIFEST] {
             let p = pack(json!([proj("a"), proj("b")]), bias(&[0.25; 64]));
             let mut raw = std::fs::read(&p.0).unwrap();
             let at = MxqPackArchive::open(&p.0).unwrap();
