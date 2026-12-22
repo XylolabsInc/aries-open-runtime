@@ -574,8 +574,6 @@ impl RaonPackRunner {
             )));
         }
 
-        crate::pack_llm::check_pack_bank_spans(&reader, &opts.backend)?;
-
         let tokenizer = if reader.manifest().find_entry("tokenizer.json").is_some() {
             let tok_raw = reader.read_entry("tokenizer.json")?;
             Some(

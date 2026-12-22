@@ -862,6 +862,40 @@ impl MxqPackArchive {
         }
     }
 
+    /// The bytes of an uncompressed entry in the `mmap`, also when it is split into chunks, as long
+    /// as the chunks follow each other in the file. The compiler writes them that way because its
+    /// chunk size is a multiple of [`PAYLOAD_ALIGN`]. `None` for every other entry. No CRC is
+    /// checked.
+    pub(crate) fn entry_contiguous_slice(&self, name: &str) -> Option<&[u8]> {
+        let meta = self.manifest.find_entry(name)?;
+        let chunks = self.manifest.chunks_for_entry(name);
+        let toc_indices: Vec<u32> = if chunks.is_empty() {
+            vec![meta.toc_index]
+        } else {
+            chunks.iter().map(|c| c.toc_index).collect()
+        };
+        let mut span: Option<(u64, u64)> = None;
+        for index in toc_indices {
+            let toc = self.toc.get(index as usize)?;
+            let end = toc.file_offset.checked_add(toc.stored_len)?;
+            if toc.compression != CompressionKind::None {
+                return None;
+            }
+            span = match span {
+                None => Some((toc.file_offset, end)),
+                Some((start, prev_end)) if prev_end == toc.file_offset => Some((start, end)),
+                Some(_) => return None,
+            };
+        }
+        let (start, end) = span?;
+        if end - start != meta.raw_len {
+            return None;
+        }
+        self.backing
+            .as_slice()
+            .get(usize::try_from(start).ok()?..usize::try_from(end).ok()?)
+    }
+
     /// Read and transparently decompress one streaming chunk, checking its CRC-32.
     pub fn read_chunk(&self, chunk: &StreamChunkDesc) -> Result<Vec<u8>> {
         let stored = self.toc_stored_slice(chunk.toc_index as usize)?;
@@ -1262,6 +1296,73 @@ mod mxqp_v2_tests {
         buf[0..MXQP_HEADER_SIZE].copy_from_slice(&hdr);
         buf[manifest_off as usize..manifest_off as usize + mb.len()].copy_from_slice(&mb);
         buf
+    }
+
+    #[test]
+    fn contiguous_slice_joins_adjacent_uncompressed_chunks_only() {
+        let toc = |entry_id: u32, file_offset: u64, compression| TocEntry {
+            entry_id,
+            kind: EntryKind::StreamChunk,
+            compression,
+            file_offset,
+            stored_len: 4,
+            raw_len: 4,
+            stored_crc32: 0,
+            raw_crc32: 0,
+            raw_sha256: [0; 32],
+        };
+        let open = |second_offset: u64, compression, raw_len: u64| {
+            let bytes = build_minimal_pack(MXQP_VERSION, 0, MXQP_VERSION, vec![]);
+            let mut pack = MxqPackArchive::from_bytes(bytes).unwrap();
+            pack.backing = ArchiveBacking::Owned((0..32).collect());
+            pack.toc = vec![
+                toc(0, 8, CompressionKind::None),
+                toc(1, second_offset, compression),
+            ];
+            pack.manifest.entries = vec![BundleEntryMeta {
+                toc_index: 0,
+                name: "e".into(),
+                kind: EntryKind::MxqSubgraph,
+                dtype: None,
+                shape: Vec::new(),
+                compression,
+                raw_len,
+                stored_len: 8,
+                crc32: 0,
+                sha256: String::new(),
+                chunk_range: Some([0, 2]),
+                npu_ddr_addr: None,
+            }];
+            pack.manifest.stream_chunks.chunks = (0..2)
+                .map(|i| StreamChunkDesc {
+                    chunk_index: i,
+                    toc_index: i,
+                    entry_name: "e".into(),
+                    logical_offset: u64::from(i) * 4,
+                    file_offset: 0,
+                    comp_len: 4,
+                    raw_len: 4,
+                    compression,
+                    crc32: 0,
+                    sha256: String::new(),
+                })
+                .collect();
+            pack
+        };
+        let joined = open(12, CompressionKind::None, 8);
+        assert_eq!(
+            joined.entry_contiguous_slice("e"),
+            Some(&[8u8, 9, 10, 11, 12, 13, 14, 15][..])
+        );
+        assert_eq!(joined.entry_contiguous_slice("missing"), None);
+        for pack in [
+            open(16, CompressionKind::None, 8),
+            open(12, CompressionKind::Lz4, 8),
+            open(12, CompressionKind::None, 9),
+            open(30, CompressionKind::None, 8),
+        ] {
+            assert_eq!(pack.entry_contiguous_slice("e"), None);
+        }
     }
 
     #[test]

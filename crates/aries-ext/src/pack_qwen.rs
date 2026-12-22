@@ -1911,6 +1911,10 @@ impl QwenLlamaPackRunner {
 
     pub fn load(pack_path: &Path, opts: PackLlmOptions) -> Result<Self> {
         let trace_file = opts.create_dispatch_trace_file()?;
+        crate::pack_llm::check_lm_head_bank_spans(
+            &MxqPackArchive::open(pack_path)?,
+            &opts.backend,
+        )?;
         Self::load_with_trace_file(pack_path, opts, trace_file)
     }
 
@@ -1941,8 +1945,6 @@ impl QwenLlamaPackRunner {
                 arch.family
             )));
         }
-
-        crate::pack_llm::check_pack_bank_spans(&reader, &opts.backend)?;
 
         let tokenizer = if reader.manifest().find_entry("tokenizer.json").is_some() {
             let tok_raw = reader.read_entry("tokenizer.json")?;

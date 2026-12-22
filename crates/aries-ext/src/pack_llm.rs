@@ -4866,30 +4866,34 @@ fn check_resident_bank_spans(
     Ok(())
 }
 
-/// Check every subgraph of an LLM pack against its per-bank cap before the device is opened. The
-/// oversized shards are in `lm_head`, which loads last, so the check in `load_subgraph_archive`
-/// alone would refuse a pack only after its layers were in device memory. That check still covers
-/// what this one leaves to it: entries that do not parse, and compressed or chunked entries no
-/// larger than the cap.
-pub(crate) fn check_pack_bank_spans(reader: &MxqPackArchive, backend: &PackBackend) -> Result<()> {
+/// Check the `lm_head` subgraphs of an LLM pack against its per-bank cap before the device is
+/// opened. Every LLM runner loads `lm_head`, and loads it last, so without this an over-cap one is
+/// refused only after the layers are in device memory. Any other subgraph, and an `lm_head` that
+/// cannot be parsed in place, is left to the check in `load_subgraph_archive`: a pack must not be
+/// refused for a part this run does not load. Nothing is copied or decompressed here.
+pub(crate) fn check_lm_head_bank_spans(
+    reader: &MxqPackArchive,
+    backend: &PackBackend,
+) -> Result<()> {
     if matches!(backend, PackBackend::CpuSim) {
         return Ok(());
     }
     let bank_cap = bank_resident_cap(reader);
-    for ent in &reader.manifest().entries {
-        if ent.kind != EntryKind::MxqSubgraph {
-            continue;
-        }
-        let owned;
-        let bytes = match reader.entry_zero_copy_slice(&ent.name)? {
-            Some(slice) => slice,
-            None if ent.raw_len > bank_cap.per_bank() => {
-                owned = reader.read_entry(&ent.name)?;
-                owned.as_slice()
-            }
-            None => continue,
-        };
-        let Ok(archive) = MxqArchive::parse(bytes) else {
+    // The names `load_sharded_proj` resolves: the single graph, else `_s0`, `_s1`, ... up to a gap.
+    let single = "lm_head.mxq".to_string();
+    let names: Vec<String> = if reader.manifest().find_entry(&single).is_some() {
+        vec![single]
+    } else {
+        (0..64)
+            .map(|si| format!("lm_head_s{si}.mxq"))
+            .take_while(|name| reader.manifest().find_entry(name).is_some())
+            .collect()
+    };
+    for name in names {
+        let Some(archive) = reader
+            .entry_contiguous_slice(&name)
+            .and_then(|bytes| MxqArchive::parse(bytes).ok())
+        else {
             continue;
         };
         let Some((input, output)) = archive
@@ -4902,7 +4906,7 @@ pub(crate) fn check_pack_bank_spans(reader: &MxqPackArchive, backend: &PackBacke
         let exec_mode = select_pack_exec_mode(&archive);
         let io_addrs =
             [input, output].map(|desc| desc.addr_for_mode(exec_mode).unwrap_or(ARIES_DRAM_BASE));
-        check_resident_bank_spans(&ent.name, &archive, exec_mode, &io_addrs, bank_cap, false)?;
+        check_resident_bank_spans(&name, &archive, exec_mode, &io_addrs, bank_cap, false)?;
     }
     Ok(())
 }
@@ -10460,6 +10464,7 @@ impl Drop for Gemma4PackRunner {
 impl Gemma4PackRunner {
     pub fn load(pack_path: &Path, opts: PackLlmOptions) -> Result<Self> {
         let trace_file = opts.create_dispatch_trace_file()?;
+        check_lm_head_bank_spans(&MxqPackArchive::open(pack_path)?, &opts.backend)?;
         Self::load_with_trace_file(pack_path, opts, trace_file)
     }
 
@@ -10480,8 +10485,6 @@ impl Gemma4PackRunner {
                 arch_family
             )));
         }
-
-        check_pack_bank_spans(&reader, &opts.backend)?;
 
         let Gemma4Dimensions {
             cfg,
@@ -13981,7 +13984,7 @@ impl PackLlmRunner {
     ) -> Result<Self> {
         let trace_file = opts.create_dispatch_trace_file()?;
         // `prepare` may put sidecars on the device, so refuse an over-budget LLM pack first.
-        check_pack_bank_spans(&MxqPackArchive::open(pack_path)?, &opts.backend)?;
+        check_lm_head_bank_spans(&MxqPackArchive::open(pack_path)?, &opts.backend)?;
         prepare(&opts)?;
         Self::load_with_trace_file(pack_path, opts, trace_file)
     }
@@ -19750,8 +19753,11 @@ pub(crate) mod tests {
         static SYNTH_MISBASED_IN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// Unused bytes `build_synthetic_gemm_variants_global8_mxq` leaves in bank 0 before the
         /// params, to make a small subgraph span more than the per-bank cap.
-        /// `synthetic_mxqv8_llm_pack_bits` applies it to `lm_head` only.
         static SYNTH_PARAMS_GAP: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        /// The entry `synthetic_mxqv8_llm_pack_bits` makes larger than the per-bank cap, added to
+        /// the pack if the model has no such entry.
+        static SYNTH_OVER_CAP: std::cell::Cell<Option<&'static str>> =
+            const { std::cell::Cell::new(None) };
     }
 
     /// Write one reloc patch (`base`, list-0 words) in the MXQ layout.
@@ -19927,6 +19933,8 @@ pub(crate) mod tests {
                 "eos_token_id": [vocab - 1]
             })
         };
+        let over_cap = SYNTH_OVER_CAP.with(std::cell::Cell::get);
+        let made_over_cap = std::cell::Cell::new(false);
         let gemm = |name: String, k: usize, n: usize| {
             let weights: Vec<u8> = (0..(n / 64) * (k / 64) * 4096)
                 .map(|i| ((i * 7 + n) % 251) as u8)
@@ -19937,9 +19945,9 @@ pub(crate) mod tests {
                 tile[320..384].fill(1);
                 tile[496] = 15;
             }
-            let gap = SYNTH_PARAMS_GAP.with(std::cell::Cell::get);
-            if name != "lm_head.mxq" {
-                SYNTH_PARAMS_GAP.with(|g| g.set(0));
+            if over_cap == Some(name.as_str()) {
+                SYNTH_PARAMS_GAP.with(|g| g.set(MAX_BANK_RESIDENT_BYTES));
+                made_over_cap.set(true);
             }
             let mxq = build_synthetic_gemm_variants_global8_mxq(
                 k as u32,
@@ -19953,7 +19961,7 @@ pub(crate) mod tests {
                 0x10_0000,
                 a16,
             );
-            SYNTH_PARAMS_GAP.with(|g| g.set(gap));
+            SYNTH_PARAMS_GAP.with(|g| g.set(0));
             SynthEntry::mxq(name, mxq)
         };
         let embed: Vec<f32> = (0..vocab * h)
@@ -19994,6 +20002,11 @@ pub(crate) mod tests {
                 entries.push(gemm(name("gate_up_proj.mxq"), h, 2 * inter));
             }
         }
+        if let Some(extra) = over_cap
+            && !made_over_cap.get()
+        {
+            entries.push(gemm(extra.into(), h, vocab));
+        }
         write_synthetic_pack_full(
             family,
             cfg,
@@ -20011,6 +20024,50 @@ pub(crate) mod tests {
                 FLAG_HAS_BATCHED_PREFILL
             },
         )
+    }
+
+    /// An LLM pack whose only subgraph over the per-bank cap is `entry`.
+    fn synthetic_over_cap_pack(family: ArchFamily, entry: &'static str) -> TempPack {
+        SYNTH_OVER_CAP.with(|e| e.set(Some(entry)));
+        let pack = synthetic_mxqv8_llm_pack(family, &[4], (0, "decode_m1"), true);
+        SYNTH_OVER_CAP.with(|e| e.set(None));
+        pack
+    }
+
+    #[test]
+    fn over_cap_subgraph_that_is_not_loaded_does_not_refuse_the_pack() {
+        // With `lm_head.mxq` in the pack, the loader never looks at `lm_head_s0.mxq`.
+        for unused in ["unused_head.mxq", "lm_head_s0.mxq"] {
+            for family in [ArchFamily::Qwen3, ArchFamily::Llama3, ArchFamily::Gemma4] {
+                let pack = synthetic_over_cap_pack(family, unused);
+                let reader = MxqPackArchive::open(&pack.0).unwrap();
+                let backend = PackBackend::Mock;
+                let dev: Arc<dyn AriesDevice> = Arc::new(MockDevice::new());
+                // Loading the entry itself is refused, so the pack does hold an over-cap graph.
+                let err = load_sharded_proj(
+                    &reader,
+                    unused.trim_end_matches(".mxq"),
+                    &backend,
+                    Some(&dev),
+                    &mut BankAllocator::new(4),
+                    None,
+                    false,
+                )
+                .err()
+                .expect("the entry is over the cap")
+                .to_string();
+                assert!(err.contains("per-bank cap"), "{err}");
+                PackLlmRunner::load(
+                    &pack.0,
+                    PackLlmOptions {
+                        backend,
+                        max_seq_len: 32,
+                        ..PackLlmOptions::default()
+                    },
+                )
+                .unwrap_or_else(|e| panic!("{family:?} with {unused}: {e}"));
+            }
+        }
     }
 
     /// Packs whose `lm_head` is over the per-bank cap and whose layers are not.
@@ -20036,9 +20093,7 @@ pub(crate) mod tests {
             );
         }
         for family in [ArchFamily::Qwen3, ArchFamily::Llama3, ArchFamily::Gemma4] {
-            SYNTH_PARAMS_GAP.with(|g| g.set(MAX_BANK_RESIDENT_BYTES));
-            let pack = synthetic_mxqv8_llm_pack(family, &[4], (0, "decode_m1"), true);
-            SYNTH_PARAMS_GAP.with(|g| g.set(0));
+            let pack = synthetic_over_cap_pack(family, "lm_head.mxq");
             let mock = Arc::new(MockDevice::new());
             let prepared = std::cell::Cell::new(false);
             TEST_MOCK_DEVICE.with(|d| *d.borrow_mut() = Some(mock.clone()));
