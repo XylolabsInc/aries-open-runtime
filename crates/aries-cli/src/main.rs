@@ -3043,7 +3043,9 @@ fn cmd_pack_llm(
         return Err("--audio requires --audio-pack <path>".into());
     }
 
-    if chat && (prompt_ids.is_none() || prompts_file.is_some()) {
+    // An image or audio prompt is always a user turn, with or without --chat.
+    let text_only = image.is_none() && audio.is_none();
+    if chat && text_only && (prompt_ids.is_none() || prompts_file.is_some()) {
         let note = aries_ext::PackLlmRunner::validate_chat_template(pack)
             .map_err(|err| err.to_string())?;
         if let Some(note) = note {

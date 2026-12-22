@@ -40,7 +40,7 @@ use crate::archive::{
     validate_subgraph_activations,
 };
 use crate::error::{ExtRuntimeError, Result};
-use crate::pack_chat::{ChatTemplate, PackChatTemplate, extend_generation_eos};
+use crate::pack_chat::{ChatPrompt, ChatTemplate, PackChatTemplate, extend_generation_eos};
 use crate::schema::ArchFamily;
 
 pub(crate) mod core_steps;
@@ -11509,7 +11509,14 @@ impl Gemma4PackRunner {
 
     /// Format one user turn using the Gemma 4 IT template.
     pub fn format_chat_prompt(&self, user_prompt: &str, empty_thought: Option<bool>) -> String {
-        format_gemma4_chat_prompt(user_prompt, empty_thought.unwrap_or(!self.cfg.has_ple()))
+        let default_stub = match &self.chat_template {
+            Ok(ChatPrompt {
+                template: ChatTemplate::Gemma4 { default_stub },
+                ..
+            }) => *default_stub,
+            _ => !self.cfg.has_ple(),
+        };
+        format_gemma4_chat_prompt(user_prompt, empty_thought.unwrap_or(default_stub))
     }
 
     /// Build a Gemma 4 IT multimodal prompt token sequence with `<|image>` / `<|audio>` spans.
