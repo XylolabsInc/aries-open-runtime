@@ -593,6 +593,71 @@ mod tests {
         assert_eq!(mock.active_ddr_allocations(), 0);
     }
 
+    fn assert_expert_cache_dma_fault(prefetch: bool) {
+        let archive = MxqPackArchive::from_bytes(build_test_mxqpack(
+            "meta.bin",
+            &[1],
+            4096,
+            CompressionKind::Zstd,
+            &[(0, 0, vec![1; 4096]), (0, 1, vec![2; 4096])],
+        ))
+        .unwrap();
+        for uncertain in [false, true] {
+            let mock = Arc::new(MockDevice::with_strict_dma());
+            let mut cache = ExpertCacheManager::new(mock.clone(), 1, 4096).unwrap();
+            if prefetch {
+                cache.ensure_resident(0, 0, &archive).unwrap();
+                cache.enqueue_prefetch(0, 1);
+            }
+            let before = mock.stats();
+            if uncertain {
+                mock.fail_next_dma_stop();
+            } else {
+                mock.timeout_next_dma();
+            }
+            let err = if prefetch {
+                cache.drain_prefetch(&archive, 1).unwrap_err()
+            } else {
+                cache.ensure_resident(0, 1, &archive).unwrap_err()
+            };
+            assert!(matches!(&err, ExtRuntimeError::Ioctl(e) if e.dma_uncertain() == uncertain));
+            assert!(!cache.is_resident(0, 1));
+            let failed = mock.stats();
+            assert_eq!(failed.dma_writes, before.dma_writes);
+            if uncertain {
+                let retry = cache.ensure_resident(0, 1, &archive);
+                let drain = cache.drain_prefetch(&archive, 1);
+                drop(cache);
+                for err in [retry.unwrap_err(), drain.unwrap_err()] {
+                    assert!(err.to_string().contains("unconfirmed DMA"), "{err}");
+                }
+                assert_eq!(mock.stats().dma_pin_attempts, failed.dma_pin_attempts);
+            } else {
+                assert_eq!(cache.ensure_resident(0, 1, &archive).unwrap().slot_index, 0);
+                drop(cache);
+            }
+            let stats = mock.stats();
+            assert_eq!(stats.dma_inflight, usize::from(uncertain));
+            assert_eq!(mock.ddr_free_attempts(), u64::from(!uncertain));
+            assert_eq!(stats.ddr_free_count, u64::from(!uncertain));
+            if uncertain {
+                assert_eq!(stats.dma_host_releases, before.dma_host_releases);
+            } else {
+                assert_eq!(stats.dma_pin_count, stats.dma_unpin_count);
+            }
+        }
+    }
+
+    #[test]
+    fn dma_fault_expert_cache_miss() {
+        assert_expert_cache_dma_fault(false);
+    }
+
+    #[test]
+    fn dma_fault_expert_cache_prefetch_eviction() {
+        assert_expert_cache_dma_fault(true);
+    }
+
     #[test]
     fn prepost_processor_and_hybrid_graph_executor() {
         // 1. RGB normalize

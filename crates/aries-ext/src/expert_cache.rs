@@ -7,10 +7,11 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 use aries_ioctl::AriesDevice;
+use aries_rt::{DdrAllocation, DdrKeepSwitch};
 use serde::{Deserialize, Serialize};
 
 use crate::archive::{ExpertTable, MxqPackArchive, PAYLOAD_ALIGN};
-use crate::error::{ExtRuntimeError, Result};
+use crate::error::{ExtRuntimeError, Result, guard_staged_dma};
 use crate::streaming::StreamingChunkUploader;
 
 /// Handle describing a currently resident MoE expert inside MLA100 NPU DDR.
@@ -60,7 +61,8 @@ struct CacheSlot {
 pub struct ExpertCacheManager {
     device: Arc<dyn AriesDevice>,
     uploader: StreamingChunkUploader,
-    pool_base_addr: u64,
+    pool: DdrAllocation,
+    keep: DdrKeepSwitch,
     slot_stride_bytes: u64,
     slots: Vec<CacheSlot>,
     resident_map: BTreeMap<(u32, u32), usize>,
@@ -104,13 +106,15 @@ impl ExpertCacheManager {
         let total_bytes = aligned_stride
             .checked_mul(capacity_slots as u64)
             .ok_or_else(|| ExtRuntimeError::Validation("expert DDR pool size overflow".into()))?;
-        let pool_base_addr = device.alloc_ddr(total_bytes, 12, None)?;
+        let mut pool = DdrAllocation::alloc(device.clone(), total_bytes, 12, None)?;
+        let keep = DdrKeepSwitch::new();
+        pool.attach_keep_switch(keep.clone());
         let uploader = StreamingChunkUploader::for_device(device.as_ref())?;
 
         let mut slots = Vec::with_capacity(capacity_slots);
         for i in 0..capacity_slots {
             slots.push(CacheSlot {
-                ddr_addr: pool_base_addr + aligned_stride * (i as u64),
+                ddr_addr: pool.phy_addr() + aligned_stride * (i as u64),
                 occupant: None,
                 last_used_tick: 0,
             });
@@ -119,7 +123,8 @@ impl ExpertCacheManager {
         Ok(Self {
             device,
             uploader,
-            pool_base_addr,
+            pool,
+            keep,
             slot_stride_bytes: aligned_stride,
             slots,
             resident_map: BTreeMap::new(),
@@ -134,12 +139,15 @@ impl ExpertCacheManager {
     }
 
     pub fn is_resident(&self, layer_idx: u32, expert_idx: u32) -> bool {
-        self.resident_map.contains_key(&(layer_idx, expert_idx))
+        !self.keep.dma_uncertain() && self.resident_map.contains_key(&(layer_idx, expert_idx))
     }
 
     pub fn enqueue_prefetch(&mut self, layer_idx: u32, expert_idx: u32) {
         let key = (layer_idx, expert_idx);
-        if !self.resident_map.contains_key(&key) && !self.prefetch_queue.contains(&key) {
+        if !self.keep.dma_uncertain()
+            && !self.resident_map.contains_key(&key)
+            && !self.prefetch_queue.contains(&key)
+        {
             self.prefetch_queue.push_back(key);
         }
     }
@@ -152,6 +160,7 @@ impl ExpertCacheManager {
         expert_idx: u32,
         archive: &MxqPackArchive,
     ) -> Result<ExpertResidency> {
+        self.check_usable()?;
         self.tick += 1;
         let key = (layer_idx, expert_idx);
 
@@ -180,6 +189,7 @@ impl ExpertCacheManager {
 
     /// Drain up to `max_count` queued prefetch requests into free or LRU DDR slots.
     pub fn drain_prefetch(&mut self, archive: &MxqPackArchive, max_count: usize) -> Result<usize> {
+        self.check_usable()?;
         let mut done = 0usize;
         while done < max_count {
             let Some(key) = self.prefetch_queue.pop_front() else {
@@ -194,6 +204,15 @@ impl ExpertCacheManager {
             done += 1;
         }
         Ok(done)
+    }
+
+    fn check_usable(&self) -> Result<()> {
+        if self.keep.dma_uncertain() {
+            return Err(ExtRuntimeError::Validation(
+                "expert cache unavailable after an unconfirmed DMA".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn load_into_slot(&mut self, key: (u32, u32), archive: &MxqPackArchive) -> Result<usize> {
@@ -227,8 +246,10 @@ impl ExpertCacheManager {
         };
 
         let dst_addr = self.slots[slot_idx].ddr_addr;
-        self.uploader
-            .dma_write_bounded(self.device.as_ref(), dst_addr, &raw)?;
+        guard_staged_dma(&self.keep, || {
+            self.uploader
+                .dma_write_bounded(self.device.as_ref(), dst_addr, &raw)
+        })?;
         self.bytes_streamed += raw.len() as u64;
         self.slots[slot_idx].occupant = Some(key);
         self.slots[slot_idx].last_used_tick = self.tick;
@@ -241,7 +262,7 @@ impl ExpertCacheManager {
             capacity_slots: self.slots.len(),
             resident_slots: self.resident_map.len(),
             slot_stride_bytes: self.slot_stride_bytes,
-            total_ddr_bytes: self.slot_stride_bytes * (self.slots.len() as u64),
+            total_ddr_bytes: self.pool.byte_size(),
             hits: self.hits,
             misses: self.misses,
             evictions: self.evictions,
@@ -249,11 +270,5 @@ impl ExpertCacheManager {
             prefetch_queue_len: self.prefetch_queue.len(),
             bytes_streamed: self.bytes_streamed,
         }
-    }
-}
-
-impl Drop for ExpertCacheManager {
-    fn drop(&mut self) {
-        let _ = self.device.free_ddr(self.pool_base_addr);
     }
 }
