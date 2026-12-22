@@ -416,7 +416,11 @@ impl MiniCpm5MoEPackConfig {
                             | "hadamard_max_block"
                             | "final_norm"
                     ) || entry.name == "lm_head.mxq"
-                        || entry.name.starts_with("lm_head_s")
+                        || entry
+                            .name
+                            .strip_prefix("lm_head_s")
+                            .and_then(|s| s.strip_suffix(".mxq"))
+                            .is_some_and(|shard| shard.parse::<u8>().is_ok())
                 }
             };
             if !known {

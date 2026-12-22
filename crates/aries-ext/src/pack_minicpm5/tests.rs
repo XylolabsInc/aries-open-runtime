@@ -335,6 +335,10 @@ fn malformed_packs_are_refused_before_device_memory_is_allocated() {
             let gate = SynthEntry::tensor("layer_01_shared_expert_gate", vec![1], &[1.0]);
             p.entries.push(gate);
         }),
+        ("lm_head_smooth_inv: this runtime", |p| {
+            let extra = SynthEntry::tensor("lm_head_smooth_inv", vec![1], &[1.0]);
+            p.entries.push(extra);
+        }),
         ("layer_00_att_gate_head: this runtime", |p| {
             let gate = SynthEntry::tensor("layer_00_att_gate_head", vec![1], &[1.0]);
             p.entries.push(gate);
