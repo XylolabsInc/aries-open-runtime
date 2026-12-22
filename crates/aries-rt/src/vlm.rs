@@ -77,23 +77,39 @@ impl RgbImage {
     ///
     /// Format is detected from magic bytes. EXIF orientation is not applied.
     pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self> {
+        Self::from_file_within(path, usize::MAX)
+    }
+
+    /// [`Self::from_file`] for a caller that refuses images wider or higher than `limit`. PNG and
+    /// JPEG are refused from their header, before memory for the pixels is allocated.
+    pub fn from_file_within<P: AsRef<Path>>(path: P, limit: usize) -> Result<Self> {
         let bytes = std::fs::read(path.as_ref())?;
         if bytes.starts_with(&PNG_MAGIC) {
-            return Self::from_png(&bytes);
+            return Self::decode_png(&bytes, limit.min(MAX_IMAGE_DIM));
         }
         if bytes.starts_with(&JPEG_MAGIC) {
-            return Self::from_jpeg(&bytes);
+            return Self::decode_jpeg(&bytes, limit.min(MAX_IMAGE_DIM));
         }
         if bytes.starts_with(b"P6") {
-            return Self::from_ppm(&bytes);
+            return Self::from_ppm(&bytes)?.within(limit);
         }
         if bytes.starts_with(b"BM") {
-            return Self::from_bmp(&bytes);
+            return Self::from_bmp(&bytes)?.within(limit);
         }
         Err(invalid(format!(
             "unsupported image format for '{}' (supported: .png, .jpg/.jpeg, P6 .ppm, uncompressed 24/32-bit .bmp)",
             path.as_ref().display()
         )))
+    }
+
+    fn within(self, limit: usize) -> Result<Self> {
+        if self.width > limit || self.height > limit {
+            return Err(invalid(format!(
+                "image dimensions {}x{} exceed limit {limit}x{limit}",
+                self.width, self.height
+            )));
+        }
+        Ok(self)
     }
 
     /// Parse a PNG image buffer into 8-bit RGB.
@@ -102,6 +118,10 @@ impl RgbImage {
     /// to RGB, drops alpha without blending, and uses the default image for animated PNGs.
     /// Rejects 16-bit PNGs. EXIF orientation is not applied.
     pub fn from_png(bytes: &[u8]) -> Result<Self> {
+        Self::decode_png(bytes, MAX_IMAGE_DIM)
+    }
+
+    fn decode_png(bytes: &[u8], limit: usize) -> Result<Self> {
         let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
         decoder.set_transformations(png::Transformations::EXPAND);
         let mut reader = decoder
@@ -115,9 +135,9 @@ impl RgbImage {
         if width == 0 || height == 0 {
             return Err(invalid(format!("invalid PNG dimensions {width}x{height}")));
         }
-        if width > MAX_IMAGE_DIM || height > MAX_IMAGE_DIM {
+        if width > limit || height > limit {
             return Err(invalid(format!(
-                "PNG dimensions {width}x{height} exceed limit {MAX_IMAGE_DIM}x{MAX_IMAGE_DIM}"
+                "PNG dimensions {width}x{height} exceed limit {limit}x{limit}"
             )));
         }
         if info.bit_depth == png::BitDepth::Sixteen {
@@ -148,8 +168,8 @@ impl RgbImage {
         let expected_rgb = pixel_count
             .checked_mul(3)
             .ok_or_else(|| invalid("PNG dimensions overflow"))?;
-        let max_buf = MAX_IMAGE_DIM
-            .checked_mul(MAX_IMAGE_DIM)
+        let max_buf = limit
+            .checked_mul(limit)
             .and_then(|n| n.checked_mul(4))
             .ok_or_else(|| invalid("PNG dimensions overflow"))?;
         let buf_size = reader
@@ -231,14 +251,18 @@ impl RgbImage {
     /// Decodes color and grayscale images to RGB and rejects CMYK and YCCK inputs.
     /// EXIF orientation is not applied.
     pub fn from_jpeg(bytes: &[u8]) -> Result<Self> {
+        Self::decode_jpeg(bytes, MAX_IMAGE_DIM)
+    }
+
+    fn decode_jpeg(bytes: &[u8], limit: usize) -> Result<Self> {
         use zune_jpeg::JpegDecoder;
         use zune_jpeg::zune_core::bytestream::ZCursor;
         use zune_jpeg::zune_core::colorspace::ColorSpace;
         use zune_jpeg::zune_core::options::DecoderOptions;
 
         let options = DecoderOptions::default()
-            .set_max_width(MAX_IMAGE_DIM)
-            .set_max_height(MAX_IMAGE_DIM)
+            .set_max_width(limit)
+            .set_max_height(limit)
             // without it a cut-off file decodes with the missing part filled in
             .set_strict_mode(true)
             .jpeg_set_out_colorspace(ColorSpace::RGB);
@@ -254,9 +278,9 @@ impl RgbImage {
         if width == 0 || height == 0 {
             return Err(invalid(format!("invalid JPEG dimensions {width}x{height}")));
         }
-        if width > MAX_IMAGE_DIM || height > MAX_IMAGE_DIM {
+        if width > limit || height > limit {
             return Err(invalid(format!(
-                "JPEG dimensions {width}x{height} exceed limit {MAX_IMAGE_DIM}x{MAX_IMAGE_DIM}"
+                "JPEG dimensions {width}x{height} exceed limit {limit}x{limit}"
             )));
         }
         if matches!(
@@ -1133,6 +1157,23 @@ mod tests {
             msg.contains("PNG") && msg.contains("16384"),
             "unexpected error: {msg}"
         );
+
+        // 3) A caller's lower limit, for every format
+        let gray = |w: u32| {
+            let raw = vec![0u8; w as usize];
+            encode_test_png(w, 1, png::ColorType::Grayscale, png::BitDepth::Eight, &raw)
+        };
+        let ppm = |w: usize| [format!("P6 {w} 1 255\n").as_bytes(), &vec![0u8; 3 * w]].concat();
+        let path = std::env::temp_dir().join(format!("aries_vlm_limit_{}", std::process::id()));
+        for (fits, over) in [(gray(100), gray(101)), (ppm(100), ppm(101))] {
+            std::fs::write(&path, fits).unwrap();
+            RgbImage::from_file_within(&path, 100).unwrap();
+            std::fs::write(&path, over).unwrap();
+            let err = RgbImage::from_file_within(&path, 100).unwrap_err().to_string();
+            assert!(err.contains("exceed limit 100x100"), "{err}");
+            RgbImage::from_file(&path).unwrap();
+        }
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
