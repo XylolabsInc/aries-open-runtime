@@ -6,9 +6,10 @@
 //!
 //! The projection must be split into one local-core program per core. Every dispatch stages the
 //! whole wave as `pack-llm` does (input, all eight IMEM images) and starts only the step's
-//! cores, so each core always runs its own shard at the same addresses. The first and the last
-//! dispatch of a step are checked: the output region is filled with a marker, the started cores
-//! must write exactly CpuSim's row, and the others must leave the marker alone.
+//! cores, so each core always runs its own shard at the same addresses. Before the first dispatch
+//! of a step the output region is filled with a marker. The outputs are compared after the first
+//! dispatch, before the last one, and, with a fresh marker, after it: the started cores must have
+//! written exactly CpuSim's row, and the others must have left the marker alone for the whole step.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -18,8 +19,9 @@ use aries_ioctl::{AriesDevice, CoreSelection, LockCoreMode, MockComputeHook, Moc
 use aries_rt::{AriesRuntime, DdrKeepSwitch};
 
 use super::{
-    ARIES_DRAM_BASE, BANK_STRIDE, BankAllocator, CoreMode, LOCAL_CORES, PackBackend, ShardedProj, SharedIoArena,
-    load_sharded_proj, run_sharded_proj, text_arena_requirements, with_cpu_sim_device_order,
+    ARIES_DRAM_BASE, BANK_STRIDE, BankAllocator, CoreMode, LOCAL_CORES, PackBackend,
+    ResidentSubgraph, ShardedProj, SharedIoArena, load_sharded_proj, run_sharded_proj,
+    text_arena_requirements, with_cpu_sim_device_order,
 };
 use crate::archive::MxqPackArchive;
 use crate::error::{ExtRuntimeError, Result};
@@ -90,6 +92,7 @@ pub struct CoreStepRecord {
     pub npu_s: f64,
     /// Weight and instruction-stream bytes of the started programs, per dispatch.
     pub program_bytes: u64,
+    /// Output comparisons that passed: three in every loaded step.
     pub checked: usize,
 }
 
@@ -100,6 +103,50 @@ struct Session {
     proj: Option<ShardedProj>,
     timeout_ms: u32,
     finished: bool,
+    /// Where each shard's row starts in the projection's output.
+    offsets: Vec<usize>,
+    last_ratios: [f32; LOCAL_CORES.len()],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Check {
+    No,
+    First,
+    Last,
+}
+
+/// A started core's output must be CpuSim's row, any other one must still be the marker.
+fn verify(
+    sh: &ResidentSubgraph,
+    raw: &[u8],
+    started: bool,
+    inv_ratio: f32,
+    want: &[f32],
+) -> Result<()> {
+    if !started {
+        return if raw.iter().all(|&b| b == MARKER) {
+            Ok(())
+        } else {
+            Err(ExtRuntimeError::Validation(format!(
+                "{}: a core that was not started wrote its output",
+                sh.name
+            )))
+        };
+    }
+    let mut got = vec![0f32; sh.n];
+    sh.dequant_m1(raw, inv_ratio, &mut got);
+    let bad = got
+        .iter()
+        .zip(want)
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    if bad != 0 {
+        return Err(ExtRuntimeError::Validation(format!(
+            "{}: {bad} of {} outputs differ from CpuSim",
+            sh.name, sh.n
+        )));
+    }
+    Ok(())
 }
 
 impl Session {
@@ -135,24 +182,43 @@ impl Session {
         shards: &[usize],
         mask: u32,
         npu_ns: &mut u64,
-        check: bool,
+        check: Check,
     ) -> Result<()> {
         let proj = self.proj.as_ref().expect("loaded projection");
         let wave = &proj.shards[..];
         let dev = self.dev.clone();
-        if check {
+        if check == Check::Last {
+            // Still the first dispatch's marker where nothing may write, and the last result of the
+            // dispatches in between everywhere else.
+            for (idx, off) in self.offsets.iter().copied().enumerate() {
+                let sh = &wave[idx];
+                let mut raw = vec![0u8; sh.out_bytes];
+                dev.dma_read(sh.out_ddr_addr, &mut raw)?;
+                let ratio = self.last_ratios[idx];
+                verify(
+                    sh,
+                    &raw,
+                    shards.contains(&idx),
+                    ratio,
+                    &reference[off..off + sh.n],
+                )?;
+            }
+        }
+        if check != Check::No {
             for sh in wave {
                 dev.dma_write(sh.out_ddr_addr, &vec![MARKER; sh.out_bytes])?;
             }
         }
         let mut trace = ();
         let (all, inv_ratios) = self.io.stage_wave(dev.as_ref(), wave, x, &mut trace)?;
+        self.last_ratios = inv_ratios;
         if mask == 0 || mask & !all != 0 {
             return Err(ExtRuntimeError::Validation(format!(
                 "core mask {mask:#x} is not part of the wave's {all:#x}"
             )));
         }
         // The key names this subset's span estimate; the wave address alone would mix them.
+        let offsets = &self.offsets;
         let key = (wave.as_ptr() as usize) ^ (mask as usize);
         self.io.submit_wave_then(
             dev.as_ref(),
@@ -163,35 +229,19 @@ impl Session {
             npu_ns,
             &mut trace,
             |io, trace| {
-                if !check {
+                if check == Check::No {
                     return Ok(());
                 }
-                let mut off = 0usize;
                 for (idx, sh) in wave.iter().enumerate() {
                     let raw = io.read_shard_output(sh, None, trace)?;
-                    let raw = &raw[..sh.out_bytes];
-                    if shards.contains(&idx) {
-                        let mut got = vec![0f32; sh.n];
-                        sh.dequant_m1(raw, inv_ratios[idx], &mut got);
-                        let want = &reference[off..off + sh.n];
-                        let bad = got
-                            .iter()
-                            .zip(want)
-                            .filter(|(a, b)| a.to_bits() != b.to_bits())
-                            .count();
-                        if bad != 0 {
-                            return Err(ExtRuntimeError::Validation(format!(
-                                "{}: {bad} of {} outputs differ from CpuSim",
-                                sh.name, sh.n
-                            )));
-                        }
-                    } else if raw.iter().any(|&b| b != MARKER) {
-                        return Err(ExtRuntimeError::Validation(format!(
-                            "{}: a core that was not started wrote its output",
-                            sh.name
-                        )));
-                    }
-                    off += sh.n;
+                    let want = &reference[offsets[idx]..offsets[idx] + sh.n];
+                    verify(
+                        sh,
+                        &raw[..sh.out_bytes],
+                        shards.contains(&idx),
+                        inv_ratios[idx],
+                        want,
+                    )?;
                 }
                 Ok(())
             },
@@ -304,6 +354,8 @@ pub fn run_core_steps(
         proj: None,
         timeout_ms,
         finished: false,
+        offsets: Vec::new(),
+        last_ratios: [1.0; LOCAL_CORES.len()],
     };
     let shared_io = s.io.shared_io_on();
     s.proj = Some(load_sharded_proj(
@@ -315,6 +367,11 @@ pub fn run_core_steps(
         Some(&s.io),
         shared_io,
     )?);
+    let mut off = 0;
+    for sh in &s.proj.as_ref().expect("just loaded").shards {
+        s.offsets.push(off);
+        off += sh.n;
+    }
     let banks: Vec<u64> = s
         .proj
         .as_ref()
@@ -338,9 +395,12 @@ pub fn run_core_steps(
                 reader
                     .manifest()
                     .find_entry(&sh.name)
-                    .map_or(0, |e| e.raw_len)
+                    .map(|e| e.raw_len)
+                    .ok_or_else(|| {
+                        ExtRuntimeError::Validation(format!("{}: not in the pack", sh.name))
+                    })
             })
-            .collect()
+            .collect::<Result<_>>()?
     };
     if let Some(m) = &mock {
         m.set_compute_hook(mock_hook(s.proj.as_ref().expect("just loaded"), cpu));
@@ -356,10 +416,18 @@ pub fn run_core_steps(
                 loop {
                     let first = dispatches == 0;
                     let last = !first && t0.elapsed() >= step.duration;
-                    let check = first || last;
+                    let check = match (first, last) {
+                        (true, _) => Check::First,
+                        (_, true) => Check::Last,
+                        _ => Check::No,
+                    };
                     s.dispatch(&x, &reference, &step.shards, mask, &mut npu_ns, check)?;
                     dispatches += 1;
-                    checked += usize::from(check);
+                    checked += match check {
+                        Check::No => 0,
+                        Check::First => 1,
+                        Check::Last => 2,
+                    };
                     if last {
                         break;
                     }
@@ -400,8 +468,13 @@ mod tests {
         let s = CoreStep::parse("2split|0,1|1.5").unwrap();
         assert_eq!((s.shards.as_slice(), s.core_mask()), (&[0, 1][..], 0x42));
         assert_eq!(CoreStep::parse("idle||10").unwrap().core_mask(), 0);
-        assert_eq!(CoreStep::parse("8|0,1,2,3,4,5,6,7|1").unwrap().core_mask(), 0x3de);
-        for bad in ["", "a|0|", "a|8|1", "a|0,0|1", "|0|1", "a|0|0", "a|0|1|x", "a|x|1", "a|0|NaN"] {
+        assert_eq!(
+            CoreStep::parse("8|0,1,2,3,4,5,6,7|1").unwrap().core_mask(),
+            0x3de
+        );
+        for bad in [
+            "", "a|0|", "a|8|1", "a|0,0|1", "|0|1", "a|0|0", "a|0|1|x", "a|x|1", "a|0|NaN",
+        ] {
             assert!(CoreStep::parse(bad).is_err(), "{bad}");
         }
     }
