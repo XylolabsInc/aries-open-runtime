@@ -51,6 +51,9 @@ pub enum MxqError {
         computed: u32,
     },
 
+    #[error("{0}")]
+    Relocation(String),
+
     #[error("missing required bundle file: {0}")]
     MissingBundleFile(String),
 

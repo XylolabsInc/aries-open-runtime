@@ -8,6 +8,7 @@ pub mod model;
 pub mod msgpack;
 pub mod package;
 pub mod parser;
+pub mod reloc;
 
 pub use error::{MxqError, Result};
 pub use model::*;
