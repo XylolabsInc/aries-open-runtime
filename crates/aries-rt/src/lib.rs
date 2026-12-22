@@ -686,6 +686,40 @@ mod tests {
         }
     }
 
+    pub(crate) fn assert_kv_reset_dma_fault(
+        mock: &MockDevice,
+        fault: DmaFault,
+        mut reset: impl FnMut() -> Result<()>,
+    ) {
+        let before = mock.stats();
+        fault.arm(mock, 1);
+        fault.expect_failure(&mut reset);
+        let after = mock.stats();
+        assert_eq!(after.dma_writes, before.dma_writes + 1);
+        assert_eq!(after.dma_inflight, usize::from(fault.uncertain()));
+        if fault.uncertain() {
+            let retry = reset().unwrap_err();
+            assert!(retry.to_string().contains("poisoned"), "{retry}");
+            let retry_stats = mock.stats();
+            assert_eq!(retry_stats.dma_pin_attempts, after.dma_pin_attempts);
+            assert_eq!(retry_stats.dma_writes, after.dma_writes);
+            assert_eq!(retry_stats.dma_host_releases, before.dma_host_releases);
+        } else {
+            reset().unwrap();
+        }
+    }
+
+    pub(crate) fn assert_kv_reset_teardown(mock: &MockDevice, fault: DmaFault) {
+        let stats = mock.stats();
+        if fault.uncertain() {
+            assert_eq!(mock.ddr_free_attempts(), 0);
+            assert_eq!(mock.active_ddr_allocations() as u64, stats.ddr_alloc_count);
+        } else {
+            assert_eq!(mock.active_ddr_allocations(), 0);
+            assert_eq!(stats.dma_pin_count, stats.dma_unpin_count);
+        }
+    }
+
     fn assert_mxq_load_dma_fault(
         archive: &aries_mxq::MxqArchive<'_>,
         mode: CoreMode,
@@ -2605,6 +2639,27 @@ mod tests {
         drop(model);
         assert_eq!(mock.active_ddr_allocations(), 0);
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    pub(crate) struct Ax31Fixture(pub(crate) std::path::PathBuf);
+
+    impl Ax31Fixture {
+        pub(crate) fn new() -> Self {
+            let dir = Self(std::env::temp_dir().join(format!(
+                "aries-ax31-dma-{}-{}",
+                std::process::id(),
+                std::thread::current().name().unwrap()
+            )));
+            std::fs::create_dir(&dir.0).unwrap();
+            write_ax31_light_bundle(&dir.0);
+            dir
+        }
+    }
+
+    impl Drop for Ax31Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 
     fn write_ax31_light_bundle(dir: &std::path::Path) {

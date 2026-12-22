@@ -180,6 +180,22 @@ pub struct KvRegion {
     pub byte_size: u64,
 }
 
+pub(crate) const KV_CLEAR_CHUNK_BYTES: usize = 1024 * 1024;
+
+impl KvRegion {
+    pub(crate) fn clear(&self, model: &LoadedModel, zeros: &PinnedHostBuffer) -> Result<()> {
+        model.guard_dma("clearing the KV cache", || {
+            let mut offset = 0u64;
+            while offset < self.byte_size {
+                let len = (self.byte_size - offset).min(zeros.len() as u64) as usize;
+                zeros.write_to_npu(self.addr + offset, len)?;
+                offset += len as u64;
+            }
+            Ok(())
+        })
+    }
+}
+
 /// On-chip KV cache residency state tracked across `@CAD` buffers.
 #[derive(Debug, Clone, Serialize)]
 pub struct KvCacheState {
@@ -399,11 +415,11 @@ impl LlmRunner {
     /// Clear only the active mode's translated `@CAD` ranges using one cached 1 MiB pre-pinned
     /// zero buffer (eliminating per-turn IOMMU pin/unpin churn).
     pub fn reset_cache(&mut self) -> Result<()> {
-        const CHUNK_BYTES: usize = 1024 * 1024;
+        self.model.check_device_fault("clearing the KV cache")?;
         if self.zero_dma_buf.is_none() {
             self.zero_dma_buf = Some(PinnedHostBuffer::new(
                 self.device.clone(),
-                CHUNK_BYTES,
+                KV_CLEAR_CHUNK_BYTES,
                 DmaDirection::ToDevice,
             )?);
         }
@@ -425,12 +441,7 @@ impl LlmRunner {
             .as_ref()
             .expect("zero_dma_buf initialized");
         for region in &self.plan.cache.regions {
-            let mut offset = 0u64;
-            while offset < region.byte_size {
-                let len = (region.byte_size - offset).min(CHUNK_BYTES as u64) as usize;
-                zeros.write_to_npu(region.addr + offset, len)?;
-                offset += len as u64;
-            }
+            region.clear(&self.model, zeros)?;
         }
         self.plan.cache.seen_tokens = 0;
         self.cache_dirty = false;
@@ -604,6 +615,8 @@ impl LlmRunner {
         prompt_embeddings: &[f32],
         params: &GenerationParams,
     ) -> Result<LlmGenerationResult> {
+        self.model
+            .check_device_fault("generating from embeddings")?;
         let start = Instant::now();
         let hidden = self.hidden_size();
         let seq_total = prompt_tokens.len();
@@ -826,6 +839,7 @@ impl LlmRunner {
         prompt_tokens: Vec<u32>,
         params: &GenerationParams,
     ) -> Result<LlmGenerationResult> {
+        self.model.check_device_fault("generating tokens")?;
         let limit = params.max_new_tokens;
         if prompt_tokens
             .len()
@@ -1124,6 +1138,44 @@ pub fn parse_dyn_reg_writes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dma_fault_llm_reset_cache() {
+        use crate::tests::{
+            Ax31Fixture, DmaFault, assert_kv_reset_dma_fault, assert_kv_reset_teardown,
+        };
+        let fixture = Ax31Fixture::new();
+        for fault in DmaFault::CASES {
+            let mock = Arc::new(aries_ioctl::MockDevice::with_strict_dma());
+            let rt = AriesRuntime::from_device(mock.clone());
+            let mut runner = LlmRunner::load(&rt, &fixture.0, None).unwrap();
+            assert_kv_reset_dma_fault(&mock, fault, || runner.reset_cache());
+            assert_eq!(rt.try_quiesce_quarantine(1).is_err(), fault.uncertain());
+            drop(runner);
+            assert_kv_reset_teardown(&mock, fault);
+        }
+    }
+
+    #[test]
+    fn dma_fault_llm_initial_cache_clear() {
+        use crate::tests::{Ax31Fixture, DmaFault, assert_kv_reset_teardown};
+        let fixture = Ax31Fixture::new();
+        let baseline = Arc::new(aries_ioctl::MockDevice::with_strict_dma());
+        let rt = AriesRuntime::from_device(baseline.clone());
+        let loaded = rt.load_mxq(fixture.0.join("decoder.mxq"), None).unwrap();
+        let model_jobs = baseline.stats().dma_writes as usize;
+        drop(loaded);
+        for fault in DmaFault::CASES {
+            let mock = Arc::new(aries_ioctl::MockDevice::with_strict_dma());
+            let rt = AriesRuntime::from_device(mock.clone());
+            fault.arm(&mock, model_jobs);
+            fault.expect_failure(|| LlmRunner::load(&rt, &fixture.0, None));
+            assert_eq!(mock.stats().dma_writes, model_jobs as u64);
+            assert_eq!(mock.stats().dma_inflight, usize::from(fault.uncertain()));
+            assert_eq!(rt.try_quiesce_quarantine(1).is_err(), fault.uncertain());
+            assert_kv_reset_teardown(&mock, fault);
+        }
+    }
 
     #[test]
     fn dyn_reg_writes_broadcasts_to_local_cores_for_extended_rmi() {

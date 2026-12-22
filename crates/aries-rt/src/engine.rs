@@ -539,6 +539,15 @@ pub struct LoadedModel {
 }
 
 impl LoadedModel {
+    pub(crate) fn check_device_fault(&self, operation: &str) -> Result<()> {
+        self.fault_guard.check(operation)
+    }
+
+    pub(crate) fn guard_dma<T>(&self, operation: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.check_device_fault(operation)?;
+        self.fault_guard.guard_dma(operation, f)
+    }
+
     pub fn model_name(&self) -> &str {
         &self.model_name
     }

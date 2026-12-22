@@ -12,8 +12,8 @@
 use crate::engine::{AriesRuntime, LoadedModel};
 use crate::error::{Result, RuntimeError};
 use crate::llm::{
-    DynRegPlan, GenerationParams, KvRegion, LlmGenerationResult, LlmStepTrace,
-    parse_dyn_reg_writes, sample_next_token,
+    DynRegPlan, GenerationParams, KV_CLEAR_CHUNK_BYTES, KvRegion, LlmGenerationResult,
+    LlmStepTrace, parse_dyn_reg_writes, sample_next_token,
 };
 use crate::memory::PinnedHostBuffer;
 use crate::safetensors::SafeTensorsReader;
@@ -726,15 +726,15 @@ impl Qwen3VlRunner {
     }
 
     pub fn reset_cache(&mut self) -> Result<()> {
-        const CHUNK: usize = 1024 * 1024;
-        let zeros = PinnedHostBuffer::new(self.device.clone(), CHUNK, DmaDirection::ToDevice)?;
+        self.text_model
+            .check_device_fault("clearing the KV cache")?;
+        let zeros = PinnedHostBuffer::new(
+            self.device.clone(),
+            KV_CLEAR_CHUNK_BYTES,
+            DmaDirection::ToDevice,
+        )?;
         for reg in &self.kv_regions {
-            let mut off = 0u64;
-            while off < reg.byte_size {
-                let n = (reg.byte_size - off).min(CHUNK as u64) as usize;
-                zeros.write_to_npu(reg.addr + off, n)?;
-                off += n as u64;
-            }
+            reg.clear(&self.text_model, &zeros)?;
         }
         self.seen_tokens = 0;
         self.cache_dirty = false;
@@ -748,6 +748,8 @@ impl Qwen3VlRunner {
         img: &RgbImage,
         max_pixels: usize,
     ) -> Result<(Qwen3VlImageFeatures, f64)> {
+        self.vision_model
+            .check_device_fault("encoding a Qwen3-VL image")?;
         let start = Instant::now();
         let patch_size = self.vision_cfg.patch_size.unwrap_or(16);
         let merge_size = self.vision_cfg.spatial_merge_size.unwrap_or(2);
@@ -834,6 +836,8 @@ impl Qwen3VlRunner {
         system_prompt: Option<&str>,
         params: &GenerationParams,
     ) -> Result<VlmGenerationResult> {
+        self.text_model
+            .check_device_fault("generating Qwen3-VL tokens")?;
         let start = Instant::now();
         let merge_size = self.vision_cfg.spatial_merge_size.unwrap_or(2);
         let hidden = self.text_cfg.hidden_size.unwrap_or(2048);
@@ -1173,6 +1177,72 @@ fn logits_bounds(logits: &[f32]) -> Result<(f32, f32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dma_fault_qwen3_vl_reset_cache() {
+        use crate::tests::{
+            Ax31Fixture, DmaFault, assert_kv_reset_dma_fault, assert_kv_reset_teardown,
+        };
+        let fixture = Ax31Fixture::new();
+        let package = MxqPackage::open(&fixture.0).unwrap();
+        for fault in DmaFault::CASES {
+            let mock = Arc::new(aries_ioctl::MockDevice::with_strict_dma());
+            let rt = AriesRuntime::from_device(mock.clone());
+            let (text_model, regions) = rt
+                .load_checked(&package.mxq_path, None, |archive, mode| {
+                    Ok(archive.bundles[0]
+                        .kv_cache_buffers
+                        .iter()
+                        .map(|r| KvRegion {
+                            addr: r.addr_for_mode(mode).unwrap(),
+                            byte_size: r.byte_size,
+                        })
+                        .collect::<Vec<_>>())
+                })
+                .unwrap();
+            let kv_regions = regions
+                .into_iter()
+                .map(|r| KvRegion {
+                    addr: text_model.translate_addr(r.addr),
+                    byte_size: r.byte_size,
+                })
+                .collect();
+            let mut runner = Qwen3VlRunner {
+                device: mock.clone(),
+                vision_model: text_model.clone(),
+                text_model,
+                embeddings: SafeTensorsReader::open(
+                    package.embedding_safetensors.as_ref().unwrap(),
+                )
+                .unwrap(),
+                embedding_name: String::new(),
+                pos_embed_table: Vec::new(),
+                pos_embed_side: 0,
+                pos_embed_dim: 0,
+                tokenizer: SimpleTokenizer::from_hf_json(package.tokenizer_json.as_ref().unwrap())
+                    .unwrap(),
+                eos_ids: Vec::new(),
+                ignore_eos: false,
+                vision_cfg: serde_json::from_str("{}").unwrap(),
+                text_cfg: package.config.as_ref().unwrap().clone(),
+                image_mean: [0.5; 3],
+                image_std: [0.5; 3],
+                vision_start_token_id: 0,
+                vision_end_token_id: 0,
+                image_token_id: 0,
+                vision_input_slots: [0; 3],
+                vision_output_order: [0; 4],
+                kv_regions,
+                max_seq_len: 1024,
+                seen_tokens: 0,
+                cache_dirty: true,
+            };
+            assert_kv_reset_dma_fault(&mock, fault, || runner.reset_cache());
+            assert_eq!(rt.try_quiesce_quarantine(1).is_err(), fault.uncertain());
+            drop(runner);
+            assert_kv_reset_teardown(&mock, fault);
+        }
+    }
 
     #[test]
     fn qwen3_vl_smart_resize_pos_embed_and_mrope() {
