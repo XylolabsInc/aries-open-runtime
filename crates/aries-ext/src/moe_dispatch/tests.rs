@@ -471,7 +471,7 @@ fn incomplete_relocations_are_refused() {
 #[test]
 fn templates_with_a_misplaced_or_unpatched_address_are_refused() {
     let (meta, entries) = two_group_bank();
-    let refused = |what: &str, edit: &dyn Fn(&[u8]) -> Vec<u8>| {
+    let refused_with = |what: &str, why: &str, edit: &dyn Fn(&[u8]) -> Vec<u8>| {
         let (_, mut entries) = two_group_bank();
         let tmpl = entries.iter_mut().find(|e| e.name == "g0_tmpl.mxq");
         let tmpl = tmpl.unwrap();
@@ -482,7 +482,10 @@ fn templates_with_a_misplaced_or_unpatched_address_are_refused() {
         let err = err
             .unwrap_or_else(|| panic!("{what}: accepted"))
             .to_string();
-        assert!(err.contains("relocation table"), "{what}: {err}");
+        assert!(err.contains(why), "{what}: {err}");
+    };
+    let refused = |what: &str, edit: &dyn Fn(&[u8]) -> Vec<u8>| {
+        refused_with(what, "relocation table", edit);
     };
     let pack = write_pack(&entries);
     let reader = MxqPackArchive::open(&pack.0).unwrap();
@@ -522,6 +525,10 @@ fn templates_with_a_misplaced_or_unpatched_address_are_refused() {
         set_word(raw, 12, &|input| (0x2000_0000 | 17, input))
     });
     // A transfer from card memory with bit 16 set, past the end of the program.
+    // Word 12 again, now with an instruction the check does not decode. The tables stay right.
+    refused_with("unknown instruction", "cannot follow", &|raw| {
+        set_word(raw, 12, &|_| (0x5400_0000, 0))
+    });
     refused("unpatched transfer with bit 16 set", &|raw| {
         set_word(raw, 40, &|_| {
             (

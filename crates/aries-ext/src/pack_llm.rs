@@ -22,7 +22,7 @@ use aries_ioctl::{
     ARIES_OPEN_OP_WAIT_DONE, AriesDevice, CoreSelection, CqBatchOp, DmaDirection, LockCoreMode,
     MockDevice,
 };
-use aries_mxq::reloc::{GroupRule, Placement, verify_archive};
+use aries_mxq::reloc::{GroupRule, Placement, RelocFault, check_archive, verify_archive};
 use aries_mxq::{
     ARIES_DRAM_BASE, ARIES_MAX_DDR_BANKS, BlobKind, CoreMode, GemmInputLayout, GemmOutputLayout,
     MxqArchive, RelocGroup, TensorDesc,
@@ -5645,6 +5645,31 @@ pub(crate) fn check_subgraph_relocs(
             "{name}: no relocation table, so the subgraph cannot be moved to its place in device memory"
         ))),
         Err(e) => Err(ExtRuntimeError::Validation(format!("{name}: {e}"))),
+    }
+}
+
+/// Refuse a program that runs an instruction the relocation check does not decode. For other
+/// subgraphs that is allowed, because the check then still covers their tables. The runtime moves
+/// the programs of an expert template itself, so it has to know every address they use.
+pub(crate) fn check_subgraph_decoded(
+    name: &str,
+    archive: &MxqArchive,
+    exec_mode: CoreMode,
+) -> Result<()> {
+    #[cfg(test)]
+    if tests::SKIP_RELOC_CHECK.with(std::cell::Cell::get) {
+        return Ok(());
+    }
+    let (_, issues) = check_archive(archive, exec_mode, GroupRule::FirstOfAddress);
+    match issues
+        .iter()
+        .find(|i| i.issue.fault == RelocFault::Unproven)
+    {
+        None => Ok(()),
+        Some(i) => Err(ExtRuntimeError::Validation(format!(
+            "{name}: the program at 0x{:010x} has code this runtime cannot follow, so its addresses cannot be checked; update aries-rt, or use a pack built for this version",
+            i.program
+        ))),
     }
 }
 

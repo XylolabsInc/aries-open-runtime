@@ -33,11 +33,11 @@ use crate::error::{ExtRuntimeError, Result};
 use crate::pack_llm::{
     BANK_STRIDE, BankAllocator, BankWindow, CpuSimLinear, DynamicExpertCall, MlpGateUp,
     PackBackend, ShardedProj, SharedIoArena, apply_prep_inplace, apply_reloc_redirected,
-    check_subgraph_relocs, checked_dimension, dma_banks, fwht_blocks_inplace, has_proj_entry,
-    load_sharded_proj, quantize_input_dynamic_a16_i32, quantize_input_dynamic_a16_w6_i32,
-    read_host_f32, read_host_f32_opt, run_sharded_proj, select_pack_exec_mode, upload_ddr_init,
-    validate_imem_boots_for_mode, validate_length, validate_proj_entry,
-    validate_v8_variants_before_load,
+    check_subgraph_decoded, check_subgraph_relocs, checked_dimension, dma_banks,
+    fwht_blocks_inplace, has_proj_entry, load_sharded_proj, quantize_input_dynamic_a16_i32,
+    quantize_input_dynamic_a16_w6_i32, read_host_f32, read_host_f32_opt, run_sharded_proj,
+    select_pack_exec_mode, upload_ddr_init, validate_imem_boots_for_mode, validate_length,
+    validate_proj_entry, validate_v8_variants_before_load,
 };
 
 /// DDR banks an expert's weights may be spread over.
@@ -291,6 +291,7 @@ impl ExpertTemplate {
         let exec_mode = select_pack_exec_mode(&archive);
         // The rules for every subgraph, then the ones for experts in `check_relocations`.
         check_subgraph_relocs(name, &archive, exec_mode)?;
+        check_subgraph_decoded(name, &archive, exec_mode)?;
         let in_is_16 = archive.graph.in_act_bits == 16;
         let out_is_16 = archive.graph.out_act_bits == 16;
         let w6 = archive.graph.w6_planes.is_some();
