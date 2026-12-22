@@ -6,7 +6,8 @@
 use crate::error::{Result, RuntimeError};
 use crate::scheduler::{CoreLease, CoreScheduler};
 use aries_ioctl::{
-    ARIES_OPEN_OP_WAIT_DONE, AriesDevice, CoreSelection, CqBatchOp, DmaDirection, IoctlError,
+    ARIES_OPEN_OP_WAIT_DONE, AriesDevice, CoreLockGrant, CoreSelection, CqBatchOp, DmaDirection,
+    IoctlError,
 };
 use aries_mxq::reloc::{GroupRule, Placement, verify_archive};
 use aries_mxq::{
@@ -125,6 +126,48 @@ pub struct ImemTracker {
     /// explicitly zeroed under `CoreLease` for `model_uid` and not clobbered since (`0` = unknown /
     /// potentially dirty from a prior process or dynamic model).
     rmi_clean_uid: [AtomicU64; 10],
+    grants: Mutex<GrantHistory>,
+}
+
+/// The lock counts of this runtime's own core grants. The driver numbers all grants of a card in
+/// one sequence, so a missing number belongs to another process.
+#[derive(Default)]
+struct GrantHistory {
+    /// This runtime's latest count per core, `0` before its first grant.
+    core_counts: [u64; 10],
+    /// Own counts as sorted inclusive ranges.
+    own: Vec<(u64, u64)>,
+}
+
+impl GrantHistory {
+    /// Forgetting the oldest ranges only costs an extra upload.
+    const MAX_RANGES: usize = 64;
+
+    fn insert(&mut self, count: u64) {
+        let i = self.own.partition_point(|&(_, end)| end < count);
+        self.own.insert(i, (count, count));
+        if self.own.get(i + 1).is_some_and(|next| next.0 == count + 1) {
+            self.own[i].1 = self.own.remove(i + 1).1;
+        }
+        if i > 0 && self.own[i - 1].1 + 1 == count {
+            self.own[i - 1].1 = self.own.remove(i).1;
+        }
+        if self.own.len() > Self::MAX_RANGES {
+            self.own.remove(0);
+        }
+    }
+
+    /// True if no other process can have held `core` since this runtime last did. `last` is the
+    /// highest previous count of all cores in the grant, not of `core` alone.
+    fn held_since(&self, core: usize, last: u64) -> bool {
+        let count = self.core_counts[core];
+        count != 0
+            && (count == last
+                || self
+                    .own
+                    .iter()
+                    .any(|&(start, end)| start <= count && count < last && last <= end))
+    }
 }
 
 impl Default for ImemTracker {
@@ -138,7 +181,22 @@ impl ImemTracker {
         Self {
             core_tags: std::array::from_fn(|_| AtomicU64::new(0)),
             rmi_clean_uid: std::array::from_fn(|_| AtomicU64::new(0)),
+            grants: Mutex::default(),
         }
+    }
+
+    /// Record a new core grant and forget the IMEM and RMI state of each core that another process
+    /// may have held since this runtime's last grant of it.
+    pub(crate) fn note_grant(&self, grant: &CoreLockGrant) {
+        let mut grants = self.grants.lock().expect("core grant history lock");
+        for (seq, _) in grant.selection.cores.iter().enumerate().filter(|c| *c.1) {
+            if !grants.held_since(seq, grant.last_lock_count) {
+                self.core_tags[seq].store(0, Ordering::Release);
+                self.rmi_clean_uid[seq].store(0, Ordering::Release);
+            }
+            grants.core_counts[seq] = grant.current_lock_count;
+        }
+        grants.insert(grant.current_lock_count);
     }
 
     #[inline]
@@ -2671,7 +2729,10 @@ impl MxqMemoryPlan {
     /// Allocate on-card NPU DDR (replicating static `Single`/`Multi`/`Global4` models across
     /// all available cores/clusters when `@RLC` relocation metadata is complete), align
     /// individual `@RLC` regions to AXI4 4 KiB / 64 KiB boundaries, relocate instruction
-    /// addresses, and DMA-upload all blobs.
+    /// addresses, and DMA-upload all blobs except the IMEM bootstraps.
+    ///
+    /// A load holds no cores, so writing IMEM here could overwrite a program that is running. The
+    /// first run uploads it under its [`CoreLease`], so `model_uid` and `imem_tracker` are unused here.
     pub fn load(
         device: Arc<dyn AriesDevice>,
         archive: &MxqArchive<'_>,
@@ -2703,12 +2764,11 @@ impl MxqMemoryPlan {
         profiler: Option<Arc<aries_prof::Profiler>>,
         model_name: String,
     ) -> Result<Self> {
+        let _ = (model_uid, imem_tracker);
         Self::load_with_profiler_and_fault_guard(
             device,
             archive,
             mode,
-            model_uid,
-            imem_tracker,
             profile,
             profiler,
             model_name,
@@ -2721,8 +2781,6 @@ impl MxqMemoryPlan {
         device: Arc<dyn AriesDevice>,
         archive: &MxqArchive<'_>,
         mode: CoreMode,
-        model_uid: u64,
-        imem_tracker: &ImemTracker,
         profile: Arc<StageProfile>,
         profiler: Option<Arc<aries_prof::Profiler>>,
         model_name: String,
@@ -2797,7 +2855,6 @@ impl MxqMemoryPlan {
         let mut static_imem: Vec<PinnedImemBlob> = Vec::new();
         let mut variant_imem: BTreeMap<u32, Vec<PinnedImemBlob>> = BTreeMap::new();
         let mut dispatch_core_set: BTreeSet<usize> = BTreeSet::new();
-        let static_imem_tag = ImemTracker::make_tag(model_uid, u32::MAX);
 
         let archive_has_imem = bundle
             .static_blobs
@@ -2874,16 +2931,7 @@ impl MxqMemoryPlan {
                             let pinned_imem =
                                 PinnedImemBlob::new(device.clone(), dst_imem, &bytes)?
                                     .with_fault_guard(&fault_guard);
-                            if spec.upload_imem_immediately {
-                                let pp_tag = ImemTracker::make_tag(
-                                    model_uid,
-                                    0x8000_0000 | (ping_pong_arenas_vec.len() as u32),
-                                );
-                                pinned_imem.upload_tracked(
-                                    device.as_ref(),
-                                    imem_tracker,
-                                    pp_tag,
-                                )?;
+                            if spec.first_slot {
                                 if let Some(seq) = imem_addr_to_core_seq(dst_imem) {
                                     dispatch_core_set.insert(seq);
                                 }
@@ -2894,7 +2942,7 @@ impl MxqMemoryPlan {
                     }
                 }
 
-                if spec.upload_imem_immediately {
+                if spec.first_slot {
                     let core_key = spec.imem_core_override.unwrap_or(0);
                     if core_key < core_maps.len() {
                         core_maps[core_key] = Some(addr_map.clone());
@@ -3028,11 +3076,6 @@ impl MxqMemoryPlan {
                             let pinned =
                                 PinnedImemBlob::new(device.clone(), dst_imem, &imem_bytes)?
                                     .with_fault_guard(&fault_guard);
-                            pinned.upload_tracked(
-                                device.as_ref(),
-                                imem_tracker,
-                                static_imem_tag,
-                            )?;
                             static_imem.push(pinned);
                             if let Some(seq) = imem_addr_to_core_seq(dst_imem) {
                                 dispatch_core_set.insert(seq);
@@ -3080,11 +3123,6 @@ impl MxqMemoryPlan {
                             }
                             let pinned = PinnedImemBlob::new(device.clone(), target_addr, bytes)?
                                 .with_fault_guard(&fault_guard);
-                            pinned.upload_tracked(
-                                device.as_ref(),
-                                imem_tracker,
-                                static_imem_tag,
-                            )?;
                             static_imem.push(pinned);
                             imem_blobs_loaded += 1;
                         }
@@ -3108,16 +3146,6 @@ impl MxqMemoryPlan {
             return Err(RuntimeError::InvalidConfig(format!(
                 "no 0xFF14 IMEM bootstrap blob matched core mode {mode}"
             )));
-        }
-
-        // Pre-activate variant 0 (typically `decode`) if MXQv8 IMEM bootstraps were recorded
-        if let Some(first_vid) = variant_imem.keys().next().copied()
-            && let Some(entries) = variant_imem.get(&first_vid)
-        {
-            let tag = ImemTracker::make_tag(model_uid, first_vid);
-            for blob in entries {
-                blob.upload_tracked(device.as_ref(), imem_tracker, tag)?;
-            }
         }
 
         let dispatch_cores: Vec<usize> = dispatch_core_set.into_iter().collect();
@@ -3215,29 +3243,45 @@ impl MxqMemoryPlan {
         model_uid: u64,
         tracker: &ImemTracker,
     ) -> Result<()> {
-        if let Some(vid) = variant_id
-            && let Some(entries) = self.variant_imem.get(&vid)
-        {
-            let tag = ImemTracker::make_tag(model_uid, vid);
-            for blob in entries {
-                if !tracker.is_resident(blob.imem_addr, tag) {
-                    blob.upload_tracked(device, tracker, tag)?;
-                }
+        if let Some(ref pp) = self.ping_pong {
+            return pp.activate_slot0_for_core(device, core_seq, model_uid, tracker);
+        }
+        let named = variant_id.and_then(|vid| self.variant_imem.get_key_value(&vid));
+        let variant = named.or_else(|| self.variant_imem.first_key_value());
+        let in_variant = |addr| variant.is_some_and(|v| v.1.iter().any(|b| b.imem_addr == addr));
+        let in_static = |addr| self.static_imem.iter().any(|b| b.imem_addr == addr);
+
+        let tag = ImemTracker::make_tag(model_uid, u32::MAX);
+        for blob in &self.static_imem {
+            let other_core =
+                self.replicated && imem_addr_to_core_seq(blob.imem_addr) != Some(core_seq);
+            if other_core || (named.is_some() && in_variant(blob.imem_addr)) {
+                continue;
             }
+            if blob.always_reload || !tracker.is_resident(blob.imem_addr, tag) {
+                blob.upload_tracked(device, tracker, if blob.always_reload { 0 } else { tag })?;
+            }
+        }
+
+        let Some((&vid, entries)) = variant else {
+            return Ok(());
+        };
+        // Without a named variant, the static blobs win and the cores that only variants use keep
+        // the variant that ran last. On a first use they start with the lowest variant.
+        let wanted = |b: &&PinnedImemBlob| named.is_some() || !in_static(b.imem_addr);
+        if named.is_none()
+            && entries
+                .iter()
+                .filter(wanted)
+                .all(|b| tracker.is_same_model(b.imem_addr, model_uid))
+        {
             return Ok(());
         }
-        if !self.static_imem.is_empty() {
-            let tag = ImemTracker::make_tag(model_uid, u32::MAX);
-            for blob in &self.static_imem {
-                if self.replicated && imem_addr_to_core_seq(blob.imem_addr) != Some(core_seq) {
-                    continue;
-                }
-                if blob.always_reload || !tracker.is_resident(blob.imem_addr, tag) {
-                    blob.upload_tracked(device, tracker, if blob.always_reload { 0 } else { tag })?;
-                }
+        let tag = ImemTracker::make_tag(model_uid, vid);
+        for blob in entries.iter().filter(wanted) {
+            if !tracker.is_resident(blob.imem_addr, tag) {
+                blob.upload_tracked(device, tracker, tag)?;
             }
-        } else if let Some(ref pp) = self.ping_pong {
-            pp.activate_slot0_for_core(device, core_seq, model_uid, tracker)?;
         }
         Ok(())
     }
@@ -3293,7 +3337,7 @@ struct PingPongArenaSpec {
     topology: ScheduleTopology,
     imem_core_override: Option<usize>,
     bank_hint: usize,
-    upload_imem_immediately: bool,
+    first_slot: bool,
 }
 
 struct PingPongPlan {
@@ -3390,14 +3434,14 @@ fn compute_ping_pong_plan(
                         topology: ScheduleTopology::GlobalAll,
                         imem_core_override: None,
                         bank_hint: 0,
-                        upload_imem_immediately: true,
+                        first_slot: true,
                     },
                     PingPongArenaSpec {
                         unit_idx: 0,
                         topology: ScheduleTopology::GlobalAll,
                         imem_core_override: None,
                         bank_hint: 2,
-                        upload_imem_immediately: false,
+                        first_slot: false,
                     },
                 ],
             })
@@ -3421,28 +3465,28 @@ fn compute_ping_pong_plan(
                         topology: ScheduleTopology::ClusterPool(vec![0]),
                         imem_core_override: Some(0),
                         bank_hint: 0,
-                        upload_imem_immediately: true,
+                        first_slot: true,
                     },
                     PingPongArenaSpec {
                         unit_idx: 1,
                         topology: ScheduleTopology::ClusterPool(vec![5]),
                         imem_core_override: Some(5),
                         bank_hint: 2,
-                        upload_imem_immediately: true,
+                        first_slot: true,
                     },
                     PingPongArenaSpec {
                         unit_idx: 0,
                         topology: ScheduleTopology::ClusterPool(vec![0]),
                         imem_core_override: Some(0),
                         bank_hint: 1,
-                        upload_imem_immediately: false,
+                        first_slot: false,
                     },
                     PingPongArenaSpec {
                         unit_idx: 1,
                         topology: ScheduleTopology::ClusterPool(vec![5]),
                         imem_core_override: Some(5),
                         bank_hint: 3,
-                        upload_imem_immediately: false,
+                        first_slot: false,
                     },
                 ],
             })
@@ -3460,7 +3504,7 @@ fn compute_ping_pong_plan(
             const LOCAL_CORES: [usize; 8] = [1, 2, 3, 4, 6, 7, 8, 9];
             const SLOT0_BANKS: [usize; 8] = [0, 1, 0, 1, 2, 3, 2, 3];
             let mut specs = Vec::with_capacity(16);
-            // Push all 8 Slot-0 arenas first (pre-uploaded IMEM, 0-offset bank starts), followed
+            // Push all 8 Slot-0 arenas first (0-offset bank starts), followed
             // by all 8 Slot-1 ping-pong arenas on each cluster's paired local bank (`b0 ^ 1`).
             for (unit_idx, &core_seq) in LOCAL_CORES.iter().enumerate() {
                 specs.push(PingPongArenaSpec {
@@ -3468,7 +3512,7 @@ fn compute_ping_pong_plan(
                     topology: ScheduleTopology::SingleCorePool(vec![core_seq]),
                     imem_core_override: Some(core_seq),
                     bank_hint: SLOT0_BANKS[unit_idx],
-                    upload_imem_immediately: true,
+                    first_slot: true,
                 });
             }
             for (unit_idx, &core_seq) in LOCAL_CORES.iter().enumerate() {
@@ -3477,7 +3521,7 @@ fn compute_ping_pong_plan(
                     topology: ScheduleTopology::SingleCorePool(vec![core_seq]),
                     imem_core_override: Some(core_seq),
                     bank_hint: SLOT0_BANKS[unit_idx] ^ 1,
-                    upload_imem_immediately: false,
+                    first_slot: false,
                 });
             }
             Some(PingPongPlan {
@@ -4255,6 +4299,52 @@ mod split_pin_tests {
         for (i, b) in buf.iter_mut().enumerate() {
             *b = ((i as u32).wrapping_mul(2_654_435_761).wrapping_add(seed) >> 13) as u8;
         }
+    }
+
+    #[test]
+    fn a_foreign_grant_clears_the_imem_and_rmi_state_of_its_cores() {
+        let tracker = ImemTracker::new();
+        let selection = CoreSelection::single_core(1);
+        let imem = core_seq_to_imem_addr(1).unwrap();
+        for (last, current, kept) in [(0, 1, false), (1, 2, true), (3, 4, false)] {
+            tracker.record_upload(imem, 7);
+            tracker.record_rmi_clean_for_selection(selection, 1);
+            tracker.note_grant(&CoreLockGrant {
+                selection,
+                last_lock_count: last,
+                current_lock_count: current,
+            });
+            assert_eq!(tracker.is_resident(imem, 7), kept, "{last}");
+            assert_eq!(tracker.is_rmi_clean_for_selection(selection, 1), kept);
+        }
+    }
+
+    #[test]
+    fn grant_history_finds_every_foreign_count() {
+        let mut grants = GrantHistory::default();
+        assert!(!grants.held_since(1, 0), "never held");
+        for count in [2, 3, 5, 4] {
+            grants.insert(count);
+        }
+        assert_eq!(grants.own, [(2, 5)]);
+        grants.core_counts[1] = 2;
+        assert!(grants.held_since(1, 2));
+        assert!(grants.held_since(1, 5));
+        assert!(!grants.held_since(1, 6), "6 is foreign");
+        grants.insert(7);
+        assert!(!grants.held_since(1, 7), "6 is still foreign");
+        grants.insert(6);
+        assert!(grants.held_since(1, 7), "6 was recorded late");
+        // A backend without counts never proves anything.
+        grants.core_counts[1] = 0;
+        assert!(!grants.held_since(1, 0));
+        for count in (10..1000).step_by(2) {
+            grants.insert(count);
+        }
+        assert_eq!(grants.own.len(), GrantHistory::MAX_RANGES);
+        grants.core_counts[1] = 2;
+        assert!(grants.held_since(1, 2), "nobody else since");
+        assert!(!grants.held_since(1, 7), "forgotten");
     }
 
     #[test]

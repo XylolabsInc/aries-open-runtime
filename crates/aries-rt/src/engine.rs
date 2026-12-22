@@ -120,9 +120,11 @@ impl AriesRuntime {
     }
 
     pub fn from_device(device: Arc<dyn AriesDevice>) -> Self {
-        let scheduler = Arc::new(CoreScheduler::new(device.clone()));
-        let dma_pool = Arc::new(DmaBufferPool::new(32));
         let imem_tracker = Arc::new(ImemTracker::new());
+        let scheduler = Arc::new(
+            CoreScheduler::new(device.clone()).with_imem_tracker(Arc::clone(&imem_tracker)),
+        );
+        let dma_pool = Arc::new(DmaBufferPool::new(32));
         Self {
             device,
             scheduler,
@@ -268,8 +270,6 @@ impl AriesRuntime {
             self.device.clone(),
             &archive,
             mode,
-            model_uid,
-            &self.imem_tracker,
             Arc::clone(&stage_profile),
             self.profiler.clone(),
             model_name.clone(),

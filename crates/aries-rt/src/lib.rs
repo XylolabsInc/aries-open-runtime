@@ -740,13 +740,16 @@ mod tests {
                     mock.clone(),
                     archive,
                     mode,
-                    1,
-                    &ImemTracker::new(),
                     Arc::new(StageProfile::default()),
                     None,
                     "dma-test".into(),
                     guard.clone(),
                 )
+                // The first use uploads the IMEM bootstraps.
+                .and_then(|plan| {
+                    plan.ensure_imem_active(mock.as_ref(), None, 0, 1, &ImemTracker::new())?;
+                    Ok(plan)
+                })
             });
             let stats = mock.stats();
             assert_eq!(stats.dma_writes, completed as u64);
@@ -763,6 +766,16 @@ mod tests {
             if !fault.uncertain() {
                 assert_eq!(stats.dma_pin_count, stats.dma_unpin_count);
             }
+        }
+    }
+
+    /// One frame in flight per unit runs the first slot of each and uploads its IMEM.
+    fn run_each_unit_once(model: &Arc<LoadedModel>, units: usize) {
+        let pending: Vec<_> = (0..units)
+            .map(|_| model.submit_f32_pipelined(&[0.0; 48]).unwrap())
+            .collect();
+        for frame in pending {
+            frame.wait_into(&mut [0.0; 8]).unwrap();
         }
     }
 
@@ -1089,6 +1102,7 @@ mod tests {
         assert_eq!(mock.active_ddr_allocations(), 16);
         assert!(single.supports_pipelined());
         // Check Core 2 (seq 2, bank 1 -> 0x9) IMEM got L1=0x9 and L2=0x9 (relocated exactly once!)
+        run_each_unit_once(&single, 8);
         let mut imem_s2 = [0u8; 64];
         mock.dma_read(0x1_0180_0000, &mut imem_s2).unwrap();
         let w2_lo = u32::from_le_bytes(imem_s2[16..20].try_into().unwrap());
@@ -1144,6 +1158,7 @@ mod tests {
         assert_eq!(mock.active_ddr_allocations(), 4);
 
         // Verify C1 IMEM (0x1_1880_0000, bank 2 -> 0xA) was patched ONCE by slot 19 (not slot 17!)
+        run_each_unit_once(&g4, 2);
         let mut imem_c1 = [0u8; 64];
         mock.dma_read(0x1_1880_0000, &mut imem_c1).unwrap();
         let patched_lo = u32::from_le_bytes(imem_c1[8..12].try_into().unwrap());
@@ -2658,6 +2673,7 @@ mod tests {
         assert_eq!(wt_head, [0x5Au8; 16]);
 
         // Verify Core 2 (Bank 1 -> 0x9) IMEM got relocated instr_new_lo + L1 bank 0x9!
+        run_each_unit_once(&model, 8);
         let mut imem_c2 = [0u8; 64];
         mock.dma_read(0x1_0180_0000, &mut imem_c2).unwrap();
         let imem_w1 = u32::from_le_bytes(imem_c2[8..12].try_into().unwrap());
@@ -3191,6 +3207,321 @@ mod tests {
         assert_imem_recovers_after_confirmed_timeout(true, 1);
     }
 
+    /// One mock card, the files of models A and B, and the first program byte of every core that
+    /// a run dispatched.
+    struct SharedCard {
+        mock: Arc<MockDevice>,
+        dir: std::path::PathBuf,
+        ran: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    }
+
+    const MODEL_A: u8 = 0xA5;
+    const MODEL_B: u8 = 0x5A;
+
+    impl SharedCard {
+        fn new(name: &str) -> Self {
+            let raw = mxq_load_fault_fixture(write_relocatable_test_mxq);
+            let dir =
+                std::env::temp_dir().join(format!("aries-card-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            for marker in [MODEL_A, MODEL_B] {
+                std::fs::write(dir.join(format!("{marker}.mxq")), tag_imem(&raw, marker)).unwrap();
+            }
+            let mock = Arc::new(MockDevice::new());
+            let ran = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let log = ran.clone();
+            mock.set_compute_hook(Arc::new(move |sel, _, mem| {
+                let programs = (0..10).filter(|&core| sel.cores[core]).map(|core| {
+                    let mut marker = [0];
+                    mem.read(memory::core_seq_to_imem_addr(core).unwrap(), &mut marker);
+                    marker[0]
+                });
+                log.lock().unwrap().push(programs.collect());
+            }));
+            Self { mock, dir, ran }
+        }
+
+        fn load(&self, rt: &AriesRuntime, marker: u8, mode: CoreMode) -> Arc<LoadedModel> {
+            rt.load_mxq(self.dir.join(format!("{marker}.mxq")), Some(mode))
+                .unwrap()
+        }
+
+        /// Run `model` once and return the number of program uploads.
+        fn run(&self, model: &LoadedModel, marker: u8) -> u64 {
+            let before = self.mock.stats().dma_writes;
+            model.infer_f32_into(&[0.25; 48], &mut [0.0; 8]).unwrap();
+            let programs = self.ran.lock().unwrap().pop().unwrap();
+            assert!(
+                programs.iter().all(|&p| p == marker),
+                "model {marker:#x} ran {programs:x?}"
+            );
+            self.mock.stats().dma_writes - before - 1
+        }
+    }
+
+    impl Drop for SharedCard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn assert_two_runtimes_run_their_own_programs(name: &str, mode: CoreMode) {
+        for run_before_second_load in [false, true] {
+            let card = SharedCard::new(name);
+            let [rt_a, rt_b] = [(); 2].map(|()| AriesRuntime::from_device(card.mock.clone()));
+            let a = card.load(&rt_a, MODEL_A, mode);
+            if run_before_second_load {
+                card.run(&a, MODEL_A);
+            }
+            let b = card.load(&rt_b, MODEL_B, mode);
+            for _ in 0..2 {
+                card.run(&a, MODEL_A);
+                card.run(&b, MODEL_B);
+            }
+        }
+    }
+
+    #[test]
+    fn two_runtimes_run_their_own_single_programs() {
+        assert_two_runtimes_run_their_own_programs("two-single", CoreMode::Single);
+    }
+
+    #[test]
+    fn two_runtimes_run_their_own_global4_programs() {
+        assert_two_runtimes_run_their_own_programs("two-global4", CoreMode::Global4);
+    }
+
+    #[test]
+    fn two_runtimes_run_their_own_global8_programs() {
+        assert_two_runtimes_run_their_own_programs("two-global8", CoreMode::Global8);
+    }
+
+    /// The pack runners lock all cores themselves and never tell the runtime what they uploaded.
+    #[test]
+    fn a_plain_model_runs_its_own_program_after_a_pack_process() {
+        for mode in [CoreMode::Single, CoreMode::Global4, CoreMode::Global8] {
+            let card = SharedCard::new("pack");
+            let rt = AriesRuntime::from_device(card.mock.clone());
+            let model = card.load(&rt, MODEL_A, mode);
+            card.run(&model, MODEL_A);
+            let all = aries_ioctl::CoreSelection::all();
+            card.mock
+                .lock_cores(all, aries_ioctl::LockCoreMode::All)
+                .unwrap();
+            for core in 0..10 {
+                let addr = memory::core_seq_to_imem_addr(core).unwrap();
+                card.mock.dma_write(addr, &[MODEL_B; 64]).unwrap();
+            }
+            card.mock.unlock_cores(all).unwrap();
+            card.run(&model, MODEL_A);
+        }
+    }
+
+    /// The highest previous count of the last grant is runtime A's own, although runtime B used
+    /// cluster 0 since A did.
+    #[test]
+    fn a_grant_with_one_foreign_cluster_uploads_only_there() {
+        let card = SharedCard::new("one-cluster");
+        let [rt_a, rt_b] = [(); 2].map(|()| AriesRuntime::from_device(card.mock.clone()));
+        let a = card.load(&rt_a, MODEL_A, CoreMode::Global8);
+        let b = card.load(&rt_b, MODEL_B, CoreMode::Global4);
+        card.run(&a, MODEL_A);
+        card.run(&b, MODEL_B);
+        let cluster_1 = ScheduleTopology::ClusterPool(vec![5]);
+        drop(
+            rt_a.scheduler()
+                .acquire_topology(CoreMode::Global4, &cluster_1)
+                .unwrap(),
+        );
+        assert_eq!(card.run(&a, MODEL_A), 1);
+        assert_eq!(card.run(&a, MODEL_A), 0);
+    }
+
+    /// Neither another runtime nor the same one may touch program memory of leased cores, and a
+    /// load must not wait for them.
+    #[test]
+    fn a_load_leaves_the_programs_of_leased_cores_alone() {
+        for same_runtime in [false, true] {
+            let card = SharedCard::new("leased");
+            let [rt_a, rt_b] = [(); 2].map(|()| AriesRuntime::from_device(card.mock.clone()));
+            let a = card.load(&rt_a, MODEL_A, CoreMode::Global8);
+            card.run(&a, MODEL_A);
+            let programs = || {
+                [0, 5].map(|core| {
+                    let mut marker = [0];
+                    let addr = memory::core_seq_to_imem_addr(core).unwrap();
+                    card.mock.dma_read(addr, &mut marker).unwrap();
+                    marker[0]
+                })
+            };
+            let lease = a.acquire_session_lease().unwrap();
+            let b = card.load(
+                if same_runtime { &rt_a } else { &rt_b },
+                MODEL_B,
+                CoreMode::Global8,
+            );
+            assert_eq!(programs(), [MODEL_A; 2]);
+            a.infer_f32_with_regs_leased_into(&lease, &[0.25; 48], None, &[], &mut [0.0; 8])
+                .unwrap();
+            assert_eq!(card.ran.lock().unwrap().pop().unwrap(), [MODEL_A; 2]);
+            drop(lease);
+            card.run(&b, MODEL_B);
+        }
+    }
+
+    /// The totals of v0.3.0, which uploaded each program once while loading, are upper bounds.
+    #[test]
+    fn a_single_runtime_uploads_programs_no_more_often_than_v0_3_0() {
+        let total = |steps: &[(u8, CoreMode)], repeat: usize| {
+            let card = SharedCard::new("uploads");
+            let rt = AriesRuntime::from_device(card.mock.clone());
+            let mut models: Vec<((u8, CoreMode), Arc<LoadedModel>)> = Vec::new();
+            for &(marker, mode) in steps {
+                if models.iter().all(|m| m.0 != (marker, mode)) {
+                    models.push(((marker, mode), card.load(&rt, marker, mode)));
+                }
+            }
+            let mut runs = Vec::new();
+            for step in steps.iter().cycle().take(steps.len() * repeat) {
+                let model = &models.iter().find(|m| m.0 == *step).unwrap().1;
+                runs.push(card.run(model, step.0));
+            }
+            (card.mock.stats().dma_writes, runs)
+        };
+        use CoreMode::{Global4, Global8, Single};
+        // Per mode: DMA writes of v0.3.0 and of this version for one model, then for two.
+        for (mode, uploads, one, two) in [
+            (Single, 1, (27, 20), (59, 43)),
+            (Global4, 1, (9, 8), (23, 19)),
+            (Global8, 2, (7, 7), (24, 20)),
+        ] {
+            // v0.3.0: no upload in the first run, but one per program while loading.
+            let (writes, runs) = total(&[(MODEL_A, mode)], 3);
+            assert_eq!((writes, runs), (one.1, vec![uploads, 0, 0]), "{mode:?}");
+            let (writes, runs) = total(&[(MODEL_A, mode), (MODEL_B, mode), (MODEL_A, mode)], 2);
+            let switches = [1, 1, 1, 0, 1, 1].map(|n| n * uploads);
+            assert_eq!((writes, runs), (two.1, switches.to_vec()), "{mode:?}");
+            assert!(one.1 <= one.0 && two.1 <= two.0);
+        }
+        // Grants of different sizes leave the cores with different counts. v0.3.0: 61 writes and
+        // the same uploads per run.
+        let mixed = [Global8, Single, Global4, Single, Single, Global8, Global4];
+        let (writes, runs) = total(&mixed.map(|mode| (MODEL_A, mode)), 2);
+        assert_eq!(writes, 49);
+        assert_eq!(runs, [2, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 0, 1, 1]);
+    }
+
+    fn read_imem(mock: &MockDevice, core: usize) -> [u8; 64] {
+        let mut program = [0; 64];
+        mock.dma_read(memory::core_seq_to_imem_addr(core).unwrap(), &mut program)
+            .unwrap();
+        program
+    }
+
+    #[test]
+    fn two_runtimes_keep_static_and_ping_pong_slot_programs_apart() {
+        let raw = mxq_load_fault_fixture(write_relocatable_test_mxq);
+        let mode = CoreMode::Global8;
+        for ping_pong in [false, true] {
+            let mock = Arc::new(MockDevice::new());
+            let sides = [MODEL_A, MODEL_B].map(|marker| {
+                let tagged = tag_imem(&raw, marker);
+                let mut archive = aries_mxq::MxqArchive::parse(&tagged).unwrap();
+                archive.bundles[0].has_dynamic_seq = !ping_pong;
+                let tracker = Arc::new(memory::ImemTracker::new());
+                let profile = Arc::new(StageProfile::default());
+                let plan = MxqMemoryPlan::load(mock.clone(), &archive, mode, 1, &tracker, profile)
+                    .unwrap();
+                assert_eq!(plan.ping_pong_pool().is_some(), ping_pong);
+                let scheduler =
+                    CoreScheduler::new(mock.clone()).with_imem_tracker(Arc::clone(&tracker));
+                (plan, scheduler, tracker)
+            });
+            for core in [0, 5] {
+                assert_eq!(read_imem(&mock, core), [0; 64], "a load wrote IMEM");
+            }
+            let mut programs = std::collections::BTreeMap::new();
+            let steps = [
+                (0, 0),
+                (1, 0),
+                (0, 0),
+                (0, 1),
+                (1, 1),
+                (0, 1),
+                (0, 1),
+                (1, 0),
+                (0, 0),
+            ];
+            for (side, slot) in steps {
+                let (plan, scheduler, tracker) = &sides[side];
+                let lease = scheduler.acquire_topology(mode, &plan.topology).unwrap();
+                let slot = if let Some(pool) = plan.ping_pong_pool() {
+                    pool.activate(mock.as_ref(), slot, 1, tracker).unwrap();
+                    slot
+                } else {
+                    plan.ensure_imem_active(mock.as_ref(), None, 0, 1, tracker)
+                        .unwrap();
+                    0
+                };
+                drop(lease);
+                let loaded = [0, 5].map(|core| read_imem(&mock, core));
+                assert_eq!(loaded[0][0], [MODEL_A, MODEL_B][side]);
+                assert_eq!(*programs.entry((side, slot)).or_insert(loaded), loaded);
+            }
+            let distinct: std::collections::BTreeSet<_> = programs.values().collect();
+            assert_eq!(distinct.len(), if ping_pong { 4 } else { 2 });
+        }
+    }
+
+    /// A load leaves IMEM alone, so the first run also uploads the programs that no named variant
+    /// covers.
+    #[test]
+    fn variant_programs_upload_on_first_use_and_after_another_runtime() {
+        let bytes = mxq_load_fault_fixture(|path| write_ax31_light_bundle(path.parent().unwrap()));
+        let mode = CoreMode::Global8;
+        for core_5_is_static in [false, true] {
+            let mut archive = aries_mxq::MxqArchive::parse(&bytes).unwrap();
+            if core_5_is_static {
+                for blob in &mut archive.bundles[0].instruction_blobs {
+                    let addrs = blob.addrs_for_mode(mode);
+                    if addrs.contains(&memory::core_seq_to_imem_addr(5).unwrap()) {
+                        blob.variant_id = None;
+                    }
+                }
+            }
+            let mock = Arc::new(MockDevice::new());
+            let tracker = Arc::new(memory::ImemTracker::new());
+            let profile = Arc::new(StageProfile::default());
+            let plan =
+                MxqMemoryPlan::load(mock.clone(), &archive, mode, 1, &tracker, profile).unwrap();
+            let scheduler =
+                CoreScheduler::new(mock.clone()).with_imem_tracker(Arc::clone(&tracker));
+            for core in [0, 5] {
+                assert_eq!(read_imem(&mock, core), [0; 64], "a load wrote IMEM");
+            }
+            let use_variant = |variant| {
+                let _lease = scheduler.acquire_topology(mode, &plan.topology).unwrap();
+                let before = mock.stats().dma_writes;
+                plan.ensure_imem_active(mock.as_ref(), variant, 0, 1, &tracker)
+                    .unwrap();
+                mock.stats().dma_writes - before
+            };
+            let other_runtime = || {
+                let _lease = CoreScheduler::new(mock.clone()).acquire(mode).unwrap();
+            };
+            let switch = if core_5_is_static { 1 } else { 2 };
+            assert_eq!(use_variant(None), 2);
+            assert_eq!(use_variant(Some(0)), 0);
+            assert_eq!(use_variant(Some(1)), switch);
+            assert_eq!(use_variant(None), 0);
+            for variant in [None, Some(1)] {
+                other_runtime();
+                assert_eq!(use_variant(variant), 2);
+                assert_eq!(use_variant(variant), 0);
+            }
+        }
+    }
+
     #[test]
     fn multi_model_imem_switching_prevents_clobber() {
         let dir = std::env::temp_dir().join(format!("aries_multi_imem_{}", std::process::id()));
@@ -3215,7 +3546,6 @@ mod tests {
 
         let rt = AriesRuntime::from_device(mock.clone());
         let model_a = rt.load_mxq(&path_a, Some(CoreMode::Global8)).unwrap();
-        // Loading Model B overwrites 0x1_0880_0000 & 0x1_1880_0000 with 0x5A
         let model_b = rt.load_mxq(&path_b, Some(CoreMode::Global8)).unwrap();
 
         let input = vec![0.25f32; 4 * 4 * 3];

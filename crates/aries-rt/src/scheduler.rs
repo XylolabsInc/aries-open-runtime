@@ -4,7 +4,7 @@
 //! Multi-cluster (2 clusters x 4 local + 1 global cores) allocation scheduler.
 
 use crate::error::Result;
-use crate::memory::ScheduleTopology;
+use crate::memory::{ImemTracker, ScheduleTopology};
 use aries_ioctl::{AriesDevice, CoreLockGrant, CoreSelection, LockCoreMode};
 use aries_mxq::CoreMode;
 use std::sync::Arc;
@@ -84,6 +84,7 @@ impl Drop for CoreLease {
 /// Core scheduler supporting `SingleCore`, `MultiCore`, `Global4`, and `Global8` modes.
 pub struct CoreScheduler {
     device: Arc<dyn AriesDevice>,
+    imem_tracker: Option<Arc<ImemTracker>>,
     local_rr: AtomicUsize,
     cluster_rr: AtomicUsize,
 }
@@ -92,8 +93,35 @@ impl CoreScheduler {
     pub fn new(device: Arc<dyn AriesDevice>) -> Self {
         Self {
             device,
+            imem_tracker: None,
             local_rr: AtomicUsize::new(0),
             cluster_rr: AtomicUsize::new(0),
+        }
+    }
+
+    /// Check every grant against `tracker`, so that it forgets cores another process has used.
+    pub(crate) fn with_imem_tracker(mut self, tracker: Arc<ImemTracker>) -> Self {
+        self.imem_tracker = Some(tracker);
+        self
+    }
+
+    fn lease(
+        &self,
+        grant: CoreLockGrant,
+        mode: CoreMode,
+        dispatch: CoreSelection,
+        primary_core: usize,
+    ) -> CoreLease {
+        if let Some(tracker) = &self.imem_tracker {
+            tracker.note_grant(&grant);
+        }
+        CoreLease {
+            device: self.device.clone(),
+            grant,
+            mode,
+            dispatch,
+            primary_core,
+            released: false,
         }
     }
 
@@ -112,14 +140,7 @@ impl CoreScheduler {
                 let mut dispatch = CoreSelection::none();
                 dispatch.cores[0] = true;
                 dispatch.cores[5] = true;
-                Ok(CoreLease {
-                    device: self.device.clone(),
-                    grant,
-                    mode,
-                    dispatch,
-                    primary_core: 0,
-                    released: false,
-                })
+                Ok(self.lease(grant, mode, dispatch, 0))
             }
             ScheduleTopology::ClusterPool(globals) => {
                 let mut requested = CoreSelection::none();
@@ -138,14 +159,12 @@ impl CoreScheduler {
                 }
                 let grant = self.device.lock_cores(requested, LockCoreMode::Cluster)?;
                 let primary_core = if grant.selection.cores[0] { 0 } else { 5 };
-                Ok(CoreLease {
-                    device: self.device.clone(),
+                Ok(self.lease(
                     grant,
                     mode,
-                    dispatch: CoreSelection::single_core(primary_core),
+                    CoreSelection::single_core(primary_core),
                     primary_core,
-                    released: false,
-                })
+                ))
             }
             ScheduleTopology::SingleCorePool(cores) => {
                 let mut requested = CoreSelection::none();
@@ -161,14 +180,12 @@ impl CoreScheduler {
                     .iter()
                     .position(|&b| b)
                     .unwrap_or_else(|| cores.first().copied().unwrap_or(1));
-                Ok(CoreLease {
-                    device: self.device.clone(),
+                Ok(self.lease(
                     grant,
                     mode,
-                    dispatch: CoreSelection::single_core(primary_core),
+                    CoreSelection::single_core(primary_core),
                     primary_core,
-                    released: false,
-                })
+                ))
             }
         }
     }
@@ -212,27 +229,13 @@ impl CoreScheduler {
                 let seq = LOCAL_CORE_INDICES[idx];
                 let preferred = CoreSelection::single_core(seq);
                 if let Ok(grant) = self.device.lock_cores(preferred, LockCoreMode::Single) {
-                    return Ok(CoreLease {
-                        device: self.device.clone(),
-                        grant,
-                        mode,
-                        dispatch: grant.selection,
-                        primary_core: seq,
-                        released: false,
-                    });
+                    return Ok(self.lease(grant, mode, grant.selection, seq));
                 }
                 let grant = self
                     .device
                     .lock_cores(CoreSelection::single_any(), LockCoreMode::Single)?;
                 let picked = grant.selection.cores.iter().position(|&b| b).unwrap_or(1);
-                return Ok(CoreLease {
-                    device: self.device.clone(),
-                    grant,
-                    mode,
-                    dispatch: grant.selection,
-                    primary_core: picked,
-                    released: false,
-                });
+                return Ok(self.lease(grant, mode, grant.selection, picked));
             }
             // Global4 compiled MXQ IMEM targets Cluster 0 (seq 0..5)
             CoreMode::Global4 => {
@@ -253,13 +256,6 @@ impl CoreScheduler {
         };
 
         let grant = self.device.lock_cores(requested, lock_mode)?;
-        Ok(CoreLease {
-            device: self.device.clone(),
-            grant,
-            mode,
-            dispatch,
-            primary_core,
-            released: false,
-        })
+        Ok(self.lease(grant, mode, dispatch, primary_core))
     }
 }
