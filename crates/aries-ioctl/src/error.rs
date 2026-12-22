@@ -101,3 +101,22 @@ impl IoctlError {
 }
 
 pub type Result<T> = std::result::Result<T, IoctlError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn context_keeps_the_dma_classification_of_its_source() {
+        let wrap = |e: IoctlError| e.with_context("inner".into()).with_context("outer".into());
+        let setup = || IoctlError::InvalidArgument("length".into());
+        assert!(setup().with_context("load".into()).is_dma_setup_error());
+        assert!(wrap(setup()).is_dma_setup_error());
+        assert!(!wrap(setup()).dma_uncertain());
+
+        let stuck = wrap(IoctlError::DeviceRemoved);
+        assert!(!stuck.is_dma_setup_error());
+        assert!(stuck.dma_uncertain());
+        assert!(!wrap(IoctlError::Timeout { timeout_ms: 1 }).dma_uncertain());
+    }
+}
