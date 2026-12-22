@@ -36,7 +36,8 @@
   },
   "MiMo-V2.6-Distill-Qwen-9B": {
     "pack": "Xylolabs/MiMo-V2.6-Distill-Qwen-9B-Mobilint-ARIES/resolve/2eb3a085cb72cb6ce94ed5f6cd54fae103c8954d/mimo_v26_9b_w8a16o16_global8.mxqpack",
-    "source": "XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B/resolve/4ebd5043501b335f24e4968767f3995ab43e60a4"
+    "source": "XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B/resolve/4ebd5043501b335f24e4968767f3995ab43e60a4",
+    "runtime_default_off": true
   },
   "MiniCPM5-1B": {
     "pack": "Xylolabs/MiniCPM5-1B-Mobilint-ARIES/resolve/54000c05cbbb06cd367a8feef64d6488da3aa11e/minicpm5_1b_w8a16o16_global8.mxqpack",
@@ -76,11 +77,13 @@
   },
   "Qwen3.5-4B": {
     "pack": "Xylolabs/Qwen3.5-4B-Mobilint-ARIES/resolve/ef1c9756e45233a542b930b7d0efa77d4185b928/qwen35_4b_w8a16o16_global8.mxqpack",
-    "source": "Qwen/Qwen3.5-4B/resolve/851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a"
+    "source": "Qwen/Qwen3.5-4B/resolve/851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a",
+    "runtime_default_off": true
   },
   "Qwen3.5-9B": {
     "pack": "Xylolabs/Qwen3.5-9B-Mobilint-ARIES/resolve/dfc303cf77855263421f9c1c27deb122f09b1777/qwen35_9b_w8a16o16_global8.mxqpack",
-    "source": "Qwen/Qwen3.5-9B/resolve/c202236235762e1c871ad0ccb60c8ee5ba337b9a"
+    "source": "Qwen/Qwen3.5-9B/resolve/c202236235762e1c871ad0ccb60c8ee5ba337b9a",
+    "runtime_default_off": true
   },
   "Raon-1-nano": {
     "pack": "Xylolabs/Raon-1-nano-Mobilint-ARIES/resolve/64b48d2629153947fd65da34a30977e15c66df4e/raon1_nano_w8a16o16_global8.mxqpack",

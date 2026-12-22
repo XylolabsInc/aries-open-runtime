@@ -526,7 +526,7 @@ fn conv1d_step_silu(
 // ============================================================================
 
 pub struct RaonPackRunner {
-    chat_template: PackChatTemplate,
+    pub(crate) chat_template: PackChatTemplate,
     cfg: RaonPackConfig,
     opts: PackLlmOptions,
     pack_compiler: String,
@@ -878,12 +878,12 @@ impl RaonPackRunner {
         self.io.as_mut().map_or(Ok(()), |io| io.shutdown())
     }
 
-    pub fn format_chat_prompt(
-        &self,
-        user_prompt: &str,
-        thought_stub: Option<bool>,
-    ) -> Result<String> {
-        Ok(ChatTemplate::require(&self.chat_template)?.render(user_prompt, thought_stub, None))
+    pub fn format_chat_prompt(&self, user_prompt: &str, thought_stub: Option<bool>) -> String {
+        ChatTemplate::or_general(&self.chat_template, ArchFamily::Raon1Nano).render(
+            user_prompt,
+            thought_stub,
+            None,
+        )
     }
 
     pub fn reset_state(&mut self) {

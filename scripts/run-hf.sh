@@ -27,7 +27,7 @@ Options:
   --s8               Use the S8 W8A16 file ($S8_FILE) instead of Global8
   --prompt TEXT      Prompt text (default: "$PROMPT")
   --max-tokens N     Maximum new tokens to generate (default: $MAX_TOKENS)
-  --no-chat          Disable --chat template wrapping
+  --no-chat          Disable --chat template wrapping (needed for base models)
   --mock             Run against MockDevice (no hardware required)
   --cpu-sim          Run exact host CPU simulation (no hardware required)
   --json             Print JSON output

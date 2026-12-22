@@ -21,9 +21,7 @@ use crate::schema::{ArchFamily, XyloArch};
 pub(crate) enum ChatTemplate {
     Qwen25,
     Qwen3,
-    Qwen35 {
-        default_stub: bool,
-    },
+    Qwen35,
     Llama3 {
         local_date: bool,
     },
@@ -45,9 +43,32 @@ pub(crate) enum ChatTemplate {
     ChatMl,
 }
 
-pub(crate) type PackChatTemplate = std::result::Result<ChatTemplate, String>;
+/// The template that `--chat` uses for a pack.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ChatPrompt {
+    pub(crate) template: ChatTemplate,
+    /// Set when the model is unknown, so that the general prompt of its family is used.
+    pub(crate) note: Option<String>,
+}
 
-const PROMPT_ADVICE: &str = "Use --prompt with a fully formatted prompt or pass --prompt-ids";
+impl ChatPrompt {
+    /// A known template writes its own start token. The general prompt of a family leaves it to
+    /// the tokenizer.
+    pub(crate) fn encode(&self, tok: &SimpleTokenizer, text: &str) -> Result<Vec<u32>> {
+        let ids = if self.note.is_none() {
+            tok.encode_no_bos(text)
+        } else {
+            tok.encode(text)
+        };
+        ids.map_err(|err| ExtRuntimeError::Validation(err.to_string()))
+    }
+}
+
+/// The error says why `--chat` cannot be used and what to do instead.
+pub(crate) type PackChatTemplate = std::result::Result<ChatPrompt, String>;
+
+const PROMPT_ADVICE: &str =
+    "Drop --chat and pass a fully formatted prompt with --prompt, or use --prompt-ids";
 
 const BASE_MODEL: &str = "the pack has no chat template and no end-of-turn stop, like a base model. Drop --chat to run the prompt as plain text";
 
@@ -92,9 +113,24 @@ fn text_config(config: &Value) -> &Value {
 
 /// Llama 3.2 scales RoPE by 32 and puts the current date in its prompt; Llama 3.1 scales by 8.
 fn llama3_uses_local_date(text: &Value) -> bool {
-    text["rope_scaling"]["factor"]
-        .as_f64()
-        .is_some_and(|factor| factor >= 16.0)
+    ["rope_scaling", "rope_parameters"].iter().any(|key| {
+        text[*key]["factor"]
+            .as_f64()
+            .is_some_and(|factor| factor >= 16.0)
+    })
+}
+
+fn model_name(arch: &XyloArch, config: &Value) -> String {
+    // The same order as the name the runner reports (`QwenLlamaPackConfig::from_pack`).
+    arch.model_name
+        .as_deref()
+        .or_else(|| config["_name_or_path"].as_str())
+        .or_else(|| config["model_name"].as_str())
+        .unwrap_or_default()
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase()
 }
 
 /// Only the tokenizer tells Llama 3 from other Llama models of unknown name. A pack without one
@@ -111,20 +147,17 @@ fn has_llama3_header(reader: &MxqPackArchive) -> Result<bool> {
 
 impl ChatTemplate {
     pub(crate) fn for_pack(reader: &MxqPackArchive) -> PackChatTemplate {
-        Self::for_pack_with_note(reader).map(|(template, _)| template)
-    }
-
-    /// The template for `--chat`, with a note when the model is unknown and its family's prompt
-    /// is used instead. The error says why `--chat` cannot be used and what to do.
-    pub(crate) fn for_pack_with_note(
-        reader: &MxqPackArchive,
-    ) -> std::result::Result<(Self, Option<String>), String> {
         let advise = |err: ExtRuntimeError| format!("{err}. {PROMPT_ADVICE}");
         let Some(arch) = reader.xylo_ext().xylo_arch.as_ref() else {
             return Err(format!("the pack names no model family. {PROMPT_ADVICE}"));
         };
         let reason = match Self::known(reader, arch) {
-            Ok(Some(template)) => return Ok((template, None)),
+            Ok(Some(template)) => {
+                return Ok(ChatPrompt {
+                    template,
+                    note: None,
+                });
+            }
             Ok(None) => "no known template for the model in the pack manifest".to_owned(),
             Err(ExtRuntimeError::Validation(reason)) => reason,
             Err(err) => return Err(advise(err)),
@@ -132,41 +165,59 @@ impl ChatTemplate {
         let template = Self::for_family(reader, arch)
             .map_err(advise)?
             .ok_or(BASE_MODEL)?;
-        let note = format!(
-            "{reason}; --chat uses the general prompt of the model family, which can differ from the model's own. {PROMPT_ADVICE} to be exact"
-        );
-        Ok((template, Some(note)))
+        Ok(ChatPrompt {
+            template,
+            note: Some(format!(
+                "{reason}; --chat uses the general prompt of the model family, which can differ from the model's own. {PROMPT_ADVICE}, to use the model's own"
+            )),
+        })
     }
 
-    pub(crate) fn require(template: &PackChatTemplate) -> Result<Self> {
-        template.as_ref().copied().map_err(|reason| {
+    pub(crate) fn require(prompt: &PackChatTemplate) -> Result<&ChatPrompt> {
+        prompt.as_ref().map_err(|reason| {
             ExtRuntimeError::Validation(format!("unsupported chat template: {reason}"))
         })
     }
 
+    /// The pack's template, or the general one where `--chat` is refused.
+    pub(crate) fn or_general(prompt: &PackChatTemplate, family: ArchFamily) -> Self {
+        match prompt {
+            Ok(prompt) => prompt.template,
+            Err(_) => Self::general(family),
+        }
+    }
+
+    /// The template text that the pack declares, and where.
+    fn declared(
+        reader: &MxqPackArchive,
+        arch: &XyloArch,
+    ) -> Result<Option<(String, &'static str)>> {
+        let file = "chat_template.jinja";
+        if reader.manifest().find_entry(file).is_some() {
+            let text = String::from_utf8(reader.read_entry(file)?)
+                .map_err(|err| ExtRuntimeError::Validation(format!("{file}: {err}")))?;
+            return Ok(Some((text, file)));
+        }
+        let file = "tokenizer_config.json";
+        if let Some(config) = read_json(reader, file)?
+            && let Some(text) = tokenizer_config_template(&config)?
+        {
+            return Ok(Some((text.to_owned(), file)));
+        }
+        let text = arch.chat_template.clone();
+        Ok(text.map(|text| (text, "xylo_arch.chat_template")))
+    }
+
     /// The model's own template, from the digest of the template in the pack or from the name.
     fn known(reader: &MxqPackArchive, arch: &XyloArch) -> Result<Option<Self>> {
-        if reader
-            .manifest()
-            .find_entry("chat_template.jinja")
-            .is_some()
-        {
-            let bytes = reader.read_entry("chat_template.jinja")?;
-            let template = std::str::from_utf8(&bytes).map_err(|err| {
-                ExtRuntimeError::Validation(format!("chat_template.jinja: {err}"))
-            })?;
-            return Self::declared(template, "chat_template.jinja").map(Some);
+        if let Some((text, source)) = Self::declared(reader, arch)? {
+            let digest = hex_encode(&sha256_bytes(text.as_bytes()));
+            return Self::from_digest(&digest).map(Some).ok_or_else(|| {
+                ExtRuntimeError::Validation(format!(
+                    "{source} declares a template this runtime does not recognize"
+                ))
+            });
         }
-        let tokenizer_config = read_json(reader, "tokenizer_config.json")?;
-        if let Some(config) = tokenizer_config.as_ref()
-            && let Some(template) = tokenizer_config_template(config)?
-        {
-            return Self::declared(template, "tokenizer_config.json").map(Some);
-        }
-        if let Some(template) = arch.chat_template.as_deref() {
-            return Self::declared(template, "xylo_arch.chat_template").map(Some);
-        }
-
         if arch.family == ArchFamily::Gemma4 {
             return Self::gemma4(reader, arch);
         }
@@ -182,30 +233,53 @@ impl ChatTemplate {
             || config["eos_token_ids"]
                 .as_array()
                 .is_some_and(|ids| ids.contains(&Value::from(106)));
-        Ok(stops_at_turn_end.then(|| Self::Gemma4 {
-            default_stub: config["hidden_size_per_layer_input"]
-                .as_u64()
-                .unwrap_or_default()
-                == 0,
-        }))
+        // `known` handled the templates it recognizes, so a declared one is an unknown revision.
+        let declares_template = !matches!(Self::declared(reader, arch), Ok(None));
+        Ok(
+            (stops_at_turn_end || declares_template).then(|| Self::Gemma4 {
+                default_stub: config["hidden_size_per_layer_input"]
+                    .as_u64()
+                    .unwrap_or_default()
+                    == 0,
+            }),
+        )
     }
 
     /// The general prompt of the model family. `None` for a base model without a chat template.
     fn for_family(reader: &MxqPackArchive, arch: &XyloArch) -> Result<Option<Self>> {
         Ok(Some(match arch.family {
             ArchFamily::Gemma4 => return Self::gemma4(reader, arch),
+            ArchFamily::Llama3 if has_llama3_header(reader)? => {
+                let config = read_json(reader, "config.json")?.unwrap_or_default();
+                let template = Self::declared(reader, arch).ok().flatten();
+                let template = template.map_or(String::new(), |(text, _)| text);
+                let name = model_name(arch, &config);
+                let named = |minor: char| {
+                    ["3.", "llama3", "llama-3", "llama_3", "llama3_", "llama3-"]
+                        .iter()
+                        .any(|start| name.contains(&format!("{start}{minor}")))
+                };
+                // From the template's own date, then the version in the name, then the RoPE factor.
+                let local_date = template.contains("strftime_now")
+                    || !template.contains("26 Jul 2024")
+                        && (named('2')
+                            || !named('1') && llama3_uses_local_date(text_config(&config)));
+                Self::Llama3 { local_date }
+            }
+            family => Self::general(family),
+        }))
+    }
+
+    /// The general prompt of a family, for library callers that ask for text without a check.
+    pub(crate) fn general(family: ArchFamily) -> Self {
+        match family {
+            ArchFamily::Gemma4 => Self::Gemma4 { default_stub: true },
             ArchFamily::Raon1Nano => Self::Raon,
             ArchFamily::MiniCpm5MoE => Self::MiniCpm5 { default_open: true },
             ArchFamily::Qwen2_5 => Self::Qwen25,
-            ArchFamily::Llama3 if has_llama3_header(reader)? => {
-                let config = read_json(reader, "config.json")?.unwrap_or_default();
-                Self::Llama3 {
-                    local_date: llama3_uses_local_date(text_config(&config)),
-                }
-            }
             ArchFamily::Llama3 => Self::ChatMl,
             _ => Self::Qwen3,
-        }))
+        }
     }
 
     fn from_model(
@@ -215,17 +289,7 @@ impl ChatTemplate {
     ) -> Result<Option<Self>> {
         let text = text_config(config);
         let model_type = text["model_type"].as_str().unwrap_or_default();
-        // The same order as the name the runner reports (`QwenLlamaPackConfig::from_pack`).
-        let name = arch
-            .model_name
-            .as_deref()
-            .or_else(|| config["_name_or_path"].as_str())
-            .or_else(|| config["model_name"].as_str())
-            .unwrap_or_default()
-            .rsplit('/')
-            .next()
-            .unwrap_or_default()
-            .to_ascii_lowercase();
+        let name = model_name(arch, config);
         Ok(match arch.family {
             ArchFamily::Raon1Nano => Some(Self::Raon),
             ArchFamily::MiniCpm5MoE => Some(Self::MiniCpm5 { default_open: true }),
@@ -265,9 +329,7 @@ impl ChatTemplate {
             }
             ArchFamily::Qwen2_5 if matches!(model_type, "" | "qwen2") => Some(Self::Qwen25),
             ArchFamily::Qwen3 => match name.as_str() {
-                "kanana-2-1.3b-instruct" | "kanana-2-3b-instruct" => {
-                    Some(Self::Qwen35 { default_stub: true })
-                }
+                "kanana-2-1.3b-instruct" | "kanana-2-3b-instruct" => Some(Self::Qwen35),
                 "lfm3-1.7b" if model_type == "lfm3" => Some(Self::Lfm3),
                 "lfm2.5-1.2b-instruct" | "lfm2.5-1.2b-thinking" if model_type == "lfm2" => {
                     Some(Self::Lfm25 {
@@ -282,22 +344,10 @@ impl ChatTemplate {
             },
             ArchFamily::Qwen3_5 if name == "mimo-v2.6-distill-qwen-9b" => Some(Self::MiMo),
             ArchFamily::Qwen3_5 => match name.as_str() {
-                "qwen3.5-0.8b" | "qwen3.5-2b" => Some(Self::Qwen35 { default_stub: true }),
-                "qwen3.5-4b" | "qwen3.5-9b" => Some(Self::Qwen35 {
-                    default_stub: false,
-                }),
+                "qwen3.5-0.8b" | "qwen3.5-2b" | "qwen3.5-4b" | "qwen3.5-9b" => Some(Self::Qwen35),
                 _ => None,
             },
             _ => None,
-        })
-    }
-
-    fn declared(template: &str, source: &str) -> Result<Self> {
-        let digest = hex_encode(&sha256_bytes(template.as_bytes()));
-        Self::from_digest(&digest).ok_or_else(|| {
-            ExtRuntimeError::Validation(format!(
-                "{source} declares a template this runtime does not recognize"
-            ))
         })
     }
 
@@ -307,14 +357,11 @@ impl ChatTemplate {
             "cd8e9439f0570856fd70470bf8889ebd8b5d1107207f67a5efb46e342330527f" => Self::Qwen25,
             "15f2d4a602c42c90a1f03e13fe353510d745422a5c61b9abdefe47d5b77b5113" => Self::Ax31,
             "a55ee1b1660128b7098723e0abcd92caa0788061051c62d51cbe87d9cf1974d8" => Self::Qwen3,
-            // Kanana 2 has the Qwen3.5 small-model prompt: trimmed, closed thought by default.
+            // Qwen3.5 0.8B and 2B, Qwen3.5 4B and 9B, Kanana 2. They build the same prompts and
+            // differ only in the default thinking mode.
             "273d8e0e683b885071fb17e08d71e5f2a5ddfb5309756181681de4f5a1822d80"
-            | "b8ee6b31575eada17ebbe73d3f1ac65d3efde64f0a25ff922031dec7e1cae3e3" => {
-                Self::Qwen35 { default_stub: true }
-            }
-            "a4aee8afcf2e0711942cf848899be66016f8d14a889ff9ede07bca099c28f715" => Self::Qwen35 {
-                default_stub: false,
-            },
+            | "a4aee8afcf2e0711942cf848899be66016f8d14a889ff9ede07bca099c28f715"
+            | "b8ee6b31575eada17ebbe73d3f1ac65d3efde64f0a25ff922031dec7e1cae3e3" => Self::Qwen35,
             "e10ca381b1ccc5cf9db52e371f3b6651576caee0a630b452e2816b2d404d4b65" => {
                 Self::Llama3 { local_date: false }
             }
@@ -366,7 +413,7 @@ impl ChatTemplate {
         const CLOSED: &str = "<think></think>";
         // These templates trim the user text, as do the Llama 3 and Gemma 4 formatters. The
         // others keep it as typed.
-        let user = if matches!(self, Self::Qwen35 { .. } | Self::Raon) {
+        let user = if matches!(self, Self::Qwen35 | Self::Raon) {
             user.trim()
         } else {
             user
@@ -380,8 +427,8 @@ impl ChatTemplate {
         match self {
             Self::Qwen25 => format_qwen25_chat_prompt(user),
             Self::Qwen3 => format_qwen_chat_prompt(user, thought_stub.unwrap_or(true)),
-            Self::Qwen35 { default_stub } => {
-                if thought_stub.unwrap_or(default_stub) {
+            Self::Qwen35 => {
+                if thought_stub.unwrap_or(true) {
                     format_qwen_chat_prompt(user, true)
                 } else {
                     chatml("", "\n", OPEN)
@@ -415,7 +462,10 @@ impl ChatTemplate {
                 if stub { CLOSED } else { "<think>" },
             ),
             Self::ChatMl => format_qwen_chat_prompt(user, false),
-            Self::MiMo => chatml("", "", if stub { CLOSED } else { "" }),
+            Self::MiMo => {
+                let stub = thought_stub.unwrap_or(true);
+                chatml("", "", if stub { CLOSED } else { "" })
+            }
             Self::Ax31 => format!("<|im_start|><|user|>{user}<|im_end|><|im_start|><|assistant|>"),
             Self::MiniCpm5 { default_open } => chatml(
                 "<s>",

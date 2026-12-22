@@ -629,7 +629,7 @@ struct MiniCpm5Scratch {
 
 /// Multi-core `.mxqpack` runner for `MiniCPM5-15B-A2.5B` (`ArchFamily::MiniCpm5MoE`).
 pub struct MiniCpm5MoEPackRunner {
-    chat_template: PackChatTemplate,
+    pub(crate) chat_template: PackChatTemplate,
     cfg: MiniCpm5MoEPackConfig,
     opts: PackLlmOptions,
     dev: Option<Arc<dyn AriesDevice>>,
@@ -957,12 +957,12 @@ impl MiniCpm5MoEPackRunner {
     }
 
     /// The model's chat template for one user message.
-    pub fn format_chat_prompt(
-        &self,
-        user_prompt: &str,
-        thought_stub: Option<bool>,
-    ) -> Result<String> {
-        Ok(ChatTemplate::require(&self.chat_template)?.render(user_prompt, thought_stub, None))
+    pub fn format_chat_prompt(&self, user_prompt: &str, thought_stub: Option<bool>) -> String {
+        ChatTemplate::or_general(&self.chat_template, ArchFamily::MiniCpm5MoE).render(
+            user_prompt,
+            thought_stub,
+            None,
+        )
     }
 
     fn check_prompt_len(&self, len: usize) -> Result<()> {

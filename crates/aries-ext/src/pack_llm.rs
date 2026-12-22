@@ -11508,12 +11508,8 @@ impl Gemma4PackRunner {
     }
 
     /// Format one user turn using the Gemma 4 IT template.
-    pub fn format_chat_prompt(
-        &self,
-        user_prompt: &str,
-        empty_thought: Option<bool>,
-    ) -> Result<String> {
-        Ok(ChatTemplate::require(&self.chat_template)?.render(user_prompt, empty_thought, None))
+    pub fn format_chat_prompt(&self, user_prompt: &str, empty_thought: Option<bool>) -> String {
+        format_gemma4_chat_prompt(user_prompt, empty_thought.unwrap_or(!self.cfg.has_ple()))
     }
 
     /// Build a Gemma 4 IT multimodal prompt token sequence with `<|image>` / `<|audio>` spans.
@@ -11527,11 +11523,16 @@ impl Gemma4PackRunner {
         let tok = self.tokenizer.as_ref().ok_or_else(|| {
             ExtRuntimeError::Validation("pack missing tokenizer.json for multimodal prompt".into())
         })?;
-        let template = ChatTemplate::require(&self.chat_template)?;
-        let ChatTemplate::Gemma4 { default_stub } = template else {
-            return Err(ExtRuntimeError::Validation(
-                "expected a Gemma 4 chat template for multimodal prompt assembly".into(),
-            ));
+        let default_stub = match ChatTemplate::require(&self.chat_template).map(|p| p.template) {
+            Ok(ChatTemplate::Gemma4 { default_stub }) => default_stub,
+            Ok(_) => {
+                return Err(ExtRuntimeError::Validation(
+                    "expected a Gemma 4 chat template for multimodal prompt assembly".into(),
+                ));
+            }
+            // Image and audio always go into a user turn, also for a base model without --chat.
+            Err(_) if n_image_tokens + n_audio_tokens > 0 => !self.cfg.has_ple(),
+            Err(err) => return Err(err),
         };
         encode_gemma4_chat(
             tok,
@@ -14467,10 +14468,9 @@ impl PackLlmRunner {
     /// is unknown, so that its prompts follow the general form of the model family.
     pub fn validate_chat_template(pack_path: &Path) -> Result<Option<String>> {
         let reader = MxqPackArchive::open(pack_path)?;
-        match ChatTemplate::for_pack_with_note(&reader) {
-            Ok((_, note)) => Ok(note),
-            Err(reason) => ChatTemplate::require(&Err(reason)).map(|_| None),
-        }
+        let prompt = ChatTemplate::for_pack(&reader);
+        ChatTemplate::require(&prompt)?;
+        Ok(prompt.ok().and_then(|prompt| prompt.note))
     }
 
     /// Inspect `xylo_arch.family` in `pack_path` and load the matching architecture runner.
@@ -14617,17 +14617,28 @@ impl PackLlmRunner {
         }
     }
 
-    pub fn format_chat_prompt(
-        &self,
-        user_prompt: &str,
-        thought_stub: Option<bool>,
-    ) -> Result<String> {
+    fn chat_template(&self) -> &PackChatTemplate {
+        match self {
+            Self::Gemma4(r) => &r.chat_template,
+            Self::QwenLlama(r) => &r.chat_template,
+            Self::Raon(r) => &r.chat_template,
+            Self::MiniCpm5MoE(r) => &r.chat_template,
+        }
+    }
+
+    /// The chat prompt as text. For a pack that `validate_chat_template` refuses, this is the
+    /// general prompt of the model family.
+    pub fn format_chat_prompt(&self, user_prompt: &str, thought_stub: Option<bool>) -> String {
         self.format_chat_prompt_with_date(user_prompt, thought_stub, None)
     }
 
     /// Return whether this pack uses the Llama 3 Instruct template with a date.
     pub fn uses_llama3_chat_template(&self) -> bool {
-        matches!(self, Self::QwenLlama(runner) if matches!(runner.chat_template, Ok(ChatTemplate::Llama3 { .. })))
+        matches!(self, Self::QwenLlama(_))
+            && matches!(
+                self.chat_template(),
+                Ok(prompt) if matches!(prompt.template, ChatTemplate::Llama3 { .. })
+            )
     }
 
     /// Return the model's default date for the Llama 3 Instruct template.
@@ -14644,7 +14655,7 @@ impl PackLlmRunner {
         user_prompt: &str,
         thought_stub: Option<bool>,
         chat_date: Option<&str>,
-    ) -> Result<String> {
+    ) -> String {
         match self {
             Self::Gemma4(r) => r.format_chat_prompt(user_prompt, thought_stub),
             Self::QwenLlama(r) => {
@@ -14657,6 +14668,7 @@ impl PackLlmRunner {
 
     /// Format and tokenize a chat prompt, ensuring Gemma 4 user text cannot inject special tokens
     /// such as a second `<bos>` into the assembled sequence.
+    /// Fails for a base model without a chat template, like `validate_chat_template`.
     pub fn encode_chat_prompt_with_date(
         &self,
         user_prompt: &str,
@@ -14666,12 +14678,14 @@ impl PackLlmRunner {
         if let Self::Gemma4(runner) = self {
             return runner.build_multimodal_prompt_ids(user_prompt, 0, 0, thought_stub);
         }
-        let formatted = self.format_chat_prompt_with_date(user_prompt, thought_stub, chat_date)?;
+        let prompt = ChatTemplate::require(self.chat_template())?;
         let tok = self
             .tokenizer()
             .ok_or_else(|| ExtRuntimeError::Validation("pack missing tokenizer.json".into()))?;
-        tok.encode_no_bos(&formatted)
-            .map_err(|err| ExtRuntimeError::Validation(err.to_string()))
+        prompt.encode(
+            tok,
+            &prompt.template.render(user_prompt, thought_stub, chat_date),
+        )
     }
 
     /// Evaluate one logit row per prompt token in sequence order.
@@ -26142,7 +26156,10 @@ pub(crate) mod tests {
             .unwrap()
         };
 
-        let load_runner = |base_template: bool, bos_token_id: Option<u32>| -> Gemma4PackRunner {
+        let load_runner = |base_template: bool,
+                           eos: &[u32],
+                           bos_token_id: Option<u32>|
+         -> Gemma4PackRunner {
             let mut config = json!({
                 "model_name": "synthetic-gemma4-mm-tok",
                 "hidden_size": HIDDEN,
@@ -26163,7 +26180,7 @@ pub(crate) mod tests {
                 "full_partial_rotary_factor": 0.25,
                 "rms_norm_eps": 1e-6,
                 "final_logit_softcapping": 30.0,
-                "eos_token_ids": [1, 106]
+                "eos_token_ids": eos
             });
             if let Some(bos) = bos_token_id {
                 config["bos_token_id"] = json!(bos);
@@ -26210,8 +26227,8 @@ pub(crate) mod tests {
             .unwrap()
         };
 
-        let base_runner = load_runner(true, Some(2));
-        let it_runner = load_runner(false, Some(2));
+        let base_runner = load_runner(true, &[1, 106], Some(2));
+        let it_runner = load_runner(false, &[1, 106], Some(2));
 
         // 1. Ordinary multimodal prompt with 1 image token + 1 audio token (without & with thought stub).
         let base_mm = base_runner
@@ -26237,6 +26254,17 @@ pub(crate) mod tests {
         expected_mm_thought.extend_from_slice(&[108, 2500, 107, 109]);
         assert_eq!(base_mm_thought, expected_mm_thought);
         assert_eq!(it_mm_thought, expected_mm_thought);
+
+        // A base pack takes images and audio in the same user turn, but has no text-only chat.
+        let base_pack = load_runner(true, &[1], Some(2));
+        assert_eq!(
+            base_pack
+                .build_multimodal_prompt_ids("a", 1, 1, None)
+                .unwrap(),
+            expected_mm_thought
+        );
+        let err = base_pack.build_multimodal_prompt_ids("a", 0, 0, None);
+        assert!(err.unwrap_err().to_string().contains("Drop --chat"));
 
         // 2. Literal `<bos>` and ` <bos>` in user text must NOT emit a second BOS token in either profile.
         for (prompt, n_img, n_aud) in [
@@ -26273,7 +26301,7 @@ pub(crate) mod tests {
         assert!(!chat_base[1..].contains(&2));
 
         // 4. Mismatched pack bos_token_id vs tokenizer `<bos>` must fail closed.
-        let bad_bos_runner = load_runner(true, Some(999));
+        let bad_bos_runner = load_runner(true, &[1, 106], Some(999));
         assert!(
             bad_bos_runner
                 .build_multimodal_prompt_ids("a", 0, 0, Some(false))

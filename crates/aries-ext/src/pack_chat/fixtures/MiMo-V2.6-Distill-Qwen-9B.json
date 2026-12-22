@@ -14,7 +14,7 @@
   "embedded_tokenizer_config": false,
   "template_sha256": "59a64ebb4df6d1489d09a91267cf3ceb106162d4a893c4f84833cfb8c897ff63",
   "embedded_sha256": null,
-  "runtime_default_off": false,
+  "runtime_default_off": true,
   "date": null,
   "prompts": [
     {

@@ -69,7 +69,7 @@ fn check_fixture(fixture: &str) {
         assert_eq!(Some(eos), f.source_eos);
         return;
     };
-    let built_in = ChatTemplate::require(&ChatTemplate::for_pack(&reader)).unwrap();
+    let built_in = ChatTemplate::for_pack(&reader).unwrap().template;
     let reference = ChatTemplate::from_digest(hash).expect("unrecognized reference template");
     assert_eq!(built_in, reference);
     if let Some(embedded) = f.embedded_sha256 {
@@ -200,7 +200,8 @@ fn unknown_declared_template_uses_the_family_prompt_with_a_note() {
         assert!(note.contains(name), "{note}");
         assert!(note.contains("--prompt-ids"), "{note}");
         let reader = MxqPackArchive::open(&pack.0).unwrap();
-        assert_eq!(ChatTemplate::for_pack(&reader), Ok(ChatTemplate::Qwen3));
+        let prompt = ChatTemplate::for_pack(&reader).unwrap();
+        assert_eq!(prompt.template, ChatTemplate::Qwen3);
     }
 }
 
@@ -248,9 +249,109 @@ fn unknown_model_names_use_the_family_prompt_with_a_note() {
             .unwrap()
             .expect(name);
         assert!(note.contains("no known template"), "{name}: {note}");
-        let template = ChatTemplate::for_pack(&MxqPackArchive::open(&pack.0).unwrap()).unwrap();
-        assert_eq!(template.render(" hi ", None, None), prompt, "{name}");
+        let found = ChatTemplate::for_pack(&MxqPackArchive::open(&pack.0).unwrap()).unwrap();
+        assert_eq!(found.template.render(" hi ", None, None), prompt, "{name}");
     }
+}
+
+/// The tokenizer of MiniCPM5-1B adds `<s>` by itself, which the family prompt does not write.
+#[test]
+fn unknown_model_keeps_the_automatic_start_token() {
+    let fixture: Value = serde_json::from_str(include_str!("fixtures/MiniCPM5-1B.json")).unwrap();
+    let tokenizer = serde_json::to_vec(&fixture["tokenizer"]).unwrap();
+    let tok = SimpleTokenizer::from_hf_bytes(&tokenizer).unwrap();
+    let question = fixture["prompts"][0]["question"].as_str().unwrap();
+    let ids = |name: &str| {
+        let config = json!({"model_type": "llama", "model_name": name});
+        let entries = [SynthEntry::tokenizer(tokenizer.clone())];
+        let pack = write_synthetic_pack(ArchFamily::Llama3, config, 0, &entries);
+        let prompt = ChatTemplate::for_pack(&MxqPackArchive::open(&pack.0).unwrap()).unwrap();
+        let text = prompt.template.render(question, None, None);
+        (
+            prompt.note.is_some(),
+            text.clone(),
+            prompt.encode(&tok, &text).unwrap(),
+        )
+    };
+    let (known_note, known_text, known_ids) = ids("openbmb/MiniCPM5-1B");
+    let (note, text, unknown_ids) = ids("my-finetune");
+    assert_eq!((known_note, note), (false, true));
+    assert_eq!(known_text, format!("<s>{text}"));
+    assert_eq!(known_ids, unknown_ids);
+}
+
+#[test]
+fn unknown_llama3_models_keep_their_date() {
+    let fixture: Value =
+        serde_json::from_str(include_str!("fixtures/Llama-3.2-1B-Instruct.json")).unwrap();
+    let tokenizer = serde_json::to_vec(&fixture["tokenizer"]).unwrap();
+    for (name, rope, template, local_date) in [
+        ("my-llama-3.2-ft", json!({}), None, true),
+        (
+            "my-llama31-ft",
+            json!({"rope_scaling": {"factor": 32.0}}),
+            None,
+            false,
+        ),
+        (
+            "my-ft",
+            json!({"rope_parameters": {"factor": 32.0}}),
+            None,
+            true,
+        ),
+        (
+            "my-ft",
+            json!({"rope_scaling": {"factor": 8.0}}),
+            None,
+            false,
+        ),
+        (
+            "my-llama-3.1-ft",
+            json!({}),
+            Some("{{ strftime_now('%d %b %Y') }}"),
+            true,
+        ),
+        ("my-llama-3.2-ft", json!({}), Some("26 Jul 2024"), false),
+    ] {
+        let mut config = json!({"model_type": "llama", "model_name": name});
+        config
+            .as_object_mut()
+            .unwrap()
+            .extend(rope.as_object().unwrap().clone());
+        let mut entries = vec![SynthEntry::tokenizer(tokenizer.clone())];
+        if let Some(template) = template {
+            entries.push(SynthEntry::config_json(
+                "tokenizer_config.json",
+                &json!({"chat_template": template}),
+            ));
+        }
+        let pack = write_synthetic_pack(ArchFamily::Llama3, config, 0, &entries);
+        let prompt = ChatTemplate::for_pack(&MxqPackArchive::open(&pack.0).unwrap()).unwrap();
+        assert!(prompt.note.is_some(), "{name}");
+        assert_eq!(
+            prompt.template,
+            ChatTemplate::Llama3 { local_date },
+            "{name} {rope}"
+        );
+    }
+}
+
+#[test]
+fn gemma4_with_an_unknown_template_is_not_a_base_model() {
+    let entries = [SynthEntry::config_json(
+        "tokenizer_config.json",
+        &json!({"chat_template": "{{ messages[0].content }}"}),
+    )];
+    let config = json!({"eos_token_ids": [1], "hidden_size_per_layer_input": 256});
+    let pack = write_synthetic_pack(ArchFamily::Gemma4, config, 0, &entries);
+    let prompt = ChatTemplate::for_pack(&MxqPackArchive::open(&pack.0).unwrap()).unwrap();
+    assert_eq!(
+        prompt.template,
+        ChatTemplate::Gemma4 {
+            default_stub: false
+        }
+    );
+    assert!(prompt.note.unwrap().contains("tokenizer_config.json"));
 }
 
 #[test]
@@ -278,8 +379,8 @@ fn llama3_without_model_name_needs_the_header_token() {
             &[SynthEntry::tokenizer(tokenizer)],
         );
         let reader = MxqPackArchive::open(&pack.0).unwrap();
-        let (found, note) = ChatTemplate::for_pack_with_note(&reader).unwrap();
-        assert_eq!((found, note.is_some()), (template, noted));
+        let found = ChatTemplate::for_pack(&reader).unwrap();
+        assert_eq!((found.template, found.note.is_some()), (template, noted));
     }
 }
 
@@ -307,14 +408,16 @@ fn template_follows_the_name_the_runner_reports() {
     assert_eq!(template, Some(ChatTemplate::Qwen3));
 }
 
-/// Our default starts these models with thinking off although their templates think by default:
-/// Qwen3 and Raon answer directly unless asked to think. Qwen3.5-4B/9B and MiMo follow their
-/// templates, so their default is compared with the template's default like every other model.
-const OFF_BY_DEFAULT: [&str; 4] = [
+/// These models answer directly unless `--thought-stub false` asks them to think, although their
+/// templates think by default. Every other default is the template's.
+const OFF_BY_DEFAULT: [&str; 7] = [
     "KRAFTON/Raon-1-nano",
     "Qwen/Qwen3-1.7B",
     "Qwen/Qwen3-4B",
     "Qwen/Qwen3-8B",
+    "Qwen/Qwen3.5-4B",
+    "Qwen/Qwen3.5-9B",
+    "XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B",
 ];
 
 /// Every published pack name, both prompts and every mode, against the text and token IDs that
@@ -358,9 +461,9 @@ fn published_packs_build_their_models_prompts() {
                     });
                     let file = write_synthetic_pack(f.arch, config, 0, &[]);
                     let reader = MxqPackArchive::open(&file.0).unwrap();
-                    ChatTemplate::for_pack_with_note(&reader).map(|(template, note)| {
-                        assert_eq!(note, None, "{name}");
-                        template
+                    ChatTemplate::for_pack(&reader).map(|prompt| {
+                        assert_eq!(prompt.note, None, "{name}");
+                        prompt.template
                     })
                 }
             };

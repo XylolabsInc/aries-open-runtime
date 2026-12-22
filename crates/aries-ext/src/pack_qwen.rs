@@ -2356,17 +2356,13 @@ impl QwenLlamaPackRunner {
     }
 
     /// Render the model's chat template for one user message.
-    pub fn format_chat_prompt(
-        &self,
-        user_prompt: &str,
-        thought_stub: Option<bool>,
-    ) -> Result<String> {
+    pub fn format_chat_prompt(&self, user_prompt: &str, thought_stub: Option<bool>) -> String {
         self.format_chat_prompt_with_date(user_prompt, thought_stub, None)
     }
 
     /// Return the model's fixed or local date for its Llama 3 Instruct template.
     pub fn default_llama3_chat_date(&self) -> Option<String> {
-        self.chat_template.as_ref().ok()?.llama_date()
+        self.chat_template.as_ref().ok()?.template.llama_date()
     }
 
     /// Use the model's chat template with an optional date for Llama 3 Instruct.
@@ -2375,13 +2371,11 @@ impl QwenLlamaPackRunner {
         user_prompt: &str,
         thought_stub: Option<bool>,
         chat_date: Option<&str>,
-    ) -> Result<String> {
-        Ok(
-            ChatTemplate::require(&self.chat_template)?.render(
-                user_prompt,
-                thought_stub,
-                chat_date,
-            ),
+    ) -> String {
+        ChatTemplate::or_general(&self.chat_template, self.cfg.arch_family).render(
+            user_prompt,
+            thought_stub,
+            chat_date,
         )
     }
 
@@ -5739,7 +5733,7 @@ pub(crate) mod tests {
 
             let before = current_llama3_chat_date();
             let default = runner.default_llama3_chat_date().unwrap();
-            let rendered = runner.format_chat_prompt("  hello  ", None).unwrap();
+            let rendered = runner.format_chat_prompt("  hello  ", None);
             let after = current_llama3_chat_date();
             let expected: &[&str] = if local {
                 &[&before, &after]
@@ -5754,9 +5748,7 @@ pub(crate) mod tests {
                 rendered == PINNED_LLAMA3_CHAT.replace(FIXED_LLAMA3_CHAT_DATE, date)
             }));
             assert_eq!(
-                runner
-                    .format_chat_prompt_with_date("  hello  ", None, Some(OVERRIDE))
-                    .unwrap(),
+                runner.format_chat_prompt_with_date("  hello  ", None, Some(OVERRIDE)),
                 PINNED_LLAMA3_CHAT.replace(FIXED_LLAMA3_CHAT_DATE, OVERRIDE)
             );
         }
@@ -5791,9 +5783,8 @@ pub(crate) mod tests {
                 runner.default_llama3_chat_date().as_deref(),
                 uses_date.then_some(FIXED_LLAMA3_CHAT_DATE)
             );
-            let rendered = runner
-                .format_chat_prompt_with_date("  hello  ", Some(true), Some("26 Jul 2024"))
-                .unwrap();
+            let rendered =
+                runner.format_chat_prompt_with_date("  hello  ", Some(true), Some("26 Jul 2024"));
             if uses_date {
                 assert_eq!(rendered, PINNED_LLAMA3_CHAT);
             } else {
@@ -6145,7 +6136,6 @@ pub(crate) mod tests {
         assert!(
             runner
                 .format_chat_prompt("Hi", None)
-                .unwrap()
                 .contains("<think>\n\n</think>\n\n")
         );
         let rep1 = runner.generate_ids(&[1, 2, 3], 4, false).expect("gen 1");
