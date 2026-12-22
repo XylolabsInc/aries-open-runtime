@@ -134,6 +134,11 @@ impl SafeTensorsReader {
         })
     }
 
+    /// The whole file as mapped, `None` where it could not be mapped.
+    pub fn mapped(&self) -> Option<&[u8]> {
+        self.mmap.as_deref()
+    }
+
     pub fn tensor_names(&self) -> Vec<&str> {
         self.tensors.keys().map(String::as_str).collect()
     }

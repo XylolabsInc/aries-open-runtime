@@ -600,11 +600,20 @@ pub const HEAD_FINGERPRINT_BYTES: usize = 1 << 20;
 impl MxqPackArchive {
     /// Open and memory-map a `.mxqpack` file from disk, verifying header and manifest CRC-32.
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
+        Self::open_checked(path, |_| Ok(()))
+    }
+
+    /// [`Self::open`], with a check of the mapped file before anything in it is parsed.
+    pub fn open_checked<P: AsRef<Path>>(
+        path: P,
+        check: impl FnOnce(&[u8]) -> Result<()>,
+    ) -> Result<Self> {
         let path_buf = path.as_ref().to_path_buf();
         let file = File::open(&path_buf)?;
         // SAFETY: The file is opened read-only and the Mmap lives for the lifetime of Self.
         #[allow(unsafe_code)]
         let mmap = unsafe { Mmap::map(&file)? };
+        check(&mmap)?;
         Self::from_backing(Some(path_buf), ArchiveBacking::Mmap(mmap))
     }
 

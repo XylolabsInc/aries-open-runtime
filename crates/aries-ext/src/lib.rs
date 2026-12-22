@@ -16,6 +16,7 @@ pub mod archive;
 pub mod dyn_params;
 pub mod error;
 pub mod expert_cache;
+pub mod file_sums;
 pub(crate) mod host_simd;
 pub(crate) mod kv_touch;
 pub mod mesh;
@@ -64,6 +65,7 @@ pub use ops::{
     AriesSubgraphRunner, HybridGraphExecutor, PrePostProcessor, RoutedExpert, SubgraphRunner,
     YoloDetection,
 };
+pub use file_sums::{FILE_SUMS, FileSums};
 pub use pack_linears::{LINEARS_MANIFEST, LinearInfo, LinearsPack};
 pub use pack_llm::core_steps::{CoreStep, CoreStepRecord, run_core_steps};
 pub use pack_llm::{
