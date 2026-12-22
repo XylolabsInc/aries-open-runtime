@@ -60,6 +60,7 @@ pub use ops::{
     AriesSubgraphRunner, HybridGraphExecutor, PrePostProcessor, RoutedExpert, SubgraphRunner,
     YoloDetection,
 };
+pub use pack_llm::core_steps::{CoreStep, CoreStepRecord, run_core_steps};
 pub use pack_llm::{
     ArenaArgs, DispatchPhase, Gemma4PackRunner, LoadPoint, PackBackend, PackGenReport,
     PackLlmOptions, PackLlmRunner, PlacementTrace, TokenSink, VERSION_WITH_COMMIT,
@@ -71,7 +72,6 @@ pub use pack_onnx::{
     ONNX_PACK_PLAN_ENTRY, ONNX_PACK_PLAN_VERSION, OnnxPackInferResult, OnnxPackOp, OnnxPackOpKind,
     OnnxPackOutput, OnnxPackPlan, OnnxPackRunner, OnnxPackTensorInfo, PackFusedAct, PackPadMode,
 };
-pub use pack_llm::core_steps::{CoreStep, CoreStepRecord, run_core_steps};
 pub use pack_probe::{
     ProbeDdrRegion, ProbeDispatch, ProbeImem, ProbeOptions, ProbeRecord, ProbeReport,
     ProbeShardPlacement, probe_pack_projections,
