@@ -924,7 +924,18 @@ impl MxqPackArchive {
                 .get(meta.toc_index as usize)
                 .ok_or_else(|| ExtRuntimeError::Validation("invalid entry toc_index".into()))?;
             let stored = self.toc_stored_slice(meta.toc_index as usize)?;
-            return decompress_bytes(stored, toc_entry.raw_len as usize, toc_entry.compression);
+            let raw = decompress_bytes(stored, toc_entry.raw_len as usize, toc_entry.compression)?;
+            let crc = crc32fast::hash(&raw);
+            for expected in [toc_entry.raw_crc32, meta.crc32] {
+                if crc != expected {
+                    return Err(ExtRuntimeError::Crc32Mismatch {
+                        context: format!("entry '{name}'"),
+                        expected,
+                        computed: crc,
+                    });
+                }
+            }
+            return Ok(raw);
         }
         let expected = usize::try_from(meta.raw_len)
             .map_err(|e| ExtRuntimeError::Validation(format!("{name}: {e}")))?;
