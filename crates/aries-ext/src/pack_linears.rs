@@ -290,9 +290,13 @@ impl LinearsPack {
     /// projection that does not match its subgraphs or bias, is damaged or is over the bank limit
     /// is refused before the device opens.
     pub fn load(pack_path: &Path, opts: PackLlmOptions) -> Result<Self> {
-        let reader = MxqPackArchive::open(pack_path)?;
-        let manifest = Manifest::read(&reader)?;
-        let biases = manifest.validate(&reader, &opts.backend)?;
+        Self::load_archive(&MxqPackArchive::open(pack_path)?, opts)
+    }
+
+    /// [`Self::load`] for a pack that is already open.
+    pub fn load_archive(reader: &MxqPackArchive, opts: PackLlmOptions) -> Result<Self> {
+        let manifest = Manifest::read(reader)?;
+        let biases = manifest.validate(reader, &opts.backend)?;
         let dev: Option<Arc<dyn AriesDevice>> = match &opts.backend {
             PackBackend::Device(path) => {
                 let rt = AriesRuntime::open_device(path)?;
@@ -321,7 +325,7 @@ impl LinearsPack {
                 .max()
                 .unwrap_or(1);
             let base = checked_arena_bytes(max_k.max(16_384), a16, "linears arena")?;
-            let (max_in, max_out) = pack_batched_arena_requirements(&reader, base, base)?;
+            let (max_in, max_out) = pack_batched_arena_requirements(reader, base, base)?;
             Some(SharedIoArena::new(
                 d,
                 &mut alloc,
@@ -337,7 +341,7 @@ impl LinearsPack {
         let mut index = BTreeMap::new();
         for (entry, bias) in manifest.projections.into_iter().zip(biases) {
             let proj = load_sharded_proj(
-                &reader,
+                reader,
                 &entry.name,
                 &opts.backend,
                 dev.as_ref(),
@@ -362,9 +366,8 @@ impl LinearsPack {
     }
 
     /// The projections a pack's manifest lists, without loading them or opening a device.
-    pub fn read_infos(pack_path: &Path) -> Result<Vec<LinearInfo>> {
-        let reader = MxqPackArchive::open(pack_path)?;
-        let manifest = Manifest::read(&reader)?;
+    pub fn read_infos(reader: &MxqPackArchive) -> Result<Vec<LinearInfo>> {
+        let manifest = Manifest::read(reader)?;
         let bias = |name: &str| {
             let file = format!("{name}.bias");
             reader.manifest().find_entry(&file).is_some()

@@ -54,6 +54,8 @@ const LAYERS: usize = 16;
 const HEADS: Heads = Heads { q: 15, kv: 5 };
 const VISION_EPS: f32 = 1e-6;
 const TEXT_EPS: f32 = 1e-5;
+/// Largest size of a host value. The checkpoint stays under 13.
+const HOST_LIMIT: f32 = 1000.0;
 
 /// Runs the linear layers by projection name, biases included.
 pub trait Linears {
@@ -77,8 +79,13 @@ pub struct Stats {
 impl Stats {
     /// Read `meta/stats.json` of a LeRobot dataset.
     pub fn open(path: &Path) -> Result<Self> {
-        let bad = |what: String| ExtRuntimeError::Validation(format!("{}: {what}", path.display()));
-        let json: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
+        Self::parse(&std::fs::read(path)?)
+    }
+
+    /// [`Self::open`] for a file that is already read.
+    pub fn parse(json: &[u8]) -> Result<Self> {
+        let bad = ExtRuntimeError::Validation;
+        let json: serde_json::Value = serde_json::from_slice(json)?;
         let read = |key: &str, field: &str| -> Result<Vec<f32>> {
             let values: Option<Vec<f32>> = json[key][field].as_array().and_then(|a| {
                 a.iter()
@@ -189,9 +196,23 @@ const EMBEDDING: &str = "token_embedding";
 
 impl SmolVla {
     /// Open the host tensors that `scripts/smolvla_host_file.py` writes from the checkpoint.
+    /// Values that are not finite or over [`HOST_LIMIT`] are refused.
     pub fn open(path: &Path) -> Result<Self> {
-        let bad = |what: String| ExtRuntimeError::Validation(format!("{}: {what}", path.display()));
-        let host = SafeTensorsReader::open(path)?;
+        Self::new(SafeTensorsReader::open(path)?)
+    }
+
+    /// [`Self::open`] for a file that is already open.
+    pub fn new(host: SafeTensorsReader) -> Result<Self> {
+        let bad = ExtRuntimeError::Validation;
+        let in_range = |name: &str, values: &[f32]| -> Result<()> {
+            // NaN is in no range.
+            if values.iter().all(|v| v.abs() <= HOST_LIMIT) {
+                return Ok(());
+            }
+            Err(bad(format!(
+                "{name} has values that are not finite or over {HOST_LIMIT}"
+            )))
+        };
         let shape = |name: &str| -> Result<Vec<usize>> {
             let meta = host
                 .tensor_meta(name)
@@ -206,9 +227,7 @@ impl SmolVla {
                 )));
             }
             let values = host.read_all_f32(&name)?;
-            if values.iter().any(|v| !v.is_finite()) {
-                return Err(bad(format!("{name} has values that are not finite")));
-            }
+            in_range(&name, &values)?;
             Ok(values)
         };
         let norm = |name: &str, width: usize, bias: bool| -> Result<Norm> {
@@ -233,6 +252,10 @@ impl SmolVla {
             [vocab, PREFIX] if vocab > 0 => vocab,
             ref other => return Err(bad(format!("{EMBEDDING} has shape {other:?}"))),
         };
+        let ids: Vec<u32> = (0..vocab as u32).collect();
+        for ids in ids.chunks(1024) {
+            in_range(EMBEDDING, &host.read_embedding_rows(EMBEDDING, ids)?)?;
+        }
         Ok(Self {
             position: read("vision_position".into(), GRID * GRID * VISION)?,
             vision: layers("vision", VISION_LAYERS, VISION, true)?,
@@ -334,8 +357,13 @@ impl SmolVla {
         all
     }
 
-    /// Check an observation without running it.
-    pub fn check(&self, obs: &Observation, stats: &Stats, steps: usize) -> Result<()> {
+    /// Number of tokens the policy knows.
+    pub fn vocab(&self) -> usize {
+        self.vocab
+    }
+
+    /// Check an observation without the host tensors: everything but the range of the tokens.
+    pub fn check(obs: &Observation, stats: &Stats, steps: usize) -> Result<()> {
         let error = if !(1..=MAX_CAMERAS).contains(&obs.images.len()) {
             format!(
                 "expected 1 to {MAX_CAMERAS} images, got {}",
@@ -353,10 +381,8 @@ impl SmolVla {
                 stats.state_len(),
                 obs.state.len()
             )
-        } else if obs.tokens.len() > MAX_TOKENS
-            || obs.tokens.iter().any(|&t| t as usize >= self.vocab)
-        {
-            "the task has too many tokens or one outside the vocabulary".into()
+        } else if obs.tokens.len() > MAX_TOKENS {
+            format!("the task is over {MAX_TOKENS} tokens long")
         } else if obs.noise.len() != CHUNK * ACTION_PAD {
             format!(
                 "expected {} noise values, got {}",
@@ -381,7 +407,12 @@ impl SmolVla {
         stats: &Stats,
         steps: usize,
     ) -> Result<Actions> {
-        self.check(obs, stats, steps)?;
+        Self::check(obs, stats, steps)?;
+        if obs.tokens.iter().any(|&t| t as usize >= self.vocab) {
+            return Err(ExtRuntimeError::Validation(
+                "the task has a token outside the host file's vocabulary".into(),
+            ));
+        }
         let mut run = Run {
             host: self,
             linears,
@@ -457,7 +488,7 @@ impl Run<'_> {
         check_finite(x, &mut finite);
         if !finite {
             return Err(ExtRuntimeError::Validation(format!(
-                "the input of {name} has values that are not finite; check the host file"
+                "the input of {name} has values that are not finite; the host file or the pack may be damaged"
             )));
         }
         let mut y = vec![0.0; rows * n];

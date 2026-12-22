@@ -12,7 +12,8 @@ use aries_ext::smolvla::{
     ACTION_PAD, CHUNK, Linears, MAX_CAMERAS, MAX_FRAME, Observation, STEPS, SmolVla, Stats,
     seeded_noise,
 };
-use aries_ext::{LinearsPack, PackBackend, PackLlmOptions};
+use aries_ext::{FILE_SUMS, FileSums, LinearsPack, MxqPackArchive, PackBackend, PackLlmOptions};
+use aries_rt::safetensors::SafeTensorsReader;
 use aries_rt::tokenizer::SimpleTokenizer;
 use aries_rt::vlm::RgbImage;
 use serde::Deserialize;
@@ -51,8 +52,9 @@ pub struct Args {
     /// Denoising steps
     #[arg(long, default_value_t = STEPS)]
     steps: usize,
-    /// Write the actions to this file, one JSON line per request (default: stdout)
-    #[arg(long)]
+    /// Write the actions to this file, one JSON line per request (default: stdout). An earlier file
+    /// is removed at the start; the new one appears when all requests are done
+    #[arg(long, conflicts_with = "replay")]
     out: Option<PathBuf>,
     /// Target ARIES device node
     #[arg(long, default_value = "/dev/aries0")]
@@ -129,7 +131,7 @@ impl Input {
 /// each request followed by its reply.
 struct Recorder<'a> {
     pack: &'a mut LinearsPack,
-    file: Option<BufWriter<File>>,
+    file: Option<&'a mut BufWriter<File>>,
     calls: u64,
 }
 
@@ -200,69 +202,205 @@ fn requests(args: &Args) -> Result<Vec<Request>, String> {
     Ok(list)
 }
 
+/// A result file. It is written under a temporary name and gets its own when the run succeeds, so
+/// that a file with the right name is always complete and from the last run.
+struct Output {
+    path: PathBuf,
+    /// `None` for a path that is not a plain file, such as `/dev/null`.
+    temp: Option<PathBuf>,
+    file: BufWriter<File>,
+}
+
+impl Output {
+    fn special(path: &Path) -> bool {
+        path.metadata().is_ok_and(|m| !m.is_file())
+    }
+
+    /// Remove the results of an earlier run, unless one of `paths` is also in `inputs`.
+    fn clear(paths: &[&PathBuf], inputs: &[&PathBuf]) -> Result<(), String> {
+        let fail = |path: &Path, what: &str| Err(format!("{}: {what}", path.display()));
+        for (i, path) in paths.iter().enumerate() {
+            if path.is_dir() {
+                return fail(path, "is a folder");
+            }
+            // By where they are and, for links, by what they lead to. A result may not exist yet.
+            let names = |path: &Path| {
+                let path = std::path::absolute(path).ok();
+                let place = path
+                    .as_deref()
+                    .and_then(|p| Some(p.parent()?.canonicalize().ok()?.join(p.file_name()?)));
+                [place, path.and_then(|p| p.canonicalize().ok())]
+            };
+            let own = names(path);
+            let same = |other: &&PathBuf| {
+                let other = names(other);
+                own.iter()
+                    .flatten()
+                    .any(|a| other.iter().flatten().any(|b| a == b))
+            };
+            if !Self::special(path) && (inputs.iter().any(same) || paths[..i].iter().any(same)) {
+                return fail(path, "is used twice, a result needs a file of its own");
+            }
+        }
+        for path in paths.iter().filter(|p| !Self::special(p)) {
+            match std::fs::remove_file(path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return fail(path, &format!("removing the earlier result: {e}"));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn create(path: &Path) -> Result<Self, String> {
+        let temp = (!Self::special(path)).then(|| {
+            let mut name = path.as_os_str().to_owned();
+            name.push(".partial");
+            PathBuf::from(name)
+        });
+        let target = temp.as_deref().unwrap_or(path);
+        let file = File::create(target).map_err(|e| format!("{}: {e}", target.display()))?;
+        Ok(Self {
+            path: path.to_owned(),
+            temp,
+            file: BufWriter::new(file),
+        })
+    }
+
+    fn finish(mut self) -> Result<(), String> {
+        let done = self.file.flush().and_then(|()| match &self.temp {
+            Some(temp) => std::fs::rename(temp, &self.path),
+            None => Ok(()),
+        });
+        done.map_err(|e| format!("writing {}: {e}", self.path.display()))?;
+        self.temp = None;
+        Ok(())
+    }
+}
+
+impl Drop for Output {
+    fn drop(&mut self) {
+        if let Some(temp) = &self.temp {
+            let _ = std::fs::remove_file(temp);
+        }
+    }
+}
+
 pub fn run(args: &Args) -> Result<(), String> {
     let text = |e: aries_ext::ExtRuntimeError| e.to_string();
-    let backend = if args.cpu_sim {
-        PackBackend::CpuSim
-    } else if args.mock {
-        PackBackend::Mock
+    let requests = if args.replay.is_some() {
+        Ok(Vec::new())
     } else {
-        PackBackend::Device(args.device.clone())
+        requests(args)
     };
-    let load = || {
+    // First of all: whatever stops this run, no earlier result may pass for a new one.
+    let outputs: Vec<&PathBuf> = args.out.iter().chain(&args.record).collect();
+    let sums = args.pack.with_file_name(FILE_SUMS);
+    let mut inputs: Vec<&PathBuf> = vec![&args.pack, &sums];
+    inputs.extend(args.host.iter().chain(&args.tokenizer).chain(&args.stats));
+    inputs.extend(args.requests.iter().chain(&args.replay));
+    inputs.extend(args.image.iter().chain(&args.noise));
+    for request in requests.iter().flatten() {
+        inputs.extend(request.images.iter().chain(&request.noise));
+    }
+    Output::clear(&outputs, &inputs)?;
+    let requests = requests?;
+
+    let sums = FileSums::beside(&args.pack).map_err(text)?;
+    let checked = |path: &Path, bytes: &[u8]| match &sums {
+        Some(sums) => sums.check(path, bytes),
+        None => Ok(()),
+    };
+    // Checked and loaded from one mapping of the file.
+    let open_pack = || {
+        if sums.is_none() {
+            eprintln!(
+                "warning: no {FILE_SUMS} beside {}; damaged files may go unnoticed",
+                args.pack.display()
+            );
+        }
+        MxqPackArchive::open_checked(&args.pack, |bytes| checked(&args.pack, bytes))
+            .map_err(|e| format!("{}: {e}", args.pack.display()))
+    };
+    let load = |pack: &MxqPackArchive| {
+        let backend = if args.cpu_sim {
+            PackBackend::CpuSim
+        } else if args.mock {
+            PackBackend::Mock
+        } else {
+            PackBackend::Device(args.device.clone())
+        };
         let opts = PackLlmOptions {
             backend,
             timeout_ms: args.timeout_ms,
             ..PackLlmOptions::default()
         };
-        LinearsPack::load(&args.pack, opts).map_err(text)
+        LinearsPack::load_archive(pack, opts).map_err(text)
     };
     if let Some(path) = &args.replay {
-        return replay(&mut load()?, path);
+        return replay(&mut load(&open_pack()?)?, path);
     }
     let (Some(host), Some(tokenizer), Some(stats)) = (&args.host, &args.tokenizer, &args.stats)
     else {
         return Err("smolvla needs --host, --tokenizer and --stats".into());
     };
-    let requests = requests(args)?;
-    let policy = SmolVla::open(host).map_err(text)?;
-    let tokenizer = SimpleTokenizer::from_hf_json(tokenizer)
+    let read_file =
+        |path: &Path| std::fs::read(path).map_err(|e| format!("reading {}: {e}", path.display()));
+    let raw = read_file(tokenizer)?;
+    checked(tokenizer, &raw).map_err(text)?;
+    let tokenizer = SimpleTokenizer::from_hf_bytes(&raw)
         .map_err(|e| format!("{}: {e}", tokenizer.display()))?;
-    let stats = Stats::open(stats).map_err(text)?;
-    // Every request is read and checked before the card is opened.
+    let raw = read_file(stats)?;
+    // The statistics belong to the robot, not to the model: they need not be listed.
+    if sums.as_ref().is_some_and(|s| s.lists(stats)) {
+        checked(stats, &raw).map_err(text)?;
+    }
+    let stats = Stats::parse(&raw).map_err(|e| format!("{}: {e}", stats.display()))?;
+
+    // Every request is read and checked before the weights are read and the card is opened.
     let read = |i: usize| -> Result<(String, Input), String> {
         let request = &requests[i];
         let id = request.id.clone().unwrap_or_else(|| i.to_string());
         let input = Input::read(request, &tokenizer, args.seed.wrapping_add(i as u64))
             .and_then(|input| {
-                policy
-                    .check(&input.observation(request), &stats, args.steps)
-                    .map_err(text)?;
+                SmolVla::check(&input.observation(request), &stats, args.steps).map_err(text)?;
                 Ok(input)
             })
             .map_err(|e| format!("request {id}: {e}"))?;
         Ok((id, input))
     };
+    let mut last_token = 0;
     for i in 0..requests.len() {
-        read(i)?;
+        last_token = read(i)?.1.tokens.into_iter().fold(last_token, u32::max);
     }
-    SmolVla::check_pack(&LinearsPack::read_infos(&args.pack).map_err(text)?)
+
+    let of_host = |e: String| format!("{}: {e}", host.display());
+    let tensors = SafeTensorsReader::open(host).map_err(|e| of_host(e.to_string()))?;
+    if sums.is_some() {
+        let bytes = tensors
+            .mapped()
+            .ok_or_else(|| of_host("cannot be mapped".into()))?;
+        checked(host, bytes).map_err(text)?;
+    }
+    let archive = open_pack()?;
+    let policy = SmolVla::new(tensors).map_err(|e| of_host(e.to_string()))?;
+    if last_token as usize >= policy.vocab() {
+        return Err(of_host(format!("no embedding for token {last_token}")));
+    }
+    LinearsPack::read_infos(&archive)
+        .and_then(|infos| SmolVla::check_pack(&infos))
         .map_err(|e| format!("{}: {e}", args.pack.display()))?;
-    let mut out: Box<dyn Write> = match &args.out {
-        Some(path) => Box::new(File::create(path).map_err(|e| format!("{}: {e}", path.display()))?),
-        None => Box::new(std::io::stdout()),
-    };
-    let file = args.record.as_ref().map(|path| {
-        File::create(path)
-            .map(BufWriter::new)
-            .map_err(|e| format!("{}: {e}", path.display()))
-    });
-    let mut pack = load()?;
+    let mut record = args.record.as_deref().map(Output::create).transpose()?;
+
+    let mut pack = load(&archive)?;
     let mut linears = Recorder {
         pack: &mut pack,
-        file: file.transpose()?,
+        file: record.as_mut().map(|r| &mut r.file),
         calls: 0,
     };
+    // Kept until every request is done: a run that fails gives no actions at all.
+    let mut lines = String::new();
     for (i, request) in requests.iter().enumerate() {
         let (id, input) = read(i)?;
         let (calls, npu) = (linears.calls, linears.pack.npu_ns());
@@ -288,13 +426,23 @@ pub fn run(args: &Args) -> Result<(), String> {
         );
         let rows: Vec<&[f32]> = actions.values.chunks_exact(stats.action_len()).collect();
         let line = serde_json::json!({"id": id, "actions": rows});
-        writeln!(out, "{line}").map_err(|e| format!("writing the actions: {e}"))?;
+        lines.push_str(&format!("{line}\n"));
     }
-    if let Some(mut file) = linears.file.take() {
-        file.flush()
-            .map_err(|e| format!("writing the record: {e}"))?;
+    if let Some(record) = record {
+        record.finish()?;
     }
-    out.flush().map_err(|e| format!("writing the actions: {e}"))
+    match &args.out {
+        Some(path) => {
+            let mut out = Output::create(path)?;
+            out.file
+                .write_all(lines.as_bytes())
+                .map_err(|e| format!("writing the actions: {e}"))?;
+            out.finish()
+        }
+        None => std::io::stdout()
+            .write_all(lines.as_bytes())
+            .map_err(|e| format!("writing the actions: {e}")),
+    }
 }
 
 fn replay(pack: &mut LinearsPack, path: &Path) -> Result<(), String> {

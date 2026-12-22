@@ -109,6 +109,19 @@ fn host_file(embedding: &[f32]) -> PathBuf {
     path
 }
 
+/// Zeros, but `bad` in the result of one projection.
+struct Damaged(&'static str, f32);
+
+impl Linears for Damaged {
+    fn run(&mut self, name: &str, _: usize, _: &[f32], y: &mut [f32]) -> Result<()> {
+        y.fill(0.0);
+        if name == self.0 {
+            y[y.len() / 2] = self.1;
+        }
+        Ok(())
+    }
+}
+
 #[test]
 fn a_value_that_is_not_finite_stops_the_run() {
     let stats = Stats {
@@ -117,41 +130,63 @@ fn a_value_that_is_not_finite_stops_the_run() {
     };
     let images = [RgbImage::synthetic(8, 8)];
     let noise = seeded_noise(1, CHUNK * ACTION_PAD);
-    for bad in [f32::NAN, f32::INFINITY] {
-        let mut embedding = vec![0.5; 4 * PREFIX];
+    let mut embedding = vec![0.5; 4 * PREFIX];
+    let path = host_file(&embedding);
+    let policy = SmolVla::open(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    let infer_steps = |linears: &mut dyn Linears, token: u32, steps: usize| {
+        let obs = Observation {
+            images: &images,
+            tokens: &[0, token, 3],
+            state: &[0.0; 6],
+            noise: &noise,
+        };
+        policy.infer(linears, &obs, &stats, steps)
+    };
+    let infer = |linears: &mut dyn Linears, token: u32| infer_steps(linears, token, STEPS);
+    let mut linears = Zeros(Vec::new());
+    assert_eq!(infer(&mut linears, 1).unwrap().values.len(), CHUNK * 6);
+    // One camera, the state, the prefix with its cross-attention K and V, ten steps.
+    assert_eq!(linears.0.len(), 50 + 1 + 16 * 4 + 8 * 2 + 10 * (16 * 4 + 4));
+    let names: std::collections::BTreeSet<_> = linears.0.into_iter().collect();
+    let all = SmolVla::projections().into_iter().map(|(name, _, _)| name);
+    assert_eq!(names, all.collect());
+    assert!(infer(&mut Zeros(Vec::new()), 4).is_err(), "no such token");
+
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        for name in [
+            "vision_patch",
+            "vision_00_qkv",
+            "vision_11_down",
+            "vision_connector",
+            "state_proj",
+            "prefix_00_qkv",
+            "prefix_03_gu",
+            "expert_01_k",
+            "expert_01_v",
+            "action_in",
+            "time_in",
+            "expert_00_qkv",
+            "expert_01_q",
+            "expert_15_down",
+            "action_out",
+        ] {
+            assert!(infer(&mut Damaged(name, bad), 1).is_err(), "{name} {bad}");
+        }
+    }
+    // In the last step no other layer comes after it.
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let error = infer_steps(&mut Damaged("action_out", bad), 1, 1).err();
+        let error = error.expect("refused").to_string();
+        assert!(error.contains("an action is not finite"), "{error}");
+    }
+    // The host file: refused when it is opened, whether or not a task uses the row.
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 3e19, 1001.0] {
         embedding[2 * PREFIX + 100] = bad;
         let path = host_file(&embedding);
-        let policy = SmolVla::open(&path).unwrap();
-        for (token, fine) in [(1, true), (2, false)] {
-            let obs = Observation {
-                images: &images,
-                tokens: &[0, token, 3],
-                state: &[0.0; 6],
-                noise: &noise,
-            };
-            let mut linears = Zeros(Vec::new());
-            match policy.infer(&mut linears, &obs, &stats, STEPS) {
-                Ok(actions) => {
-                    assert!(fine && actions.values.len() == CHUNK * 6);
-                    // One camera, the state, the prefix with its cross-attention K and V, ten steps.
-                    assert_eq!(linears.0.len(), 50 + 1 + 16 * 4 + 8 * 2 + 10 * (16 * 4 + 4));
-                    let names: std::collections::BTreeSet<_> = linears.0.into_iter().collect();
-                    let all = SmolVla::projections()
-                        .into_iter()
-                        .map(|(name, _, _)| name)
-                        .collect();
-                    assert_eq!(names, all);
-                }
-                Err(e) => {
-                    let e = e.to_string();
-                    assert!(
-                        !fine && e.contains("prefix_00_qkv has values that are not finite"),
-                        "{e}"
-                    );
-                }
-            }
-        }
+        let error = SmolVla::open(&path).err().expect("refused").to_string();
         std::fs::remove_file(path).unwrap();
+        assert!(error.contains("token_embedding has values"), "{error}");
     }
 }
 
