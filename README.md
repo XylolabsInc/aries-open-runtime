@@ -29,6 +29,28 @@ placement, DMA and scheduling but does not compute real outputs, and
 `--cpu-sim` (on `pack-llm` and `pack-onnx`) computes the NPU's results exactly
 on the host CPU.
 
+## How to start with agents
+
+Start Claude Code, Codex, Gemini CLI or another coding agent in an empty folder and paste this:
+
+```text
+Set up https://github.com/XylolabsInc/aries-open-runtime for me.
+1. Read its README.md and AGENTS.md, then follow "Quickstart (for agents)" in the README.
+2. Run the prerequisite checks and tell me what is missing before you install anything.
+3. Install the release its quickstart names.
+4. Run the smoke test. It should end with:
+   ALL SELFTEST CHECKS PASSED.
+5. Show me the real output, say whether it matches, and list what you installed and where.
+Ask me before you use sudo, install or load a driver, or open a card.
+```
+
+Then ask for what you need, for example:
+
+- "Download the Qwen3-1.7B pack and run one prompt on my MLA100."
+- "Record a Perfetto trace of a 64-token run and tell me where the time goes."
+
+The self-test uses a mock device. Running a model for real needs an MLA100 with aries-open-driver loaded, and the agent asks before it opens the card. [AGENTS.md](AGENTS.md) has the build, test and safety rules for working on the code.
+
 ## Quickstart (for agents)
 
 Prerequisites; the comment after each command is the expected result.
