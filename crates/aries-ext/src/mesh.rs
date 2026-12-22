@@ -7,9 +7,10 @@
 use std::sync::Arc;
 
 use aries_ioctl::{AriesDevice, MockDevice};
+use aries_rt::{DdrAllocation, DdrKeepSwitch};
 use serde::{Deserialize, Serialize};
 
-use crate::error::{ExtRuntimeError, Result};
+use crate::error::{ExtRuntimeError, Result, guard_staged_dma};
 use crate::schema::{CollectiveOp, MeshCollectiveSpec, XyloMesh};
 
 pub const MAX_MESH_CARDS: u32 = 8;
@@ -215,8 +216,11 @@ impl MeshCoordinator {
             raw.extend_from_slice(&v.to_le_bytes());
         }
         let dst_dev = &self.devices[dst_card];
-        let addr = dst_dev.alloc_ddr(byte_len as u64, 12, None)?;
-        let xfer_res = (|| -> Result<Vec<f32>> {
+        let mut region = DdrAllocation::alloc(dst_dev.clone(), byte_len as u64, 12, None)?;
+        let addr = region.phy_addr();
+        let keep = DdrKeepSwitch::new();
+        region.attach_keep_switch(keep.clone());
+        guard_staged_dma(&keep, || -> Result<Vec<f32>> {
             dst_dev.dma_write(addr, &raw)?;
             let mut back = vec![0u8; byte_len];
             dst_dev.dma_read(addr, &mut back)?;
@@ -225,9 +229,7 @@ impl MeshCoordinator {
                 out.push(f32::from_le_bytes(*ch));
             }
             Ok(out)
-        })();
-        let _ = dst_dev.free_ddr(addr);
-        xfer_res
+        })
     }
 
     /// Execute a declared `MeshCollectiveSpec` over per-card shard vectors.
@@ -277,5 +279,53 @@ impl MeshCoordinator {
             }
         };
         Ok(vec![reduced; shards.len()])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_mesh_dma_fault(completed: usize) {
+        let spec = XyloMesh {
+            cards: 2,
+            tp: 1,
+            pp: 2,
+            device_paths: Vec::new(),
+            collectives: Vec::new(),
+            per_card_budgets: Vec::new(),
+        };
+        for uncertain in [false, true] {
+            let dst = Arc::new(MockDevice::with_strict_dma());
+            let mesh = MeshCoordinator::new(&spec, vec![Arc::new(MockDevice::new()), dst.clone()])
+                .unwrap();
+            if uncertain {
+                dst.fail_dma_stop_after(completed);
+            } else {
+                dst.timeout_dma_after(completed);
+            }
+            let err = mesh.send_recv(0, 1, &[1.5, 2.0]).unwrap_err();
+            assert!(matches!(&err, ExtRuntimeError::Ioctl(e) if e.dma_uncertain() == uncertain));
+            let stats = dst.stats();
+            assert_eq!(stats.dma_writes, completed as u64);
+            assert_eq!(stats.dma_reads, 0);
+            assert_eq!(stats.dma_inflight, usize::from(uncertain));
+            assert_eq!(
+                stats.dma_host_releases,
+                completed as u64 + u64::from(!uncertain)
+            );
+            assert_eq!(dst.ddr_free_attempts(), u64::from(!uncertain));
+            assert_eq!(stats.ddr_free_count, u64::from(!uncertain));
+        }
+    }
+
+    #[test]
+    fn dma_fault_mesh_write() {
+        assert_mesh_dma_fault(0);
+    }
+
+    #[test]
+    fn dma_fault_mesh_read() {
+        assert_mesh_dma_fault(1);
     }
 }
