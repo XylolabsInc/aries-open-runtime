@@ -20,12 +20,13 @@ use aries_rt::{AriesRuntime, DdrKeepSwitch};
 
 use super::{
     ARIES_DRAM_BASE, BANK_STRIDE, BankAllocator, CoreMode, LOCAL_CORES, PackBackend,
-    ResidentSubgraph, ShardedProj, SharedIoArena, check_pack_relocs, load_sharded_proj,
-    run_sharded_proj, text_arena_requirements, with_cpu_sim_device_order,
+    ResidentSubgraph, ShardedProj, SharedIoArena, check_lm_head_bank_spans, check_pack_relocs,
+    load_sharded_proj, run_sharded_proj, text_arena_requirements, with_cpu_sim_device_order,
 };
 use crate::archive::MxqPackArchive;
 use crate::error::{ExtRuntimeError, Result};
 use crate::pack_llm::m1_probe::{MockShard, mock_run_shard};
+use crate::pack_probe::probe_output_dma;
 
 const MARKER: u8 = 0xA5;
 
@@ -193,7 +194,7 @@ impl Session {
             for (idx, off) in self.offsets.iter().copied().enumerate() {
                 let sh = &wave[idx];
                 let mut raw = vec![0u8; sh.out_bytes];
-                dev.dma_read(sh.out_ddr_addr, &mut raw)?;
+                probe_output_dma(&self.keep, || Ok(dev.dma_read(sh.out_ddr_addr, &mut raw)?))?;
                 let ratio = self.last_ratios[idx];
                 verify(
                     sh,
@@ -206,7 +207,8 @@ impl Session {
         }
         if check != Check::No {
             for sh in wave {
-                dev.dma_write(sh.out_ddr_addr, &vec![MARKER; sh.out_bytes])?;
+                let marker = vec![MARKER; sh.out_bytes];
+                probe_output_dma(&self.keep, || Ok(dev.dma_write(sh.out_ddr_addr, &marker)?))?;
             }
         }
         let mut trace = ();
@@ -252,7 +254,6 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         let _ = self.finish();
-        let _ = &self.keep;
     }
 }
 
@@ -285,12 +286,31 @@ pub fn run_core_steps(
     num_banks: usize,
     timeout_ms: u32,
     steps: &[CoreStep],
+    on_step: impl FnMut(&CoreStepRecord) -> Result<()>,
+) -> Result<()> {
+    let mock = Arc::new(MockDevice::new());
+    run_core_steps_on(
+        mock, pack, name, backend, num_banks, timeout_ms, steps, on_step,
+    )
+}
+
+/// `run_core_steps` with the device that the `Mock` backend uses.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_core_steps_on(
+    mock_dev: Arc<MockDevice>,
+    pack: &Path,
+    name: &str,
+    backend: &PackBackend,
+    num_banks: usize,
+    timeout_ms: u32,
+    steps: &[CoreStep],
     mut on_step: impl FnMut(&CoreStepRecord) -> Result<()>,
 ) -> Result<()> {
     if steps.is_empty() {
         return Err(ExtRuntimeError::Validation("no steps".into()));
     }
     let reader = MxqPackArchive::open(pack)?;
+    check_lm_head_bank_spans(&reader, backend)?;
     check_pack_relocs(&reader, backend)?;
     let (x, reference, cpu) = with_cpu_sim_device_order(|| -> Result<_> {
         let mut alloc = BankAllocator::new(num_banks);
@@ -333,9 +353,8 @@ pub fn run_core_steps(
     let dev: Arc<dyn AriesDevice> = match backend {
         PackBackend::Device(path) => AriesRuntime::open_device(path)?.device().clone(),
         PackBackend::Mock => {
-            let m = Arc::new(MockDevice::new());
-            mock = Some(m.clone());
-            m
+            mock = Some(mock_dev.clone());
+            mock_dev
         }
         PackBackend::CpuSim => {
             return Err(ExtRuntimeError::Validation(
@@ -462,7 +481,12 @@ pub fn run_core_steps(
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::W6_FIXTURE_MXQ;
+    use super::super::{FEATURE_A16_S8S8_V1, FEATURE_BATCHED_GEMM_V1, FEATURE_W6_PLANES_V1};
     use super::*;
+    use crate::archive::{FLAG_HAS_A16_ACTIVATIONS, FLAG_HAS_BATCHED_PREFILL};
+    use crate::pack_qwen::tests::{SynthEntry, TempPack, write_synthetic_pack_full};
+    use crate::schema::ArchFamily;
 
     #[test]
     fn step_lines_parse_or_are_refused() {
@@ -478,5 +502,91 @@ mod tests {
         ] {
             assert!(CoreStep::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    /// A Qwen3 pack whose projection `p` has the same single-core program on each of the eight cores.
+    fn eight_core_pack() -> TempPack {
+        let entries: Vec<_> = (0..LOCAL_CORES.len())
+            .map(|i| SynthEntry::mxq(format!("p_s{i}.mxq"), W6_FIXTURE_MXQ.to_vec()))
+            .collect();
+        write_synthetic_pack_full(
+            ArchFamily::Qwen3,
+            serde_json::json!({
+                "model_type": "qwen3", "hidden_size": 256, "intermediate_size": 256,
+                "num_hidden_layers": 1, "num_attention_heads": 2, "num_key_value_heads": 2,
+                "head_dim": 128, "vocab_size": 256, "rope_theta": 1000000.0,
+                "rms_norm_eps": 1e-6, "eos_token_id": [255]
+            }),
+            false,
+            None,
+            &entries,
+            &[
+                FEATURE_A16_S8S8_V1,
+                FEATURE_BATCHED_GEMM_V1,
+                FEATURE_W6_PLANES_V1,
+            ],
+            FLAG_HAS_A16_ACTIVATIONS | FLAG_HAS_BATCHED_PREFILL,
+        )
+    }
+
+    #[test]
+    fn steps_run_check_every_output_and_free_the_card() {
+        let pack = eight_core_pack();
+        let mock = Arc::new(MockDevice::with_strict_dma());
+        let steps = ["idle||0.01", "two|0,1|0.05", "all|0,1,2,3,4,5,6,7|0.05"]
+            .map(|l| CoreStep::parse(l).unwrap());
+        let mut seen = Vec::new();
+        run_core_steps_on(
+            mock.clone(),
+            &pack.0,
+            "p",
+            &PackBackend::Mock,
+            4,
+            1000,
+            &steps,
+            |r| {
+                seen.push((r.cores.clone(), r.checked, r.dispatches));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!((seen[0].0.len(), seen[0].1, seen[0].2), (0, 0, 0));
+        assert_eq!((&seen[1].0[..], seen[1].1), (&[1, 6][..], 3));
+        assert_eq!((seen[2].0.len(), seen[2].1), (8, 3));
+        assert!(seen[1].2 >= 2 && seen[2].2 >= 2, "{seen:?}");
+        assert_eq!(mock.active_ddr_allocations(), 0);
+        mock.lock_cores(CoreSelection::all(), LockCoreMode::All)
+            .expect("the run unlocked the cores");
+    }
+
+    /// The first transfer after the idle step is the marker write. When its DMA cannot be stopped,
+    /// nothing it may still write to is freed.
+    #[test]
+    fn a_marker_write_that_cannot_be_stopped_keeps_the_memory() {
+        let pack = eight_core_pack();
+        let mock = Arc::new(MockDevice::with_strict_dma());
+        let steps = ["idle||0.01", "one|0|0.01"].map(|l| CoreStep::parse(l).unwrap());
+        let mut frees = 0;
+        let err = run_core_steps_on(
+            mock.clone(),
+            &pack.0,
+            "p",
+            &PackBackend::Mock,
+            4,
+            1000,
+            &steps,
+            |_| {
+                frees = mock.stats().ddr_free_count;
+                mock.fail_next_dma_stop();
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, ExtRuntimeError::Ioctl(e) if e.dma_uncertain()),
+            "{err}"
+        );
+        assert_eq!(mock.stats().ddr_free_count, frees, "freed under a transfer");
+        assert!(mock.active_ddr_allocations() > 0);
     }
 }

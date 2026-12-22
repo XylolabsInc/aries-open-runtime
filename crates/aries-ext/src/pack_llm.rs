@@ -23162,8 +23162,17 @@ pub(crate) mod tests {
             let step = [crate::CoreStep::parse("one|0|1").unwrap()];
             results.push((
                 "pack-cores",
-                crate::run_core_steps(&path, "none", &PackBackend::Mock, 4, 1000, &step, |_| Ok(()))
-                    .err(),
+                core_steps::run_core_steps_on(
+                    mock.clone(),
+                    &path,
+                    "none",
+                    &PackBackend::Mock,
+                    4,
+                    1000,
+                    &step,
+                    |_| Ok(()),
+                )
+                .err(),
             ));
             // The loader itself, on the bytes it would upload.
             let archive = MxqPackArchive::from_bytes(bytes).unwrap();
