@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use aries_ext::smolvla::{
-    ACTION_PAD, CHUNK, Linears, Observation, STEPS, SmolVla, Stats, seeded_noise,
+    ACTION_PAD, CHUNK, Linears, MAX_CAMERAS, MAX_FRAME, Observation, STEPS, SmolVla, Stats,
+    seeded_noise,
 };
 use aries_ext::{LinearsPack, PackBackend, PackLlmOptions};
 use aries_rt::tokenizer::SimpleTokenizer;
@@ -83,6 +84,45 @@ struct Request {
     state: Vec<f32>,
     #[serde(default)]
     noise: Option<PathBuf>,
+}
+
+/// What the policy needs from a request, read from its files.
+struct Input {
+    images: Vec<RgbImage>,
+    tokens: Vec<u32>,
+    noise: Vec<f32>,
+}
+
+impl Input {
+    fn read(request: &Request, tokenizer: &SimpleTokenizer, seed: u64) -> Result<Self, String> {
+        if request.images.len() > MAX_CAMERAS {
+            // `SmolVla::check` says the same; this keeps the extra files from being read.
+            return Err(format!(
+                "expected 1 to {MAX_CAMERAS} images, got {}",
+                request.images.len()
+            ));
+        }
+        let image = |p: &PathBuf| {
+            RgbImage::from_file_within(p, MAX_FRAME).map_err(|e| format!("{}: {e}", p.display()))
+        };
+        Ok(Self {
+            images: request.images.iter().map(image).collect::<Result<_, _>>()?,
+            tokens: SmolVla::tokens(tokenizer, &request.task).map_err(|e| e.to_string())?,
+            noise: match &request.noise {
+                Some(path) => floats(path, CHUNK * ACTION_PAD)?,
+                None => seeded_noise(seed, CHUNK * ACTION_PAD),
+            },
+        })
+    }
+
+    fn observation<'a>(&'a self, request: &'a Request) -> Observation<'a> {
+        Observation {
+            images: &self.images,
+            tokens: &self.tokens,
+            state: &request.state,
+            noise: &self.noise,
+        }
+    }
 }
 
 /// Counts the calls and, with `--record`, writes them in the format of `pack-linears --serve`:
@@ -184,12 +224,30 @@ pub fn run(args: &Args) -> Result<(), String> {
     else {
         return Err("smolvla needs --host, --tokenizer and --stats".into());
     };
-    // Everything the card does not need is read and checked first.
     let requests = requests(args)?;
     let policy = SmolVla::open(host).map_err(text)?;
     let tokenizer = SimpleTokenizer::from_hf_json(tokenizer)
         .map_err(|e| format!("{}: {e}", tokenizer.display()))?;
     let stats = Stats::open(stats).map_err(text)?;
+    // Every request is read and checked before the card is opened.
+    let read = |i: usize| -> Result<(String, Input), String> {
+        let request = &requests[i];
+        let id = request.id.clone().unwrap_or_else(|| i.to_string());
+        let input = Input::read(request, &tokenizer, args.seed.wrapping_add(i as u64))
+            .and_then(|input| {
+                policy
+                    .check(&input.observation(request), &stats, args.steps)
+                    .map_err(text)?;
+                Ok(input)
+            })
+            .map_err(|e| format!("request {id}: {e}"))?;
+        Ok((id, input))
+    };
+    for i in 0..requests.len() {
+        read(i)?;
+    }
+    SmolVla::check_pack(&LinearsPack::read_infos(&args.pack).map_err(text)?)
+        .map_err(|e| format!("{}: {e}", args.pack.display()))?;
     let mut out: Box<dyn Write> = match &args.out {
         Some(path) => Box::new(File::create(path).map_err(|e| format!("{}: {e}", path.display()))?),
         None => Box::new(std::io::stdout()),
@@ -206,29 +264,17 @@ pub fn run(args: &Args) -> Result<(), String> {
         calls: 0,
     };
     for (i, request) in requests.iter().enumerate() {
-        let id = request.id.clone().unwrap_or_else(|| i.to_string());
-        let fail = |e: String| format!("request {id}: {e}");
-        let images = request
-            .images
-            .iter()
-            .map(|p| RgbImage::from_file(p).map_err(|e| fail(format!("{}: {e}", p.display()))))
-            .collect::<Result<Vec<_>, _>>()?;
-        let noise = match &request.noise {
-            Some(path) => floats(path, CHUNK * ACTION_PAD).map_err(fail)?,
-            None => seeded_noise(args.seed.wrapping_add(i as u64), CHUNK * ACTION_PAD),
-        };
+        let (id, input) = read(i)?;
         let (calls, npu) = (linears.calls, linears.pack.npu_ns());
         let start = Instant::now();
-        let tokens = SmolVla::tokens(&tokenizer, &request.task).map_err(|e| fail(text(e)))?;
-        let observation = Observation {
-            images: &images,
-            tokens: &tokens,
-            state: &request.state,
-            noise: &noise,
-        };
         let actions = policy
-            .infer(&mut linears, &observation, &stats, args.steps)
-            .map_err(|e| fail(text(e)))?;
+            .infer(
+                &mut linears,
+                &input.observation(request),
+                &stats,
+                args.steps,
+            )
+            .map_err(|e| format!("request {id}: {e}"))?;
         let (total, t) = (start.elapsed().as_secs_f64(), actions.timing);
         eprintln!(
             "{id}: {total:.3} s: vision {:.3}, prefix {:.3}, expert {:.3}; linear layers {:.3} (NPU {:.3}), host math {:.3} ({} calls)",
