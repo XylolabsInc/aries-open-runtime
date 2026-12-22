@@ -18,6 +18,9 @@ use std::time::Instant;
 
 const DEFAULT_CLIP_MEAN: [f32; 3] = [0.481_454_66, 0.457_827_5, 0.408_210_73];
 const DEFAULT_CLIP_STD: [f32; 3] = [0.268_629_54, 0.261_302_6, 0.275_777_1];
+const PNG_MAGIC: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+const JPEG_MAGIC: [u8; 3] = [0xFF, 0xD8, 0xFF];
+const MAX_IMAGE_DIM: usize = 16_384;
 
 fn invalid(msg: impl Into<String>) -> RuntimeError {
     RuntimeError::InvalidConfig(msg.into())
@@ -70,9 +73,17 @@ impl RgbImage {
         }
     }
 
-    /// Load a binary PPM (`P6`) or uncompressed 24/32-bit BMP image from disk.
+    /// Load a PNG, JPEG, binary PPM (`P6`), or uncompressed 24/32-bit BMP image from disk.
+    ///
+    /// Format is detected from magic bytes. EXIF orientation is not applied.
     pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self> {
         let bytes = std::fs::read(path.as_ref())?;
+        if bytes.starts_with(&PNG_MAGIC) {
+            return Self::from_png(&bytes);
+        }
+        if bytes.starts_with(&JPEG_MAGIC) {
+            return Self::from_jpeg(&bytes);
+        }
         if bytes.starts_with(b"P6") {
             return Self::from_ppm(&bytes);
         }
@@ -80,9 +91,212 @@ impl RgbImage {
             return Self::from_bmp(&bytes);
         }
         Err(invalid(format!(
-            "unsupported image format for '{}' (supported: P6 .ppm, uncompressed 24/32-bit .bmp)",
+            "unsupported image format for '{}' (supported: .png, .jpg/.jpeg, P6 .ppm, uncompressed 24/32-bit .bmp)",
             path.as_ref().display()
         )))
+    }
+
+    /// Parse a PNG image buffer into 8-bit RGB.
+    ///
+    /// Expands palette and 1-, 2-, and 4-bit grayscale inputs to 8 bits, replicates grayscale
+    /// to RGB, drops alpha without blending, and uses the default image for animated PNGs.
+    /// Rejects 16-bit PNGs. EXIF orientation is not applied.
+    pub fn from_png(bytes: &[u8]) -> Result<Self> {
+        let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+        decoder.set_transformations(png::Transformations::EXPAND);
+        let mut reader = decoder
+            .read_info()
+            .map_err(|e| invalid(format!("PNG decode failed: {e}")))?;
+
+        let info = reader.info();
+        let width = usize::try_from(info.width).map_err(|_| invalid("PNG dimensions overflow"))?;
+        let height =
+            usize::try_from(info.height).map_err(|_| invalid("PNG dimensions overflow"))?;
+        if width == 0 || height == 0 {
+            return Err(invalid(format!("invalid PNG dimensions {width}x{height}")));
+        }
+        if width > MAX_IMAGE_DIM || height > MAX_IMAGE_DIM {
+            return Err(invalid(format!(
+                "PNG dimensions {width}x{height} exceed limit {MAX_IMAGE_DIM}x{MAX_IMAGE_DIM}"
+            )));
+        }
+        if info.bit_depth == png::BitDepth::Sixteen {
+            return Err(invalid("unsupported 16-bit PNG image"));
+        }
+
+        let (out_color, out_depth) = reader.output_color_type();
+        if out_depth != png::BitDepth::Eight {
+            return Err(invalid(format!(
+                "unsupported PNG output bit depth: {out_depth:?}"
+            )));
+        }
+        let channels = match out_color {
+            png::ColorType::Grayscale => 1usize,
+            png::ColorType::GrayscaleAlpha => 2,
+            png::ColorType::Rgb => 3,
+            png::ColorType::Rgba => 4,
+            png::ColorType::Indexed => {
+                return Err(invalid("PNG decode failed: indexed color was not expanded"));
+            }
+        };
+        let pixel_count = width
+            .checked_mul(height)
+            .ok_or_else(|| invalid("PNG dimensions overflow"))?;
+        let expected_raw = pixel_count
+            .checked_mul(channels)
+            .ok_or_else(|| invalid("PNG dimensions overflow"))?;
+        let expected_rgb = pixel_count
+            .checked_mul(3)
+            .ok_or_else(|| invalid("PNG dimensions overflow"))?;
+        let max_buf = MAX_IMAGE_DIM
+            .checked_mul(MAX_IMAGE_DIM)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| invalid("PNG dimensions overflow"))?;
+        let buf_size = reader
+            .output_buffer_size()
+            .ok_or_else(|| invalid("PNG output buffer size overflow"))?;
+        if buf_size < expected_raw || buf_size > max_buf {
+            return Err(invalid(format!(
+                "PNG decode failed: unexpected output buffer size {buf_size} for {width}x{height}"
+            )));
+        }
+
+        let mut raw = vec![0u8; buf_size];
+        let frame = reader
+            .next_frame(&mut raw)
+            .map_err(|e| invalid(format!("PNG decode failed: {e}")))?;
+        let frame_w =
+            usize::try_from(frame.width).map_err(|_| invalid("PNG frame dimensions overflow"))?;
+        let frame_h =
+            usize::try_from(frame.height).map_err(|_| invalid("PNG frame dimensions overflow"))?;
+        if frame_w != width || frame_h != height {
+            return Err(invalid(format!(
+                "PNG decode failed: frame dimensions {frame_w}x{frame_h} do not match header {width}x{height}"
+            )));
+        }
+        if frame.bit_depth != png::BitDepth::Eight {
+            return Err(invalid(format!(
+                "unsupported PNG frame bit depth: {:?}",
+                frame.bit_depth
+            )));
+        }
+        if frame.color_type != out_color {
+            return Err(invalid(format!(
+                "PNG decode failed: unexpected frame color type {:?}",
+                frame.color_type
+            )));
+        }
+        let frame_len = frame.buffer_size();
+        if frame_len != expected_raw || frame_len > raw.len() {
+            return Err(invalid(format!(
+                "PNG decode failed: expected {expected_raw} bytes, got {frame_len}"
+            )));
+        }
+
+        let rgb = match out_color {
+            png::ColorType::Rgb => {
+                raw.truncate(expected_rgb);
+                raw
+            }
+            png::ColorType::Rgba => {
+                let mut out = Vec::with_capacity(expected_rgb);
+                for px in raw[..frame_len].as_chunks::<4>().0 {
+                    out.extend_from_slice(&px[..3]);
+                }
+                out
+            }
+            png::ColorType::Grayscale => {
+                let mut out = Vec::with_capacity(expected_rgb);
+                for &g in &raw[..frame_len] {
+                    out.extend_from_slice(&[g, g, g]);
+                }
+                out
+            }
+            png::ColorType::GrayscaleAlpha => {
+                let mut out = Vec::with_capacity(expected_rgb);
+                for px in raw[..frame_len].as_chunks::<2>().0 {
+                    out.extend_from_slice(&[px[0], px[0], px[0]]);
+                }
+                out
+            }
+            png::ColorType::Indexed => {
+                return Err(invalid("PNG decode failed: indexed color was not expanded"));
+            }
+        };
+        Self::new(width, height, rgb)
+    }
+
+    /// Parse a JPEG image buffer into 8-bit RGB.
+    ///
+    /// Decodes color and grayscale images to RGB and rejects CMYK and YCCK inputs.
+    /// EXIF orientation is not applied.
+    pub fn from_jpeg(bytes: &[u8]) -> Result<Self> {
+        use zune_jpeg::JpegDecoder;
+        use zune_jpeg::zune_core::bytestream::ZCursor;
+        use zune_jpeg::zune_core::colorspace::ColorSpace;
+        use zune_jpeg::zune_core::options::DecoderOptions;
+
+        let options = DecoderOptions::default()
+            .set_max_width(MAX_IMAGE_DIM)
+            .set_max_height(MAX_IMAGE_DIM)
+            // without it a cut-off file decodes with the missing part filled in
+            .set_strict_mode(true)
+            .jpeg_set_out_colorspace(ColorSpace::RGB);
+        let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), options);
+        decoder
+            .decode_headers()
+            .map_err(|e| invalid(format!("JPEG decode failed: {e}")))?;
+        let info = decoder
+            .info()
+            .ok_or_else(|| invalid("JPEG decode failed: missing image info"))?;
+        let width = usize::from(info.width);
+        let height = usize::from(info.height);
+        if width == 0 || height == 0 {
+            return Err(invalid(format!("invalid JPEG dimensions {width}x{height}")));
+        }
+        if width > MAX_IMAGE_DIM || height > MAX_IMAGE_DIM {
+            return Err(invalid(format!(
+                "JPEG dimensions {width}x{height} exceed limit {MAX_IMAGE_DIM}x{MAX_IMAGE_DIM}"
+            )));
+        }
+        if matches!(
+            decoder.input_colorspace(),
+            Some(ColorSpace::CMYK | ColorSpace::YCCK)
+        ) || info.components == 4
+        {
+            return Err(invalid("unsupported JPEG colorspace (CMYK/YCCK)"));
+        }
+        if info.components != 1 && info.components != 3 {
+            return Err(invalid(format!(
+                "unsupported JPEG component count {}",
+                info.components
+            )));
+        }
+        let pixel_count = width
+            .checked_mul(height)
+            .ok_or_else(|| invalid("JPEG dimensions overflow"))?;
+        let expected_rgb = pixel_count
+            .checked_mul(3)
+            .ok_or_else(|| invalid("JPEG dimensions overflow"))?;
+
+        let pixels = decoder
+            .decode()
+            .map_err(|e| invalid(format!("JPEG decode failed: {e}")))?;
+        let rgb = if pixels.len() == expected_rgb {
+            pixels
+        } else if info.components == 1 && pixels.len() == pixel_count {
+            let mut out = Vec::with_capacity(expected_rgb);
+            for y in pixels {
+                out.extend_from_slice(&[y, y, y]);
+            }
+            out
+        } else {
+            return Err(invalid(format!(
+                "JPEG decode failed: unexpected output length {} for {width}x{height}",
+                pixels.len()
+            )));
+        };
+        Self::new(width, height, rgb)
     }
 
     /// Parse a binary PPM (`P6`) image buffer.
@@ -659,5 +873,390 @@ mod tests {
         }
         assert!((act.unnormalized[6] - 1.0).abs() < 0.01);
         assert!(dec.decode_tokens(&[0; 7]).is_err());
+    }
+
+    fn encode_test_png(
+        width: u32,
+        height: u32,
+        color: png::ColorType,
+        depth: png::BitDepth,
+        data: &[u8],
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut out, width, height);
+            encoder.set_color(color);
+            encoder.set_depth(depth);
+            let mut writer = encoder.write_header().expect("png header");
+            writer.write_image_data(data).expect("png data");
+            writer.finish().expect("png finish");
+        }
+        out
+    }
+
+    fn png_crc32(chunk_type: &[u8; 4], payload: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in chunk_type.iter().chain(payload.iter()) {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                if crc & 1 != 0 {
+                    crc = (crc >> 1) ^ 0xEDB8_8320;
+                } else {
+                    crc >>= 1;
+                }
+            }
+        }
+        !crc
+    }
+
+    fn push_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], payload: &[u8]) {
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(chunk_type);
+        out.extend_from_slice(payload);
+        out.extend_from_slice(&png_crc32(chunk_type, payload).to_be_bytes());
+    }
+
+    /// Minimal valid 1x1 baseline grayscale JPEG (level-shifted DC 0 => pixel 128).
+    fn minimal_1x1_gray_jpeg() -> Vec<u8> {
+        let mut out = Vec::new();
+        // SOI + JFIF APP0
+        out.extend_from_slice(&[
+            0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01, 0x01, 0x00,
+            0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
+        ]);
+        // DQT table 0 (8-bit, all 1s)
+        out.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x43, 0x00]);
+        out.extend_from_slice(&[1u8; 64]);
+        // SOF0: 8-bit, 1x1, 1 component (id=1, 1x1, qtable=0)
+        out.extend_from_slice(&[
+            0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00,
+        ]);
+        // DHT DC table 0: 1 code of length 1 (bit '0' => symbol 0x00)
+        out.extend_from_slice(&[
+            0xFF, 0xC4, 0x00, 0x14, 0x00, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00,
+        ]);
+        // DHT AC table 0: 1 code of length 1 (bit '0' => symbol 0x00 EOB)
+        out.extend_from_slice(&[
+            0xFF, 0xC4, 0x00, 0x14, 0x10, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00,
+        ]);
+        // SOS: 1 component (id=1, td=0, ta=0), Ss=0, Se=63, Ah=0, Al=0
+        out.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00]);
+        // Scan data: DC=0 ('0'), AC=EOB ('0'), 6 padding '1' bits => 0x3F; then EOI
+        out.extend_from_slice(&[0x3F, 0xFF, 0xD9]);
+        out
+    }
+
+    #[test]
+    fn png_formats_and_16bit_rejection() {
+        // RGB8
+        let rgb = encode_test_png(
+            2,
+            1,
+            png::ColorType::Rgb,
+            png::BitDepth::Eight,
+            &[10, 20, 30, 40, 50, 60],
+        );
+        let img = RgbImage::from_png(&rgb).expect("rgb8 png");
+        assert_eq!((img.width, img.height), (2, 1));
+        assert_eq!(img.data, [10, 20, 30, 40, 50, 60]);
+
+        // RGBA8 drops alpha without blending
+        let rgba = encode_test_png(
+            2,
+            1,
+            png::ColorType::Rgba,
+            png::BitDepth::Eight,
+            &[11, 22, 33, 0, 44, 55, 66, 128],
+        );
+        let img = RgbImage::from_png(&rgba).expect("rgba8 png");
+        assert_eq!(img.data, [11, 22, 33, 44, 55, 66]);
+
+        // Grayscale 8-bit -> R = G = B
+        let gray8 = encode_test_png(
+            2,
+            1,
+            png::ColorType::Grayscale,
+            png::BitDepth::Eight,
+            &[7, 200],
+        );
+        let img = RgbImage::from_png(&gray8).expect("gray8 png");
+        assert_eq!(img.data, [7, 7, 7, 200, 200, 200]);
+
+        // GrayscaleAlpha 8-bit -> R = G = B, alpha dropped
+        let ga8 = encode_test_png(
+            2,
+            1,
+            png::ColorType::GrayscaleAlpha,
+            png::BitDepth::Eight,
+            &[90, 0, 180, 255],
+        );
+        let img = RgbImage::from_png(&ga8).expect("gray-alpha8 png");
+        assert_eq!(img.data, [90, 90, 90, 180, 180, 180]);
+
+        // 1-bit grayscale expands to 0 and 255
+        let gray1 = encode_test_png(
+            2,
+            1,
+            png::ColorType::Grayscale,
+            png::BitDepth::One,
+            &[0b1000_0000],
+        );
+        let img = RgbImage::from_png(&gray1).expect("gray1 png");
+        assert_eq!(img.data, [255, 255, 255, 0, 0, 0]);
+
+        // 16-bit PNG is refused
+        let rgb16 = encode_test_png(
+            1,
+            1,
+            png::ColorType::Rgb,
+            png::BitDepth::Sixteen,
+            &[0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC],
+        );
+        let err = RgbImage::from_png(&rgb16).expect_err("16-bit png must fail");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("PNG") && msg.contains("16-bit"),
+            "unexpected error: {msg}"
+        );
+    }
+
+    #[test]
+    fn from_file_detects_magic_bytes() {
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+
+        let png_path = dir.join(format!("aries_rt_magic_png_{pid}.bin"));
+        let jpg_path = dir.join(format!("aries_rt_magic_jpg_{pid}.bin"));
+        let ppm_path = dir.join(format!("aries_rt_magic_ppm_{pid}.bin"));
+        let bad_path = dir.join(format!("aries_rt_magic_bad_{pid}.bin"));
+
+        let png_bytes = encode_test_png(
+            1,
+            1,
+            png::ColorType::Rgb,
+            png::BitDepth::Eight,
+            &[12, 34, 56],
+        );
+        let jpg_bytes = minimal_1x1_gray_jpeg();
+        let ppm_bytes = b"P6\n1 1\n255\n\x01\x02\x03";
+
+        std::fs::write(&png_path, &png_bytes).expect("write png");
+        std::fs::write(&jpg_path, &jpg_bytes).expect("write jpg");
+        std::fs::write(&ppm_path, ppm_bytes).expect("write ppm");
+        std::fs::write(&bad_path, b"NOT_AN_IMAGE").expect("write bad");
+
+        let png_img = RgbImage::from_file(&png_path).expect("from_file png");
+        assert_eq!((png_img.width, png_img.height), (1, 1));
+        assert_eq!(png_img.data, [12, 34, 56]);
+
+        let jpg_img = RgbImage::from_file(&jpg_path).expect("from_file jpg");
+        assert_eq!((jpg_img.width, jpg_img.height), (1, 1));
+        assert_eq!(jpg_img.data.len(), 3);
+        assert_eq!(jpg_img.data[0], jpg_img.data[1]);
+        assert_eq!(jpg_img.data[1], jpg_img.data[2]);
+
+        let ppm_img = RgbImage::from_file(&ppm_path).expect("from_file ppm");
+        assert_eq!(ppm_img.data, [1, 2, 3]);
+
+        let err = RgbImage::from_file(&bad_path).expect_err("unknown magic must fail");
+        let msg = err.to_string();
+        assert!(
+            msg.contains(".png") && msg.contains(".jpg"),
+            "unexpected error: {msg}"
+        );
+
+        let _ = std::fs::remove_file(&png_path);
+        let _ = std::fs::remove_file(&jpg_path);
+        let _ = std::fs::remove_file(&ppm_path);
+        let _ = std::fs::remove_file(&bad_path);
+    }
+
+    #[test]
+    fn truncated_png_and_jpeg_fail() {
+        let png_bytes = encode_test_png(
+            4,
+            4,
+            png::ColorType::Rgb,
+            png::BitDepth::Eight,
+            &[42u8; 4 * 4 * 3],
+        );
+        let png_err = RgbImage::from_png(&png_bytes[..png_bytes.len() / 2])
+            .expect_err("truncated png must fail");
+        assert!(
+            png_err.to_string().contains("PNG"),
+            "unexpected error: {png_err}"
+        );
+
+        let jpg_bytes = minimal_1x1_gray_jpeg();
+        let jpg_err = RgbImage::from_jpeg(&jpg_bytes[..jpg_bytes.len() - 3])
+            .expect_err("truncated jpeg must fail");
+        assert!(
+            jpg_err.to_string().contains("JPEG"),
+            "unexpected error: {jpg_err}"
+        );
+
+        let hdr_err = RgbImage::from_jpeg(&[0xFF, 0xD8, 0xFF, 0xE0, 0x00])
+            .expect_err("truncated jpeg header must fail");
+        assert!(
+            hdr_err.to_string().contains("JPEG"),
+            "unexpected error: {hdr_err}"
+        );
+    }
+
+    #[test]
+    fn oversized_png_header_is_refused() {
+        // 1) Valid IHDR claiming 100000x100000 followed by an empty IDAT chunk (refused before alloc)
+        let mut huge = PNG_MAGIC.to_vec();
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&100_000u32.to_be_bytes());
+        ihdr.extend_from_slice(&100_000u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]); // 8-bit RGB, standard deflate/filter/non-interlaced
+        push_png_chunk(&mut huge, b"IHDR", &ihdr);
+        push_png_chunk(&mut huge, b"IDAT", &[]);
+        push_png_chunk(&mut huge, b"IEND", &[]);
+
+        let err = RgbImage::from_png(&huge).expect_err("huge PNG header must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("PNG"), "unexpected error: {msg}");
+
+        // 2) Valid encoded PNG just above the 16384 limit
+        let over_width = encode_test_png(
+            (MAX_IMAGE_DIM + 1) as u32,
+            1,
+            png::ColorType::Grayscale,
+            png::BitDepth::Eight,
+            &[0u8; MAX_IMAGE_DIM + 1],
+        );
+        let err = RgbImage::from_png(&over_width).expect_err("width > 16384 must fail");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("PNG") && msg.contains("16384"),
+            "unexpected error: {msg}"
+        );
+    }
+
+    #[test]
+    fn cmyk_jpeg_is_refused() {
+        let mut out = Vec::new();
+        out.extend_from_slice(&[0xFF, 0xD8]);
+        out.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x43, 0x00]);
+        out.extend_from_slice(&[1u8; 64]);
+        // SOF0: 8-bit, 1x1, 4 components (CMYK)
+        out.extend_from_slice(&[
+            0xFF, 0xC0, 0x00, 0x14, 0x08, 0x00, 0x01, 0x00, 0x01, 0x04, 0x01, 0x11, 0x00, 0x02,
+            0x11, 0x00, 0x03, 0x11, 0x00, 0x04, 0x11, 0x00,
+        ]);
+        out.extend_from_slice(&[
+            0xFF, 0xC4, 0x00, 0x14, 0x00, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00,
+        ]);
+        out.extend_from_slice(&[
+            0xFF, 0xC4, 0x00, 0x14, 0x10, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00,
+        ]);
+        out.extend_from_slice(&[
+            0xFF, 0xDA, 0x00, 0x0E, 0x04, 0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00,
+            0x3F, 0x00,
+        ]);
+        out.extend_from_slice(&[0x00, 0xFF, 0xD9]);
+
+        let err = RgbImage::from_jpeg(&out).expect_err("CMYK JPEG must fail");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("JPEG") && msg.contains("CMYK"),
+            "unexpected error: {msg}"
+        );
+    }
+
+    #[test]
+    fn reference_images_match_pillow() {
+        #[derive(Deserialize)]
+        struct ImageRefEntry {
+            file: String,
+            width: usize,
+            height: usize,
+        }
+
+        let ref_dir = match std::env::var("ARIES_IMAGE_REFS") {
+            Ok(v) if !v.is_empty() => std::path::PathBuf::from(v),
+            _ => return,
+        };
+        let manifest_path = ref_dir.join("image_refs.json");
+        let manifest_bytes = std::fs::read(&manifest_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", manifest_path.display()));
+        let entries: Vec<ImageRefEntry> = serde_json::from_slice(&manifest_bytes)
+            .unwrap_or_else(|e| panic!("failed to parse {}: {e}", manifest_path.display()));
+        assert!(!entries.is_empty(), "image_refs.json must not be empty");
+
+        for entry in entries {
+            let img_path = ref_dir.join(&entry.file);
+            let rgb_path = ref_dir.join(format!("{}.rgb", entry.file));
+            let decoded = RgbImage::from_file(&img_path)
+                .unwrap_or_else(|e| panic!("failed to decode {}: {e}", entry.file));
+            assert_eq!(
+                (decoded.width, decoded.height),
+                (entry.width, entry.height),
+                "dimension mismatch for {}",
+                entry.file
+            );
+            let expected = std::fs::read(&rgb_path)
+                .unwrap_or_else(|e| panic!("failed to read {}: {e}", rgb_path.display()));
+            assert_eq!(
+                decoded.data.len(),
+                expected.len(),
+                "byte length mismatch for {}",
+                entry.file
+            );
+
+            // every cut-off copy is refused, as Pillow does
+            let whole = std::fs::read(&img_path).expect("reference file");
+            for keep in [whole.len() / 3, whole.len() / 2, whole.len() * 9 / 10] {
+                let cut = if entry.file.ends_with(".png") {
+                    RgbImage::from_png(&whole[..keep])
+                } else {
+                    RgbImage::from_jpeg(&whole[..keep])
+                };
+                assert!(
+                    cut.is_err(),
+                    "{} cut to {keep} bytes was accepted",
+                    entry.file
+                );
+            }
+
+            let lower = entry.file.to_ascii_lowercase();
+            if lower.ends_with(".png") {
+                assert_eq!(
+                    decoded.data, expected,
+                    "PNG pixel mismatch for {}",
+                    entry.file
+                );
+            } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+                let mut max_diff = 0u8;
+                let mut sum_diff = 0u64;
+                for (&a, &b) in decoded.data.iter().zip(expected.iter()) {
+                    let diff = a.abs_diff(b);
+                    if diff > max_diff {
+                        max_diff = diff;
+                    }
+                    sum_diff += u64::from(diff);
+                }
+                let mean_diff = if expected.is_empty() {
+                    0.0
+                } else {
+                    sum_diff as f64 / expected.len() as f64
+                };
+                println!(
+                    "JPEG {}: max_abs_diff={}, mean_abs_diff={:.4}",
+                    entry.file, max_diff, mean_diff
+                );
+                assert!(
+                    max_diff <= 8,
+                    "JPEG {} max absolute difference {} exceeds 8 (mean {:.4})",
+                    entry.file,
+                    max_diff,
+                    mean_diff
+                );
+            } else {
+                assert_eq!(decoded.data, expected, "pixel mismatch for {}", entry.file);
+            }
+        }
     }
 }
