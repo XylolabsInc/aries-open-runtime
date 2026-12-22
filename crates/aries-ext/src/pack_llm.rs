@@ -5428,6 +5428,10 @@ fn load_subgraph_archive(
 /// Refuse a subgraph whose address patches are not complete. A pack loader always moves its
 /// subgraphs, so one without any patch is refused too.
 fn check_subgraph_relocs(name: &str, archive: &MxqArchive, exec_mode: CoreMode) -> Result<()> {
+    #[cfg(test)]
+    if tests::SKIP_RELOC_CHECK.with(std::cell::Cell::get) {
+        return Ok(());
+    }
     match verify_archive(archive, exec_mode, GroupRule::FirstOfAddress) {
         Ok(Placement::Movable) => Ok(()),
         Ok(Placement::Fixed) => Err(ExtRuntimeError::Validation(format!(
@@ -5442,6 +5446,11 @@ fn check_subgraph_relocs(name: &str, archive: &MxqArchive, exec_mode: CoreMode) 
 /// uploads.
 pub(crate) fn check_pack_relocs(reader: &MxqPackArchive, backend: &PackBackend) -> Result<()> {
     if matches!(backend, PackBackend::CpuSim) {
+        return Ok(());
+    }
+    // Read here: the workers below have their own copy of the flag.
+    #[cfg(test)]
+    if tests::SKIP_RELOC_CHECK.with(std::cell::Cell::get) {
         return Ok(());
     }
     let entries: Vec<&str> = reader
@@ -19844,6 +19853,9 @@ pub(crate) mod tests {
         /// Make `build_synthetic_gemm_variants_global8_mxq` emit reloc patches for every address
         /// a stream holds (input, output, local streams), as compiled packs do.
         static SYNTH_FULL_RELOC: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+        /// Load without the relocation table check, for the tests of the refusals behind it.
+        pub(crate) static SKIP_RELOC_CHECK: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
         /// Let the tests that check the copy and trace logic past the IMEM-handoff refusal
         /// (tests only).
         pub(crate) static ALLOW_IMEM_HANDOFF: std::cell::Cell<bool> =
@@ -22386,12 +22398,11 @@ pub(crate) mod tests {
         assert!(LAST_SLOT_REFUSAL.with(|r| r.borrow_mut().take()).is_none());
     }
 
-    #[test]
-    fn second_slot_refuses_misbased_references() {
+    /// Load `pack` with two prefill slots. Without the relocation table check the load goes on
+    /// with one slot and this returns why; with it the load fails before any device memory.
+    fn two_slot_refusal(pack: &TempPack, check: bool) -> String {
         ALLOW_IMEM_HANDOFF.with(|f| f.set(true));
-        SYNTH_MISBASED_IN.with(|f| f.set(true));
-        let pack = synthetic_mxqv8_qwen3_pack_with(&[4, 8], false);
-        SYNTH_MISBASED_IN.with(|f| f.set(false));
+        SKIP_RELOC_CHECK.with(|f| f.set(!check));
         let mock = Arc::new(MockDevice::new());
         TEST_MOCK_DEVICE.with(|d| *d.borrow_mut() = Some(mock.clone()));
         let res = PackLlmRunner::load(
@@ -22404,9 +22415,42 @@ pub(crate) mod tests {
             },
         );
         TEST_MOCK_DEVICE.with(|d| *d.borrow_mut() = None);
-        let why = res.err().expect("must be refused").to_string();
+        SKIP_RELOC_CHECK.with(|f| f.set(false));
+        if check {
+            assert_eq!(mock.stats().ddr_alloc_count, 0);
+            return res.err().expect("must be refused").to_string();
+        }
+        assert!(
+            res.is_ok(),
+            "the projection keeps one slot; the load goes on"
+        );
+        LAST_SLOT_REFUSAL
+            .with(|r| r.borrow_mut().take())
+            .expect("a refusal")
+    }
+
+    #[test]
+    fn second_slot_refuses_misbased_references() {
+        SYNTH_MISBASED_IN.with(|f| f.set(true));
+        let pack = synthetic_mxqv8_qwen3_pack_with(&[4, 8], false);
+        SYNTH_MISBASED_IN.with(|f| f.set(false));
+        let why = two_slot_refusal(&pack, false);
+        assert!(why.contains("patched against"), "{why}");
+        let why = two_slot_refusal(&pack, true);
         assert!(why.contains("OutsideRegion"), "{why}");
-        assert_eq!(mock.stats().ddr_alloc_count, 0);
+    }
+
+    /// A copy whose input or output is not relocated by a MOVI patch is refused.
+    #[test]
+    fn second_slot_refuses_streams_without_io_relocation() {
+        SYNTH_FULL_RELOC.with(|f| f.set(false));
+        let pack = synthetic_mxqv8_qwen3_pack_with(&[4, 8], false);
+        SYNTH_FULL_RELOC.with(|f| f.set(true));
+        // The DMA trace sees the copy still reaching the slot-0 I/O.
+        let why = two_slot_refusal(&pack, false);
+        assert!(why.contains("expected the slot-1"), "{why}");
+        let why = two_slot_refusal(&pack, true);
+        assert!(why.contains("NotPatched"), "{why}");
     }
 
     /// An entry without a chunk list is checked against its stored checksum when it is read.
@@ -22527,30 +22571,6 @@ pub(crate) mod tests {
                 assert_eq!(mock.stats().ddr_alloc_count, 0, "{fault:?}");
             }
         }
-    }
-
-    /// A pack whose streams do not patch their input and output is refused before any device
-    /// memory is allocated, so no second-slot copy is ever made from it.
-    #[test]
-    fn streams_without_io_relocation_are_refused_at_load() {
-        SYNTH_FULL_RELOC.with(|f| f.set(false));
-        let pack = synthetic_mxqv8_qwen3_pack_with(&[4, 8], false);
-        SYNTH_FULL_RELOC.with(|f| f.set(true));
-        let mock = Arc::new(MockDevice::new());
-        TEST_MOCK_DEVICE.with(|d| *d.borrow_mut() = Some(mock.clone()));
-        let res = PackLlmRunner::load(
-            &pack.0,
-            PackLlmOptions {
-                backend: PackBackend::Mock,
-                max_seq_len: 32,
-                prefill_slots: 2,
-                ..PackLlmOptions::default()
-            },
-        );
-        TEST_MOCK_DEVICE.with(|d| *d.borrow_mut() = None);
-        let why = res.err().expect("must be refused").to_string();
-        assert!(why.contains("NotPatched"), "{why}");
-        assert_eq!(mock.stats().ddr_alloc_count, 0);
     }
 
     /// Without `dispatch_stats`, the report JSON keeps its previous fields.
@@ -25569,13 +25589,13 @@ pub(crate) mod tests {
         );
     }
 
-    /// W6 fixture written by the compiler (`aries-open-compiler`, `mxcc-sim` test
-    /// `write_runtime_cpu_sim_fixture`): a Single A16/O16 W6 GEMM with `K = 256`, `N = 128` and an
-    /// M=4 prefill variant, the f32 inputs, the planar M=4 input bytes and the `AriesVm` O16 codes.
     mod edit_patches {
         include!("../../aries-mxq/testdata/edit_patches.rs");
     }
 
+    /// W6 fixture written by the compiler (`aries-open-compiler`, `mxcc-sim` test
+    /// `write_runtime_cpu_sim_fixture`): a Single A16/O16 W6 GEMM with `K = 256`, `N = 128` and an
+    /// M=4 prefill variant, the f32 inputs, the planar M=4 input bytes and the `AriesVm` O16 codes.
     const W6_FIXTURE_MXQ: &[u8] = include_bytes!("../tests/fixtures/w6_k256_n128.mxq");
     const W6_FIXTURE_IO: &[u8] = include_bytes!("../tests/fixtures/w6_k256_n128.io");
 
