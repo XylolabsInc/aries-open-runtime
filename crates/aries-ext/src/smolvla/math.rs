@@ -434,6 +434,69 @@ mod tests {
     }
 
     #[test]
+    fn norms_do_not_hide_an_overflow() {
+        let (w, b) = (vec![1.5f32; 768], vec![0.25f32; 768]);
+        for level in supported_simd_levels() {
+            with_simd_level(level, || {
+                for big in [1e19, 3e19, 1e25, 1e37, f32::MAX, f32::INFINITY, f32::NAN] {
+                    for all in [false, true] {
+                        let mut x = seeded_noise(5, 768);
+                        x[100] = big;
+                        if all {
+                            (0..768).for_each(|i| x[i] = if i % 3 == 0 { -big } else { big });
+                        }
+                        let v: Vec<f64> = x.iter().map(|&v| v.into()).collect();
+                        let mean = v.iter().sum::<f64>() / 768.0;
+                        let var = v.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / 768.0;
+                        let square = v.iter().map(|v| v * v).sum::<f64>() / 768.0;
+                        let (mut layer, mut rms) = (x.clone(), x);
+                        layer_norm(&mut layer, &w, &b, 1e-6);
+                        rms_norm(&mut rms, &w, 1e-5);
+                        for (y, (center, spread, bias)) in
+                            [(layer, (mean, var, 0.25)), (rms, (0.0, square, 0.0))]
+                        {
+                            // Right against f64, or the next check stops the run.
+                            let right = y.iter().zip(&v).all(|(&y, v)| {
+                                let want = (v - center) / spread.sqrt() * 1.5 + bias;
+                                (f64::from(y) - want).abs() < 1e-4
+                            });
+                            let mut finite = true;
+                            check_finite(&y, &mut finite);
+                            assert!(right || !finite, "{level:?} {big} {all}");
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn a_bad_value_is_found_anywhere_in_a_long_array() {
+        for level in supported_simd_levels() {
+            with_simd_level(level, || {
+                for len in [1, 65_535, 65_537, 1024 * 3072] {
+                    let mut x = vec![f32::MAX; len];
+                    let ok = |x: &[f32]| {
+                        let mut finite = true;
+                        check_finite(x, &mut finite);
+                        finite
+                    };
+                    assert!(ok(&x));
+                    for at in [0, len / 2, 65_535, 65_536, len - 1] {
+                        for bad in [f32::NAN, -f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                            if at < len {
+                                x[at] = bad;
+                                assert!(!ok(&x), "{level:?} {len} {at} {bad}");
+                                x[at] = f32::MAX;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
     fn a_wide_image_is_padded_above_and_scaled() {
         // 2 x 4 white pixels in an 8 x 8 square: rows 4 to 7 are white, the rest is black.
         let x = patches((2, 4, &[255; 24]), 8, 4);
