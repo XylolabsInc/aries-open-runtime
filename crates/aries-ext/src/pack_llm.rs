@@ -1683,39 +1683,66 @@ struct LegacyBankSpanPack {
 const LEGACY_BANK_SPAN_PACKS: &[LegacyBankSpanPack] = &[
     LegacyBankSpanPack {
         name: "Xylolabs/Llama-3.1-8B-Instruct-Mobilint-ARIES/llama31_8b_w8a16_4core.mxqpack",
-        heads: &["1a99e959a21703c592a8d834bf3d457b2f08260ffcd7645bd3940dead13642b9"],
+        heads: &[
+            "1a99e959a21703c592a8d834bf3d457b2f08260ffcd7645bd3940dead13642b9",
+            "bb828751a80944fe4c817aef71862dec7412436f6e22c019bb6a6a3642553768",
+        ],
     },
     LegacyBankSpanPack {
         name: "Xylolabs/Llama-3.1-8B-Instruct-Mobilint-ARIES/w8a8/llama31_8b_w8a8_4core.mxqpack",
-        heads: &["ed931451bd81aa75a400f34aa7ea38a631bfb1b6dd60a322200add30538fd91b"],
+        heads: &[
+            "ed931451bd81aa75a400f34aa7ea38a631bfb1b6dd60a322200add30538fd91b",
+            "96211742e80647b298394f8da970105cfb7c08b2ebaee5df739f3432ad8152e5",
+        ],
     },
     LegacyBankSpanPack {
         name: "Xylolabs/Llama-3.2-1B-Instruct-Mobilint-ARIES/w8a8/llama32_1b_w8a8_4core.mxqpack",
-        heads: &["b38d5b34bb906c042e7c838861cda3823822b7ea641c4f3cb4f37efd7fe0a2e8"],
+        heads: &[
+            "b38d5b34bb906c042e7c838861cda3823822b7ea641c4f3cb4f37efd7fe0a2e8",
+            "3980a0e32918d756e5a2b25a227d28469587cc3cc244dd014263139ea642d162",
+        ],
     },
     LegacyBankSpanPack {
         name: "Xylolabs/Llama-3.2-3B-Instruct-Mobilint-ARIES/llama32_3b_w8a16_4core.mxqpack",
-        heads: &["5f02c79b7a695c8ac1ff91d43dcb989a28f1a8d1a98527e72452391b0f6de794"],
+        heads: &[
+            "5f02c79b7a695c8ac1ff91d43dcb989a28f1a8d1a98527e72452391b0f6de794",
+            "7c82efa3f249e4eef8a9ac0c29662cd02c2dc30b57da35b9b3e8b4f2a8bc3ef9",
+        ],
     },
     LegacyBankSpanPack {
         name: "Xylolabs/Qwen3-1.7B-Mobilint-ARIES/w8a8/qwen3_1p7b_w8a8_4core.mxqpack",
-        heads: &["eacd39d2cc717d5d869e17d24e1b55e9305b0df4d4b86ec974020057da37419e"],
+        heads: &[
+            "eacd39d2cc717d5d869e17d24e1b55e9305b0df4d4b86ec974020057da37419e",
+            "ee9d0f458e49460e1629f19b7d7fba40e7cc10f3e530a573dd117ade9e95ff78",
+        ],
     },
     LegacyBankSpanPack {
         name: "Xylolabs/Qwen3-4B-Mobilint-ARIES/qwen3_4b_w8a16_4core.mxqpack",
-        heads: &["6153f85f5cd54da3cbafb8c098ebcc8a2bc4f6145c65ce7250b09d728c21b8b7"],
+        heads: &[
+            "6153f85f5cd54da3cbafb8c098ebcc8a2bc4f6145c65ce7250b09d728c21b8b7",
+            "63c6626cc0ebb6a4e1d4c6cfee3122476d5a12e591cc18597147d069458d80af",
+        ],
     },
     LegacyBankSpanPack {
         name: "Xylolabs/Qwen3-4B-Mobilint-ARIES/w8a8/qwen3_4b_w8a8_4core.mxqpack",
-        heads: &["682b7d900f4121ef5e5a42c4efc804c0348b968b0c2cd32744835d8602cfb4c0"],
+        heads: &[
+            "682b7d900f4121ef5e5a42c4efc804c0348b968b0c2cd32744835d8602cfb4c0",
+            "08773f9f1facbdd4ee7f6bd4a87cbe7a007f00d4d7a3df6e6a9b0a66b7540644",
+        ],
     },
     LegacyBankSpanPack {
         name: "Xylolabs/Qwen3-8B-Mobilint-ARIES/qwen3_8b_w8a16_4core.mxqpack",
-        heads: &["2440bbc6cab1a2fb4013cd78d9ed1226c7340792a69599d3285fca6bd55b17cd"],
+        heads: &[
+            "2440bbc6cab1a2fb4013cd78d9ed1226c7340792a69599d3285fca6bd55b17cd",
+            "8fc6533d844a5c2c45910a365a632f94b4ed5e33d28b12675dd5a8540bee95e4",
+        ],
     },
     LegacyBankSpanPack {
         name: "Xylolabs/Qwen3-8B-Mobilint-ARIES/w8a8/qwen3_8b_w8a8_4core.mxqpack",
-        heads: &["5ee14a641ccaf26d0850fd72d111ee935a0b6f247ed454f276098b7dcaa9cfd4"],
+        heads: &[
+            "5ee14a641ccaf26d0850fd72d111ee935a0b6f247ed454f276098b7dcaa9cfd4",
+            "b81339eb5b5d339a0178ddfdbef48aa16cd74820dc6b77571b0d3262636d28bd",
+        ],
     },
 ];
 
