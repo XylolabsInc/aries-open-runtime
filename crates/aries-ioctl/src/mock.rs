@@ -151,6 +151,7 @@ struct MockState {
     registered: BTreeMap<u64, MockRegistration>,
     dma_dead: bool,
     dma_fault_after: Option<(usize, MockDmaFault)>,
+    bar4_batch_fault: bool,
     wait_for_dma: usize,
     #[cfg(test)]
     register_failures: std::collections::VecDeque<i32>,
@@ -234,6 +235,7 @@ impl MockDevice {
                 registered: BTreeMap::new(),
                 dma_dead: false,
                 dma_fault_after: None,
+                bar4_batch_fault: false,
                 wait_for_dma: 0,
                 #[cfg(test)]
                 register_failures: std::collections::VecDeque::new(),
@@ -322,6 +324,11 @@ impl MockDevice {
     /// Panic after starting the transfer following `jobs` submissions, leaving it in flight.
     pub fn panic_dma_after(&self, jobs: usize) {
         self.inject_dma_fault(jobs, MockDmaFault::Panic);
+    }
+
+    /// Fail the next batched BAR4 write after its first block. Other batches are declined.
+    pub fn fail_next_bar4_batch(&self) {
+        self.state.lock().expect("mock lock").bar4_batch_fault = true;
     }
 
     fn inject_dma_fault(&self, jobs: usize, fault: MockDmaFault) {
@@ -1124,6 +1131,17 @@ impl AriesDevice for MockDevice {
         let mut buf = [0u8; 4];
         st.mem.read(phys_off, &mut buf);
         Ok(u32::from_le_bytes(buf))
+    }
+
+    fn bar4_write_blocks_batch(&self, writes: &[(u64, &[u8])]) -> Result<bool> {
+        let mut st = self.state.lock().expect("mock lock");
+        if !std::mem::take(&mut st.bar4_batch_fault) {
+            return Ok(false);
+        }
+        if let Some(&(addr, block)) = writes.first() {
+            st.mem.write(addr, block);
+        }
+        Err(IoctlError::DeviceRemoved)
     }
 
     fn reg_write32(&self, phys_off: u64, val: u32) -> Result<()> {

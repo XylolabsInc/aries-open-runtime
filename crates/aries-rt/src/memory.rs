@@ -4049,6 +4049,13 @@ mod ping_pong_worker_tests {
             assert_eq!(mock.stats().infer_count, 1);
             assert_eq!(mock.stats().dma_inflight, 1);
             assert_eq!(mock.ddr_free_attempts(), 0);
+            assert!(
+                matches!(
+                    scheduler.acquire(CoreMode::Global8),
+                    Err(RuntimeError::Ioctl(IoctlError::CoreBusy))
+                ),
+                "the panicking worker released its cores"
+            );
             finished.send(()).unwrap();
         });
         finished_rx

@@ -3523,6 +3523,41 @@ mod tests {
     }
 
     #[test]
+    fn ping_pong_imem_recovers_after_a_batched_bar4_upload_fails() {
+        let raw = mxq_load_fault_fixture(write_relocatable_test_mxq);
+        let mock = Arc::new(MockDevice::new());
+        let tracker = memory::ImemTracker::new();
+        let [a, b] = [MODEL_A, MODEL_B].map(|marker| {
+            let tagged = tag_imem(&raw, marker);
+            let archive = aries_mxq::MxqArchive::parse(&tagged).unwrap();
+            let profile = Arc::new(StageProfile::default());
+            MxqMemoryPlan::load(
+                mock.clone(),
+                &archive,
+                CoreMode::Global8,
+                1,
+                &tracker,
+                profile,
+            )
+            .unwrap()
+        });
+        let activate = |plan: &MxqMemoryPlan, uid| {
+            let pool = plan.ping_pong_pool().unwrap();
+            pool.activate(mock.as_ref(), 0, uid, &tracker)
+        };
+        activate(&a, 1).unwrap();
+        mock.fail_next_bar4_batch();
+        activate(&b, 2).unwrap_err();
+        assert_eq!(
+            read_imem(&mock, 0)[0],
+            MODEL_B,
+            "the batch stopped half way"
+        );
+        activate(&a, 1).unwrap();
+        assert_eq!([0, 5].map(|core| read_imem(&mock, core)[0]), [MODEL_A; 2]);
+    }
+
+    #[test]
     fn multi_model_imem_switching_prevents_clobber() {
         let dir = std::env::temp_dir().join(format!("aries_multi_imem_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
