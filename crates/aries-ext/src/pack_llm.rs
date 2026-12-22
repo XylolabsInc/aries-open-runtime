@@ -107,7 +107,7 @@ const DMA_INIT_CHUNK_BYTES: usize = 32 * 1024 * 1024;
 /// Required I/O region alignment and separation for shared Bank-0 buffers (matches compiler
 /// Single MXQv7 4 KiB-aligned kind 1/2 I/O regions).
 const SHARED_IO_PAGE_ALIGN: usize = 4096;
-/// Per-core BAR4 IMEM window size (`0x1_xx80_0000` .. `0x1_xxc0_0000`, 4 MiB before RMI).
+/// Address gap between a core's IMEM and RMI in BAR4 (`0x1_xx80_0000` .. `0x1_xxc0_0000`, 4 MiB).
 const ARIES_IMEM_WINDOW_BYTES: usize = 4 * 1024 * 1024;
 
 /// Compile-time runtime package version and git commit recorded in runner logs and reports.
