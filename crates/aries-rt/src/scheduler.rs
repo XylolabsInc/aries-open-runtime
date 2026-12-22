@@ -8,20 +8,19 @@ use crate::memory::ScheduleTopology;
 use aries_ioctl::{AriesDevice, CoreLockGrant, CoreSelection, LockCoreMode};
 use aries_mxq::CoreMode;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Local compute core indices across both ARIES clusters (excluding global indices 0 and 5).
 pub const LOCAL_CORE_INDICES: [usize; 8] = [1, 2, 3, 4, 6, 7, 8, 9];
 
 /// RAII lease for locked ARIES compute cores; unlocks automatically on drop unless explicitly
-/// released or retained by a fault quarantine or an unconfirmed DMA stop.
+/// released or disarmed by a fault quarantine.
 pub struct CoreLease {
     device: Arc<dyn AriesDevice>,
     grant: CoreLockGrant,
     mode: CoreMode,
     dispatch: CoreSelection,
     primary_core: usize,
-    dma_uncertain: Option<Arc<AtomicBool>>,
     released: bool,
 }
 
@@ -76,12 +75,7 @@ impl CoreLease {
 
 impl Drop for CoreLease {
     fn drop(&mut self) {
-        if !self.released
-            && !self
-                .dma_uncertain
-                .as_ref()
-                .is_some_and(|flag| flag.load(Ordering::Acquire))
-        {
+        if !self.released {
             let _ = self.device.unlock_cores(self.grant.selection);
         }
     }
@@ -90,7 +84,6 @@ impl Drop for CoreLease {
 /// Core scheduler supporting `SingleCore`, `MultiCore`, `Global4`, and `Global8` modes.
 pub struct CoreScheduler {
     device: Arc<dyn AriesDevice>,
-    dma_uncertain: Option<Arc<AtomicBool>>,
     local_rr: AtomicUsize,
     cluster_rr: AtomicUsize,
 }
@@ -99,15 +92,9 @@ impl CoreScheduler {
     pub fn new(device: Arc<dyn AriesDevice>) -> Self {
         Self {
             device,
-            dma_uncertain: None,
             local_rr: AtomicUsize::new(0),
             cluster_rr: AtomicUsize::new(0),
         }
-    }
-
-    pub(crate) fn with_dma_fault_flag(mut self, flag: Arc<AtomicBool>) -> Self {
-        self.dma_uncertain = Some(flag);
-        self
     }
 
     /// Acquire the next available core or cluster replica matching `topology` using kernel-level
@@ -131,7 +118,6 @@ impl CoreScheduler {
                     mode,
                     dispatch,
                     primary_core: 0,
-                    dma_uncertain: self.dma_uncertain.clone(),
                     released: false,
                 })
             }
@@ -158,7 +144,6 @@ impl CoreScheduler {
                     mode,
                     dispatch: CoreSelection::single_core(primary_core),
                     primary_core,
-                    dma_uncertain: self.dma_uncertain.clone(),
                     released: false,
                 })
             }
@@ -182,7 +167,6 @@ impl CoreScheduler {
                     mode,
                     dispatch: CoreSelection::single_core(primary_core),
                     primary_core,
-                    dma_uncertain: self.dma_uncertain.clone(),
                     released: false,
                 })
             }
@@ -234,7 +218,6 @@ impl CoreScheduler {
                         mode,
                         dispatch: grant.selection,
                         primary_core: seq,
-                        dma_uncertain: self.dma_uncertain.clone(),
                         released: false,
                     });
                 }
@@ -248,7 +231,6 @@ impl CoreScheduler {
                     mode,
                     dispatch: grant.selection,
                     primary_core: picked,
-                    dma_uncertain: self.dma_uncertain.clone(),
                     released: false,
                 });
             }
@@ -277,7 +259,6 @@ impl CoreScheduler {
             mode,
             dispatch,
             primary_core,
-            dma_uncertain: self.dma_uncertain.clone(),
             released: false,
         })
     }

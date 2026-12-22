@@ -120,11 +120,7 @@ impl AriesRuntime {
     }
 
     pub fn from_device(device: Arc<dyn AriesDevice>) -> Self {
-        let fault_guard = Arc::new(DeviceFaultGuard::new());
-        let scheduler = Arc::new(
-            CoreScheduler::new(device.clone())
-                .with_dma_fault_flag(fault_guard.dma_uncertain_flag()),
-        );
+        let scheduler = Arc::new(CoreScheduler::new(device.clone()));
         let dma_pool = Arc::new(DmaBufferPool::new(32));
         let imem_tracker = Arc::new(ImemTracker::new());
         Self {
@@ -133,7 +129,7 @@ impl AriesRuntime {
             dma_pool,
             imem_tracker,
             profiler: None,
-            fault_guard,
+            fault_guard: Arc::new(DeviceFaultGuard::new()),
         }
     }
 
@@ -616,7 +612,7 @@ impl LoadedModel {
     }
 
     /// Acquire a session-scoped `CoreLease` to amortize `LOCK_CORES` / `UNLOCK_CORES` across an
-    /// autoregressive LLM/VLM decode loop. Releases its cores on drop unless a DMA stop is unconfirmed.
+    /// autoregressive LLM/VLM decode loop. Automatically unlocks on drop.
     pub fn acquire_session_lease(&self) -> Result<CoreLease> {
         self.fault_guard.check("acquire_session_lease")?;
         self.scheduler
