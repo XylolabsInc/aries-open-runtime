@@ -24,6 +24,9 @@ the `.mxqpack` bundles that
 builds for LLMs and ONNX graphs. The repository also has a C library
 (`libaries_open_rt`) and a trace profiler.
 
+Load only packs and model files from sources you trust: they contain
+instructions that the card runs.
+
 Without a card, `--mock` swaps in a software device that checks memory
 placement, DMA and scheduling but does not compute real outputs, and
 `--cpu-sim` (on `pack-llm` and `pack-onnx`) computes the NPU's results exactly
