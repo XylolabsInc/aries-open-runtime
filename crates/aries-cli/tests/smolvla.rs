@@ -134,7 +134,9 @@ fn a_file_missing_from_the_manifest_is_an_error() {
         let (code, error) = model.run("1,2", &[]);
         if file == "stats.json" {
             // It belongs to the user's robot.
-            assert!(code == 1 && parsed(&error), "{error}");
+            let (note, error) = error.split_once('\n').unwrap();
+            assert!(note.starts_with("note: stats.json is not listed"), "{note}");
+            assert!(code == 1 && parsed(error), "{error}");
         } else {
             let want = format!("{file} is not listed in");
             assert!(code == 1 && error.contains(&want), "{error}");
@@ -271,10 +273,106 @@ fn a_stopped_run_leaves_no_results() {
     assert_eq!(model.read("o.json"), b"old");
     let (code, error) = model.run("1,2", &["--out", "."]);
     assert!(code == 1 && error.contains("is a folder"), "{error}");
-    #[cfg(unix)]
-    {
-        let (code, error) = model.run("1,2", &["--out", "/dev/null"]);
-        assert!(code == 1 && parsed(&error), "{error}");
-        assert!(PathBuf::from("/dev/null").exists());
+    // A folder that does not exist is found at once.
+    let (code, error) = model.run("1,2", &["--out", "none/o.json"]);
+    assert!(code == 1 && error.contains("none/o.json: "), "{error}");
+    assert_eq!(model.read("o.json"), b"old");
+    // The temporary name counts as well.
+    model.write("d.json.partial", "an image");
+    let both = ["--out", "d.json", "--record", "d.json.partial"];
+    let image = ["--out", "d.json", "--image", "d.json.partial"];
+    for more in [&both, &image] {
+        let (code, error) = model.run("1,2", more);
+        assert!(code == 1 && error.contains("is used twice"), "{error}");
+        assert_eq!(model.read("d.json.partial"), b"an image");
     }
+}
+
+#[test]
+fn an_unreadable_request_line_does_not_cost_an_image() {
+    let model = Model::new("unread");
+    let run = |text: String| {
+        model.write("r.jsonl", text);
+        model.write("o.json", "old");
+        let mut command = Command::new(env!("CARGO_BIN_EXE_aries-rt"));
+        command
+            .current_dir(&model.0)
+            .args(["smolvla", "m.mxqpack", "--requests", "r.jsonl"]);
+        command.args([
+            "--host",
+            "host.safetensors",
+            "--tokenizer",
+            "tokenizer.json",
+        ]);
+        let out = command
+            .args(["--stats", "stats.json", "--out", "o.json"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success() && out.stdout.is_empty());
+        let error = String::from_utf8(out.stderr).unwrap();
+        (error, model.path("o.json").exists())
+    };
+    let line = |image: &str| {
+        json!({"task": "a", "images": [image], "state": [1.0, 2.0]}).to_string() + "\n"
+    };
+    // Named in a good line, in a broken one, and possibly in one with escapes.
+    let (error, kept) = run(line("o.json") + "{\n");
+    assert!(kept && error.contains("is used twice"), "{error}");
+    for broken in [
+        "{\"images\": [\"./o.json\"",
+        "{\"images\": [\"\\u006f.json\"",
+    ] {
+        let (error, kept) = run(line("a.ppm") + broken);
+        assert!(
+            kept && error.contains("line 2: ") && error.contains("left in place"),
+            "{error}"
+        );
+    }
+    // No line can name it: the old result goes.
+    let (error, kept) = run(line("a.ppm") + "{\n");
+    assert!(!kept && error.contains("r.jsonl line 2: "), "{error}");
+}
+
+/// `/dev/stdout` leads to the redirected file, which looks like an old result.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_stream_is_never_removed() {
+    use std::os::unix::fs::symlink;
+    let model = Model::new("stream");
+    symlink("/proc/self/fd/1", model.path("stdout")).unwrap();
+    symlink("stdout", model.path("stdout2")).unwrap();
+    for out in ["stdout", "stdout2", "/proc/self/fd/1", "/dev/null"] {
+        model.write("log", "earlier line\n");
+        let log = std::fs::File::options()
+            .append(true)
+            .open(model.path("log"))
+            .unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_aries-rt"));
+        command
+            .current_dir(&model.0)
+            .args(["smolvla", "m.mxqpack", "--task", "ab"]);
+        command.args([
+            "--host",
+            "host.safetensors",
+            "--tokenizer",
+            "tokenizer.json",
+        ]);
+        command.args([
+            "--stats",
+            "stats.json",
+            "--image",
+            "a.ppm",
+            "--state",
+            "1,2",
+        ]);
+        let status = command.args(["--out", out]).stdout(log).status().unwrap();
+        assert!(!status.success());
+        assert_eq!(model.read("log"), b"earlier line\n", "{out}");
+        assert!(model.path("stdout").is_symlink() && model.path("stdout2").is_symlink());
+    }
+    // A link to a plain file stays too; the file it leads to is an old result.
+    model.write("real", "old");
+    symlink("real", model.path("link")).unwrap();
+    assert_eq!(model.run("1,2", &["--out", "link"]).0, 1);
+    assert!(model.path("link").is_symlink() && !model.path("real").exists());
 }

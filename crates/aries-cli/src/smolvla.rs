@@ -175,94 +175,196 @@ fn floats(path: &Path, count: usize) -> Result<Vec<f32>, String> {
         .collect())
 }
 
-fn requests(args: &Args) -> Result<Vec<Request>, String> {
-    let Some(path) = &args.requests else {
-        return Ok(vec![Request {
-            id: None,
-            task: args.task.clone().unwrap_or_default(),
-            images: args.image.clone(),
-            state: args.state.clone(),
-            noise: args.noise.clone(),
-        }]);
-    };
-    let text =
-        std::fs::read_to_string(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
-    let lines = text
-        .lines()
-        .enumerate()
-        .filter(|(_, l)| !l.trim().is_empty());
-    let list: Vec<Request> = lines
-        .map(|(i, l)| {
-            serde_json::from_str(l).map_err(|e| format!("{} line {}: {e}", path.display(), i + 1))
-        })
-        .collect::<Result<_, _>>()?;
-    if list.is_empty() {
-        return Err(format!("{}: no requests", path.display()));
-    }
-    Ok(list)
+/// The requests of a run. After an error, `list` holds those that could be read.
+struct Requests {
+    list: Vec<Request>,
+    error: Option<String>,
+    /// Lines that could not be parsed: they may name files that are not in `list`.
+    unread: Vec<String>,
 }
 
-/// A result file. It is written under a temporary name and gets its own when the run succeeds, so
-/// that a file with the right name is always complete and from the last run.
-struct Output {
-    path: PathBuf,
-    /// `None` for a path that is not a plain file, such as `/dev/null`.
-    temp: Option<PathBuf>,
-    file: BufWriter<File>,
-}
-
-impl Output {
-    fn special(path: &Path) -> bool {
-        path.metadata().is_ok_and(|m| !m.is_file())
-    }
-
-    /// Remove the results of an earlier run, unless one of `paths` is also in `inputs`.
-    fn clear(paths: &[&PathBuf], inputs: &[&PathBuf]) -> Result<(), String> {
-        let fail = |path: &Path, what: &str| Err(format!("{}: {what}", path.display()));
-        for (i, path) in paths.iter().enumerate() {
-            if path.is_dir() {
-                return fail(path, "is a folder");
+impl Requests {
+    fn read(args: &Args) -> Self {
+        let mut requests = Self {
+            list: Vec::new(),
+            error: None,
+            unread: Vec::new(),
+        };
+        let Some(path) = &args.requests else {
+            if args.replay.is_none() {
+                requests.list.push(Request {
+                    id: None,
+                    task: args.task.clone().unwrap_or_default(),
+                    images: args.image.clone(),
+                    state: args.state.clone(),
+                    noise: args.noise.clone(),
+                });
             }
-            // By where they are and, for links, by what they lead to. A result may not exist yet.
-            let names = |path: &Path| {
-                let path = std::path::absolute(path).ok();
-                let place = path
-                    .as_deref()
-                    .and_then(|p| Some(p.parent()?.canonicalize().ok()?.join(p.file_name()?)));
-                [place, path.and_then(|p| p.canonicalize().ok())]
-            };
-            let own = names(path);
-            let same = |other: &&PathBuf| {
-                let other = names(other);
-                own.iter()
-                    .flatten()
-                    .any(|a| other.iter().flatten().any(|b| a == b))
-            };
-            if !Self::special(path) && (inputs.iter().any(same) || paths[..i].iter().any(same)) {
-                return fail(path, "is used twice, a result needs a file of its own");
+            return requests;
+        };
+        let text = match std::fs::read(path) {
+            Ok(raw) => String::from_utf8_lossy(&raw).into_owned(),
+            Err(e) => {
+                requests.error = Some(format!("reading {}: {e}", path.display()));
+                return requests;
+            }
+        };
+        for (i, line) in text
+            .lines()
+            .enumerate()
+            .filter(|(_, l)| !l.trim().is_empty())
+        {
+            match serde_json::from_str(line) {
+                Ok(request) => requests.list.push(request),
+                Err(e) => {
+                    let error = format!("{} line {}: {e}", path.display(), i + 1);
+                    requests.error.get_or_insert(error);
+                    requests.unread.push(line.to_owned());
+                }
             }
         }
-        for path in paths.iter().filter(|p| !Self::special(p)) {
+        if requests.list.is_empty() {
+            let error = format!("{}: no requests", path.display());
+            requests.error.get_or_insert(error);
+        }
+        requests
+    }
+
+    /// Whether a line that could not be parsed may name `path`.
+    fn may_name(&self, path: &Path) -> bool {
+        let name = path.file_name().map(|n| n.to_string_lossy());
+        // JSON can write any character as \u and four digits.
+        let named = |line: &String| {
+            line.contains("\\u") || name.as_ref().is_none_or(|n| line.contains(&**n))
+        };
+        self.unread.iter().any(named)
+    }
+}
+
+/// Every name of a file on the way through its links, the real one last.
+fn hops(path: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut hops = Vec::new();
+    let mut next = path.to_owned();
+    // The system gives up after 40 links as well.
+    while hops.len() < 40 {
+        let path = std::path::absolute(&next)?;
+        let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+            hops.push(path);
+            return Ok(hops);
+        };
+        let dir = dir.canonicalize()?;
+        let path = dir.join(name);
+        hops.push(path.clone());
+        match path.read_link() {
+            Ok(link) => next = dir.join(link),
+            Err(_) => return Ok(hops),
+        }
+    }
+    Err(std::io::Error::other("too many links"))
+}
+
+/// Where a result goes.
+struct Target {
+    path: PathBuf,
+    /// Written under this name first. `None` for a stream or device, such as `/dev/stdout`: it is
+    /// written to, never removed or replaced, whatever it leads to.
+    temp: Option<PathBuf>,
+}
+
+impl Target {
+    fn of(path: &Path) -> Result<Self, String> {
+        let fail = |what: &dyn std::fmt::Display| format!("{}: {what}", path.display());
+        let hops = hops(path).map_err(|e| fail(&e))?;
+        let system = |p: &PathBuf| {
+            ["/dev", "/proc", "/sys"].iter().any(|d| p.starts_with(d)) && !p.starts_with("/dev/shm")
+        };
+        if hops.iter().any(system) {
+            return Ok(Self {
+                path: path.to_owned(),
+                temp: None,
+            });
+        }
+        // A link stays; the file it leads to is replaced.
+        let real = hops.into_iter().next_back().unwrap_or_default();
+        match real.symlink_metadata() {
+            Ok(m) if m.is_dir() => return Err(fail(&"is a folder")),
+            Ok(m) if !m.is_file() => {
+                return Ok(Self {
+                    path: real,
+                    temp: None,
+                });
+            }
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(fail(&e)),
+            _ => {}
+        }
+        let mut temp = real.as_os_str().to_owned();
+        temp.push(".partial");
+        Ok(Self {
+            path: real,
+            temp: Some(temp.into()),
+        })
+    }
+
+    /// The names it needs for itself.
+    fn names(&self) -> impl Iterator<Item = &PathBuf> {
+        self.temp.iter().flat_map(|temp| [&self.path, temp])
+    }
+
+    /// Remove the results of an earlier run, unless a target would replace an input or another
+    /// target.
+    fn clear(targets: &[Self], inputs: &[&PathBuf], requests: &Requests) -> Result<(), String> {
+        let inputs: Vec<PathBuf> = inputs
+            .iter()
+            .filter_map(|p| hops(p).ok())
+            .flatten()
+            .collect();
+        for (i, target) in targets.iter().enumerate() {
+            let others = || targets[..i].iter().flat_map(Self::names).chain(&inputs);
+            if let Some(name) = target.names().find(|n| others().any(|o| o == *n)) {
+                let what = "is used twice, a result needs a file of its own";
+                return Err(format!("{}: {what}", name.display()));
+            }
+            if let Some(name) = target.names().find(|n| requests.may_name(n)) {
+                let error = requests.error.as_deref().unwrap_or_default();
+                let what = "may be named in that line and was left in place";
+                return Err(format!("{error}; {} {what}", name.display()));
+            }
+        }
+        for path in targets.iter().flat_map(Self::names) {
             match std::fs::remove_file(path) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                    return fail(path, &format!("removing the earlier result: {e}"));
+                    return Err(format!("removing {}: {e}", path.display()));
                 }
                 _ => {}
             }
         }
         Ok(())
     }
+}
 
-    fn create(path: &Path) -> Result<Self, String> {
-        let temp = (!Self::special(path)).then(|| {
-            let mut name = path.as_os_str().to_owned();
-            name.push(".partial");
-            PathBuf::from(name)
-        });
-        let target = temp.as_deref().unwrap_or(path);
-        let file = File::create(target).map_err(|e| format!("{}: {e}", target.display()))?;
+/// A result file. It gets its name when the run succeeds, so that a file with that name is always
+/// complete and from the last run.
+struct Output {
+    path: PathBuf,
+    temp: Option<PathBuf>,
+    file: BufWriter<File>,
+}
+
+impl Output {
+    fn create(target: Target) -> Result<Self, String> {
+        let Target { path, temp } = target;
+        let mut options = File::options();
+        match temp {
+            Some(_) => options.write(true).create_new(true),
+            // Not from the start: the output may be redirected to the end of a file.
+            None => options.append(true),
+        };
+        let name = temp.as_deref().unwrap_or(&path);
+        let file = options
+            .open(name)
+            .map_err(|e| format!("{}: {e}", name.display()))?;
         Ok(Self {
-            path: path.to_owned(),
+            path,
             temp,
             file: BufWriter::new(file),
         })
@@ -289,23 +391,23 @@ impl Drop for Output {
 
 pub fn run(args: &Args) -> Result<(), String> {
     let text = |e: aries_ext::ExtRuntimeError| e.to_string();
-    let requests = if args.replay.is_some() {
-        Ok(Vec::new())
-    } else {
-        requests(args)
-    };
+    let requests = Requests::read(args);
     // First of all: whatever stops this run, no earlier result may pass for a new one.
-    let outputs: Vec<&PathBuf> = args.out.iter().chain(&args.record).collect();
+    let target = |path: &Option<PathBuf>| path.as_deref().map(Target::of).transpose();
+    let mut targets = Vec::from_iter(target(&args.record)?);
+    targets.extend(target(&args.out)?);
     let sums = args.pack.with_file_name(FILE_SUMS);
     let mut inputs: Vec<&PathBuf> = vec![&args.pack, &sums];
     inputs.extend(args.host.iter().chain(&args.tokenizer).chain(&args.stats));
     inputs.extend(args.requests.iter().chain(&args.replay));
-    inputs.extend(args.image.iter().chain(&args.noise));
-    for request in requests.iter().flatten() {
+    for request in &requests.list {
         inputs.extend(request.images.iter().chain(&request.noise));
     }
-    Output::clear(&outputs, &inputs)?;
-    let requests = requests?;
+    Target::clear(&targets, &inputs, &requests)?;
+    if let Some(error) = requests.error {
+        return Err(error);
+    }
+    let requests = requests.list;
 
     let sums = FileSums::beside(&args.pack).map_err(text)?;
     let checked = |path: &Path, bytes: &[u8]| match &sums {
@@ -353,8 +455,13 @@ pub fn run(args: &Args) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", tokenizer.display()))?;
     let raw = read_file(stats)?;
     // The statistics belong to the robot, not to the model: they need not be listed.
-    if sums.as_ref().is_some_and(|s| s.lists(stats)) {
-        checked(stats, &raw).map_err(text)?;
+    match &sums {
+        Some(sums) if sums.lists(stats) => sums.check(stats, &raw).map_err(text)?,
+        Some(_) => eprintln!(
+            "note: {} is not listed in {FILE_SUMS}; make sure it belongs to your robot",
+            stats.display()
+        ),
+        None => {}
     }
     let stats = Stats::parse(&raw).map_err(|e| format!("{}: {e}", stats.display()))?;
 
@@ -391,7 +498,14 @@ pub fn run(args: &Args) -> Result<(), String> {
     LinearsPack::read_infos(&archive)
         .and_then(|infos| SmolVla::check_pack(&infos))
         .map_err(|e| format!("{}: {e}", args.pack.display()))?;
-    let mut record = args.record.as_deref().map(Output::create).transpose()?;
+    // Before the device opens: a result that cannot be written must not cost a run.
+    let mut outputs = targets.into_iter().map(Output::create);
+    let mut record = args
+        .record
+        .as_ref()
+        .and_then(|_| outputs.next())
+        .transpose()?;
+    let out = outputs.next().transpose()?;
 
     let mut pack = load(&archive)?;
     let mut linears = Recorder {
@@ -431,9 +545,8 @@ pub fn run(args: &Args) -> Result<(), String> {
     if let Some(record) = record {
         record.finish()?;
     }
-    match &args.out {
-        Some(path) => {
-            let mut out = Output::create(path)?;
+    match out {
+        Some(mut out) => {
             out.file
                 .write_all(lines.as_bytes())
                 .map_err(|e| format!("writing the actions: {e}"))?;
@@ -510,4 +623,37 @@ fn replay(pack: &mut LinearsPack, path: &Path) -> Result<(), String> {
         return Err("the replay does not match the record".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_result_gets_its_name_at_the_end() {
+        let dir = std::env::temp_dir().join(format!("aries_output_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (path, temp) = (dir.join("o"), dir.join("o.partial"));
+        let create = || Output::create(Target::of(&path).unwrap()).unwrap();
+        let mut output = create();
+        output.file.write_all(b"new").unwrap();
+        assert!(!path.exists() && temp.exists());
+        // Another run with the same name may not write into it.
+        assert!(Output::create(Target::of(&path).unwrap()).is_err());
+        output.finish().unwrap();
+        assert!(std::fs::read(&path).unwrap() == b"new" && !temp.exists());
+        drop(create());
+        assert!(!temp.exists(), "a failed run leaves nothing");
+        #[cfg(unix)]
+        {
+            // The link stays and leads to the new result.
+            let link = dir.join("link");
+            std::os::unix::fs::symlink("o", &link).unwrap();
+            let mut output = Output::create(Target::of(&link).unwrap()).unwrap();
+            output.file.write_all(b"newer").unwrap();
+            output.finish().unwrap();
+            assert!(link.is_symlink() && std::fs::read(&path).unwrap() == b"newer");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
