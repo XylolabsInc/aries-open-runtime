@@ -642,7 +642,7 @@ fn requant_fixed_o16(acc: i64, p: PostMacParam) -> i32 {
 }
 
 /// Select the highest-parallelism core mode declared by an `.mxq` archive (`Global8` > `Global4` > `Single`).
-fn select_pack_exec_mode(archive: &MxqArchive) -> CoreMode {
+pub(crate) fn select_pack_exec_mode(archive: &MxqArchive) -> CoreMode {
     let modes = archive.supported_modes();
     if modes.contains(&CoreMode::Global8) {
         CoreMode::Global8
@@ -923,7 +923,7 @@ fn w6_guard_row_l2(h: &[i8], l: &[i8], oc: usize, ic: usize) -> f32 {
     (max_sq as f64).sqrt() as f32
 }
 
-struct CpuSimLinear {
+pub(crate) struct CpuSimLinear {
     w_q: Vec<i8>,
     params: Vec<PostMacParam>,
     oc: usize,
@@ -959,8 +959,19 @@ impl CpuSimLinear {
                     .find(|b| b.kind == BlobKind::Descriptor)
             })
             .ok_or_else(|| ExtRuntimeError::Validation("MXQ missing Param blob".into()))?;
-        let prm = archive.blob_bytes(prm_blob);
+        Self::from_raw_weg_prm(&weg, archive.blob_bytes(prm_blob), oc, ic, out_is_16, w6)
+    }
 
+    /// [`Self::from_archive`] from the weight bytes of every bank, in bank order, and the
+    /// parameter bytes.
+    pub(crate) fn from_raw_weg_prm(
+        weg: &[u8],
+        prm: &[u8],
+        oc: usize,
+        ic: usize,
+        out_is_16: bool,
+        w6: bool,
+    ) -> Result<Self> {
         let oc_blocks = oc.div_ceil(ARIES_TILE_OC);
         let ic_blocks = ic.div_ceil(ARIES_TILE_IC);
         let unit = checked_dimension(
@@ -979,7 +990,7 @@ impl CpuSimLinear {
         let bank_interleave = ic_blocks * ARIES_TILE_IC >= 128;
         let (w_q, row_ic) = match bits {
             6 if w6 => {
-                let (h, l) = unpack_aries_w6_planes(&weg, oc, ic)?;
+                let (h, l) = unpack_aries_w6_planes(weg, oc, ic)?;
                 let mut rows = Vec::with_capacity(2 * oc * ic);
                 for (hr, lr) in h.chunks_exact(ic).zip(l.chunks_exact(ic)) {
                     rows.extend_from_slice(hr);
@@ -993,9 +1004,9 @@ impl CpuSimLinear {
                     weg.len()
                 )));
             }
-            8 => (unpack_aries_i8_fc(&weg, oc, ic, bank_interleave), ic),
-            4 => (unpack_aries_w4_fc(&weg, oc, ic, bank_interleave), ic),
-            2 => (unpack_aries_w2_fc(&weg, oc, ic, bank_interleave), ic),
+            8 => (unpack_aries_i8_fc(weg, oc, ic, bank_interleave), ic),
+            4 => (unpack_aries_w4_fc(weg, oc, ic, bank_interleave), ic),
+            2 => (unpack_aries_w2_fc(weg, oc, ic, bank_interleave), ic),
             other => {
                 return Err(ExtRuntimeError::Validation(format!(
                     "unsupported ARIES weight bits={other}"
@@ -1032,7 +1043,13 @@ impl CpuSimLinear {
         })
     }
 
-    fn run_i8_into(&self, x_q: &[i8], out_scales: &[f32], inv_ratio: f32, dst: &mut [f32]) {
+    pub(crate) fn run_i8_into(
+        &self,
+        x_q: &[i8],
+        out_scales: &[f32],
+        inv_ratio: f32,
+        dst: &mut [f32],
+    ) {
         let per_ch = out_scales.len() >= self.oc;
         let fallback = out_scales.first().copied().unwrap_or(1.0);
         let ic = self.ic;
@@ -1096,7 +1113,13 @@ impl CpuSimLinear {
         }
     }
 
-    fn run_a16_into(&self, x_q: &[i32], out_scales: &[f32], inv_ratio: f32, dst: &mut [f32]) {
+    pub(crate) fn run_a16_into(
+        &self,
+        x_q: &[i32],
+        out_scales: &[f32],
+        inv_ratio: f32,
+        dst: &mut [f32],
+    ) {
         let per_ch = out_scales.len() >= self.oc;
         let fallback = out_scales.first().copied().unwrap_or(1.0);
         let ic = self.ic;
@@ -1310,7 +1333,7 @@ impl BankAllocator {
 }
 
 /// Per-bank resident DDR window `(alloc_phy_base, compiled_win_start, win_len)`.
-type BankWindow = (u64, u64, u64);
+pub(crate) type BankWindow = (u64, u64, u64);
 
 fn translate_multibank_addr(
     compiled: u64,
@@ -1369,7 +1392,7 @@ fn apply_reloc_regions_multibank(
 
 /// Relocate `blob` like [`apply_reloc_regions_multibank`], with `redirects` as exact
 /// `(compiled base, new base)` overrides checked in order before the bank translation.
-fn apply_reloc_redirected(
+pub(crate) fn apply_reloc_redirected(
     blob: &mut [u8],
     rg: &RelocGroup,
     bank_windows: &[Option<BankWindow>; ARIES_MAX_DDR_BANKS],
@@ -1626,7 +1649,7 @@ fn placement_end(proj: &ShardedProj) {
     });
 }
 
-fn upload_ddr_init(dev: &dyn AriesDevice, addr: u64, data: &[u8]) -> Result<()> {
+pub(crate) fn upload_ddr_init(dev: &dyn AriesDevice, addr: u64, data: &[u8]) -> Result<()> {
     placement_upload(addr, data);
     if data.len() <= 65_536 {
         dev.dma_write_fast(addr, data, 20_000)
@@ -3585,7 +3608,7 @@ fn validate_shared_batched_inputs(shards: &[ResidentSubgraph], m_rows: usize) ->
     Ok(())
 }
 
-fn validate_imem_boots_for_mode(
+pub(crate) fn validate_imem_boots_for_mode(
     name: &str,
     exec_mode: CoreMode,
     imem_boots: &[(usize, Vec<u8>)],
@@ -4393,7 +4416,7 @@ fn verify_local_gemm_stream_geometry(
 /// executable `MAC_EXEC` row-count & `DMA_2D` bounds matching declared `rows`, and disjoint
 /// resident DDR blob ranges. Return the selected decode mode for both CpuSim and device loads.
 #[allow(clippy::too_many_arguments)]
-fn validate_v8_variants_before_load(
+pub(crate) fn validate_v8_variants_before_load(
     name: &str,
     archive: &MxqArchive,
     bundle: &aries_mxq::SubgraphBundle,
@@ -6396,7 +6419,11 @@ fn quantize_input_dynamic(x_f32: &[f32], in_scale: f32, dst_u8: &mut [u8]) -> f3
 }
 
 #[inline]
-fn quantize_input_dynamic_a16_i32(x_f32: &[f32], max_w_l2: f32, dst_i32: &mut [i32]) -> f32 {
+pub(crate) fn quantize_input_dynamic_a16_i32(
+    x_f32: &[f32],
+    max_w_l2: f32,
+    dst_i32: &mut [i32],
+) -> f32 {
     let (amax, sum_sq) = crate::host_simd::amax_and_sum_sq_f64(x_f32);
     let l2 = sum_sq.sqrt() as f32;
     let guard_min = if max_w_l2 > 0.0 {
@@ -6504,7 +6531,11 @@ fn quantize_input_dynamic_a16_w6(
 }
 
 /// CPU-simulator form of [`quantize_input_dynamic_a16_w6`]: `dst_i32 = [4q ; q]` (`2K` codes).
-fn quantize_input_dynamic_a16_w6_i32(x_f32: &[f32], max_w_l2: f32, dst_i32: &mut [i32]) -> f32 {
+pub(crate) fn quantize_input_dynamic_a16_w6_i32(
+    x_f32: &[f32],
+    max_w_l2: f32,
+    dst_i32: &mut [i32],
+) -> f32 {
     let k = x_f32.len();
     let (h4, q) = dst_i32[..2 * k].split_at_mut(k);
     let dyn_in = w6_dynamic_scale(x_f32, max_w_l2);
