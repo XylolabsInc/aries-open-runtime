@@ -24,6 +24,10 @@ pub struct UploadStats {
 
 /// Streams `.mxqpack` `<= 64 MiB` chunks into an `AriesDevice` sequentially or via a
 /// producer-consumer decompression + PCIe DMA pipeline.
+///
+/// The caller owns the target memory. After an error for which
+/// [`dma_uncertain`](aries_ioctl::IoctlError::dma_uncertain) is true, or after a panic, a transfer
+/// may still be running, so the caller must not free or reuse that memory.
 pub struct StreamingChunkUploader {
     max_dma_bytes: usize,
     pipeline_depth: usize,

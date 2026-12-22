@@ -17,6 +17,9 @@ use std::thread::{self, JoinHandle};
 
 /// Zero-copy double-buffered pinned host + NPU DDR I/O arena eliminating per-step IOMMU pin/unpin
 /// churn, `PinnedBufferPool` mutex locks, and heap allocations across repeated subgraph calls.
+///
+/// Calls that take their own device address (`dst_ddr`, `src_ddr`) don't protect that memory: its
+/// owner must keep it after an unconfirmed transfer or a panic.
 pub struct SharedIoArena {
     device: Arc<dyn AriesDevice>,
     keep: DdrKeepSwitch,
