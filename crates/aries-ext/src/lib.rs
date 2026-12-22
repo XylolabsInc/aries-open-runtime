@@ -20,11 +20,11 @@ pub(crate) mod host_simd;
 pub(crate) mod kv_touch;
 pub mod mesh;
 pub mod mma;
-#[allow(dead_code)] // The first runner that uses it follows.
 pub(crate) mod moe_dispatch;
 pub mod multimodal_pack;
 pub mod ops;
 pub mod pack_llm;
+pub mod pack_minicpm5;
 pub mod pack_mm;
 pub mod pack_onnx;
 pub mod pack_probe;
@@ -65,6 +65,7 @@ pub use pack_llm::{
     PackLlmOptions, PackLlmRunner, PlacementTrace, format_gemma4_chat_prompt, runtime_build_info,
     trace_pack_placement, with_cpu_sim_device_order,
 };
+pub use pack_minicpm5::{MiniCpm5MoEPackConfig, MiniCpm5MoEPackRunner};
 pub use pack_mm::Gemma4MmEncoder;
 pub use pack_onnx::{
     ONNX_PACK_PLAN_ENTRY, ONNX_PACK_PLAN_VERSION, OnnxPackInferResult, OnnxPackOp, OnnxPackOpKind,

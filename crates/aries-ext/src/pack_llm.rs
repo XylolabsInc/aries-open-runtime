@@ -10668,6 +10668,9 @@ pub(crate) fn text_arena_requirements(reader: &MxqPackArchive) -> Result<(usize,
             crate::pack_qwen::qwen_llama_arena_requirements(reader, arch)
         }
         ArchFamily::Raon1Nano => crate::pack_raon::raon_arena_requirements(reader),
+        ArchFamily::MiniCpm5MoE => {
+            crate::pack_minicpm5::minicpm5_moe_arena_requirements(reader, arch)
+        }
         other => Err(ExtRuntimeError::Validation(format!(
             "--m1-stages: unsupported pack-llm architecture {other:?}"
         ))),
@@ -14296,7 +14299,7 @@ impl<'a> Gemma4PrefillPlan<'a> {
 }
 
 /// Unified `.mxqpack` text-LLM runner auto-dispatching `Gemma4`, `Qwen2_5`, `Qwen3`, `Qwen3_5`,
-/// and `Llama3` bundles on MLA100 silicon, `MockDevice`, or `CpuSim`.
+/// `Llama3`, and `MiniCpm5MoE` bundles on MLA100 silicon, `MockDevice`, or `CpuSim`.
 /// Load `pack` the way `pack-llm` does, on a [`MockDevice`] with `num_banks` banks and the
 /// default [`PackLlmOptions`] otherwise, and return where every projection landed.
 /// `pack-probe --placement` replays it so a probed projection gets the same DDR addresses and
@@ -14316,6 +14319,7 @@ pub enum PackLlmRunner {
     Gemma4(Box<Gemma4PackRunner>),
     QwenLlama(Box<crate::pack_qwen::QwenLlamaPackRunner>),
     Raon(Box<crate::pack_raon::RaonPackRunner>),
+    MiniCpm5MoE(Box<crate::pack_minicpm5::MiniCpm5MoEPackRunner>),
 }
 
 impl PackLlmRunner {
@@ -14326,6 +14330,7 @@ impl PackLlmRunner {
             Self::Gemma4(r) => r.io.as_mut(),
             Self::QwenLlama(r) => r.io_mut(),
             Self::Raon(_) => None,
+            Self::MiniCpm5MoE(r) => r.io_mut(),
         }
     }
 
@@ -14336,6 +14341,7 @@ impl PackLlmRunner {
             Self::Gemma4(r) => r.io.as_ref().map(SharedIoArena::phys),
             Self::QwenLlama(r) => r.io_phys(),
             Self::Raon(r) => r.io_phys(),
+            Self::MiniCpm5MoE(r) => r.io_phys(),
         }
     }
 
@@ -14386,8 +14392,13 @@ impl PackLlmRunner {
                     pack_path, opts, trace_file,
                 )?,
             ))),
+            Some(ArchFamily::MiniCpm5MoE) => Ok(Self::MiniCpm5MoE(Box::new(
+                crate::pack_minicpm5::MiniCpm5MoEPackRunner::load_with_trace_file(
+                    pack_path, opts, trace_file,
+                )?,
+            ))),
             other => Err(ExtRuntimeError::Validation(format!(
-                "unsupported pack-llm ArchFamily {other:?} in {} (expected Gemma4, Qwen2_5, Qwen3, Qwen3_5, Llama3, or Raon1Nano)",
+                "unsupported pack-llm ArchFamily {other:?} in {} (expected Gemma4, Qwen2_5, Qwen3, Qwen3_5, Llama3, Raon1Nano, or MiniCpm5MoE)",
                 pack_path.display()
             ))),
         }
@@ -14398,6 +14409,7 @@ impl PackLlmRunner {
             Self::Gemma4(_) => ArchFamily::Gemma4,
             Self::QwenLlama(r) => r.arch_family(),
             Self::Raon(_) => ArchFamily::Raon1Nano,
+            Self::MiniCpm5MoE(_) => ArchFamily::MiniCpm5MoE,
         }
     }
 
@@ -14406,6 +14418,7 @@ impl PackLlmRunner {
             Self::Gemma4(r) => r.pack_compiler(),
             Self::QwenLlama(r) => r.pack_compiler(),
             Self::Raon(r) => r.pack_compiler(),
+            Self::MiniCpm5MoE(r) => r.pack_compiler(),
         }
     }
 
@@ -14414,6 +14427,7 @@ impl PackLlmRunner {
             Self::Gemma4(r) => r.tokenizer(),
             Self::QwenLlama(r) => r.tokenizer(),
             Self::Raon(r) => r.tokenizer(),
+            Self::MiniCpm5MoE(r) => r.tokenizer(),
         }
     }
 
@@ -14422,6 +14436,7 @@ impl PackLlmRunner {
             Self::Gemma4(r) => r.bos_token_id(),
             Self::QwenLlama(r) => r.bos_token_id(),
             Self::Raon(r) => r.bos_token_id(),
+            Self::MiniCpm5MoE(r) => r.bos_token_id(),
         }
     }
 
@@ -14430,6 +14445,7 @@ impl PackLlmRunner {
             Self::Gemma4(r) => r.eos_token_ids(),
             Self::QwenLlama(r) => r.eos_token_ids(),
             Self::Raon(r) => r.eos_token_ids(),
+            Self::MiniCpm5MoE(r) => r.eos_token_ids(),
         }
     }
 
@@ -14438,6 +14454,7 @@ impl PackLlmRunner {
             Self::Gemma4(r) => r.load_ms(),
             Self::QwenLlama(r) => r.load_ms(),
             Self::Raon(r) => r.load_ms(),
+            Self::MiniCpm5MoE(r) => r.load_ms(),
         }
     }
 
@@ -14447,6 +14464,7 @@ impl PackLlmRunner {
             Self::Gemma4(r) => r.prefill_overlap_lag(),
             Self::QwenLlama(r) => r.prefill_overlap_lag(),
             Self::Raon(r) => r.prefill_overlap_lag(),
+            Self::MiniCpm5MoE(_) => None,
         }
     }
 
@@ -14455,6 +14473,7 @@ impl PackLlmRunner {
             Self::Gemma4(r) => r.ddr_allocated_bytes(),
             Self::QwenLlama(r) => r.ddr_allocated_bytes(),
             Self::Raon(r) => r.ddr_allocated_bytes(),
+            Self::MiniCpm5MoE(r) => r.ddr_allocated_bytes(),
         }
     }
 
@@ -14466,6 +14485,7 @@ impl PackLlmRunner {
             Self::Gemma4(r) => r.shutdown(),
             Self::QwenLlama(r) => r.shutdown(),
             Self::Raon(r) => r.shutdown(),
+            Self::MiniCpm5MoE(r) => r.shutdown(),
         }
     }
 
@@ -14482,7 +14502,7 @@ impl PackLlmRunner {
     pub fn default_llama3_chat_date(&self) -> Option<String> {
         match self {
             Self::QwenLlama(runner) => runner.default_llama3_chat_date(),
-            Self::Gemma4(_) | Self::Raon(_) => None,
+            Self::Gemma4(_) | Self::Raon(_) | Self::MiniCpm5MoE(_) => None,
         }
     }
 
@@ -14499,6 +14519,7 @@ impl PackLlmRunner {
                 r.format_chat_prompt_with_date(user_prompt, thought_stub, chat_date)
             }
             Self::Raon(r) => r.format_chat_prompt(user_prompt, thought_stub),
+            Self::MiniCpm5MoE(r) => r.format_chat_prompt(user_prompt, thought_stub),
         }
     }
 
@@ -14529,6 +14550,13 @@ impl PackLlmRunner {
                 tok.encode(&formatted)
                     .map_err(|e| ExtRuntimeError::Validation(e.to_string()))
             }
+            Self::MiniCpm5MoE(r) => {
+                let tok = r.tokenizer().ok_or_else(|| {
+                    ExtRuntimeError::Validation("pack missing tokenizer.json".into())
+                })?;
+                tok.encode(&r.format_chat_prompt(user_prompt, thought_stub))
+                    .map_err(|e| ExtRuntimeError::Validation(e.to_string()))
+            }
         }
     }
 
@@ -14538,6 +14566,7 @@ impl PackLlmRunner {
             Self::Gemma4(r) => r.eval_prompt_logits(prompt_ids),
             Self::QwenLlama(r) => r.eval_prompt_logits(prompt_ids),
             Self::Raon(r) => r.eval_prompt_logits(prompt_ids),
+            Self::MiniCpm5MoE(r) => r.eval_prompt_logits(prompt_ids),
         }
     }
 
@@ -14548,6 +14577,7 @@ impl PackLlmRunner {
             Self::Gemma4(r) => r.eval_last_logits(prompt_ids),
             Self::QwenLlama(r) => r.eval_last_logits(prompt_ids),
             Self::Raon(r) => r.eval_last_logits(prompt_ids),
+            Self::MiniCpm5MoE(r) => r.eval_last_logits(prompt_ids),
         }
     }
 
@@ -14561,6 +14591,7 @@ impl PackLlmRunner {
             Self::Gemma4(r) => r.generate_ids(prompt_ids, max_new_tokens, stop_on_eos),
             Self::QwenLlama(r) => r.generate_ids(prompt_ids, max_new_tokens, stop_on_eos),
             Self::Raon(r) => r.generate_ids(prompt_ids, max_new_tokens, stop_on_eos),
+            Self::MiniCpm5MoE(r) => r.generate_ids(prompt_ids, max_new_tokens, stop_on_eos),
         }
     }
 }
@@ -21638,7 +21669,9 @@ pub(crate) mod tests {
                     r.step_token_with_phase(1, 0, true, &mut npu_ns, DispatchPhase::Prefill),
                     r.step_token(2, 1, true, &mut npu_ns),
                 ),
-                PackLlmRunner::Raon(_) => unreachable!("Gemma4/Qwen3 trace test"),
+                PackLlmRunner::Raon(_) | PackLlmRunner::MiniCpm5MoE(_) => {
+                    unreachable!("Gemma4/Qwen3 trace test")
+                }
             };
             assert_eq!(prefill.unwrap().unwrap().len(), 512);
             assert_eq!(decode.unwrap().unwrap().len(), 512);

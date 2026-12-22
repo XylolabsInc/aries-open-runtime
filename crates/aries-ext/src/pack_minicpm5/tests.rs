@@ -1,0 +1,401 @@
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+use std::time::Duration;
+
+use aries_ioctl::MockDevice;
+use serde_json::json;
+
+use super::*;
+use crate::archive::{FEATURE_BATCHED_GEMM_V1, FLAG_HAS_A16_ACTIVATIONS, FLAG_HAS_BATCHED_PREFILL};
+use crate::pack_llm::tests::{
+    synthetic_gemm_params, synthetic_global8_gemm, weight_reading_gemm_hook,
+};
+use crate::pack_llm::{PackLlmRunner, TEST_MOCK_DEVICE};
+use crate::pack_qwen::tests::{SynthEntry, TempPack, write_synthetic_pack_full};
+
+const H: usize = 512;
+const INTER: usize = 256;
+const VOCAB: usize = 512;
+const HEAD_DIM: usize = 64;
+const EXPERTS: usize = 6;
+const PROMPT: [u32; 5] = [2, 77, 130, 401, 9];
+
+fn weights(k: usize, n: usize, seed: usize) -> Vec<u8> {
+    let mut s = seed as u64 * 0x9e37_79b9 + 1;
+    (0..k * n)
+        .map(|_| {
+            s = s
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (((s >> 40) % 61) as i8 - 30) as u8
+        })
+        .collect()
+}
+
+fn gemm(name: &str, k: usize, n: usize, seed: usize) -> SynthEntry {
+    let mxq = synthetic_global8_gemm(
+        k,
+        n,
+        &weights(k, n, seed),
+        &synthetic_gemm_params(n, 16),
+        0.004,
+    );
+    SynthEntry::mxq(name, mxq)
+}
+
+/// Entries and metadata of one expert projection.
+fn expert_bank(role: &str, k: usize, n: usize, seed: usize) -> (Value, Vec<SynthEntry>) {
+    let name = |s: &str| format!("layer_01_moe_{role}_g0_{s}");
+    let per = k * n / 4;
+    let all: Vec<Vec<u8>> = (0..EXPERTS).map(|e| weights(k, n, seed + e)).collect();
+    let mut entries = vec![gemm(&name("tmpl.mxq"), k, n, seed)];
+    for b in 0..4 {
+        let slab = all
+            .iter()
+            .flat_map(|w| w[b * per..(b + 1) * per].to_vec())
+            .collect();
+        entries.push(SynthEntry::raw_bytes(name(&format!("weg_b{b}")), slab));
+    }
+    entries.push(SynthEntry::raw_bytes(
+        name("prm"),
+        synthetic_gemm_params(n, 16).repeat(EXPERTS),
+    ));
+    let e = EXPERTS as u64;
+    entries.push(SynthEntry::tensor(
+        name("out_scales"),
+        vec![e],
+        &[0.004; EXPERTS],
+    ));
+    entries.push(SynthEntry::tensor(
+        name("max_w_l2"),
+        vec![e],
+        &[700.0; EXPERTS],
+    ));
+    let meta = json!({"k": k, "n": n, "groups": [{
+        "bits": 8,
+        "template_mxq": name("tmpl.mxq"),
+        "expert_ids": (0..EXPERTS).collect::<Vec<_>>(),
+        "weg_entries": (0..4).map(|b| name(&format!("weg_b{b}"))).collect::<Vec<_>>(),
+        "weg_per_expert_bytes": vec![per; 4],
+        "prm_entry": name("prm"),
+        "prm_per_expert_bytes": n / 64 * 512,
+        "out_scales_entry": name("out_scales"),
+        "out_scales_per_expert": 1,
+        "max_w_l2_entry": name("max_w_l2"),
+    }]});
+    (meta, entries)
+}
+
+/// The parts of a two-layer pack (dense, then MoE).
+struct Parts {
+    config: Value,
+    moe_meta: Value,
+    entries: Vec<SynthEntry>,
+}
+
+fn parts() -> Parts {
+    parts_with_gate(true)
+}
+
+/// `fused`: the gate comes out of `q_proj`, as in packs of the released checkpoint. Otherwise it
+/// has its own `att_gate` projection.
+fn parts_with_gate(fused: bool) -> Parts {
+    let (heads, kv_heads) = if fused { (3, 1) } else { (8, 4) };
+    let config = json!({
+        "architectures": ["MiniCPM5MoEForCausalLM"], "model_type": "minicpm5_moe",
+        "hidden_act": "silu", "hidden_size": H, "intermediate_size": INTER,
+        "moe_intermediate_size": INTER, "num_hidden_layers": 2, "first_k_dense_replace": 1,
+        "n_routed_experts": EXPERTS, "num_experts_per_tok": 2, "n_shared_experts": 1,
+        "routed_scaling_factor": 3.66, "use_gated_attention": true, "rope_scaling": null,
+        "num_attention_heads": heads, "num_key_value_heads": kv_heads, "head_dim": HEAD_DIM,
+        "vocab_size": VOCAB, "rope_theta": 5_000_000.0, "rms_norm_eps": 1e-6,
+        "bos_token_id": 0, "eos_token_id": [1, 511],
+    });
+    let (up_bank, up) = expert_bank("gate_up", H, 2 * INTER, 100);
+    let (down_bank, down) = expert_bank("down", INTER, H, 200);
+    let moe_meta = json!({
+        "version": 1, "num_experts": EXPERTS, "top_k": 2,
+        "moe_intermediate_size": INTER, "shared_intermediate_size": INTER,
+        "routed_scaling_factor": 3.66, "norm_topk_prob": true,
+        "scoring": "sigmoid_with_bias_top_k", "activation": {"kind": "swiglu"},
+        "up_bank": up_bank, "down_bank": down_bank,
+    });
+
+    let wave =
+        |len: usize, f: f32| -> Vec<f32> { (0..len).map(|i| (i as f32 * f).sin() * 0.5).collect() };
+    let h = H as u64;
+    let q_dim = heads * HEAD_DIM;
+    let qkv = q_dim * if fused { 2 } else { 1 } + 2 * kv_heads * HEAD_DIM;
+    let mut entries = vec![
+        SynthEntry::tensor(
+            "embed_tokens",
+            vec![VOCAB as u64, h],
+            &wave(VOCAB * H, 0.013),
+        ),
+        SynthEntry::tensor("final_norm", vec![h], &[1.0; H]),
+        gemm("lm_head.mxq", H, VOCAB, 1),
+        gemm("layer_00_gate_up_proj.mxq", H, 2 * INTER, 2),
+        gemm("layer_00_down_proj.mxq", INTER, H, 3),
+        SynthEntry::tensor(
+            "layer_01_moe_router_w",
+            vec![EXPERTS as u64, h],
+            &wave(EXPERTS * H, 0.71),
+        ),
+        SynthEntry::tensor(
+            "layer_01_moe_router_bias",
+            vec![EXPERTS as u64],
+            &wave(EXPERTS, 1.3),
+        ),
+        gemm("layer_01_shared_gate_up_proj.mxq", H, 2 * INTER, 4),
+        gemm("layer_01_shared_down_proj.mxq", INTER, H, 5),
+    ];
+    for l in 0..2 {
+        let name = |s: &str| format!("layer_{l:02}_{s}");
+        entries.extend([
+            SynthEntry::tensor(name("input_layernorm"), vec![h], &[1.0; H]),
+            SynthEntry::tensor(name("post_attention_layernorm"), vec![h], &[1.0; H]),
+            gemm(&name("qkv_proj.mxq"), H, qkv, 10 + l),
+            gemm(&name("o_proj.mxq"), q_dim, H, 20 + l),
+        ]);
+        if !fused {
+            entries.push(gemm(&name("att_gate.mxq"), H, q_dim, 30 + l));
+        }
+    }
+    entries.extend(up);
+    entries.extend(down);
+    Parts {
+        config,
+        moe_meta,
+        entries,
+    }
+}
+
+fn write(mut p: Parts) -> TempPack {
+    p.entries.push(SynthEntry::config_json(
+        "layer_01_moe_meta.json",
+        &p.moe_meta,
+    ));
+    write_synthetic_pack_full(
+        ArchFamily::MiniCpm5MoE,
+        p.config,
+        false,
+        None,
+        &p.entries,
+        &[FEATURE_A16_S8S8_V1, FEATURE_BATCHED_GEMM_V1],
+        FLAG_HAS_A16_ACTIVATIONS | FLAG_HAS_BATCHED_PREFILL,
+    )
+}
+
+fn load(pack: &TempPack, opts: PackLlmOptions) -> Result<PackLlmRunner> {
+    PackLlmRunner::load(
+        &pack.0,
+        PackLlmOptions {
+            max_seq_len: 16,
+            dispatch_stats: true,
+            ..opts
+        },
+    )
+}
+
+fn load_on(mock: &Arc<MockDevice>, pack: &TempPack, opts: PackLlmOptions) -> Result<PackLlmRunner> {
+    TEST_MOCK_DEVICE.with(|d| *d.borrow_mut() = Some(mock.clone()));
+    let runner = load(
+        pack,
+        PackLlmOptions {
+            backend: PackBackend::Mock,
+            ..opts
+        },
+    );
+    TEST_MOCK_DEVICE.with(|d| *d.borrow_mut() = None);
+    runner
+}
+
+fn cpu_sim(pack: &TempPack) -> PackLlmRunner {
+    load(
+        pack,
+        PackLlmOptions {
+            backend: PackBackend::CpuSim,
+            ..PackLlmOptions::default()
+        },
+    )
+    .unwrap()
+}
+
+/// The whole model on a mock that computes from the relocated addresses gives the CPU simulator's
+/// logits and tokens, with the blocking submit, completion polling and the compact KV cache.
+#[test]
+fn device_path_matches_cpu_sim() {
+    let pack = write(parts());
+    let mut sim = cpu_sim(&pack);
+    assert_eq!(sim.arch_family(), ArchFamily::MiniCpm5MoE);
+    let want = sim.eval_prompt_logits(&PROMPT).unwrap();
+    assert_eq!(want.len(), PROMPT.len() * VOCAB);
+    assert!(want.iter().all(|v| v.is_finite()));
+    assert_ne!(want[..VOCAB], want[VOCAB..2 * VOCAB]);
+    let want_ids = sim.generate_ids(&PROMPT, 4, false).unwrap().generated_ids;
+
+    for (poll, kv_compact) in [(false, false), (true, false), (false, true)] {
+        let mock = Arc::new(MockDevice::new());
+        mock.set_exec_model(Duration::from_micros(200), true);
+        let opts = PackLlmOptions {
+            kv_compact,
+            ..PackLlmOptions::default()
+        };
+        let mut runner = load_on(&mock, &pack, opts).unwrap();
+        mock.set_compute_hook(weight_reading_gemm_hook());
+        runner.arena_mut().unwrap().set_done_poll(poll);
+        assert_eq!(runner.eval_prompt_logits(&PROMPT).unwrap(), want);
+        let (last, _, _) = runner.eval_last_logits(&PROMPT).unwrap();
+        assert_eq!(last, want[(PROMPT.len() - 1) * VOCAB..]);
+        let report = runner.generate_ids(&PROMPT, 4, false).unwrap();
+        if !kv_compact {
+            assert_eq!(report.generated_ids, want_ids);
+        }
+
+        // Per token: attention and dense MLP of layer 0 (4), attention and shared expert of
+        // layer 1 (4), two experts of two projections each (4), and `lm_head` (1).
+        let decode = report.dispatch.unwrap().decode;
+        assert_eq!(decode.dispatches, 3 * 13);
+        if poll {
+            assert_eq!(decode.done_polls, Some(3 * 13));
+            assert_eq!(decode.done_poll_fallbacks, Some(0));
+            // 9 static projections and one estimate per expert projection.
+            assert_eq!(runner.arena_mut().unwrap().done_poll_waves(), 11);
+        }
+        runner.shutdown().unwrap();
+        drop(runner);
+        assert_eq!(mock.active_ddr_allocations(), 0);
+    }
+}
+
+/// A gate with its own projection runs the same way, and changes the output.
+#[test]
+fn separate_gate_projection_matches_cpu_sim() {
+    let pack = write(parts_with_gate(false));
+    let want = cpu_sim(&pack).eval_prompt_logits(&PROMPT).unwrap();
+    let mock = Arc::new(MockDevice::new());
+    let mut runner = load_on(&mock, &pack, PackLlmOptions::default()).unwrap();
+    mock.set_compute_hook(weight_reading_gemm_hook());
+    assert_eq!(runner.eval_prompt_logits(&PROMPT).unwrap(), want);
+
+    let mut p = parts_with_gate(false);
+    for l in 0..2 {
+        let name = format!("layer_{l:02}_att_gate.mxq");
+        let gate = p.entries.iter_mut().find(|e| e.name == name).unwrap();
+        gate.data = gemm("x", H, 512, 90 + l).data;
+    }
+    let other = cpu_sim(&write(p)).eval_prompt_logits(&PROMPT).unwrap();
+    assert_ne!(other, want);
+}
+
+/// A pack that cannot run is refused before the device sees any call.
+#[test]
+fn malformed_packs_are_refused_before_device_memory_is_allocated() {
+    fn entry<'a>(p: &'a mut Parts, name: &str) -> &'a mut SynthEntry {
+        p.entries.iter_mut().find(|e| e.name == name).unwrap()
+    }
+    fn without(p: &mut Parts, name: &str) {
+        let n = p.entries.len();
+        p.entries.retain(|e| e.name != name);
+        assert_eq!(p.entries.len(), n - 1, "{name}");
+    }
+    type Edit = fn(&mut Parts);
+    let cases: &[(&str, Edit)] = &[
+        ("layer_01_o_proj", |p| without(p, "layer_01_o_proj.mxq")),
+        ("lm_head", |p| without(p, "lm_head.mxq")),
+        ("layer_01_shared_down_proj", |p| {
+            without(p, "layer_01_shared_down_proj.mxq");
+        }),
+        ("layer_01_input_layernorm", |p| {
+            without(p, "layer_01_input_layernorm");
+        }),
+        ("layer_01_moe_router_w", |p| {
+            without(p, "layer_01_moe_router_w");
+        }),
+        ("layer_01_moe_down_g0_weg_b3", |p| {
+            without(p, "layer_01_moe_down_g0_weg_b3");
+        }),
+        ("layer_01_moe_router_w bias", |p| {
+            entry(p, "layer_01_moe_router_bias").data.truncate(8);
+        }),
+        ("layer_01_moe_gate_up_g0_prm", |p| {
+            entry(p, "layer_01_moe_gate_up_g0_prm").data.truncate(4096);
+        }),
+        ("layer_01_o_proj.mxq: input shape", |p| {
+            entry(p, "layer_01_o_proj.mxq").data = gemm("x", INTER, H, 1).data;
+        }),
+        ("layer_01_shared_expert_gate: not used", |p| {
+            let gate = SynthEntry::tensor("layer_01_shared_expert_gate", vec![1], &[1.0]);
+            p.entries.push(gate);
+        }),
+        ("layer_00_att_gate_head: not used", |p| {
+            let gate = SynthEntry::tensor("layer_00_att_gate_head", vec![1], &[1.0]);
+            p.entries.push(gate);
+        }),
+        ("expert 5 is missing", |p| {
+            p.moe_meta["up_bank"]["groups"][0]["expert_ids"] = json!([0, 1, 2, 3, 4]);
+        }),
+        ("does not match the model config", |p| {
+            p.moe_meta["top_k"] = json!(3);
+        }),
+        ("unsupported version 2", |p| {
+            p.moe_meta["version"] = json!(2)
+        }),
+        ("unknown variant `relu2`", |p| {
+            p.moe_meta["activation"] = json!({"kind": "relu2"});
+        }),
+        ("rope_scaling", |p| {
+            p.config["rope_scaling"] = json!({"type": "linear", "factor": 2.0});
+        }),
+        ("hidden_act", |p| p.config["hidden_act"] = json!("gelu")),
+        ("num_experts_per_tok must be positive", |p| {
+            p.config["num_experts_per_tok"] = json!(0);
+        }),
+        ("'n_shared_experts'", |p| {
+            p.config.as_object_mut().unwrap().remove("n_shared_experts");
+        }),
+    ];
+    for (want, edit) in cases {
+        let mut p = parts();
+        edit(&mut p);
+        let mock = Arc::new(MockDevice::new());
+        let err = load_on(&mock, &write(p), PackLlmOptions::default())
+            .err()
+            .unwrap_or_else(|| panic!("{want}: accepted"))
+            .to_string();
+        assert!(err.contains(want), "want {want:?}, got {err:?}");
+        let stats = mock.stats();
+        assert_eq!(
+            (stats.ddr_alloc_count, stats.dma_writes, stats.dma_pin_count),
+            (0, 0, 0),
+            "{want}"
+        );
+    }
+}
+
+#[test]
+fn positions_past_the_context_are_refused() {
+    let pack = write(parts());
+    let mut r = cpu_sim(&pack);
+    let long: Vec<u32> = (0..17).collect();
+    assert!(r.eval_prompt_logits(&long).is_err());
+    assert!(r.eval_last_logits(&long).is_err());
+    assert!(r.generate_ids(&long, 1, false).is_err());
+    assert!(r.eval_last_logits(&[VOCAB as u32]).is_err());
+    // The context holds 16 tokens: a 15-token prompt leaves room for one step.
+    let ids = r.generate_ids(&long[..15], 8, false).unwrap().generated_ids;
+    assert_eq!(ids.len(), 2);
+}
+
+#[test]
+fn chat_prompt_follows_the_model_template() {
+    assert_eq!(
+        format_minicpm5_chat_prompt("Hi", false),
+        "<s><|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n"
+    );
+    assert_eq!(
+        format_minicpm5_chat_prompt("Hi", true),
+        "<s><|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    );
+}

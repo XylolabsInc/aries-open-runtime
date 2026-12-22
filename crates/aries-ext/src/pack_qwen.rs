@@ -4996,6 +4996,15 @@ pub(crate) mod tests {
             Self::raw_tensor(name, HostTensorDtype::RawBytes, vec![len], data)
         }
 
+        pub(crate) fn config_json(name: impl Into<String>, value: &Value) -> Self {
+            Self {
+                name: name.into(),
+                kind: EntryKind::Config,
+                meta: None,
+                data: serde_json::to_vec(value).unwrap(),
+            }
+        }
+
         pub(crate) fn tokenizer(data: Vec<u8>) -> Self {
             Self {
                 name: "tokenizer.json".into(),
