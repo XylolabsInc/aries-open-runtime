@@ -1300,14 +1300,9 @@ fn is_nl(c: char) -> bool {
 /// `\s`) and optional combining marks (`\p{M}`).
 fn split_len_tiktoken(s: &str, digits: usize, include_marks: bool) -> usize {
     let is_word = |c: char| is_letter(c) || (include_marks && is_combining_mark(c));
-    let bytes = s.as_bytes();
-    for suffix in ["'s", "'t", "'re", "'ve", "'m", "'ll", "'d"] {
-        if bytes
-            .get(..suffix.len())
-            .is_some_and(|p| p.eq_ignore_ascii_case(suffix.as_bytes()))
-        {
-            return suffix.len();
-        }
+    let contraction = match_contraction_ci(s);
+    if contraction > 0 {
+        return contraction;
     }
 
     let mut chars = s.char_indices();
@@ -1422,14 +1417,21 @@ fn is_titlecase_letter(c: char) -> bool {
     )
 }
 
+/// Length of `(?i:'s|'t|'re|'ve|'m|'ll|'d)` at the start of `s`, or 0. Case folding also makes the
+/// long s (U+017F) an s.
 fn match_contraction_ci(s: &str) -> usize {
-    let bytes = s.as_bytes();
-    for suffix in ["'s", "'t", "'re", "'ve", "'m", "'ll", "'d"] {
-        if bytes.len() >= suffix.len() && bytes[..suffix.len()].eq_ignore_ascii_case(suffix.as_bytes()) {
-            return suffix.len();
-        }
+    let mut chars = s.chars();
+    if chars.next() != Some('\'') {
+        return 0;
     }
-    0
+    let mut next = || chars.next().map(|c| c.to_ascii_lowercase());
+    match next() {
+        Some('ſ') => 1 + 'ſ'.len_utf8(),
+        Some('s' | 't' | 'm' | 'd') => 2,
+        Some('r' | 'v') if next() == Some('e') => 3,
+        Some('l') if next() == Some('l') => 3,
+        _ => 0,
+    }
 }
 
 /// Letters in Lm or Lo for which `char::is_lowercase` holds.
@@ -1985,6 +1987,31 @@ mod tests {
             }
             assert_eq!(pieces, expected, "{text} include_marks={marks}");
         }
+    }
+
+    #[test]
+    fn contractions_fold_case_and_the_long_s() {
+        for (text, len) in [
+            ("'s", 2),
+            ("'S!", 2),
+            ("'ſres", 3),
+            ("'t", 2),
+            ("'RE", 3),
+            ("'vE1", 3),
+            ("'m", 2),
+            ("'lL", 3),
+            ("'D", 2),
+            ("'l", 0),
+            ("'r", 0),
+            ("'x", 0),
+            ("'", 0),
+            ("s", 0),
+            ("", 0),
+        ] {
+            assert_eq!(match_contraction_ci(text), len, "{text:?}");
+        }
+        assert_eq!(split_len_tiktoken("'ſres", 1, false), 3);
+        assert_eq!(split_len_o200k("A'ſ'res"), 4);
     }
 
     #[test]
