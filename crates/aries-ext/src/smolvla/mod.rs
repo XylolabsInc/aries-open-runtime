@@ -293,7 +293,12 @@ impl SmolVla {
         };
         for info in infos {
             match missing.remove(&info.name) {
-                Some(size) if size == (info.k, info.n) => {}
+                Some(size) if size == (info.k, info.n) => {
+                    if info.bias != Self::has_bias(&info.name) {
+                        let what = if info.bias { "an unknown" } else { "no" };
+                        return Err(bad(format!("{} has {what} bias", info.name)));
+                    }
+                }
                 Some((k, n)) => {
                     return Err(bad(format!(
                         "{} is {} x {}, expected {k} x {n}",
@@ -307,6 +312,12 @@ impl SmolVla {
             Some(name) => Err(bad(format!("no projection {name}"))),
             None => Ok(()),
         }
+    }
+
+    /// Whether the checkpoint has a bias for a projection.
+    fn has_bias(name: &str) -> bool {
+        let with = ["vision_", "state_", "action_", "time_"];
+        name != "vision_connector" && with.iter().any(|part| name.starts_with(part))
     }
 
     /// Name, K and N of every projection the policy calls.

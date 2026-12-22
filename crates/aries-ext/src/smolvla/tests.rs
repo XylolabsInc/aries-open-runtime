@@ -193,22 +193,31 @@ fn a_value_that_is_not_finite_stops_the_run() {
 #[test]
 fn a_pack_for_another_model_is_named_as_such() {
     let info = |(name, k, n): (String, usize, usize)| LinearInfo {
+        bias: SmolVla::has_bias(&name),
         name,
         role: String::new(),
         k,
         k_compiled: k,
         n,
         prefill_rows: 0,
-        bias: false,
     };
     let all: Vec<_> = SmolVla::projections().into_iter().map(info).collect();
     assert_eq!(all.len(), 199);
+    // vision: patches and 4 x 12 layers; state, 2 x action, 2 x time
+    assert_eq!(all.iter().filter(|p| p.bias).count(), 1 + 48 + 5);
     SmolVla::check_pack(&all).unwrap();
     let message = |infos: &[LinearInfo]| SmolVla::check_pack(infos).unwrap_err().to_string();
     assert!(message(&all[1..]).contains("no projection vision_patch"));
     let mut other = all.clone();
     other[3].n = 64;
     assert!(message(&other).contains("action_in is 32 x 64, expected 32 x 720"));
+    other = all.clone();
+    other[3].bias = false;
+    assert!(message(&other).contains("action_in has no bias"));
+    other[3] = all[3].clone();
+    other[1].bias = true;
+    assert!(message(&other).contains("vision_connector has an unknown bias"));
+    other[1] = all[1].clone();
     other[3].name = "lm_head".into();
     assert!(message(&other).contains("unknown projection lm_head"));
 }
