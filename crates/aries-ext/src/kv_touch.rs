@@ -1,7 +1,8 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Reading the next layer's KV cache into the CPU caches while the NPU runs (`ARIES_KV_TOUCH`).
+//! Reading the next layer's KV cache into the CPU caches while the NPU runs (on by default,
+//! `ARIES_KV_TOUCH=0` turns it off).
 //!
 //! Decode attention reads every cached key and value of a layer once per token, so at long
 //! context it waits on host DRAM. While a one-row dispatch runs, the done-poll loop
@@ -10,7 +11,8 @@
 //! for the length of a closure (the layer's MLP dispatches); [`step`], called from that spin,
 //! reads one byte per 64-byte line of them, a few KiB at a time, so the next attention finds
 //! them in the last-level cache. Nothing is written and no value changes, so outputs keep their
-//! bits; only the time attention waits on memory changes.
+//! bits; only the time attention waits on memory changes. The reads are plain loads, so every CPU can
+//! do them. With the blocking submit there is no spin, so nothing is read.
 
 use std::cell::RefCell;
 use std::sync::OnceLock;
@@ -62,15 +64,16 @@ pub(crate) fn touched_bytes() -> u64 {
     TOUCHED.with(std::cell::Cell::get)
 }
 
-/// `ARIES_KV_TOUCH`: `1`, `on`, `true` or `yes` turns the touch on; unset, empty, `0`, `off`,
-/// `false` or `no` keeps it off, and so does any other value (with a warning).
+/// `ARIES_KV_TOUCH`: unset, empty, `1`, `on`, `true` or `yes` leaves the touch on; `0`, `off`,
+/// `false` or `no` turns it off, and so does any other value (with a warning), since the variable
+/// is set mainly to turn it off.
 pub(crate) fn enabled_from(raw: Option<&str>) -> bool {
     let Some(v) = raw.map(str::trim) else {
-        return false;
+        return true;
     };
     match v.to_ascii_lowercase().as_str() {
-        "1" | "on" | "true" | "yes" => true,
-        "" | "0" | "off" | "false" | "no" => false,
+        "" | "1" | "on" | "true" | "yes" => true,
+        "0" | "off" | "false" | "no" => false,
         _ => {
             eprintln!("aries-ext: ARIES_KV_TOUCH={v:?} is not 0 or 1; using 0 (no touch)");
             false
@@ -166,11 +169,11 @@ mod tests {
 
     #[test]
     fn env_values() {
-        assert!(!enabled_from(None));
-        for v in ["", "0", "off", "false", "no", " 0 ", "2", "maybe"] {
+        assert!(enabled_from(None));
+        for v in ["0", "off", "false", "no", " 0 ", "OFF", "2", "maybe"] {
             assert!(!enabled_from(Some(v)), "{v:?}");
         }
-        for v in ["1", "on", "true", "yes", "ON", " 1 "] {
+        for v in ["", "1", "on", "true", "yes", "ON", " 1 "] {
             assert!(enabled_from(Some(v)), "{v:?}");
         }
     }

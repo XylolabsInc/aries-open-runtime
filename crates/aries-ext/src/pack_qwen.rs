@@ -2508,7 +2508,7 @@ impl QwenLlamaPackRunner {
                 let (done_states, next_states) =
                     self.states.split_at_mut(loop_idx * n_layers + l + 1);
                 let state = done_states.last_mut().expect("layer state");
-                // With `ARIES_KV_TOUCH`, the next layer's KV cache is read into the CPU caches
+                // Unless `ARIES_KV_TOUCH=0`, the next layer's KV cache is read into the CPU caches
                 // while this layer's MLP runs on the NPU (crate::kv_touch).
                 let next_kv = match next_states.first() {
                     Some(LayerState::Attn(kv)) if touch && l + 1 < n_layers => Some(kv),

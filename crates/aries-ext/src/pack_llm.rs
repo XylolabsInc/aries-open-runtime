@@ -2841,7 +2841,7 @@ impl SharedIoArena {
         if let Some(span) = last_span {
             let quiet = span.mul_f64(0.9);
             while t_submit.elapsed() < quiet {
-                // With `ARIES_KV_TOUCH`, read the next layer's KV into the CPU caches meanwhile.
+                // Read the next layer's KV into the CPU caches meanwhile (crate::kv_touch).
                 if !crate::kv_touch::step() {
                     std::hint::spin_loop();
                 }
@@ -22470,6 +22470,32 @@ pub(crate) mod tests {
         assert_eq!(on.report.generated_ids, off.report.generated_ids);
         assert_eq!(on.report.last_logits_top5, off.report.last_logits_top5);
         assert!(on.still_polling && off.still_polling);
+    }
+
+    /// Without the done-poll spin (the blocking submit, or a device whose toggle cannot be read)
+    /// the touch has no time to run in: it reads nothing and the outputs are the same.
+    #[test]
+    fn kv_touch_reads_nothing_without_the_done_poll_spin() {
+        use aries_ioctl::mock::MockDoneToggle;
+        let pack = synthetic_mxqv8_qwen3_pack(&[2]);
+        let run = |on: bool, poll: bool, mode: MockDoneToggle| {
+            crate::kv_touch::with_forced(on, || {
+                let before = crate::kv_touch::touched_bytes();
+                let run = done_poll_run_with(&pack, poll, mode, Duration::ZERO);
+                (run, crate::kv_touch::touched_bytes() - before)
+            })
+        };
+        let (base, _) = run(false, false, MockDoneToggle::Flip);
+        for (poll, mode) in [
+            (false, MockDoneToggle::Flip),
+            (true, MockDoneToggle::Unmapped),
+            (true, MockDoneToggle::AllOnes),
+        ] {
+            let (got, bytes) = run(true, poll, mode);
+            assert_eq!(bytes, 0, "{mode:?}");
+            assert_f32_bits(&got.logits, &base.logits);
+            assert_eq!(got.report.generated_ids, base.report.generated_ids);
+        }
     }
 
     /// Decode steps give the same full logits, bit for bit, with `ARIES_KV_TOUCH` on and off.
