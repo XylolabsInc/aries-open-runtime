@@ -5616,7 +5616,11 @@ fn load_subgraph_archive(
 
 /// Refuse a subgraph whose address patches are not complete. A pack loader always moves its
 /// subgraphs, so one without any patch is refused too.
-fn check_subgraph_relocs(name: &str, archive: &MxqArchive, exec_mode: CoreMode) -> Result<()> {
+pub(crate) fn check_subgraph_relocs(
+    name: &str,
+    archive: &MxqArchive,
+    exec_mode: CoreMode,
+) -> Result<()> {
     #[cfg(test)]
     if tests::SKIP_RELOC_CHECK.with(std::cell::Cell::get) {
         return Ok(());
@@ -19988,8 +19992,7 @@ pub(crate) mod tests {
                     push_inst(&mut lbytes, hi, lo);
                     let (hi, lo) = enc_dma2d(5, 40, 42, 42, 43, 41, 42, 0, 8);
                     push_inst(&mut lbytes, hi, lo);
-                    push_inst(&mut lbytes, 0x7c00_0000, 0);
-                    // After the halt: a MOVI and a DMA word per weight bank and for the parameters.
+                    // Words 19..: a MOVI and a DMA word per weight bank and for the parameters.
                     let weight_refs = SYNTH_WEIGHT_REFS.with(std::cell::Cell::get);
                     let refs: Vec<u64> = w_addrs.into_iter().chain([p_addr]).collect();
                     if weight_refs {
@@ -19997,10 +20000,11 @@ pub(crate) mod tests {
                             let (hi, lo) = enc_movi(17, addr as u32);
                             push_inst(&mut lbytes, hi, lo);
                             let bank = (addr >> 32) as u8 & 0xf;
-                            let (hi, lo) = enc_dma2d(0, 17, 18, 18, 19, 16, 18, bank, 0);
+                            let (hi, lo) = enc_dma2d(1, 17, 18, 18, 19, 16, 18, bank, 0);
                             push_inst(&mut lbytes, hi, lo);
                         }
                     }
+                    push_inst(&mut lbytes, 0x7c00_0000, 0);
                     lbytes.resize(4096, 0);
 
                     write_blob_head(&mut out, 0xFF40, laddr, &lbytes);
@@ -20032,7 +20036,7 @@ pub(crate) mod tests {
                         push_patch(&mut out, in_addr, [&[9], &[13], &[]]);
                         push_patch(&mut out, out_addr, [&[15], &[], &[18]]);
                         for (i, &addr) in refs.iter().enumerate() {
-                            let word = 20 + 2 * i as u32;
+                            let word = 19 + 2 * i as u32;
                             push_patch(&mut out, addr, [&[word], &[word + 1], &[]]);
                         }
                     } else if SYNTH_FULL_RELOC.with(std::cell::Cell::get) {
@@ -20100,7 +20104,6 @@ pub(crate) mod tests {
                     || SYNTH_WEIGHT_REFS.with(std::cell::Cell::get)
                 {
                     out.extend_from_slice(&4u32.to_le_bytes());
-                    let banks = SYNTH_WEIGHT_REFS.with(std::cell::Cell::get);
                     for c in 0..4usize {
                         let at = 10 + 3 * c as u32;
                         push_patch(&mut out, local_addrs[cl * 4 + c], [&[at], &[at + 2], &[]]);
@@ -20269,9 +20272,9 @@ pub(crate) mod tests {
             let out_at = ARIES_DRAM_BASE + u64::from(word(mem, local, 15));
             let n = word(mem, local, 17) as usize * 8 * 64;
             let slice = |i: u64, len: usize| {
-                let bank = u64::from(word(mem, local, 21 + 2 * i) >> 8 & 0xf);
+                let bank = u64::from(word(mem, local, 20 + 2 * i) >> 8 & 0xf);
                 let mut b = vec![0u8; len];
-                mem.read(bank << 32 | u64::from(word(mem, local, 20 + 2 * i)), &mut b);
+                mem.read(bank << 32 | u64::from(word(mem, local, 19 + 2 * i)), &mut b);
                 b
             };
             let weights: Vec<u8> = (0..4).flat_map(|b| slice(b, k * n / 4)).collect();
@@ -22895,6 +22898,7 @@ pub(crate) mod tests {
             Some(Fault::MissingBank),
             Some(Fault::Duplicate),
             Some(Fault::PastEnd),
+            Some(Fault::WrongWord),
             Some(Fault::NoTable),
         ];
         for fault in faults {
@@ -25996,7 +26000,7 @@ pub(crate) mod tests {
         );
     }
 
-    mod edit_patches {
+    pub(crate) mod edit_patches {
         include!("../../aries-mxq/testdata/edit_patches.rs");
     }
 

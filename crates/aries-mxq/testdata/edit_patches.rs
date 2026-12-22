@@ -13,6 +13,8 @@ pub enum Fault {
     MissingBank,
     Duplicate,
     PastEnd,
+    /// The patch names the word before the address.
+    WrongWord,
     /// Every patch of every program removed.
     NoTable,
 }
@@ -59,6 +61,7 @@ pub fn broken(raw: &[u8], fault: Fault) -> Vec<u8> {
                 last.offset_lists[0].push(w);
             }
             Fault::PastEnd => last.offset_lists[0].push(1 << 20),
+            Fault::WrongWord => *last.offset_lists[0].last_mut().unwrap() -= 1,
             Fault::NoTable => patches.clear(),
         }
         out.extend_from_slice(&raw[at..start]);

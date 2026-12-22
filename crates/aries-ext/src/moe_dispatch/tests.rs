@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::archive::{FLAG_HAS_A16_ACTIVATIONS, FLAG_HAS_BATCHED_PREFILL};
+use crate::pack_llm::tests::edit_patches::{Fault, broken};
 use crate::pack_llm::tests::{
     W6_FIXTURE_MXQ, synthetic_gemm_params, synthetic_global8_gemm, w6_fixture,
     weight_reading_gemm_hook,
@@ -464,6 +465,71 @@ fn incomplete_relocations_are_refused() {
     assert!(err.contains("are equal"), "{err}");
     tmpl.prm_compiled = prm;
     tmpl.check_relocations().unwrap();
+}
+
+/// Faults that counting the patches of each address does not show, in the template file itself.
+#[test]
+fn templates_with_a_misplaced_or_unpatched_address_are_refused() {
+    let (meta, entries) = two_group_bank();
+    let refused = |what: &str, edit: &dyn Fn(&[u8]) -> Vec<u8>| {
+        let (_, mut entries) = two_group_bank();
+        let tmpl = entries.iter_mut().find(|e| e.name == "g0_tmpl.mxq");
+        let tmpl = tmpl.unwrap();
+        tmpl.data = edit(&tmpl.data);
+        let pack = write_pack(&entries);
+        let reader = MxqPackArchive::open(&pack.0).unwrap();
+        let err = plan(&reader, &meta, (K, N), 5).err();
+        let err = err
+            .unwrap_or_else(|| panic!("{what}: accepted"))
+            .to_string();
+        assert!(err.contains("relocation table"), "{what}: {err}");
+    };
+    let pack = write_pack(&entries);
+    let reader = MxqPackArchive::open(&pack.0).unwrap();
+    assert!(plan(&reader, &meta, (K, N), 5).is_ok());
+
+    refused("patch on the word before the address", &|raw| {
+        broken(raw, Fault::WrongWord)
+    });
+    // Write one word into every local stream: those that load the input address in word 9.
+    let set_word = |raw: &[u8], at: usize, word: &dyn Fn(u32) -> (u32, u32)| {
+        let archive = MxqArchive::parse(raw).unwrap();
+        let input = archive.bundles[0].inputs[0]
+            .addr_for_mode(CoreMode::Global8)
+            .unwrap() as u32;
+        let load = [input.to_le_bytes(), (0x2000_0000u32 | 17).to_le_bytes()].concat();
+        let (mut out, mut n) = (raw.to_vec(), 0);
+        for blob in &archive.bundles[0].instruction_blobs {
+            let code = archive.blob_bytes(blob);
+            if code.get(72..80) == Some(&load[..]) {
+                let start = code.as_ptr().addr() - raw.as_ptr().addr() + 8 * at;
+                let (hi, lo) = word(input);
+                out[start..start + 4].copy_from_slice(&lo.to_le_bytes());
+                out[start + 4..start + 8].copy_from_slice(&hi.to_le_bytes());
+                // The stored checksum follows the block: the sum of its bytes.
+                let begin = start - 8 * at;
+                let end = begin + code.len();
+                let sum: u32 = out[begin..end].iter().map(|&b| u32::from(b)).sum();
+                out[end..end + 4].copy_from_slice(&sum.to_le_bytes());
+                n += 1;
+            }
+        }
+        assert_eq!(n, 8, "local streams");
+        out
+    };
+    // Word 12 sets a register nothing uses; the transfer of word 13 reads register 17.
+    refused("address loaded twice, patched once", &|raw| {
+        set_word(raw, 12, &|input| (0x2000_0000 | 17, input))
+    });
+    // A transfer from card memory with bit 16 set, past the end of the program.
+    refused("unpatched transfer with bit 16 set", &|raw| {
+        set_word(raw, 40, &|_| {
+            (
+                0x0c00_0000 | (17 << 15) | (18 << 3),
+                (1 << 29) | (11 << 23) | (1 << 16) | (8 << 8),
+            )
+        })
+    });
 }
 
 #[test]
