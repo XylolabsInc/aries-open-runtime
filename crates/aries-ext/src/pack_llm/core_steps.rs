@@ -20,8 +20,8 @@ use aries_rt::{AriesRuntime, DdrKeepSwitch};
 
 use super::{
     ARIES_DRAM_BASE, BANK_STRIDE, BankAllocator, CoreMode, LOCAL_CORES, PackBackend,
-    ResidentSubgraph, ShardedProj, SharedIoArena, load_sharded_proj, run_sharded_proj,
-    text_arena_requirements, with_cpu_sim_device_order,
+    ResidentSubgraph, ShardedProj, SharedIoArena, check_pack_relocs, load_sharded_proj,
+    run_sharded_proj, text_arena_requirements, with_cpu_sim_device_order,
 };
 use crate::archive::MxqPackArchive;
 use crate::error::{ExtRuntimeError, Result};
@@ -291,6 +291,7 @@ pub fn run_core_steps(
         return Err(ExtRuntimeError::Validation("no steps".into()));
     }
     let reader = MxqPackArchive::open(pack)?;
+    check_pack_relocs(&reader, backend)?;
     let (x, reference, cpu) = with_cpu_sim_device_order(|| -> Result<_> {
         let mut alloc = BankAllocator::new(num_banks);
         let cpu = load_sharded_proj(

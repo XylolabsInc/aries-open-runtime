@@ -23159,6 +23159,12 @@ pub(crate) mod tests {
                 "pack-probe",
                 crate::pack_probe::probe_pack_projections(&path, &["none".into()], &probe).err(),
             ));
+            let step = [crate::CoreStep::parse("one|0|1").unwrap()];
+            results.push((
+                "pack-cores",
+                crate::run_core_steps(&path, "none", &PackBackend::Mock, 4, 1000, &step, |_| Ok(()))
+                    .err(),
+            ));
             // The loader itself, on the bytes it would upload.
             let archive = MxqPackArchive::from_bytes(bytes).unwrap();
             let dev: Arc<dyn AriesDevice> = mock.clone();
