@@ -28,6 +28,11 @@ pub enum ExtRuntimeError {
     #[error("unsupported MXQP version {0} (supported: 1..=2)")]
     UnsupportedVersion(u16),
 
+    #[error(
+        "this pack needs aries-open-runtime {needed} or newer, and this is {running}; install a newer release"
+    )]
+    RuntimeTooOld { needed: String, running: String },
+
     #[error("truncated MXQP archive: need {needed} bytes at offset {offset}, total is {total}")]
     Truncated {
         offset: u64,

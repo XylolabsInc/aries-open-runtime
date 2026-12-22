@@ -537,6 +537,52 @@ impl ArchiveBacking {
     }
 }
 
+/// The manifest field read before the rest of the manifest, so that a pack made for a newer runtime
+/// is refused by version even when its other fields have changed.
+#[derive(Deserialize)]
+struct MinRuntimeVersion {
+    #[serde(default)]
+    min_runtime_version: Option<String>,
+}
+
+/// `MAJOR.MINOR.PATCH` as numbers; `None` for anything else.
+fn parse_release_version(text: &str) -> Option<[u64; 3]> {
+    let mut parts = text.split('.');
+    let mut out = [0u64; 3];
+    for slot in &mut out {
+        let part = parts.next()?;
+        if part.is_empty() || !part.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        *slot = part.parse().ok()?;
+    }
+    parts.next().is_none().then_some(out)
+}
+
+/// Refuse a pack whose optional manifest field `min_runtime_version` is above `running`. A
+/// manifest without the field passes. A pre-release of version X counts as X.
+fn check_min_runtime_version(manifest: &[u8], running: &str) -> Result<()> {
+    let MinRuntimeVersion {
+        min_runtime_version: Some(min),
+    } = serde_json::from_slice(manifest)?
+    else {
+        return Ok(());
+    };
+    let Some(needed) = parse_release_version(&min) else {
+        return Err(ExtRuntimeError::Validation(format!(
+            "MXQP manifest min_runtime_version {min:?} is not MAJOR.MINOR.PATCH"
+        )));
+    };
+    let release = running.split(['-', '+']).next().unwrap_or(running);
+    if parse_release_version(release).is_none_or(|have| have < needed) {
+        return Err(ExtRuntimeError::RuntimeTooOld {
+            needed: min,
+            running: running.to_owned(),
+        });
+    }
+    Ok(())
+}
+
 /// Zero-copy `mmap`-backed `.mxqpack` (`MXQP` v1/v2) bundle reader.
 pub struct MxqPackArchive {
     path: Option<PathBuf>,
@@ -608,6 +654,7 @@ impl MxqPackArchive {
                 computed: m_crc,
             });
         }
+        check_min_runtime_version(manifest_slice, env!("CARGO_PKG_VERSION"))?;
         let manifest: MxqPackManifest = serde_json::from_slice(manifest_slice)?;
         for entry in &manifest.entries {
             if let Some([start, count]) = entry.chunk_range
@@ -1165,6 +1212,17 @@ mod mxqp_v2_tests {
         manifest_version: u16,
         feats: Vec<&str>,
     ) -> Vec<u8> {
+        build_minimal_pack_with(version, flags, manifest_version, feats, |_| {})
+    }
+
+    /// [`build_minimal_pack`] with `edit` applied to the manifest JSON.
+    fn build_minimal_pack_with(
+        version: u16,
+        flags: u16,
+        manifest_version: u16,
+        feats: Vec<&str>,
+        edit: impl FnOnce(&mut serde_json::Value),
+    ) -> Vec<u8> {
         let manifest = MxqPackManifest {
             format_version: manifest_version,
             bundle_name: "v2-unit".into(),
@@ -1178,6 +1236,8 @@ mod mxqp_v2_tests {
             expert_table: None,
             required_features: feats.into_iter().map(str::to_owned).collect(),
         };
+        let mut manifest = serde_json::to_value(&manifest).expect("manifest json");
+        edit(&mut manifest);
         let mb = serde_json::to_vec(&manifest).expect("manifest json");
         let manifest_off = MXQP_HEADER_SIZE as u64;
         let toc_off = (manifest_off + mb.len() as u64).div_ceil(8) * 8;
@@ -1202,6 +1262,61 @@ mod mxqp_v2_tests {
         buf[0..MXQP_HEADER_SIZE].copy_from_slice(&hdr);
         buf[manifest_off as usize..manifest_off as usize + mb.len()].copy_from_slice(&mb);
         buf
+    }
+
+    #[test]
+    fn min_runtime_version_is_checked_before_the_rest_of_the_manifest() {
+        let pack = |edit: &dyn Fn(&mut serde_json::Value)| {
+            MxqPackArchive::from_bytes(build_minimal_pack_with(
+                MXQP_VERSION,
+                0,
+                MXQP_VERSION,
+                vec![],
+                edit,
+            ))
+        };
+        let with_min = |min: serde_json::Value| pack(&|m| m["min_runtime_version"] = min.clone());
+        let running = env!("CARGO_PKG_VERSION");
+
+        // An absent or null field changes nothing, and the running version is enough for itself.
+        pack(&|_| {}).expect("no field");
+        with_min(serde_json::Value::Null).expect("null field");
+        with_min("0.0.1".into()).expect("older minimum");
+        with_min(running.into()).expect("same version");
+
+        // A newer minimum is reported even when this version cannot read the rest.
+        let err = pack(&|m| {
+            m["min_runtime_version"] = "999.0.0".into();
+            m["entries"] = "a layout this version does not know".into();
+        })
+        .err()
+        .expect("newer minimum must be refused");
+        assert!(
+            matches!(err, ExtRuntimeError::RuntimeTooOld { .. }),
+            "{err}"
+        );
+        let text = err.to_string();
+        assert!(text.contains("999.0.0") && text.contains(running), "{text}");
+
+        for bad in ["", "1", "1.2", "1.2.3.4", "v1.2.3", "1.+2.3", "1.2.3-rc1"] {
+            let err = with_min(bad.into()).err().expect(bad).to_string();
+            assert!(err.contains("MAJOR.MINOR.PATCH"), "{bad:?}: {err}");
+        }
+        assert!(with_min(1.into()).is_err());
+    }
+
+    #[test]
+    fn min_runtime_version_compares_numbers() {
+        let check = |min: &str, running: &str| {
+            let manifest = serde_json::json!({ "min_runtime_version": min }).to_string();
+            check_min_runtime_version(manifest.as_bytes(), running).is_ok()
+        };
+        assert!(check("0.1.9", "0.1.10"));
+        assert!(!check("0.1.10", "0.1.9"));
+        assert!(check("0.9.9", "1.0.0"));
+        assert!(!check("1.0.0", "0.9.9"));
+        assert!(check("0.2.0", "0.2.0-rc1"));
+        assert!(!check("0.2.1", "0.2.0+local"));
     }
 
     #[test]
