@@ -13,9 +13,10 @@
 //! KV cache and attention, the gates, the activations and the expert router
 //! ([`crate::moe_dispatch`]). Prompts go through one token at a time.
 
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use aries_ioctl::{AriesDevice, CoreSelection, LockCoreMode};
 use aries_rt::{AriesRuntime, SimpleTokenizer};
@@ -28,7 +29,7 @@ use crate::moe_dispatch::{
 };
 use crate::pack_llm::{
     BankAllocator, DispatchPhase, DispatchReport, DispatchTraceFile, FlatKvCache, HostTable,
-    MlpGateUp, PackBackend, PackGenReport, PackLlmOptions, ShardedProj, SharedIoArena,
+    MlpGateUp, PackBackend, PackGenReport, PackLlmOptions, ShardedProj, SharedIoArena, TokenSink,
     apply_prep_inplace, check_lm_head_bank_spans, checked_arena_bytes, checked_dimension,
     extract_pack_compiler_info, fwht_blocks_inplace, has_proj_entry, load_sharded_proj,
     open_mock_device, pack_batched_arena_requirements, parse_hadamard_max_block,
@@ -1337,9 +1338,27 @@ impl MiniCpm5MoEPackRunner {
         max_new_tokens: usize,
         stop_on_eos: bool,
     ) -> Result<PackGenReport> {
+        self.generate_ids_with(prompt_ids, max_new_tokens, stop_on_eos, &mut |_| {
+            ControlFlow::Continue(())
+        })
+    }
+
+    /// [`Self::generate_ids`], calling `on_token` with each selected ID (a stop ID included) before
+    /// the next decode step. `Break` ends the generation after that ID; the report covers the IDs
+    /// so far, and its decode times leave out the time spent in `on_token`.
+    ///
+    /// `on_token` runs between two steps with no NPU work in flight, so it may take its time. The
+    /// runner is ready for the next prompt after `Break`, or after a panic in `on_token`.
+    pub fn generate_ids_with(
+        &mut self,
+        prompt_ids: &[u32],
+        max_new_tokens: usize,
+        stop_on_eos: bool,
+        on_token: TokenSink<'_>,
+    ) -> Result<PackGenReport> {
         run_with_dispatch_trace!(
             self,
-            generate_ids_impl(prompt_ids, max_new_tokens, stop_on_eos)
+            generate_ids_impl(prompt_ids, max_new_tokens, stop_on_eos, on_token)
         )
     }
 
@@ -1348,6 +1367,7 @@ impl MiniCpm5MoEPackRunner {
         prompt_ids: &[u32],
         max_new_tokens: usize,
         stop_on_eos: bool,
+        on_token: TokenSink<'_>,
     ) -> Result<PackGenReport> {
         if prompt_ids.is_empty() {
             return Err(ExtRuntimeError::Validation("empty prompt_ids".into()));
@@ -1385,9 +1405,16 @@ impl MiniCpm5MoEPackRunner {
         };
         let mut decode_npu_ns = 0u64;
         let t_decode = Instant::now();
+        let mut callback = Duration::ZERO;
 
         for (step, pos) in (0..max_new_tokens).zip(prompt_ids.len()..) {
             gen_ids.push(next_tok);
+            let t_callback = Instant::now();
+            let ended = on_token(next_tok).is_break();
+            callback += t_callback.elapsed();
+            if ended {
+                break;
+            }
             if stop_on_eos && self.cfg.eos_token_ids.contains(&next_tok) {
                 break;
             }
@@ -1409,7 +1436,7 @@ impl MiniCpm5MoEPackRunner {
                 &mut decode_npu_ns,
             )?;
         }
-        let decode_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
+        let decode_ms = t_decode.elapsed().saturating_sub(callback).as_secs_f64() * 1000.0;
         let decode_steps = gen_ids.len().saturating_sub(1);
         let decode_tok_s = if decode_steps > 0 && decode_ms > 0.0 {
             (decode_steps as f64) / (decode_ms / 1000.0)

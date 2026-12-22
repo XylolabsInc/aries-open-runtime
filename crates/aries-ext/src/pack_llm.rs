@@ -13,6 +13,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -181,6 +182,9 @@ pub enum PackBackend {
     /// logits at 0 ULP across Linux x86-64 and macOS arm64.
     CpuSim,
 }
+
+/// Receives each selected token ID of a generation; `Break` ends it.
+pub type TokenSink<'a> = &'a mut dyn FnMut(u32) -> ControlFlow<()>;
 
 #[derive(Debug, Clone)]
 pub struct PackLlmOptions {
@@ -522,6 +526,7 @@ pub struct PackGenReport {
     pub host_ms_per_tok: f64,
     pub npu_ms_per_tok: f64,
     pub ddr_allocated_mib: f64,
+    /// Empty when the last step left no logits on the host, as a Raon argmax step on a card does.
     pub last_logits_top5: Vec<(usize, f32)>,
     /// Host time around NPU dispatches during prefill and decode, reported only with
     /// `PackLlmOptions::dispatch_stats` (zero on `CpuSim`).
@@ -13375,6 +13380,32 @@ impl Gemma4PackRunner {
         self.generate_multimodal(prompt_ids, None, None, max_new_tokens, stop_on_eos)
     }
 
+    /// [`Self::generate_ids`], calling `on_token` with each selected ID (a stop ID included) before
+    /// the next decode step. `Break` ends the generation after that ID; the report covers the IDs
+    /// so far, and its decode times leave out the time spent in `on_token`.
+    ///
+    /// `on_token` runs between two steps with no NPU work in flight, so it may take its time. The
+    /// runner is ready for the next prompt after `Break`, or after a panic in `on_token`.
+    pub fn generate_ids_with(
+        &mut self,
+        prompt_ids: &[u32],
+        max_new_tokens: usize,
+        stop_on_eos: bool,
+        on_token: TokenSink<'_>,
+    ) -> Result<PackGenReport> {
+        run_with_dispatch_trace!(
+            self,
+            generate_multimodal_impl(
+                prompt_ids,
+                None,
+                None,
+                max_new_tokens,
+                stop_on_eos,
+                on_token
+            )
+        )
+    }
+
     /// Run multimodal prefill (injecting soft tokens for `image_token_id=258880` and
     /// `audio_token_id=258881`, with bidirectional vision spans on 12B) + greedy decode.
     pub fn generate_multimodal(
@@ -13392,7 +13423,8 @@ impl Gemma4PackRunner {
                 image_embeds,
                 audio_embeds,
                 max_new_tokens,
-                stop_on_eos
+                stop_on_eos,
+                &mut |_| ControlFlow::Continue(())
             )
         )
     }
@@ -13404,6 +13436,7 @@ impl Gemma4PackRunner {
         audio_embeds: Option<&[Vec<f32>]>,
         max_new_tokens: usize,
         stop_on_eos: bool,
+        on_token: TokenSink<'_>,
     ) -> Result<PackGenReport> {
         if prompt_ids.is_empty() {
             return Err(ExtRuntimeError::Validation("empty prompt_ids".into()));
@@ -13539,9 +13572,16 @@ impl Gemma4PackRunner {
         };
         let mut decode_npu_ns = 0u64;
         let t_decode = Instant::now();
+        let mut callback = Duration::ZERO;
 
         for (step, pos) in (0..max_new_tokens).zip(prompt_ids.len()..) {
             gen_ids.push(next_tok);
+            let t_callback = Instant::now();
+            let ended = on_token(next_tok).is_break();
+            callback += t_callback.elapsed();
+            if ended {
+                break;
+            }
             if stop_on_eos && self.cfg.eos_token_ids.contains(&next_tok) {
                 break;
             }
@@ -13551,7 +13591,7 @@ impl Gemma4PackRunner {
             next_tok =
                 self.step_token_argmax_impl::<TRACE>(next_tok as usize, pos, &mut decode_npu_ns)?;
         }
-        let decode_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
+        let decode_ms = t_decode.elapsed().saturating_sub(callback).as_secs_f64() * 1000.0;
         let decode_steps = gen_ids.len().saturating_sub(1);
         let decode_tok_s = if decode_steps > 0 && decode_ms > 0.0 {
             (decode_steps as f64) / (decode_ms / 1000.0)
@@ -14609,6 +14649,33 @@ impl PackLlmRunner {
             Self::QwenLlama(r) => r.generate_ids(prompt_ids, max_new_tokens, stop_on_eos),
             Self::Raon(r) => r.generate_ids(prompt_ids, max_new_tokens, stop_on_eos),
             Self::MiniCpm5MoE(r) => r.generate_ids(prompt_ids, max_new_tokens, stop_on_eos),
+        }
+    }
+
+    /// [`Self::generate_ids`], calling `on_token` with each selected ID (a stop ID included) before
+    /// the next decode step. `Break` ends the generation after that ID; the report covers the IDs
+    /// so far, and its decode times leave out the time spent in `on_token`.
+    ///
+    /// `on_token` runs between two steps with no NPU work in flight, so it may take its time. The
+    /// runner is ready for the next prompt after `Break`, or after a panic in `on_token`.
+    pub fn generate_ids_with(
+        &mut self,
+        prompt_ids: &[u32],
+        max_new_tokens: usize,
+        stop_on_eos: bool,
+        on_token: TokenSink<'_>,
+    ) -> Result<PackGenReport> {
+        match self {
+            Self::Gemma4(r) => {
+                r.generate_ids_with(prompt_ids, max_new_tokens, stop_on_eos, on_token)
+            }
+            Self::QwenLlama(r) => {
+                r.generate_ids_with(prompt_ids, max_new_tokens, stop_on_eos, on_token)
+            }
+            Self::Raon(r) => r.generate_ids_with(prompt_ids, max_new_tokens, stop_on_eos, on_token),
+            Self::MiniCpm5MoE(r) => {
+                r.generate_ids_with(prompt_ids, max_new_tokens, stop_on_eos, on_token)
+            }
         }
     }
 }
@@ -21575,6 +21642,134 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn token_callback_keeps_the_device_calls_and_stops_between_steps() {
+        for family in [ArchFamily::Qwen3, ArchFamily::Gemma4] {
+            let pack = synthetic_mxqv8_llm_pack(family, &[2], (0, "decode_m1"), true);
+            let prompt = [1, 2, 3, 4, 5];
+            // Runs `body`, drops the runner, and returns its result with every device event.
+            type Body<'a> = &'a mut dyn FnMut(&mut PackLlmRunner) -> Vec<u32>;
+            let run_with = |trace: Option<&Path>, body: Body<'_>| {
+                let mock = Arc::new(MockDevice::new());
+                let fault = Arc::new(FaultDevice::new(mock.clone()));
+                let opts = PackLlmOptions {
+                    dispatch_trace: trace.map(Path::to_path_buf),
+                    ..PackLlmOptions::default()
+                };
+                let mut runner = load_on_device_with_options(&pack, &mock, fault.clone(), opts);
+                let ids = body(&mut runner);
+                drop(runner);
+                assert_eq!(mock.active_ddr_allocations(), 0);
+                let events: Vec<String> = fault
+                    .events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|event| serde_json::to_string(event).unwrap())
+                    .collect();
+                (ids, events)
+            };
+            let run = |body: Body<'_>| run_with(None, body);
+            let plain = |r: &mut PackLlmRunner, n| {
+                r.generate_ids(&prompt, n, false).unwrap().generated_ids
+            };
+            let mut stream_all = |r: &mut PackLlmRunner| {
+                let mut seen = Vec::new();
+                let report = r.generate_ids_with(&prompt, 4, false, &mut |id| {
+                    seen.push(id);
+                    ControlFlow::Continue(())
+                });
+                assert_eq!(report.unwrap().generated_ids, seen);
+                seen
+            };
+            let break_at = |r: &mut PackLlmRunner, stop| {
+                let mut n = 0;
+                let report = r
+                    .generate_ids_with(&prompt, 4, false, &mut |_| {
+                        n += 1;
+                        if n == stop {
+                            ControlFlow::Break(())
+                        } else {
+                            ControlFlow::Continue(())
+                        }
+                    })
+                    .unwrap();
+                assert_eq!(report.generated_tokens, stop);
+                report.generated_ids
+            };
+
+            let (ids, events) = run(&mut |r| plain(r, 4));
+            let (streamed, same) = run(&mut stream_all);
+            assert_eq!((ids.len(), &streamed), (4, &ids));
+            assert_eq!(same, events);
+
+            // Breaking at the first or second ID issues the calls of a 1- or 2-token run, and
+            // the loaded runner then repeats the full run.
+            let check_break = |stop| {
+                let (_, short) = run(&mut |r| [plain(r, stop), plain(r, 4)].concat());
+                let (after, cut) = run(&mut |r| {
+                    let prefix = break_at(r, stop);
+                    assert_eq!(prefix.as_slice(), &ids[..stop]);
+                    [prefix, plain(r, 4)].concat()
+                });
+                assert_eq!(after, [&ids[..stop], &ids[..]].concat());
+                assert_eq!(cut, short);
+                short
+            };
+            let one = check_break(1);
+            check_break(2);
+
+            // A panic unwinds between two steps, so the runner still works and closes cleanly.
+            let (after, panicked) = run(&mut |r| {
+                let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    r.generate_ids_with(&prompt, 4, false, &mut |_| panic!("callback"))
+                }));
+                assert!(caught.is_err());
+                plain(r, 4)
+            });
+            assert_eq!(after, ids);
+            assert_eq!(panicked, one);
+
+            // Tracing preserves outputs and device calls, and Break still finishes the trace.
+            let trace_full = TempPack(pack.0.with_extension("callback-full.jsonl"));
+            let (traced, traced_events) = run_with(Some(&trace_full.0), &mut stream_all);
+            assert_eq!(traced, ids);
+            assert_eq!(traced_events, events);
+            let full_lines = read_complete_dispatch_trace(&trace_full.0);
+            assert!(full_lines.len() > 1);
+
+            let trace_cut = TempPack(pack.0.with_extension("callback-cut.jsonl"));
+            let (cut_ids, _) = run_with(Some(&trace_cut.0), &mut |r| break_at(r, 2));
+            assert_eq!(cut_ids.as_slice(), &ids[..2]);
+            let cut_lines = read_complete_dispatch_trace(&trace_cut.0);
+            assert!(cut_lines.len() > 1 && cut_lines.len() < full_lines.len());
+        }
+    }
+
+    #[test]
+    fn token_callback_time_is_excluded_from_decode_ms() {
+        let pack = synthetic_mxqv8_llm_pack(ArchFamily::Qwen3, &[2], (0, "decode_m1"), true);
+        let mock = Arc::new(MockDevice::new());
+        let mut runner =
+            load_on_device_with_options(&pack, &mock, mock.clone(), PackLlmOptions::default());
+        let mut calls = 0usize;
+        let t0 = Instant::now();
+        let report = runner
+            .generate_ids_with(&[1, 2, 3, 4, 5], 4, false, &mut |_| {
+                calls += 1;
+                std::thread::sleep(Duration::from_millis(50));
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+        assert_eq!((calls, report.generated_tokens), (4, 4));
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(
+            report.decode_ms <= elapsed_ms - 200.0,
+            "decode_ms {:.1} of {elapsed_ms:.1} ms included callback time",
+            report.decode_ms
+        );
+    }
+
+    #[test]
     fn untraced_inference_skips_context_and_recorders_with_a_live_sink() {
         for overlap in [false, true] {
             let pack = synthetic_mxqv8_llm_pack(ArchFamily::Gemma4, &[4], (0, "decode_m1"), true);
@@ -21595,7 +21790,9 @@ pub(crate) mod tests {
 
             let prompt = [1, 2, 3, 4, 5, 6, 7, 8, 9];
             let report = runner
-                .generate_multimodal_impl::<false>(&prompt, None, None, 2, false)
+                .generate_multimodal_impl::<false>(&prompt, None, None, 2, false, &mut |_| {
+                    ControlFlow::Continue(())
+                })
                 .unwrap();
             assert_eq!(report.generated_tokens, 2);
             let context = runner.io.as_ref().unwrap().trace.as_ref().unwrap().context;

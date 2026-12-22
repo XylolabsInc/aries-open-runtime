@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+use std::ops::ControlFlow;
 use std::time::Duration;
 
 use aries_ioctl::MockDevice;
@@ -438,6 +439,34 @@ fn positions_past_the_context_are_refused() {
     // The context holds 16 tokens: a 15-token prompt leaves room for one step.
     let ids = r.generate_ids(&long[..15], 8, false).unwrap().generated_ids;
     assert_eq!(ids.len(), 2);
+}
+
+/// The callback sees every ID in order, `Break` ends the run after that ID, and the runner then
+/// starts the next prompt from scratch.
+#[test]
+fn token_callback_sees_every_id_and_can_stop() {
+    let pack = write(parts());
+    let mut r = cpu_sim(&pack);
+    let all = r.generate_ids(&PROMPT, 4, false).unwrap().generated_ids;
+    assert_eq!(all.len(), 4);
+    for stop_after in [4, 2, 1] {
+        let mut seen = Vec::new();
+        let report = r
+            .generate_ids_with(&PROMPT, 4, false, &mut |id| {
+                seen.push(id);
+                if seen.len() == stop_after {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            })
+            .unwrap();
+        assert_eq!(seen, all[..stop_after]);
+        assert_eq!(report.generated_ids, seen);
+        assert_eq!(report.generated_tokens, stop_after);
+    }
+    let again = r.generate_ids(&PROMPT, 4, false).unwrap();
+    assert_eq!(again.generated_ids, all);
 }
 
 #[test]

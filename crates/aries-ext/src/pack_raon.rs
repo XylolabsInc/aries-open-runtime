@@ -6,9 +6,10 @@
 //! and 6 NoPE gated MLA layers, SwiGLU MLP, and Per-Layer Embeddings across `Device`, `Mock`, and
 //! `CpuSim` backends.
 
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use aries_ioctl::{AriesDevice, CoreSelection, LockCoreMode};
 use aries_rt::{AriesRuntime, SimpleTokenizer};
@@ -18,7 +19,8 @@ use crate::archive::MxqPackArchive;
 use crate::error::{ExtRuntimeError, Result};
 use crate::pack_llm::{
     BankAllocator, DispatchTraceFile, HostTable, PackBackend, PackGenReport, PackLlmOptions,
-    ShardedProj, SharedIoArena, checked_dimension, extract_pack_compiler_info, fwht_blocks_inplace,
+    ShardedProj, SharedIoArena, TokenSink, checked_dimension, extract_pack_compiler_info,
+    fwht_blocks_inplace,
     load_sharded_proj, pack_batched_arena_requirements, parse_hadamard_max_block,
     prompt_logits_buffer, read_host_f32, read_host_table, rms_norm_into, run_sharded_argmax,
     run_sharded_proj, run_sharded_proj_batched, runtime_build_info, top5_logits, validate_length,
@@ -1687,6 +1689,24 @@ impl RaonPackRunner {
         max_new_tokens: usize,
         stop_on_eos: bool,
     ) -> Result<PackGenReport> {
+        self.generate_ids_with(prompt_ids, max_new_tokens, stop_on_eos, &mut |_| {
+            ControlFlow::Continue(())
+        })
+    }
+
+    /// [`Self::generate_ids`], calling `on_token` with each selected ID (a stop ID included) before
+    /// the next decode step. `Break` ends the generation after that ID; the report covers the IDs
+    /// so far, and its decode times leave out the time spent in `on_token`.
+    ///
+    /// `on_token` runs between two steps with no NPU work in flight, so it may take its time. The
+    /// runner is ready for the next prompt after `Break`, or after a panic in `on_token`.
+    pub fn generate_ids_with(
+        &mut self,
+        prompt_ids: &[u32],
+        max_new_tokens: usize,
+        stop_on_eos: bool,
+        on_token: TokenSink<'_>,
+    ) -> Result<PackGenReport> {
         if prompt_ids.is_empty() {
             return Err(ExtRuntimeError::Validation("empty prompt_ids".into()));
         }
@@ -1705,11 +1725,20 @@ impl RaonPackRunner {
         let mut next_id = argmax_slice(&self.logits_buf);
         let mut generated_ids = Vec::with_capacity(max_new_tokens);
         let t_dec = Instant::now();
+        let mut callback = Duration::ZERO;
         let mut dec_npu_ns = 0u64;
+        // The argmax path of a card or the mock leaves `logits_buf` as it was.
+        let mut logits_current = true;
         let h = self.cfg.hidden_size;
 
         for step in 0..max_new_tokens {
             generated_ids.push(next_id);
+            let t_callback = Instant::now();
+            let ended = on_token(next_id).is_break();
+            callback += t_callback.elapsed();
+            if ended {
+                break;
+            }
             if stop_on_eos && self.cfg.eos_token_ids.contains(&next_id) {
                 break;
             }
@@ -1719,6 +1748,7 @@ impl RaonPackRunner {
             let mut hidden = self.forward_chunk(&[next_id], &mut dec_npu_ns)?;
             self.prep_rows(&mut hidden, 1, h);
             let need_full_logits = step + 2 >= max_new_tokens;
+            logits_current = need_full_logits || matches!(self.opts.backend, PackBackend::CpuSim);
             if need_full_logits {
                 run_sharded_proj::<false>(
                     &self.lm_head,
@@ -1745,7 +1775,7 @@ impl RaonPackRunner {
             }
         }
 
-        let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+        let decode_ms = t_dec.elapsed().saturating_sub(callback).as_secs_f64() * 1000.0;
         let dec_steps = generated_ids.len().saturating_sub(1);
         let decode_tok_s = if dec_steps > 0 && decode_ms > 0.0 {
             (dec_steps as f64) * 1000.0 / decode_ms
@@ -1763,7 +1793,11 @@ impl RaonPackRunner {
             0.0
         };
 
-        let indexed = top5_logits(&self.logits_buf);
+        let indexed = if logits_current {
+            top5_logits(&self.logits_buf)
+        } else {
+            Vec::new()
+        };
 
         let generated_text = match self.tokenizer.as_ref() {
             Some(t) => t.decode(&generated_ids).unwrap_or_default(),

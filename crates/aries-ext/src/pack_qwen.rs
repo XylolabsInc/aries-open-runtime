@@ -6,10 +6,11 @@
 //! DeltaNet `conv1d` + recurrent delta rule + gated full attention + partial RoPE), and `Llama3`
 //! across `Device`, `Mock`, and `CpuSim` backends.
 
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use aries_ioctl::{AriesDevice, CoreSelection, LockCoreMode};
 use aries_rt::{AriesRuntime, SimpleTokenizer};
@@ -20,7 +21,7 @@ use crate::error::{ExtRuntimeError, Result};
 use crate::pack_llm::{
     BankAllocator, DispatchCounters, DispatchPhase, DispatchReport, DispatchTraceFile, FlatKvCache,
     HostTable, MlpGateUp, OverlapFn, PackBackend, PackGenReport, PackLlmOptions, PrefillChunk,
-    PrefillJob, PrefillNpu, RawRows, ShardedProj, SharedIoArena, SlotDma, StagedRows,
+    PrefillJob, PrefillNpu, RawRows, ShardedProj, SharedIoArena, SlotDma, StagedRows, TokenSink,
     apply_prep_inplace, apply_prep_rows_inplace, checked_arena_bytes, checked_dimension, extract_pack_compiler_info,
     fwht_blocks_inplace, has_proj_entry, load_sharded_proj, pack_batched_arena_requirements,
     parse_hadamard_max_block, prefill_chunk_bounds, prefill_dispatch, prefill_finish,
@@ -3936,9 +3937,27 @@ impl QwenLlamaPackRunner {
         max_new_tokens: usize,
         stop_on_eos: bool,
     ) -> Result<PackGenReport> {
+        self.generate_ids_with(prompt_ids, max_new_tokens, stop_on_eos, &mut |_| {
+            ControlFlow::Continue(())
+        })
+    }
+
+    /// [`Self::generate_ids`], calling `on_token` with each selected ID (a stop ID included) before
+    /// the next decode step. `Break` ends the generation after that ID; the report covers the IDs
+    /// so far, and its decode times leave out the time spent in `on_token`.
+    ///
+    /// `on_token` runs between two steps with no NPU work in flight, so it may take its time. The
+    /// runner is ready for the next prompt after `Break`, or after a panic in `on_token`.
+    pub fn generate_ids_with(
+        &mut self,
+        prompt_ids: &[u32],
+        max_new_tokens: usize,
+        stop_on_eos: bool,
+        on_token: TokenSink<'_>,
+    ) -> Result<PackGenReport> {
         run_with_dispatch_trace!(
             self,
-            generate_ids_impl(prompt_ids, max_new_tokens, stop_on_eos)
+            generate_ids_impl(prompt_ids, max_new_tokens, stop_on_eos, on_token)
         )
     }
 
@@ -3947,6 +3966,7 @@ impl QwenLlamaPackRunner {
         prompt_ids: &[u32],
         max_new_tokens: usize,
         stop_on_eos: bool,
+        on_token: TokenSink<'_>,
     ) -> Result<PackGenReport> {
         if prompt_ids.is_empty() {
             return Err(ExtRuntimeError::Validation("empty prompt_ids".into()));
@@ -4000,9 +4020,16 @@ impl QwenLlamaPackRunner {
         };
         let mut decode_npu_ns = 0u64;
         let t_decode = Instant::now();
+        let mut callback = Duration::ZERO;
 
         for (step, pos) in (0..max_new_tokens).zip(prompt_ids.len()..) {
             gen_ids.push(next_tok);
+            let t_callback = Instant::now();
+            let ended = on_token(next_tok).is_break();
+            callback += t_callback.elapsed();
+            if ended {
+                break;
+            }
             if stop_on_eos && self.cfg.eos_token_ids.contains(&next_tok) {
                 break;
             }
@@ -4012,7 +4039,7 @@ impl QwenLlamaPackRunner {
             next_tok =
                 self.step_token_argmax_impl::<TRACE>(next_tok as usize, pos, &mut decode_npu_ns)?;
         }
-        let decode_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
+        let decode_ms = t_decode.elapsed().saturating_sub(callback).as_secs_f64() * 1000.0;
         let decode_steps = gen_ids.len().saturating_sub(1);
         let decode_tok_s = if decode_steps > 0 && decode_ms > 0.0 {
             (decode_steps as f64) / (decode_ms / 1000.0)
@@ -6260,6 +6287,32 @@ pub(crate) mod tests {
             rep1.generated_ids, rep2.generated_ids,
             "GDN state must reset cleanly between sequences"
         );
+
+        // The token callback sees every ID in order, and `Break` ends the run after that ID.
+        let mut seen = Vec::new();
+        let rep3 = runner
+            .generate_ids_with(&[1, 2, 3], 4, false, &mut |id| {
+                seen.push(id);
+                ControlFlow::Continue(())
+            })
+            .expect("gen 3");
+        assert_eq!(rep3.generated_ids, rep1.generated_ids);
+        assert_eq!(seen, rep1.generated_ids);
+        let mut seen = Vec::new();
+        let cut = runner
+            .generate_ids_with(&[1, 2, 3], 4, false, &mut |id| {
+                seen.push(id);
+                if seen.len() == 2 {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            })
+            .expect("gen cut");
+        assert_eq!(cut.generated_ids, rep1.generated_ids[..2]);
+        assert_eq!(seen, cut.generated_ids);
+        let again = runner.generate_ids(&[1, 2, 3], 4, false).expect("gen 4");
+        assert_eq!(again.generated_ids, rep1.generated_ids);
         assert!(rep1.last_logits_top5.iter().all(|&(_, v)| v.is_finite()));
 
         // MockDevice exercises BankAllocator, SharedIoArena, DDR relocation, and multi-core dispatch
