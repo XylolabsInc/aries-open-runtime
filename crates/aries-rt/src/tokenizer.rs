@@ -2282,6 +2282,44 @@ mod tests {
     }
 
     #[test]
+    fn normalized_added_tokens_at_the_start_and_in_plain_text() {
+        let mut vocab = serde_json::Map::new();
+        for (id, piece) in ["<unk>", "a", "\u{2581}", "\u{2581}a", "<", "x", ">"]
+            .iter()
+            .enumerate()
+        {
+            vocab.insert((*piece).into(), json!(id));
+        }
+        let tok = tokenizer(json!({
+            "added_tokens": [
+                {"id": 10, "content": "<x>", "normalized": true, "special": true},
+                {"id": 11, "content": "xa", "normalized": true, "special": false}
+            ],
+            "normalizer": null,
+            "pre_tokenizer": {
+                "type": "Metaspace", "replacement": "\u{2581}", "prepend_scheme": "first", "split": false
+            },
+            "post_processor": null,
+            "decoder": {"type": "Sequence", "decoders": [
+                {"type": "Replace", "pattern": {"String": "\u{2581}"}, "content": " "},
+                {"type": "ByteFallback"}, {"type": "Fuse"},
+                {"type": "Strip", "content": " ", "start": 1, "stop": 0}
+            ]},
+            "model": {"type": "BPE", "byte_fallback": true, "vocab": vocab,
+                "merges": [["\u{2581}", "a"]], "unk_token": "<unk>", "fuse_unk": true}
+        }));
+        // Only text at the very start gets the leading space, not text after a leading added token.
+        assert_eq!(tok.encode("a<x>a").unwrap(), [3, 10, 1]);
+        assert_eq!(tok.encode("<x>a").unwrap(), [10, 1]);
+        assert_eq!(tok.encode("xaa a").unwrap(), [11, 1, 3]);
+        // In plain text a special one stays text, the other one does not.
+        assert_eq!(
+            tok.encode_plain_no_special("<x>xaa").unwrap(),
+            [4, 5, 6, 11, 1]
+        );
+    }
+
+    #[test]
     fn nanbeige_metaspace_sentencepiece_bpe_roundtrip() {
         let mut vocab = serde_json::Map::new();
         vocab.insert("<unk>".into(), json!(0));
