@@ -74,7 +74,7 @@ impl CoreStep {
 }
 
 /// What one step did. Times are `CLOCK_MONOTONIC` seconds, the clock of Python's
-/// `time.aries_ioctl::monotonic_seconds()` on Linux, so a sampler in another process can be matched to them.
+/// `time.monotonic()` on Linux, so a sampler in another process can be matched to them.
 #[derive(Debug, Clone)]
 pub struct CoreStepRecord {
     pub index: usize,
