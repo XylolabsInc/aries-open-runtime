@@ -127,6 +127,13 @@ struct MockRegistration {
     inflight: Option<Range<u64>>,
 }
 
+#[derive(Clone, Copy)]
+enum MockDmaFault {
+    FailedStop,
+    Timeout,
+    Panic,
+}
+
 struct MockState {
     ddr_banks: u32,
     free_extents: BTreeMap<u64, u64>, // start -> len
@@ -142,13 +149,14 @@ struct MockState {
     memlock_used: u64,
     registered: BTreeMap<u64, MockRegistration>,
     dma_dead: bool,
-    fail_stop_after: Option<usize>,
+    dma_fault_after: Option<(usize, MockDmaFault)>,
     wait_for_dma: usize,
     #[cfg(test)]
     register_failures: std::collections::VecDeque<i32>,
     submit_failures: std::collections::VecDeque<i32>,
     telemetry: HardwareTelemetry,
     stats: MockStats,
+    ddr_free_attempts: u64,
     hook: Option<MockComputeHook>,
     /// Simulated execution time of every core dispatch (`Duration::ZERO` = completes at submit).
     exec_time: Duration,
@@ -222,7 +230,7 @@ impl MockDevice {
                 memlock_used: 0,
                 registered: BTreeMap::new(),
                 dma_dead: false,
-                fail_stop_after: None,
+                dma_fault_after: None,
                 wait_for_dma: 0,
                 #[cfg(test)]
                 register_failures: std::collections::VecDeque::new(),
@@ -244,6 +252,7 @@ impl MockDevice {
                     active_fds: 1,
                 },
                 stats: MockStats::default(),
+                ddr_free_attempts: 0,
                 hook: None,
                 exec_time: Duration::ZERO,
                 strict_busy_dma: false,
@@ -282,8 +291,7 @@ impl MockDevice {
 
     /// Let `jobs` transfers submit before simulating a failed stop on the next one.
     pub fn fail_dma_stop_after(&self, jobs: usize) {
-        assert!(self.strict_dma);
-        self.state.lock().expect("mock lock").fail_stop_after = Some(jobs);
+        self.inject_dma_fault(jobs, MockDmaFault::FailedStop);
     }
 
     /// Report a timeout for the next transfer with its stop confirmed.
@@ -294,6 +302,21 @@ impl MockDevice {
             .expect("mock lock")
             .submit_failures
             .push_back(libc::ETIMEDOUT);
+    }
+
+    /// Report a confirmed timeout after `jobs` completed submissions.
+    pub fn timeout_dma_after(&self, jobs: usize) {
+        self.inject_dma_fault(jobs, MockDmaFault::Timeout);
+    }
+
+    /// Panic after starting the transfer following `jobs` submissions, leaving it in flight.
+    pub fn panic_dma_after(&self, jobs: usize) {
+        self.inject_dma_fault(jobs, MockDmaFault::Panic);
+    }
+
+    fn inject_dma_fault(&self, jobs: usize, fault: MockDmaFault) {
+        assert!(self.strict_dma);
+        self.state.lock().expect("mock lock").dma_fault_after = Some((jobs, fault));
     }
 
     /// Configure the simulated maximum chunk, driver DMA limit, and process memlock budget.
@@ -363,6 +386,11 @@ impl MockDevice {
 
     pub fn active_ddr_allocations(&self) -> usize {
         self.state.lock().expect("mock lock").allocs.len()
+    }
+
+    /// Includes rejected attempts, which leave the allocations in place.
+    pub fn ddr_free_attempts(&self) -> u64 {
+        self.state.lock().expect("mock lock").ddr_free_attempts
     }
 }
 
@@ -589,6 +617,7 @@ impl MockDevice {
         if st.strict_busy_dma && st.any_core_busy(Instant::now()) {
             return Err(mock_errno("DMA_TRANSACTION", libc::EBUSY));
         }
+        let fault_after = st.dma_fault_after;
         let reg = st
             .registered
             .get_mut(&base)
@@ -607,11 +636,15 @@ impl MockDevice {
         let end = addr
             .checked_add(len as u64)
             .ok_or_else(|| mock_errno("DMA_TRANSACTION", libc::EINVAL))?;
+        if matches!(fault_after, Some((0, MockDmaFault::Timeout))) {
+            st.dma_fault_after = None;
+            return Err(mock_errno("DMA_TRANSACTION", libc::ETIMEDOUT));
+        }
         reg.inflight = Some(addr..end);
         st.stats.dma_inflight += 1;
         st.stats.dma_peak_inflight = st.stats.dma_peak_inflight.max(st.stats.dma_inflight);
-        let fail_stop = st.fail_stop_after == Some(0);
-        st.fail_stop_after = st.fail_stop_after.and_then(|jobs| jobs.checked_sub(1));
+        st.dma_fault_after = fault_after
+            .and_then(|(jobs, fault)| jobs.checked_sub(1).map(|remaining| (remaining, fault)));
         if st.wait_for_dma != 0 {
             if st.stats.dma_inflight == st.wait_for_dma {
                 st.wait_for_dma = 0;
@@ -626,8 +659,12 @@ impl MockDevice {
                 assert_eq!(st.wait_for_dma, 0, "expected concurrent DMA jobs");
             }
         }
-        if fail_stop {
+        if let Some((0, fault)) = fault_after {
             st.dma_dead = true;
+            if matches!(fault, MockDmaFault::Panic) {
+                drop(st);
+                panic!("mock panic with DMA in flight");
+            }
             return Err(mock_errno("DMA_TRANSACTION", libc::EIO));
         }
         match host {
@@ -771,6 +808,7 @@ impl AriesDevice for MockDevice {
 
     fn free_ddr(&self, phy_addr: u64) -> Result<()> {
         let mut st = self.state.lock().expect("mock lock");
+        st.ddr_free_attempts += 1;
         let Some(&size) = st.allocs.get(&phy_addr) else {
             return Err(IoctlError::NotAllocated { addr: phy_addr });
         };

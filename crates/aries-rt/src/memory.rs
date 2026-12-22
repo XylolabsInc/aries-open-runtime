@@ -5,7 +5,9 @@
 
 use crate::error::{Result, RuntimeError};
 use crate::scheduler::{CoreLease, CoreScheduler};
-use aries_ioctl::{ARIES_OPEN_OP_WAIT_DONE, AriesDevice, CoreSelection, CqBatchOp, DmaDirection};
+use aries_ioctl::{
+    ARIES_OPEN_OP_WAIT_DONE, AriesDevice, CoreSelection, CqBatchOp, DmaDirection, IoctlError,
+};
 use aries_mxq::reloc::{GroupRule, Placement, verify_archive};
 use aries_mxq::{
     ARIES_DRAM_BASE, ARIES_INTERNAL_END, ARIES_INTERNAL_START, ARIES_MAX_DDR_BANKS, BlobKind,
@@ -387,6 +389,17 @@ impl DeviceFaultGuard {
         {
             self.poison_inner(err.to_string(), lease, true);
         }
+    }
+
+    pub(crate) fn guard_dma<T>(&self, operation: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        catch_staged_dma(
+            |error| match error {
+                Some(error) => self.poison_dma(error, None),
+                None => self.poison_inner(format!("{operation} panicked"), None, true),
+            },
+            f,
+        )
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     }
 
     /// A rejected transfer can release its lease. An ambiguous compute failure
@@ -1097,6 +1110,7 @@ pub struct PinnedImemBlob {
     pub imem_addr: u64,
     buf: PinnedHostBuffer,
     use_mmap: bool,
+    fault_guard: Option<Arc<DeviceFaultGuard>>,
     /// Legacy compiler `0xFF14` bootstraps (> 128 B, e.g. 320 B) overwrite IMEM at `0x0880_0000`
     /// with the main `0xFF40` program without restoring an entry trampoline on halt, so they must
     /// be re-uploaded before each execution. Modern 128 B bootstraps stay reusable (`false`).
@@ -1116,15 +1130,30 @@ impl PinnedImemBlob {
             imem_addr,
             buf,
             use_mmap,
+            fault_guard: None,
             always_reload,
         })
     }
 
+    fn with_fault_guard(mut self, fault_guard: &Arc<DeviceFaultGuard>) -> Self {
+        self.fault_guard = Some(Arc::clone(fault_guard));
+        self
+    }
+
     pub fn upload(&self, device: &dyn AriesDevice) -> Result<()> {
+        if let Some(guard) = &self.fault_guard {
+            guard.check("uploading an IMEM bootstrap")?;
+        }
         if self.use_mmap && device.bar4_write_cached(self.imem_addr, self.buf.as_slice())? {
             return Ok(());
         }
-        self.buf.write_to_npu(self.imem_addr, self.buf.len())
+        let upload = || self.buf.write_to_npu(self.imem_addr, self.buf.len());
+        if let Some(guard) = &self.fault_guard {
+            // A failed DMA may still overwrite this core's fixed IMEM address.
+            guard.guard_dma("IMEM bootstrap upload", upload)
+        } else {
+            upload()
+        }
     }
 }
 
@@ -1407,6 +1436,43 @@ impl DdrKeepSwitch {
     pub fn is_set(&self) -> bool {
         self.0.load(Ordering::SeqCst) & Self::KEEP_DDR != 0
     }
+}
+
+/// Notify the owner before an unconfirmed DMA error or panic reaches its buffers.
+/// Hold a panic for callers that must also retire an arena before resuming it.
+#[doc(hidden)]
+pub fn catch_staged_dma<T, E: std::error::Error + 'static>(
+    on_uncertain: impl FnOnce(Option<&E>),
+    f: impl FnOnce() -> std::result::Result<T, E>,
+) -> std::thread::Result<std::result::Result<T, E>> {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    match &outcome {
+        Ok(Err(error)) => {
+            let causes =
+                std::iter::successors(Some(error as &(dyn std::error::Error + 'static)), |cause| {
+                    cause.source()
+                });
+            if causes
+                .filter_map(|cause| cause.downcast_ref::<IoctlError>())
+                .any(IoctlError::dma_uncertain)
+            {
+                on_uncertain(Some(error));
+            }
+        }
+        Err(_) => on_uncertain(None),
+        Ok(Ok(_)) => {}
+    }
+    outcome
+}
+
+/// Keep an arena that an unconfirmed transfer may still touch.
+#[doc(hidden)]
+pub fn guard_staged_dma<T, E: std::error::Error + 'static>(
+    keep: &DdrKeepSwitch,
+    f: impl FnOnce() -> std::result::Result<T, E>,
+) -> std::result::Result<T, E> {
+    catch_staged_dma(|_| keep.keep_dma_buffers(), f)
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
 /// RAII handle for an on-card NPU DDR region allocated via `ARIES_IOC_ALLOC_NPU_DDR`
@@ -2661,9 +2727,9 @@ impl MxqMemoryPlan {
                                     mode,
                                     &addr_map,
                                 );
-                                upload_bytes(device.as_ref(), dst, &patched)?;
+                                upload_bytes(device.as_ref(), dst, &patched, &fault_guard)?;
                             } else {
-                                upload_bytes(device.as_ref(), dst, raw)?;
+                                upload_bytes(device.as_ref(), dst, raw, &fault_guard)?;
                             }
                             if blob.kind == BlobKind::Instruction {
                                 instruction_blobs_loaded += 1;
@@ -2693,7 +2759,8 @@ impl MxqMemoryPlan {
                                     raw.to_vec()
                                 };
                             let pinned_imem =
-                                PinnedImemBlob::new(device.clone(), dst_imem, &bytes)?;
+                                PinnedImemBlob::new(device.clone(), dst_imem, &bytes)?
+                                    .with_fault_guard(&fault_guard);
                             if spec.upload_imem_immediately {
                                 pinned_imem.upload(device.as_ref())?;
                                 let pp_tag = ImemTracker::make_tag(
@@ -2810,9 +2877,9 @@ impl MxqMemoryPlan {
                                     mode,
                                     &addr_map,
                                 );
-                                upload_bytes(device.as_ref(), dst, &patched)?;
+                                upload_bytes(device.as_ref(), dst, &patched, &fault_guard)?;
                             } else {
-                                upload_bytes(device.as_ref(), dst, raw)?;
+                                upload_bytes(device.as_ref(), dst, raw, &fault_guard)?;
                             }
                             if blob.kind == BlobKind::Instruction {
                                 instruction_blobs_loaded += 1;
@@ -2843,7 +2910,8 @@ impl MxqMemoryPlan {
                                     raw.to_vec()
                                 };
                             let pinned =
-                                PinnedImemBlob::new(device.clone(), dst_imem, &imem_bytes)?;
+                                PinnedImemBlob::new(device.clone(), dst_imem, &imem_bytes)?
+                                    .with_fault_guard(&fault_guard);
                             pinned.upload(device.as_ref())?;
                             imem_tracker.record_upload(dst_imem, static_imem_tag);
                             static_imem.push(pinned);
@@ -2876,21 +2944,23 @@ impl MxqMemoryPlan {
 
                         if target_addr >= ARIES_DRAM_BASE {
                             let dst = addr_map.translate(target_addr);
-                            upload_bytes(device.as_ref(), dst, bytes)?;
+                            upload_bytes(device.as_ref(), dst, bytes, &fault_guard)?;
                             instruction_blobs_loaded += 1;
                             instruction_bytes_loaded += bytes.len() as u64;
                         } else if let Some(vid) = blob.variant_id {
                             if let Some(seq) = imem_addr_to_core_seq(target_addr) {
                                 dispatch_core_set.insert(seq);
                             }
-                            let pinned = PinnedImemBlob::new(device.clone(), target_addr, bytes)?;
+                            let pinned = PinnedImemBlob::new(device.clone(), target_addr, bytes)?
+                                .with_fault_guard(&fault_guard);
                             variant_imem.entry(vid).or_default().push(pinned);
                             imem_blobs_loaded += 1;
                         } else {
                             if let Some(seq) = imem_addr_to_core_seq(target_addr) {
                                 dispatch_core_set.insert(seq);
                             }
-                            let pinned = PinnedImemBlob::new(device.clone(), target_addr, bytes)?;
+                            let pinned = PinnedImemBlob::new(device.clone(), target_addr, bytes)?
+                                .with_fault_guard(&fault_guard);
                             pinned.upload(device.as_ref())?;
                             imem_tracker.record_upload(target_addr, static_imem_tag);
                             static_imem.push(pinned);
@@ -3636,13 +3706,20 @@ pub fn core_seq_to_rmi_base(seq: usize) -> Option<u64> {
     Some(ARIES_INTERNAL_START | (cluster << 28) | (slot << 24) | 0x00C0_0000)
 }
 
-fn upload_bytes(device: &dyn AriesDevice, dst_addr: u64, data: &[u8]) -> Result<()> {
-    if data.len() <= 65_536 {
-        device.dma_write_fast(dst_addr, data, 20_000)?;
-    } else {
-        device.dma_write(dst_addr, data)?;
-    }
-    Ok(())
+fn upload_bytes(
+    device: &dyn AriesDevice,
+    dst_addr: u64,
+    data: &[u8],
+    fault_guard: &DeviceFaultGuard,
+) -> Result<()> {
+    fault_guard.guard_dma("MXQ DDR upload", || {
+        if data.len() <= 65_536 {
+            device.dma_write_fast(dst_addr, data, 20_000)?;
+        } else {
+            device.dma_write(dst_addr, data)?;
+        }
+        Ok(())
+    })
 }
 
 /// Apply 32-bit `lo` immediate relocations (`L0`) and upper-nibble bank relocations (`L1`/`L2`)

@@ -194,7 +194,7 @@ impl Session {
             for (idx, off) in self.offsets.iter().copied().enumerate() {
                 let sh = &wave[idx];
                 let mut raw = vec![0u8; sh.out_bytes];
-                probe_output_dma(&self.keep, || Ok(dev.dma_read(sh.out_ddr_addr, &mut raw)?))?;
+                probe_output_dma(&self.keep, || dev.dma_read(sh.out_ddr_addr, &mut raw))?;
                 let ratio = self.last_ratios[idx];
                 verify(
                     sh,
@@ -208,7 +208,7 @@ impl Session {
         if check != Check::No {
             for sh in wave {
                 let marker = vec![MARKER; sh.out_bytes];
-                probe_output_dma(&self.keep, || Ok(dev.dma_write(sh.out_ddr_addr, &marker)?))?;
+                probe_output_dma(&self.keep, || dev.dma_write(sh.out_ddr_addr, &marker))?;
             }
         }
         let mut trace = ();

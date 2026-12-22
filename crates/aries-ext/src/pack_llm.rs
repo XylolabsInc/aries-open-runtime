@@ -39,11 +39,12 @@ use crate::archive::{
     FEATURE_W6_PLANES_V1, HostTensorDtype, MxqPackArchive, W6_A16_CODE_MAX, W6_PLANE_FACTOR,
     validate_subgraph_activations,
 };
-use crate::error::{ExtRuntimeError, Result, catch_staged_dma, guard_staged_dma};
+use crate::error::{ExtRuntimeError, Result, guard_staged_dma};
 use crate::pack_chat::{ChatPrompt, ChatTemplate, PackChatTemplate, extend_generation_eos};
 use crate::pack_nemotron_h::NemotronHPhaseTimings;
 use crate::pack_nemotron_h::timing::{Phase, PhaseTimer};
 use crate::schema::ArchFamily;
+use aries_rt::memory::catch_staged_dma;
 
 pub(crate) mod core_steps;
 mod dispatch_trace;
@@ -2886,9 +2887,10 @@ impl SharedIoArena {
                         let keep = self.keep.clone();
                         for (offset, bytes) in blobs {
                             let addr = expert_slot_addr(slot, *offset, bytes.len())?;
-                            match catch_staged_dma(&keep, || {
-                                upload_ddr_init(dev, addr, bytes, name)
-                            }) {
+                            match catch_staged_dma(
+                                |_| keep.keep_dma_buffers(),
+                                || upload_ddr_init(dev, addr, bytes, name),
+                            ) {
                                 Ok(result) => {
                                     result.inspect_err(|e| self.mark_aborted(e.to_string()))?
                                 }
@@ -6242,8 +6244,7 @@ fn attach_second_slot(
             let orig_at = translate_multibank_addr(a, &sg.bank_windows)?;
             guard_staged_dma(&keep, || {
                 dev.dma_read(orig_at, &mut on_device)
-                    .map_err(|e| e.with_context(format!("{label}: read back 0x{orig_at:010x}")))?;
-                Ok(())
+                    .map_err(|e| e.with_context(format!("{label}: read back 0x{orig_at:010x}")))
             })?;
             if on_device != orig {
                 return Err(ExtRuntimeError::Io(std::io::Error::other(format!(
@@ -6400,8 +6401,7 @@ fn attach_second_slot(
         guard_staged_dma(&keep, || {
             dev.dma_read(new_lo, &mut back).map_err(|e| {
                 e.with_context(format!("{label}: read back copy region 0x{new_lo:010x}"))
-            })?;
-            Ok(())
+            })
         })?;
         if back != image {
             return Err(ExtRuntimeError::Io(std::io::Error::other(format!(

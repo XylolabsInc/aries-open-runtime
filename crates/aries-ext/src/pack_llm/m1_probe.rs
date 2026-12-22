@@ -172,7 +172,7 @@ impl M1Capture {
                 fill[offset] = !byte;
             }
         }
-        probe_output_dma(keep, || Ok(dev.dma_write(sh.out_ddr_addr, &fill)?))
+        probe_output_dma(keep, || dev.dma_write(sh.out_ddr_addr, &fill))
             .map_err(|e| ExtRuntimeError::Validation(format!("{}: poison write: {e}", sh.name)))?;
         self.poison_bytes += fill.len();
         Ok(())

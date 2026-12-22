@@ -1358,14 +1358,16 @@ mod tests {
     #[test]
     fn probe_output_holds_the_arena_on_device_loss_or_panic() {
         let keep = DdrKeepSwitch::new();
-        let result =
-            probe_output_dma::<()>(&keep, || Err(aries_ioctl::IoctlError::DeviceRemoved.into()));
+        let result: aries_ioctl::Result<()> =
+            probe_output_dma(&keep, || Err(aries_ioctl::IoctlError::DeviceRemoved));
         assert!(result.is_err());
         assert!(keep.dma_uncertain());
 
         let keep = DdrKeepSwitch::new();
         let panic = std::panic::catch_unwind(|| {
-            probe_output_dma::<()>(&keep, || panic!("output DMA panicked"))
+            probe_output_dma(&keep, || -> aries_ioctl::Result<()> {
+                panic!("output DMA panicked")
+            })
         });
         assert!(panic.is_err());
         assert!(keep.dma_uncertain());

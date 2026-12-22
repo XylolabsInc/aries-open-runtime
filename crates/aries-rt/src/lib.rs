@@ -646,6 +646,178 @@ mod tests {
         std::fs::write(path, out).expect("write relocatable mxq");
     }
 
+    #[derive(Clone, Copy)]
+    pub(crate) enum DmaFault {
+        Timeout,
+        FailedStop,
+        Panic,
+    }
+
+    impl DmaFault {
+        pub(crate) const CASES: [Self; 3] = [Self::Timeout, Self::FailedStop, Self::Panic];
+
+        pub(crate) fn arm(self, mock: &MockDevice, completed: usize) {
+            match self {
+                Self::Timeout => mock.timeout_dma_after(completed),
+                Self::FailedStop => mock.fail_dma_stop_after(completed),
+                Self::Panic => mock.panic_dma_after(completed),
+            }
+        }
+
+        pub(crate) fn uncertain(self) -> bool {
+            !matches!(self, Self::Timeout)
+        }
+
+        pub(crate) fn expect_failure<T>(self, f: impl FnOnce() -> Result<T>) {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+            if matches!(self, Self::Panic) {
+                let payload = result.err().expect("DMA panic should propagate");
+                assert_eq!(
+                    payload.downcast_ref::<&str>().copied(),
+                    Some("mock panic with DMA in flight")
+                );
+            } else {
+                let error = result.unwrap().err().expect("DMA should fail");
+                assert!(
+                    matches!(&error, RuntimeError::Ioctl(e) if e.dma_uncertain() == self.uncertain()),
+                    "{error}"
+                );
+            }
+        }
+    }
+
+    fn assert_mxq_load_dma_fault(
+        archive: &aries_mxq::MxqArchive<'_>,
+        mode: CoreMode,
+        blocker: bool,
+        completed: usize,
+    ) {
+        use crate::memory::{DeviceFaultGuard, ImemTracker};
+        for fault in DmaFault::CASES {
+            let mock = Arc::new(MockDevice::with_strict_dma());
+            if blocker {
+                mock.alloc_ddr(65_536, 16, Some(ARIES_DRAM_BASE_ADDR))
+                    .unwrap();
+            }
+            let guard = Arc::new(DeviceFaultGuard::new());
+            fault.arm(&mock, completed);
+            fault.expect_failure(|| {
+                MxqMemoryPlan::load_with_profiler_and_fault_guard(
+                    mock.clone(),
+                    archive,
+                    mode,
+                    1,
+                    &ImemTracker::new(),
+                    Arc::new(StageProfile::default()),
+                    None,
+                    "dma-test".into(),
+                    guard.clone(),
+                )
+            });
+            let stats = mock.stats();
+            assert_eq!(stats.dma_writes, completed as u64);
+            assert_eq!(stats.dma_inflight, usize::from(fault.uncertain()));
+            assert_eq!(guard.check("loading again").is_err(), fault.uncertain());
+            assert_eq!(guard.try_quiesce(1).is_err(), fault.uncertain());
+            let released = if fault.uncertain() {
+                0
+            } else {
+                stats.ddr_alloc_count - u64::from(blocker)
+            };
+            assert_eq!(mock.ddr_free_attempts(), released);
+            assert_eq!(stats.ddr_free_count, released);
+            if !fault.uncertain() {
+                assert_eq!(stats.dma_pin_count, stats.dma_unpin_count);
+            }
+        }
+    }
+
+    fn mxq_load_fault_fixture(write: impl FnOnce(&std::path::Path)) -> Vec<u8> {
+        let dir = std::env::temp_dir().join(format!(
+            "aries-load-dma-{}-{}",
+            std::process::id(),
+            std::thread::current().name().unwrap()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("decoder.mxq");
+        write(&path);
+        let bytes = std::fs::read(path).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn dma_load_serial_raw_blob() {
+        let bytes = mxq_load_fault_fixture(|path| write_test_mxq(path, 65_537));
+        assert_mxq_load_dma_fault(
+            &aries_mxq::MxqArchive::parse(&bytes).unwrap(),
+            CoreMode::Single,
+            false,
+            0,
+        );
+    }
+
+    #[test]
+    fn dma_load_serial_relocated_blob() {
+        let bytes = mxq_load_fault_fixture(write_relocatable_test_mxq);
+        let mut archive = aries_mxq::MxqArchive::parse(&bytes).unwrap();
+        archive.bundles[0].has_dynamic_seq = true; // Disable ping-pong.
+        assert_mxq_load_dma_fault(&archive, CoreMode::Global8, true, 0);
+    }
+
+    #[test]
+    fn dma_load_ping_pong_raw_blob() {
+        let bytes = mxq_load_fault_fixture(write_relocatable_test_mxq);
+        assert_mxq_load_dma_fault(
+            &aries_mxq::MxqArchive::parse(&bytes).unwrap(),
+            CoreMode::Global8,
+            false,
+            0,
+        );
+    }
+
+    #[test]
+    fn dma_load_ping_pong_relocated_blob() {
+        let bytes = mxq_load_fault_fixture(write_relocatable_test_mxq);
+        assert_mxq_load_dma_fault(
+            &aries_mxq::MxqArchive::parse(&bytes).unwrap(),
+            CoreMode::Global8,
+            true,
+            0,
+        );
+    }
+
+    #[test]
+    fn dma_load_mxqv8_instruction_blob() {
+        let bytes = mxq_load_fault_fixture(|path| write_ax31_light_bundle(path.parent().unwrap()));
+        assert_mxq_load_dma_fault(
+            &aries_mxq::MxqArchive::parse(&bytes).unwrap(),
+            CoreMode::Global8,
+            false,
+            1,
+        );
+    }
+
+    #[test]
+    fn dma_load_static_imem_bootstrap() {
+        let bytes = mxq_load_fault_fixture(write_relocatable_test_mxq);
+        let mut archive = aries_mxq::MxqArchive::parse(&bytes).unwrap();
+        assert_mxq_load_dma_fault(&archive, CoreMode::Global8, false, 1);
+        archive.bundles[0].has_dynamic_seq = true;
+        assert_mxq_load_dma_fault(&archive, CoreMode::Global8, false, 1);
+    }
+
+    #[test]
+    fn dma_load_mxqv8_variant_imem_bootstrap() {
+        let bytes = mxq_load_fault_fixture(|path| write_ax31_light_bundle(path.parent().unwrap()));
+        let mut archive = aries_mxq::MxqArchive::parse(&bytes).unwrap();
+        assert_mxq_load_dma_fault(&archive, CoreMode::Global8, false, 3);
+        for blob in &mut archive.bundles[0].instruction_blobs {
+            blob.variant_id = None;
+        }
+        assert_mxq_load_dma_fault(&archive, CoreMode::Global8, false, 2);
+    }
+
     mod edit_patches {
         include!("../../aries-mxq/testdata/edit_patches.rs");
     }
@@ -2435,15 +2607,10 @@ mod tests {
         let _ = std::fs::remove_file(&tmp);
     }
 
-    #[test]
-    fn ax31_light_multibank_mha_and_tokenizer_readiness() {
+    fn write_ax31_light_bundle(dir: &std::path::Path) {
         // Synthetic multi-bank (Bank 0 + Bank 1 > 4 GiB address span) A.X-3.1-Light-profile
         // MXQv8 decoder verifying MHA (kv_heads == attn_heads), bos=0, dual EOS (27 + 0),
         // ByteLevel use_regex=true array merges with Korean + chat tokens, and multi-bank DDR.
-        let dir = std::env::temp_dir().join(format!("aries_ax31_test_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
         let bank0 = ARIES_DRAM_BASE_ADDR;
         let bank1 = ARIES_DRAM_BASE_ADDR + aries_mxq::ARIES_DRAM_BANK_BYTES;
         let hidden = 64usize;
@@ -2778,7 +2945,17 @@ mod tests {
         let checksum = mxq_byte_sum(&out[..20]).wrapping_add(mxq_byte_sum(&out[24..]));
         out[20..24].copy_from_slice(&checksum.to_le_bytes());
         std::fs::write(dir.join("decoder.mxq"), out).unwrap();
+    }
 
+    #[test]
+    fn ax31_light_multibank_mha_and_tokenizer_readiness() {
+        let dir = std::env::temp_dir().join(format!("aries_ax31_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_ax31_light_bundle(&dir);
+
+        let bank0 = ARIES_DRAM_BASE_ADDR;
+        let bank1 = bank0 + aries_mxq::ARIES_DRAM_BANK_BYTES;
         let mock = Arc::new(MockDevice::new());
         let rt = AriesRuntime::from_device(mock.clone());
         let mut runner = LlmRunner::load(&rt, &dir, Some(CoreMode::Global8))

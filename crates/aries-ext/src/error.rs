@@ -3,7 +3,7 @@
 
 //! Error types for `aries-ext`.
 
-use aries_rt::DdrKeepSwitch;
+pub(crate) use aries_rt::memory::guard_staged_dma;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -96,28 +96,3 @@ pub enum ExtRuntimeError {
 }
 
 pub type Result<T> = std::result::Result<T, ExtRuntimeError>;
-
-/// Keep allocations that staged DMA may still touch. Hold a panic for callers that must abort
-/// the arena before resuming it.
-pub(crate) fn catch_staged_dma<T>(
-    keep: &DdrKeepSwitch,
-    f: impl FnOnce() -> Result<T>,
-) -> std::thread::Result<Result<T>> {
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
-    let uncertain = match &outcome {
-        Ok(Err(ExtRuntimeError::Ioctl(e))) => e.dma_uncertain(),
-        Err(_) => true,
-        _ => false,
-    };
-    if uncertain {
-        keep.keep_dma_buffers();
-    }
-    outcome
-}
-
-pub(crate) fn guard_staged_dma<T>(
-    keep: &DdrKeepSwitch,
-    f: impl FnOnce() -> Result<T>,
-) -> Result<T> {
-    catch_staged_dma(keep, f).unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-}
