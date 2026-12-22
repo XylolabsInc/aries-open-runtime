@@ -35,6 +35,7 @@ pub mod pack_qwen;
 pub mod pack_raon;
 pub mod portable_math;
 pub mod schema;
+pub mod smolvla;
 pub mod streaming;
 
 pub use archive::{
