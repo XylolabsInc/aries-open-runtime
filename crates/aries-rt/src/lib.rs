@@ -678,6 +678,68 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
+    /// Code under another block kind would be loaded without patches, so it is refused.
+    #[test]
+    fn code_under_another_block_kind_is_refused() {
+        let path = std::env::temp_dir().join(format!("aries_label_{}.mxq", std::process::id()));
+        write_relocatable_test_mxq(&path);
+        let good = std::fs::read(&path).unwrap();
+        for (from, to) in [
+            (0xFF40u32, 0xFF44u32),
+            (0xFF40, 0xFF99),
+            (0xFF14, 0xFF40),
+            (0xFF14, 0xFF99),
+        ] {
+            let mut bytes = good.clone();
+            // A block starts with its kind and a location count of one.
+            let head = [from.to_le_bytes(), 1u32.to_le_bytes()].concat();
+            let blocks: Vec<usize> = (0..bytes.len() - 8)
+                .filter(|&i| bytes[i..i + 8] == head)
+                .collect();
+            assert!(!blocks.is_empty());
+            for i in blocks {
+                bytes[i..i + 4].copy_from_slice(&to.to_le_bytes());
+            }
+            std::fs::write(&path, bytes).unwrap();
+            let mock = Arc::new(MockDevice::new());
+            let rt = AriesRuntime::from_device(mock.clone());
+            let err = rt.load_mxq(&path, Some(CoreMode::Single)).err();
+            let why = err.expect("must be refused").to_string();
+            assert!(why.contains("UnmarkedCode"), "{from:x} as {to:x}: {why}");
+            assert_eq!(mock.stats().ddr_alloc_count, 0);
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// A data block may have the address of a program of another core mode.
+    #[test]
+    fn data_at_the_address_of_another_modes_program_loads() {
+        let path = std::env::temp_dir().join(format!("aries_shared_{}.mxq", std::process::id()));
+        write_relocatable_test_mxq(&path);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let archive = aries_mxq::MxqArchive::parse(&bytes).unwrap();
+        let program = |mode| {
+            let blobs = &archive.bundles[0].static_blobs;
+            blobs
+                .iter()
+                .filter(|b| b.kind == aries_mxq::BlobKind::Instruction)
+                .find(|b| b.addr_for_mode(mode).is_some())
+                .unwrap()
+        };
+        // Turn the Multi program into weights of Single at the address of the Global4 program.
+        let addr = program(CoreMode::Global4).locations[0].npu_addr;
+        // Kind, location count, one 24-byte location with its address last, block length, data.
+        let data = program(CoreMode::Multi).data_offset;
+        bytes[data - 40..data - 36].copy_from_slice(&0xFF4Cu32.to_le_bytes());
+        bytes[data - 28..data - 24].copy_from_slice(&0x20u32.to_le_bytes());
+        bytes[data - 16..data - 8].copy_from_slice(&addr.to_le_bytes());
+        std::fs::write(&path, bytes).unwrap();
+        let rt = AriesRuntime::from_device(Arc::new(MockDevice::new()));
+        rt.load_mxq(&path, Some(CoreMode::Single))
+            .expect("must load");
+        std::fs::remove_file(path).unwrap();
+    }
+
     /// A file without a relocation table runs as the first model on the card and is refused as
     /// the second, where its programs would run on the first model's memory.
     #[test]

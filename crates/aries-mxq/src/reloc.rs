@@ -22,7 +22,7 @@ use crate::model::{
     ARIES_DRAM_BASE, BlobDesc, BlobKind, CoreMode, RelocGroup, SubgraphBundle, TensorDesc,
 };
 use crate::parser::MxqArchive;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 
 /// What is wrong with one patch or one address word.
@@ -48,8 +48,12 @@ pub enum RelocFault {
     NotAnAddress,
     /// The patch base is not an address this file owns.
     ForeignBase,
-    /// The program has an instruction this crate does not decode, or a DDR transfer no path
-    /// reaches.
+    /// A decoded program has a DDR transfer that neither entry reaches.
+    NotReached,
+    /// Code the file does not mark as a program: a block copied into instruction memory, or start
+    /// code under another block kind. The loaders do not patch such a block.
+    UnmarkedCode,
+    /// The program runs an instruction this crate does not decode, or is too complex to follow.
     Unproven,
 }
 
@@ -90,8 +94,8 @@ pub struct RelocStats {
     pub address_words: usize,
     /// DMA sides in DDR.
     pub bank_fields: usize,
-    /// Programs with an instruction this crate does not decode. For them the register tracking
-    /// proves nothing, and [`check_program`] only applies the rules that do not need it.
+    /// Programs that run an instruction this crate does not decode. For them the register
+    /// tracking proves nothing, and [`check_program`] only applies the rules that do not need it.
     pub undecoded: usize,
 }
 
@@ -110,6 +114,8 @@ const PATCHED: u8 = 2; // may hold exactly one patched value plus plain ones
 const BROKEN: u8 = 4; // may hold a sum of patched values or a scaled one
 const UNDEF: u8 = 8; // may hold what an earlier run or an unknown instruction left
 const NO_SITE: u32 = u32::MAX;
+/// Instruction memory of a core, in the low 24 bits of its address.
+const IMEM_WINDOW: std::ops::Range<u32> = 0x80_0000..0x82_0000;
 
 /// Abstract register value: how it may have been built and from which `MOVI` words.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -134,6 +140,8 @@ const UNKNOWN: Val = Val {
 
 #[derive(Default)]
 struct Sets {
+    /// Words in all sets, which a crafted program could grow without limit.
+    size: usize,
     sets: Vec<Vec<u32>>,
     ids: HashMap<Vec<u32>, u32>,
     unions: HashMap<(u32, u32), u32>,
@@ -151,6 +159,7 @@ impl Sets {
             return i;
         }
         let i = self.sets.len() as u32;
+        self.size += set.len();
         self.sets.push(set.clone());
         self.ids.insert(set, i);
         i
@@ -235,8 +244,10 @@ fn is_decoded(hi: u32, lo: u32) -> bool {
         0x49 => (hi >> 20) & 15 == 0,
         0x4c => matches!((hi >> 18) & 63, 0 | 0x20),
         0x4d => (hi >> 18) & 63 == 0,
-        0x68 => hi == 0x6800_0000 || hi == 0x6800_0040,
-        0x6a..=0x6c | 0x70 | 0x77 | 0x7c => true,
+        0x68 if hi == 0x6800_0040 => lo == 0,
+        0x68 => hi == 0x6800_0000 && lo.is_multiple_of(8),
+        0x6a | 0x6b => lo.is_multiple_of(8),
+        0x6c | 0x70 | 0x77 | 0x7c => true,
         _ => false,
     }
 }
@@ -293,6 +304,24 @@ impl Dma {
 /// `groups` are all groups applied one after the other, so a word that two of them name counts as
 /// patched twice. Pass no group for a program that is loaded without patches.
 pub fn check_program(code: &[u8], groups: &[&RelocGroup]) -> (RelocStats, Vec<RelocIssue>) {
+    let a = analyse(code, groups, &[]);
+    (a.stats, a.issues)
+}
+
+struct Analysis {
+    stats: RelocStats,
+    issues: Vec<RelocIssue>,
+    /// `(DMA word, patch base)` of the copies from DDR into instruction memory.
+    code_loads: Vec<(usize, u64)>,
+}
+
+/// Largest number of words in all address sets of one program. The largest published program
+/// needs a few hundred.
+const MAX_SET_WORDS: usize = 1 << 20;
+
+/// [`check_program`] with the blocks `(start, length)` of the file, which bound an address whose
+/// base lies in no region of its groups.
+fn analyse(code: &[u8], groups: &[&RelocGroup], blocks: &[(u64, u64)]) -> Analysis {
     let (words, rest) = code.as_chunks::<8>();
     let words: Vec<(u32, u32)> = words
         .iter()
@@ -343,6 +372,7 @@ pub fn check_program(code: &[u8], groups: &[&RelocGroup]) -> (RelocStats, Vec<Re
     }
 
     // Every DDR side of every DMA word needs its bank patch, whatever the registers hold.
+    let bases: HashSet<u64> = l0.values().copied().collect();
     for (pc, &(hi, lo)) in words.iter().enumerate() {
         if hi >> 24 != 0x0c {
             continue;
@@ -356,20 +386,13 @@ pub fn check_program(code: &[u8], groups: &[&RelocGroup]) -> (RelocStats, Vec<Re
                     fault(RelocFault::BankMismatch, pc, Some(b));
                 }
                 // Some MOVI must have been patched for the same base.
-                Some(&b) if !l0.values().any(|&x| x == b) => {
+                Some(&b) if !bases.contains(&b) => {
                     fault(RelocFault::AddressNotPatched, pc, Some(b));
                 }
                 Some(_) => {}
             }
         }
     }
-    if words.iter().any(|&(hi, lo)| !is_decoded(hi, lo)) {
-        stats.undecoded = 1;
-        stats.address_words = l0.len();
-        fault(RelocFault::Unproven, n, None);
-        return (stats, issues);
-    }
-
     // Registers before each block, from both entries: word 0 of a warm call and word 8, where the
     // loader continues in a program it has just copied.
     let mut sets = Sets::new();
@@ -396,8 +419,13 @@ pub fn check_program(code: &[u8], groups: &[&RelocGroup]) -> (RelocStats, Vec<Re
     }
     let mut used = vec![false; n];
     let mut reached = vec![false; n];
+    let mut code_loads = Vec::new();
+    let mut followed = true;
     // Two rounds: reach the fixed point first, then report once from the final states.
     for report in [false, true] {
+        if !followed {
+            break;
+        }
         let blocks: Vec<usize> = if report {
             let mut b: Vec<usize> = before.keys().copied().collect();
             b.sort_unstable();
@@ -408,7 +436,7 @@ pub fn check_program(code: &[u8], groups: &[&RelocGroup]) -> (RelocStats, Vec<Re
         if report {
             work = blocks;
         }
-        while let Some(start) = work.pop() {
+        while let Some(start) = work.pop().filter(|_| followed) {
             let mut r = before[&start];
             let mut pc = start;
             let mut next: [Option<usize>; 2] = [None, None];
@@ -417,6 +445,10 @@ pub fn check_program(code: &[u8], groups: &[&RelocGroup]) -> (RelocStats, Vec<Re
                     break;
                 }
                 let (hi, lo) = words[pc];
+                if !is_decoded(hi, lo) || sets.size > MAX_SET_WORDS {
+                    followed = false;
+                    break;
+                }
                 reached[pc] = true;
                 let (rd, rh) = ((hi & 63) as usize, ((hi >> 6) & 63) as usize);
                 match hi >> 24 {
@@ -478,6 +510,14 @@ pub fn check_program(code: &[u8], groups: &[&RelocGroup]) -> (RelocStats, Vec<Re
                     0x0c if report => {
                         let d = Dma::decode(hi, lo);
                         let ddr: Vec<_> = d.ddr_sides().collect();
+                        let to = r[d.dst];
+                        let to = words.get(to.plain as usize).map_or(0, |w| w.1);
+                        if d.bank_dst < 8
+                            && IMEM_WINDOW.contains(&(to & 0x00ff_ffff))
+                            && let Some(&base) = l1.get(&(pc as u32))
+                        {
+                            code_loads.push((pc, base));
+                        }
                         {
                             for (is_dst, bank, reg) in
                                 [(false, d.bank_src, d.src), (true, d.bank_dst, d.dst)]
@@ -581,6 +621,17 @@ pub fn check_program(code: &[u8], groups: &[&RelocGroup]) -> (RelocStats, Vec<Re
         }
     }
 
+    if !followed {
+        stats.undecoded = 1;
+        stats.address_words = l0.len();
+        fault(RelocFault::Unproven, n, None);
+        return Analysis {
+            stats,
+            issues,
+            code_loads,
+        };
+    }
+
     // The value a patch starts from has to lie in the region of its base.
     for (&w, &base) in l0 {
         if !used[w as usize] {
@@ -592,21 +643,33 @@ pub fn check_program(code: &[u8], groups: &[&RelocGroup]) -> (RelocStats, Vec<Re
         let region = groups
             .iter()
             .flat_map(|g| &g.regions)
-            .find(|r| base >= r.addr && base - r.addr < r.size);
-        if region.is_some_and(|r| at < r.addr || at - r.addr >= r.size) {
+            .map(|r| (r.addr, r.size))
+            .chain(blocks.iter().copied())
+            .find(|&(start, len)| base >= start && base - start < len);
+        if region.is_some_and(|(start, len)| at < start || at - start >= len) {
             fault(RelocFault::OutsideRegion, w as usize, Some(at));
         }
     }
-    // DDR transfers no path reaches cannot be judged.
+    // A DDR transfer that neither entry reaches means that this program starts elsewhere. With an
+    // instruction that is not decoded in it, that is not surprising.
+    let all_decoded = words.iter().all(|&(hi, lo)| is_decoded(hi, lo));
     for (i, &(hi, lo)) in words.iter().enumerate() {
-        let d = Dma::decode(hi, lo);
-        if hi >> 24 == 0x0c && !reached[i] && d.ddr_sides().next().is_some() {
-            fault(RelocFault::Unproven, i, None);
+        if hi >> 24 == 0x0c && !reached[i] && Dma::decode(hi, lo).ddr_sides().next().is_some() {
+            let f = if all_decoded {
+                RelocFault::NotReached
+            } else {
+                RelocFault::Unproven
+            };
+            fault(f, i, None);
         }
     }
     issues.sort_by_key(|i| (i.word, i.fault));
     issues.dedup();
-    (stats, issues)
+    Analysis {
+        stats,
+        issues,
+        code_loads,
+    }
 }
 
 /// The groups a loader applies to `blob` at `addr`.
@@ -652,6 +715,20 @@ pub fn groups_for<'a>(
         .collect()
 }
 
+/// Whether the file has patches for `blob` at `addr` in this core mode. Another mode may keep a
+/// program at the address of a data block of this one.
+fn has_patches(bundle: &SubgraphBundle, blob: &BlobDesc, addr: u64, mode: CoreMode) -> bool {
+    let of_mode = bundle.reloc_groups.iter().filter(|g| {
+        g.target_blobs
+            .iter()
+            .any(|t| t.blob_addr == addr && t.blob_slot & 15 == mode.mode_nibble())
+    });
+    blob.inline_reloc
+        .iter()
+        .chain(of_mode)
+        .any(|g| !g.patches.is_empty())
+}
+
 fn tensor_range(t: &TensorDesc, addr: u64) -> (u64, u64) {
     let len = t.padded_elements().max(t.logical_elements());
     (addr, (len.saturating_mul(t.elem_bytes()) as u64).max(4096))
@@ -689,6 +766,30 @@ pub fn check_archive(
             let addrs = blob.addrs_for_mode(mode);
             owned.extend(addrs.iter().map(|&a| (a, blob.data_len as u64)));
         }
+        let mut programs: Vec<(u64, u64)> = Vec::new();
+        for blob in blobs() {
+            let addrs = blob.addrs_for_mode(mode);
+            if blob.kind == BlobKind::Instruction {
+                programs.extend(addrs.iter().map(|&a| (a, blob.data_len as u64)));
+            }
+            let is_code = matches!(blob.kind, BlobKind::Instruction | BlobKind::ImemBootstrap);
+            // Start code goes to instruction memory, below the DDR. A block with patches is code.
+            if let Some(&a) = addrs.iter().find(|&&a| {
+                (a < ARIES_DRAM_BASE && blob.kind != BlobKind::ImemBootstrap)
+                    || (!is_code && has_patches(bundle, blob, a, mode))
+            }) {
+                out.push(ArchiveIssue {
+                    bundle: b,
+                    program: a,
+                    variant: blob.variant_id,
+                    issue: RelocIssue {
+                        fault: RelocFault::UnmarkedCode,
+                        word: 0,
+                        addr: Some(a),
+                    },
+                });
+            }
+        }
         for blob in blobs() {
             if !matches!(blob.kind, BlobKind::Instruction | BlobKind::ImemBootstrap) {
                 continue;
@@ -703,8 +804,20 @@ pub fn check_archive(
                     continue;
                 }
                 done.push(key);
-                let (s, mut issues) = check_program(archive.blob_bytes(blob), &groups);
+                let Analysis {
+                    stats: s,
+                    mut issues,
+                    code_loads,
+                } = analyse(archive.blob_bytes(blob), &groups, &owned);
                 stats.add(s);
+                let is_program = |a: u64| programs.iter().any(|&(s, len)| a >= s && a - s < len);
+                issues.extend(code_loads.into_iter().filter(|&(_, a)| !is_program(a)).map(
+                    |(word, a)| RelocIssue {
+                        fault: RelocFault::UnmarkedCode,
+                        word,
+                        addr: Some(a),
+                    },
+                ));
                 for p in groups.iter().flat_map(|g| &g.patches) {
                     let a = p.base_addr;
                     let inside = |&(s, len): &(u64, u64)| a >= s && a - s < len;
@@ -950,6 +1063,67 @@ mod tests {
         let mut w = program();
         w[21] = (0x0c20_0000 | (10 << 15), 0x0381_0800);
         assert_eq!(faults(&w, &group()), [(RelocFault::BankNotPatched, 21)]);
+    }
+
+    #[test]
+    fn only_an_undecoded_word_that_runs_limits_the_check() {
+        let mut g = group();
+        g.patches[2].offset_lists[0].clear();
+        let missing = (RelocFault::AddressNotPatched, 19);
+        let mut w = program();
+        w.push((0x5400_0000, 0)); // after the halt
+        assert!(faults(&w, &g).contains(&missing));
+        // A stall word with a target and a branch into the middle of a word are not decoded.
+        for (at, word) in [(10, (0x6800_0040, 8 * 19)), (18, (0x6b00_0000, 15 * 8 + 4))] {
+            let mut w = program();
+            w[at] = word;
+            assert!(faults(&w, &group()).contains(&(RelocFault::Unproven, w.len())));
+        }
+    }
+
+    #[test]
+    fn a_transfer_outside_both_entries_is_refused() {
+        let mut w = program();
+        w.extend([dma(0, 10, 11, 8, 0), (0x7c00_0000, 0)]);
+        let mut g = group();
+        g.patches[0].offset_lists[1].push(23);
+        assert_eq!(faults(&w, &g), [(RelocFault::NotReached, 23)]);
+    }
+
+    /// Tables and programs made to be slow stay fast: 1 MiB of code in well under a second.
+    #[test]
+    fn crafted_programs_do_not_blow_up() {
+        let n = 1usize << 17;
+        let start = std::time::Instant::now();
+        let patches = |base_addr, l0: Vec<u32>, l1: Vec<u32>| RelocPatch {
+            base_addr,
+            offset_lists: [l0, l1, Vec::new()],
+        };
+        let table = |patches| RelocGroup {
+            regions: Vec::new(),
+            patches,
+            target_blobs: Vec::new(),
+        };
+        let mut w = vec![movi(10, INPUT); n / 2];
+        w.extend(vec![dma(0, 10, 11, 8, 0); n / 2]);
+        let half = n as u32 / 2;
+        let g = table(vec![
+            patches(INPUT, (0..half).collect(), Vec::new()),
+            patches(OUTPUT, Vec::new(), (half..2 * half).collect()),
+        ]);
+        assert!(faults(&w, &g).len() >= n / 2);
+        // Address sets that grow around loops.
+        let (mut w, mut l0) = (vec![(0x6800_0040, 0); 8], Vec::new());
+        while w.len() + 2 < n {
+            l0.push(w.len() as u32);
+            w.push(movi(2 + (w.len() as u32 / 2) % 60, INPUT));
+            let to = (w.len() * 5 + 1) % n;
+            w.push((0x6b00_0000 | (20 << 6) | 21, to as u32 * 8));
+        }
+        let g = table(vec![patches(INPUT, l0, Vec::new())]);
+        let (stats, _) = check_program(&code(&w), &[&g]);
+        assert_eq!(stats.undecoded, 1);
+        assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
     }
 
     #[test]
