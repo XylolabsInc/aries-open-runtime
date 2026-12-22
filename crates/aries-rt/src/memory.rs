@@ -331,8 +331,6 @@ impl Drop for QuarantinedDdr {
 
 struct FaultGuardState {
     reason: String,
-    /// `true` if a host<->device DMA fault occurred (no userspace DMA-drain ioctl exists).
-    dma_uncertain: bool,
     /// `true` if a fault occurred on a caller-borrowed lease not owned by this guard.
     unowned_fault: bool,
     leases: Vec<CoreLease>,
@@ -362,13 +360,17 @@ impl Drop for FaultGuardState {
 #[derive(Default)]
 pub(crate) struct DeviceFaultGuard {
     state: Mutex<Option<FaultGuardState>>,
+    /// Leases share the flag without retaining this guard, which can own quarantined leases.
+    dma_uncertain: Arc<AtomicBool>,
 }
 
 impl DeviceFaultGuard {
     pub(crate) fn new() -> Self {
-        Self {
-            state: Mutex::new(None),
-        }
+        Self::default()
+    }
+
+    pub(crate) fn dma_uncertain_flag(&self) -> Arc<AtomicBool> {
+        self.dma_uncertain.clone()
     }
 
     pub(crate) fn check(&self, context: &str) -> Result<()> {
@@ -429,9 +431,11 @@ impl DeviceFaultGuard {
     fn poison_inner(&self, reason: String, lease: Option<CoreLease>, dma_uncertain: bool) {
         let unowned = lease.is_none();
         let mut guard = self.state.lock().expect("device fault guard lock");
+        if dma_uncertain {
+            self.dma_uncertain.store(true, Ordering::Release);
+        }
         match *guard {
             Some(ref mut st) => {
-                st.dma_uncertain |= dma_uncertain;
                 st.unowned_fault |= unowned;
                 if let Some(l) = lease {
                     st.leases.push(l);
@@ -444,7 +448,6 @@ impl DeviceFaultGuard {
                 }
                 *guard = Some(FaultGuardState {
                     reason,
-                    dma_uncertain,
                     unowned_fault: unowned,
                     leases,
                     quarantined_ddr: Vec::new(),
@@ -464,7 +467,7 @@ impl DeviceFaultGuard {
         let Some(ref mut st) = *guard else {
             return Ok(());
         };
-        if st.dma_uncertain {
+        if self.dma_uncertain.load(Ordering::Acquire) {
             return Err(RuntimeError::InvalidConfig(format!(
                 "cannot confirm DMA quiescence after fault ({}); keeping quarantined DDR and leases until fd close or device reset",
                 st.reason

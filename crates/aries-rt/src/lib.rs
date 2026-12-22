@@ -3192,6 +3192,38 @@ mod tests {
     }
 
     #[test]
+    fn session_lease_keeps_cores_only_when_imem_stop_is_unconfirmed() {
+        let path =
+            std::env::temp_dir().join(format!("aries-session-imem-dma-{}.mxq", std::process::id()));
+        write_relocatable_test_mxq(&path);
+        for fault in DmaFault::CASES {
+            let mock = Arc::new(MockDevice::with_strict_dma());
+            let runtime = AriesRuntime::from_device(mock.clone());
+            let mode = CoreMode::Global8;
+            let model = runtime.load_mxq(&path, Some(mode)).unwrap();
+            let other_model = runtime.load_mxq(&path, Some(mode)).unwrap();
+            let lease = model.acquire_session_lease().unwrap();
+            fault.arm(&mock, 0);
+            fault.expect_failure(|| {
+                model.infer_f32_with_regs_leased_into(&lease, &[0.0; 48], None, &[], &mut [0.0; 8])
+            });
+            drop(lease);
+            assert_eq!(mock.stats().dma_inflight, usize::from(fault.uncertain()));
+            match CoreScheduler::new(mock.clone()).acquire(mode) {
+                Err(RuntimeError::Ioctl(aries_ioctl::IoctlError::CoreBusy))
+                    if fault.uncertain() => {}
+                Ok(_) if !fault.uncertain() => {}
+                _ => panic!(
+                    "wrong core lock state after IMEM DMA fault, uncertain={}",
+                    fault.uncertain()
+                ),
+            }
+            drop(other_model);
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn multi_model_imem_switching_prevents_clobber() {
         let dir = std::env::temp_dir().join(format!("aries_multi_imem_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
