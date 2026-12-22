@@ -15,6 +15,7 @@ use aries_mxq::{
     CoreMode, MxqArchive, RelocGroup, RmiEntry, SubgraphBundle,
 };
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
@@ -1690,6 +1691,68 @@ pub enum ScheduleTopology {
     ClusterPool(Vec<usize>),
     /// Both clusters together (`Global8` locking all 10 cores and triggering cores `{0, 5}`).
     GlobalAll,
+}
+
+impl ScheduleTopology {
+    /// The part of this topology whose leases hold every core that `reg_writes` address.
+    ///
+    /// Register addresses name a core. A run on another core would not see the values, and the
+    /// writes would change registers of a core that the run does not hold.
+    pub(crate) fn for_registers(&self, reg_writes: &[(u64, u32)]) -> Result<Cow<'_, Self>> {
+        let (pool, is_cluster) = match self {
+            Self::GlobalAll => return Ok(Cow::Borrowed(self)),
+            Self::ClusterPool(pool) => (pool, true),
+            Self::SingleCorePool(pool) => (pool, false),
+        };
+        let mut wanted = None;
+        for &(addr, _) in reg_writes {
+            let target = match internal_addr_to_core_seq(addr) {
+                Some(seq) if is_cluster => seq / 5 * 5,
+                Some(seq) => seq,
+                // The caller chose an address outside the cores. It suits any core of the pool
+                // only if there is no choice.
+                None if pool.len() == 1 => continue,
+                None => {
+                    return Err(RuntimeError::InvalidConfig(format!(
+                        "register {addr:#x} belongs to no known core, but the model has programs \
+                         for {}; nothing was written",
+                        self.describe()
+                    )));
+                }
+            };
+            if !pool.contains(&target) || wanted.is_some_and(|w| w != target) {
+                return Err(RuntimeError::InvalidConfig(format!(
+                    "register {addr:#x} belongs to {}, but the model has programs for {} and one \
+                     run takes only one of them; nothing was written",
+                    if is_cluster {
+                        format!("cluster {}", target / 5)
+                    } else {
+                        format!("core {target}")
+                    },
+                    self.describe()
+                )));
+            }
+            wanted = Some(target);
+        }
+        Ok(match wanted {
+            Some(target) if pool.len() > 1 && is_cluster => {
+                Cow::Owned(Self::ClusterPool(vec![target]))
+            }
+            Some(target) if pool.len() > 1 => Cow::Owned(Self::SingleCorePool(vec![target])),
+            _ => Cow::Borrowed(self),
+        })
+    }
+
+    fn describe(&self) -> String {
+        match self {
+            Self::GlobalAll => "all cores".into(),
+            Self::ClusterPool(pool) => {
+                let clusters: Vec<_> = pool.iter().map(|seq| seq / 5).collect();
+                format!("clusters {clusters:?}")
+            }
+            Self::SingleCorePool(pool) => format!("cores {pool:?}"),
+        }
+    }
 }
 
 /// Per-replica on-card DDR arena and address map (including auxiliary banks for >4 GiB models).
@@ -3877,6 +3940,20 @@ pub fn core_seq_to_imem_addr(seq: usize) -> Option<u64> {
     let local = seq % 5;
     let slot = if local == 0 { 8u64 } else { (local - 1) as u64 };
     Some(ARIES_INTERNAL_START | (cluster << 28) | (slot << 24) | 0x0080_0000)
+}
+
+/// Map any address in a core's BAR4 window (program memory or registers) to its flat core index.
+pub(crate) fn internal_addr_to_core_seq(addr: u64) -> Option<usize> {
+    if !(ARIES_INTERNAL_START..ARIES_INTERNAL_END).contains(&addr) {
+        return None;
+    }
+    let off = addr - ARIES_INTERNAL_START;
+    let cluster = (off >> 28) as usize;
+    match (cluster, (off >> 24) & 0xF) {
+        (0 | 1, 8) => Some(cluster * 5),
+        (0 | 1, core @ 0..=3) => Some(cluster * 5 + 1 + core as usize),
+        _ => None,
+    }
 }
 
 /// Map a flat core index (`0..10`) to its BAR4 internal RMI register base (`0x1_xxc0_0000`).

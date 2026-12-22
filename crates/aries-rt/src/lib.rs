@@ -3624,6 +3624,198 @@ mod tests {
     }
 
     #[test]
+    fn a_run_uploads_global_and_local_programs_of_its_cluster() {
+        let raw = mxq_load_fault_fixture(write_relocatable_test_mxq);
+        let mode = CoreMode::Global4;
+        let mut archive = aries_mxq::MxqArchive::parse(&raw).unwrap();
+        let bundle = &mut archive.bundles[0];
+        bundle.has_dynamic_seq = true; // Disable ping-pong.
+        // Each cluster gets a program for its global core and for one local core.
+        let [global, others @ ..] = [0, 2, 5, 7].map(|c| memory::core_seq_to_imem_addr(c).unwrap());
+        for blob in &mut bundle.static_blobs {
+            let own = |l: &&aries_mxq::TargetLocation| {
+                l.core_mode() == Some(mode) && l.npu_addr == global
+            };
+            if let Some(&location) = blob.locations.iter().find(own) {
+                blob.locations
+                    .extend(others.map(|npu_addr| aries_mxq::TargetLocation {
+                        npu_addr,
+                        ..location
+                    }));
+            }
+        }
+        for group in &mut bundle.reloc_groups {
+            let own = group.target_blobs.iter().find(|t| t.blob_addr == global);
+            if let Some(target) = own.cloned() {
+                for blob_addr in others {
+                    let mut target = target.clone();
+                    target.blob_addr = blob_addr;
+                    group.target_blobs.push(target);
+                }
+            }
+        }
+        for (cluster, own, foreign) in [(0, [0, 2], [5, 7]), (5, [5, 7], [0, 2])] {
+            let mock = Arc::new(MockDevice::new());
+            let tracker = Arc::new(memory::ImemTracker::new());
+            let profile = Arc::new(StageProfile::default());
+            let plan =
+                MxqMemoryPlan::load(mock.clone(), &archive, mode, 1, &tracker, profile).unwrap();
+            assert_eq!(plan.topology, ScheduleTopology::ClusterPool(vec![0, 5]));
+            let scheduler = CoreScheduler::new(mock.clone());
+            let _lease = scheduler
+                .acquire_topology(mode, &ScheduleTopology::ClusterPool(vec![cluster]))
+                .unwrap();
+            plan.ensure_imem_active(mock.as_ref(), None, cluster, 1, &tracker)
+                .unwrap();
+            for core in own {
+                assert_ne!(
+                    read_imem(&mock, core),
+                    [0; 64],
+                    "core {core} has no program"
+                );
+            }
+            for core in foreign {
+                assert_eq!(read_imem(&mock, core), [0; 64], "core {core} is not leased");
+            }
+        }
+    }
+
+    #[test]
+    fn registers_select_the_core_or_cluster_they_belong_to() {
+        use ScheduleTopology::{ClusterPool, GlobalAll, SingleCorePool};
+        let reg = |core| (memory::core_seq_to_rmi_base(core).unwrap() + 8, 7u32);
+        let cluster_0: Vec<_> = (0..5).map(reg).collect();
+        for (topology, regs, want) in [
+            (GlobalAll, vec![reg(0), reg(5)], Some(GlobalAll)),
+            (
+                ClusterPool(vec![0, 5]),
+                vec![],
+                Some(ClusterPool(vec![0, 5])),
+            ),
+            (
+                ClusterPool(vec![0, 5]),
+                vec![reg(0)],
+                Some(ClusterPool(vec![0])),
+            ),
+            (
+                ClusterPool(vec![0, 5]),
+                vec![reg(5)],
+                Some(ClusterPool(vec![5])),
+            ),
+            (
+                ClusterPool(vec![0, 5]),
+                cluster_0,
+                Some(ClusterPool(vec![0])),
+            ),
+            (ClusterPool(vec![0, 5]), vec![reg(0), reg(5)], None),
+            (ClusterPool(vec![5]), vec![reg(0)], None),
+            (
+                SingleCorePool(vec![1, 8]),
+                vec![reg(1)],
+                Some(SingleCorePool(vec![1])),
+            ),
+            (SingleCorePool(vec![1, 8]), vec![reg(2)], None),
+            (SingleCorePool(vec![8]), vec![reg(1)], None),
+            // An address outside the cores is accepted only if there is no choice of core.
+            (
+                SingleCorePool(vec![1]),
+                vec![(0x10, 7)],
+                Some(SingleCorePool(vec![1])),
+            ),
+            (SingleCorePool(vec![1, 8]), vec![(0x10, 7)], None),
+        ] {
+            let got = topology.for_registers(&regs).ok().map(|t| t.into_owned());
+            assert_eq!(got, want, "{topology:?} {regs:x?}");
+        }
+    }
+
+    /// The register addresses are those of core 1 and of cluster 0. A run with registers must not
+    /// go to another replica while these are taken.
+    #[test]
+    fn a_run_with_registers_goes_only_to_the_cores_of_the_registers() {
+        for (mode, target, other) in [(CoreMode::Global4, 0, 5), (CoreMode::Single, 1, 8)] {
+            let card = SharedCard::new("registers");
+            let rt = AriesRuntime::from_device(card.mock.clone());
+            let model = card.load(&rt, MODEL_A, mode);
+            let regs = llm::parse_dyn_reg_writes(mode, &[], 7, 0);
+            let seq_len = |core| {
+                let base = memory::core_seq_to_rmi_base(core).unwrap();
+                card.mock.reg_read32(base + 8).unwrap()
+            };
+            let dispatched = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let log = dispatched.clone();
+            card.mock.set_compute_hook(Arc::new(move |sel, _, _| {
+                log.lock().unwrap().push(sel.cores.iter().position(|&c| c));
+            }));
+            let pool = |core| match mode {
+                CoreMode::Global4 => ScheduleTopology::ClusterPool(vec![core]),
+                _ => ScheduleTopology::SingleCorePool(vec![core]),
+            };
+            let input = [0.25; 48];
+            let mut out = [0.0; 8];
+            let another = CoreScheduler::new(card.mock.clone());
+
+            // Taken cores: the card's driver would wait, the mock says busy. Nothing is written.
+            let theirs = another.acquire_topology(mode, &pool(target)).unwrap();
+            let writes = card.mock.stats().dma_writes;
+            let busy = |r: Result<()>| {
+                assert!(matches!(
+                    r,
+                    Err(RuntimeError::Ioctl(aries_ioctl::IoctlError::CoreBusy))
+                ));
+            };
+            busy(
+                model
+                    .infer_f32_with_regs(&input, None, None, &regs)
+                    .map(drop),
+            );
+            busy(
+                model
+                    .infer_multi_f32_with_regs(&[&input], None, None, &regs, None)
+                    .map(drop),
+            );
+            busy(
+                model
+                    .infer_f32_with_regs_into(&input, None, &regs, &mut out)
+                    .map(drop),
+            );
+            busy(model.acquire_lease_for_registers(&regs).map(drop));
+
+            // A lease on another core is refused before anything is written.
+            let wrong = rt.scheduler().acquire_topology(mode, &pool(other)).unwrap();
+            for result in [
+                model
+                    .infer_f32_with_regs_leased_into(&wrong, &input, None, &regs, &mut out)
+                    .map(drop),
+                model
+                    .infer_greedy_i8_with_regs_leased(&wrong, &input, None, &regs)
+                    .map(drop),
+                model
+                    .infer_multi_greedy_i8_with_regs_leased(&wrong, &[&input], None, &regs)
+                    .map(drop),
+                model
+                    .infer_multi_f32_with_regs_leased_into(&wrong, &[&input], None, &regs, &mut out)
+                    .map(drop),
+            ] {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("nothing was written"), "{error}");
+            }
+            assert_eq!(card.mock.stats().dma_writes, writes);
+            assert_eq!([seq_len(target), seq_len(other)], [0, 0]);
+            assert_eq!(read_imem(&card.mock, other), [0; 64]);
+            assert!(dispatched.lock().unwrap().is_empty());
+            drop(wrong);
+            drop(theirs);
+
+            model
+                .infer_f32_with_regs(&input, None, None, &regs)
+                .unwrap();
+            assert_eq!([seq_len(target), seq_len(other)], [7, 0]);
+            assert_eq!(*dispatched.lock().unwrap(), [Some(target)]);
+        }
+    }
+
+    #[test]
     fn ping_pong_imem_recovers_after_a_batched_bar4_upload_fails() {
         let raw = mxq_load_fault_fixture(write_relocatable_test_mxq);
         let mock = Arc::new(MockDevice::new());

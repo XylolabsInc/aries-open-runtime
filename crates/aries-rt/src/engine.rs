@@ -4,10 +4,12 @@
 //! Core ARIES inference runtime engine (sync + async multi-cluster execution).
 
 use crate::error::{Result, RuntimeError};
+use crate::llm::parse_dyn_reg_writes;
 use crate::memory::{
     DeviceFaultGuard, DmaBufferPool, ImemTracker, LoadedMemoryStats, MxqMemoryPlan, PingPongLease,
     PinnedBufferGuard, PinnedBufferPool, StageProfile, StageProfileSnapshot, UnitTicket,
-    collect_static_rmi_indices, stage_profiling_enabled, static_rmi_writes_for_selection,
+    collect_static_rmi_indices, internal_addr_to_core_seq, stage_profiling_enabled,
+    static_rmi_writes_for_selection,
 };
 use crate::quant::{
     argmax_i8_min_max, dequantize_i8_to_f32_into, dequantize_i8_to_f32_last_token_into,
@@ -613,10 +615,48 @@ impl LoadedModel {
 
     /// Acquire a session-scoped `CoreLease` to amortize `LOCK_CORES` / `UNLOCK_CORES` across an
     /// autoregressive LLM/VLM decode loop. Automatically unlocks on drop.
+    ///
+    /// A model with a dynamic input gets the core or cluster that its sequence registers belong
+    /// to, if it has a program there.
     pub fn acquire_session_lease(&self) -> Result<CoreLease> {
         self.fault_guard.check("acquire_session_lease")?;
-        self.scheduler
-            .acquire_topology(self.mode, &self.memory_plan.topology)
+        let topology = &self.memory_plan.topology;
+        if self.inputs.iter().any(TensorDesc::has_dynamic_axis) {
+            let regs = parse_dyn_reg_writes(self.mode, &self.rmi_entries, 1, 0);
+            if let Ok(standard) = topology.for_registers(&regs) {
+                return self.scheduler.acquire_topology(self.mode, &standard);
+            }
+        }
+        self.scheduler.acquire_topology(self.mode, topology)
+    }
+
+    /// Lease the core or cluster that `reg_writes` belong to, or refuse before anything is written.
+    pub(crate) fn acquire_lease_for_registers(
+        &self,
+        reg_writes: &[(u64, u32)],
+    ) -> Result<CoreLease> {
+        self.fault_guard.check("acquire_lease_for_registers")?;
+        let topology = self.memory_plan.topology.for_registers(reg_writes)?;
+        self.scheduler.acquire_topology(self.mode, &topology)
+    }
+
+    /// Refuse a run whose registers belong to cores that `lease` does not hold.
+    fn check_registers_are_leased(
+        &self,
+        lease: &CoreLease,
+        reg_writes: &[(u64, u32)],
+    ) -> Result<()> {
+        self.memory_plan.topology.for_registers(reg_writes)?;
+        let held = lease.selection();
+        for &(addr, _) in reg_writes {
+            if internal_addr_to_core_seq(addr).is_some_and(|seq| !held.cores[seq]) {
+                return Err(RuntimeError::InvalidConfig(format!(
+                    "register {addr:#x} belongs to a core that this lease does not hold; nothing \
+                     was written"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// True if output tensor 0 is contiguous per-tensor INT8 with a single positive scale,
@@ -1181,9 +1221,7 @@ impl LoadedModel {
     ) -> Result<u64> {
         self.fault_guard.check("infer_f32_with_regs_into")?;
         self.validate_float_io()?;
-        let lease = self
-            .scheduler
-            .acquire_topology(self.mode, &self.memory_plan.topology)?;
+        let lease = self.acquire_lease_for_registers(reg_writes)?;
         match self.infer_f32_with_regs_leased_into(&lease, input, variant_id, reg_writes, out_first)
         {
             Ok(us) => Ok(us),
@@ -1207,6 +1245,7 @@ impl LoadedModel {
     ) -> Result<u64> {
         self.fault_guard.check("infer_f32_with_regs_leased_into")?;
         self.validate_float_io()?;
+        self.check_registers_are_leased(lease, reg_writes)?;
         let start = Instant::now();
         let in_desc = self
             .inputs
@@ -1309,6 +1348,7 @@ impl LoadedModel {
     ) -> Result<GreedyStepOutput> {
         self.fault_guard.check("infer_greedy_i8_with_regs_leased")?;
         self.validate_float_io()?;
+        self.check_registers_are_leased(lease, reg_writes)?;
         let start = Instant::now();
         let in_desc = self
             .inputs
@@ -1399,6 +1439,7 @@ impl LoadedModel {
         self.fault_guard
             .check("infer_multi_greedy_i8_with_regs_leased")?;
         self.validate_float_io()?;
+        self.check_registers_are_leased(lease, reg_writes)?;
         let start = Instant::now();
         if inputs.len() != self.inputs.len() {
             return Err(RuntimeError::InvalidConfig(format!(
@@ -1498,6 +1539,7 @@ impl LoadedModel {
         self.fault_guard
             .check("infer_multi_f32_with_regs_leased_into")?;
         self.validate_float_io()?;
+        self.check_registers_are_leased(lease, reg_writes)?;
         let start = Instant::now();
         if inputs.len() != self.inputs.len() {
             return Err(RuntimeError::InvalidConfig(format!(
@@ -1674,9 +1716,7 @@ impl LoadedModel {
             }
             drop(arena);
         } else {
-            let lease = self
-                .scheduler
-                .acquire_topology(self.mode, &self.memory_plan.topology)?;
+            let lease = self.acquire_lease_for_registers(reg_writes)?;
             let core_seq = lease.primary_core();
             let in_addr = self.resolve_tensor_addr(in_desc, core_seq);
 
@@ -1810,9 +1850,7 @@ impl LoadedModel {
             out_bufs.push(self.acquire_output_buf(out_idx, out_desc, out_seq));
         }
 
-        let lease = self
-            .scheduler
-            .acquire_topology(self.mode, &self.memory_plan.topology)?;
+        let lease = self.acquire_lease_for_registers(reg_writes)?;
         let core_seq = lease.primary_core();
 
         let mut io_error = false;

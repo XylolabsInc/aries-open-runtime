@@ -506,6 +506,11 @@ impl LlmRunner {
         }
     }
 
+    fn acquire_session_lease(&mut self) -> Result<CoreLease> {
+        self.dyn_regs.fill_into(1, 0, &mut self.reg_scratch);
+        self.model.acquire_lease_for_registers(&self.reg_scratch)
+    }
+
     fn dispatch_embeddings_leased(
         &mut self,
         lease: &CoreLease,
@@ -683,7 +688,7 @@ impl LlmRunner {
         }
 
         // Hold one session CoreLease across prefill + decode (eliminates LOCK/UNLOCK per token).
-        let session_lease = self.model.acquire_session_lease()?;
+        let session_lease = self.acquire_session_lease()?;
         let greedy_fast = params.temperature <= 1e-5;
 
         // 1. Chunked prefill from pre-merged embeddings
@@ -843,7 +848,7 @@ impl LlmRunner {
         if self.cache_dirty {
             self.reset_cache()?;
         }
-        let lease = self.model.acquire_session_lease()?;
+        let lease = self.acquire_session_lease()?;
         let mut steps = Vec::with_capacity(ids.len());
         for (i, id) in ids.iter().enumerate() {
             let (trace, _) =
@@ -896,7 +901,7 @@ impl LlmRunner {
         }
 
         // Hold one session CoreLease across prefill + decode (eliminates LOCK/UNLOCK per token).
-        let session_lease = self.model.acquire_session_lease()?;
+        let session_lease = self.acquire_session_lease()?;
         let greedy_fast = params.temperature <= 1e-5;
 
         // 1. Chunked prefill with automatic chunk shortening at high cache positions

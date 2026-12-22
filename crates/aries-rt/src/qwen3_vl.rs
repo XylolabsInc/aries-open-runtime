@@ -998,9 +998,10 @@ impl Qwen3VlRunner {
         }
 
         // 4. Chunked multimodal prefill with 5 inputs: [embeds, ds0, ds1, ds2, mrope]
-        let session_lease = self.text_model.acquire_session_lease()?;
         let dyn_regs = DynRegPlan::new(self.text_model.mode(), self.text_model.rmi_entries());
         let mut reg_scratch = Vec::with_capacity(16);
+        dyn_regs.fill_into(1, 0, &mut reg_scratch);
+        let session_lease = self.text_model.acquire_lease_for_registers(&reg_scratch)?;
         let greedy_fast = params.temperature <= 1e-5 && self.text_model.supports_greedy_i8_output();
         let vocab_out = self
             .text_model
