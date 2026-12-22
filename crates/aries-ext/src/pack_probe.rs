@@ -28,6 +28,7 @@ use aries_rt::{AriesRuntime, DdrAllocation, DdrKeepSwitch, PinnedHostBuffer};
 use serde::Serialize;
 
 use crate::archive::MxqPackArchive;
+pub(crate) use crate::error::guard_staged_dma as probe_output_dma;
 use crate::error::{ExtRuntimeError, Result};
 use crate::pack_llm::m1_probe::M1Capture;
 use crate::pack_llm::{
@@ -1287,28 +1288,6 @@ fn dump_failed_record(
         f.write_all(&bytes)?;
     }
     Ok(())
-}
-
-/// Output regions use staged DMA directly. Region validation and host allocation
-/// can fail before the device call, while a panic leaves completion unknown.
-pub(crate) fn probe_output_dma<T>(
-    keep: &DdrKeepSwitch,
-    f: impl FnOnce() -> Result<T>,
-) -> Result<T> {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
-        Ok(result) => {
-            if let Err(ExtRuntimeError::Ioctl(e)) = &result
-                && e.dma_uncertain()
-            {
-                keep.keep_dma_buffers();
-            }
-            result
-        }
-        Err(panic) => {
-            keep.keep_dma_buffers();
-            std::panic::resume_unwind(panic)
-        }
-    }
 }
 
 /// Everything a probe put on the device. Teardown first confirms the cores idle; only then does

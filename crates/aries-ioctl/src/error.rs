@@ -54,30 +54,49 @@ pub enum IoctlError {
 
     #[error("device is offline or removed")]
     DeviceRemoved,
+
+    #[error("{context}: {source}")]
+    Context {
+        context: String,
+        #[source]
+        source: Box<IoctlError>,
+    },
 }
 
 impl IoctlError {
+    pub fn with_context(self, context: String) -> Self {
+        Self::Context {
+            context,
+            source: Box::new(self),
+        }
+    }
+
     /// Staging and argument checks can fail before a DMA job is submitted.
     pub fn is_dma_setup_error(&self) -> bool {
-        matches!(self, Self::DmaResource { .. } | Self::InvalidArgument(_))
+        match self {
+            Self::Context { source, .. } => source.is_dma_setup_error(),
+            Self::DmaResource { .. } | Self::InvalidArgument(_) => true,
+            _ => false,
+        }
     }
 
     /// A failed stop returns EIO or ENODEV. A timeout alone means the stop succeeded.
     /// Any DMA_FREE failure leaves reuse unconfirmed, even after a successful transfer.
     pub fn dma_uncertain(&self) -> bool {
-        matches!(
-            self,
+        match self {
+            Self::Context { source, .. } => source.dma_uncertain(),
             Self::DeviceRemoved
-                | Self::DmaCleanup { .. }
-                | Self::Sys {
-                    errno: libc::EIO | libc::ENODEV,
-                    ..
-                }
-                | Self::Sys {
-                    op: "ARIES_IOC_DMA_FREE" | "DMA_FREE",
-                    ..
-                }
-        )
+            | Self::DmaCleanup { .. }
+            | Self::Sys {
+                errno: libc::EIO | libc::ENODEV,
+                ..
+            }
+            | Self::Sys {
+                op: "ARIES_IOC_DMA_FREE" | "DMA_FREE",
+                ..
+            } => true,
+            _ => false,
+        }
     }
 }
 

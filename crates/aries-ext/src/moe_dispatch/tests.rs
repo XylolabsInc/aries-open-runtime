@@ -24,6 +24,54 @@ use crate::pack_minicpm5::tests::synthetic_moe_pack;
 use crate::pack_qwen::tests::{SynthEntry, TempPack, write_synthetic_pack_full};
 use crate::schema::ArchFamily;
 
+fn assert_uncertain_slab_upload_keeps_memory(per: usize, completed_bytes: u64) {
+    let mock = Arc::new(MockDevice::with_strict_dma());
+    let dev: Arc<dyn AriesDevice> = mock.clone();
+    let mut alloc = BankAllocator::new(1);
+    mock.fail_dma_stop_after(usize::from(completed_bytes != 0));
+    let error = place_slab(
+        &dev,
+        &mut alloc,
+        0,
+        2,
+        per,
+        &vec![1; 2 * per],
+        "expert_weights",
+    )
+    .err()
+    .expect("expert slab upload should fail");
+    assert!(
+        matches!(&error, ExtRuntimeError::Ioctl(e) if e.dma_uncertain()),
+        "{error}"
+    );
+    let message = error.to_string();
+    assert!(message.contains("expert_weights"), "{message}");
+    assert!(message.contains("errno 5"), "{message}");
+    let failed_at = ARIES_DRAM_BASE + completed_bytes;
+    assert!(
+        message.contains(&format!("0x{failed_at:010x}")),
+        "{message}"
+    );
+    let stats = mock.stats();
+    assert_eq!(stats.dma_inflight, 1);
+    assert_eq!(stats.dma_bytes_written, completed_bytes);
+    assert_eq!(stats.dma_host_releases, u64::from(completed_bytes != 0));
+    assert_eq!(stats.ddr_alloc_count, 1);
+    assert_eq!(stats.ddr_free_count, 0);
+    assert_eq!(mock.active_ddr_allocations(), 1);
+}
+
+#[test]
+fn weight_upload_keeps_aligned_expert_slab_after_first_chunk() {
+    const CHUNK: usize = 32 * 1024 * 1024;
+    assert_uncertain_slab_upload_keeps_memory(CHUNK / 2 + 64, CHUNK as u64);
+}
+
+#[test]
+fn weight_upload_keeps_padded_expert_slab_when_stop_fails() {
+    assert_uncertain_slab_upload_keeps_memory(65, 0);
+}
+
 fn router(bias: Option<Vec<f32>>, scale: f32, normalize: bool) -> MoeRouter {
     // Rows chosen so x = (1, 2) scores experts 0..4 with 1, 2, 3 and -1.
     let weight = vec![1.0, 0.0, 0.0, 1.0, 1.0, 1.0, -1.0, 0.0];

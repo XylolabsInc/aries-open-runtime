@@ -29,7 +29,7 @@ use crate::archive::{
     FEATURE_A16_S8S8_V1, FEATURE_BATCHED_GEMM_V1, FEATURE_W6_PLANES_V1, MxqPackArchive,
     validate_subgraph_activations,
 };
-use crate::error::{ExtRuntimeError, Result};
+use crate::error::{ExtRuntimeError, Result, guard_staged_dma};
 use crate::pack_llm::{
     BANK_STRIDE, BankAllocator, BankWindow, CpuSimLinear, DynamicExpertCall, ExpertSlotUpload,
     MlpGateUp, PackBackend, ShardedProj, SharedIoArena, apply_prep_inplace_timed,
@@ -1410,18 +1410,24 @@ fn place_slab(
     slots: usize,
     per: usize,
     bytes: &[u8],
+    name: &str,
 ) -> Result<(DdrAllocation, u64)> {
     let stride = align_up_64(per);
     let total = checked_dimension(slots.checked_mul(stride), "MoE slab")?;
     let slab = alloc.alloc_in_bank(dev, bank, total as u64)?;
+    let keep = alloc.keep_switch();
     if stride == per {
-        upload_ddr_init(dev.as_ref(), slab.phy_addr(), bytes)?;
+        guard_staged_dma(&keep, || {
+            upload_ddr_init(dev.as_ref(), slab.phy_addr(), bytes, name)
+        })?;
     } else {
         let mut padded = vec![0u8; total];
         for (dst, src) in padded.chunks_exact_mut(stride).zip(bytes.chunks_exact(per)) {
             dst[..per].copy_from_slice(src);
         }
-        upload_ddr_init(dev.as_ref(), slab.phy_addr(), &padded)?;
+        guard_staged_dma(&keep, || {
+            upload_ddr_init(dev.as_ref(), slab.phy_addr(), &padded, name)
+        })?;
     }
     Ok((slab, stride as u64))
 }
@@ -1474,16 +1480,23 @@ impl MoeExpertGroup {
             let dev = dev.ok_or_else(|| invalid("no device".into()))?;
             let mut slabs: [Option<DdrAllocation>; MOE_DDR_BANKS] = [const { None }; MOE_DDR_BANKS];
             let mut weg_strides = [0u64; MOE_DDR_BANKS];
-            for (bank, bytes) in weg.iter().enumerate() {
-                if let Some(bytes) = bytes {
+            for (bank, (bytes, entry)) in weg.iter().zip(&meta.weg_entries).enumerate() {
+                if let (Some(bytes), Some(entry)) = (bytes, entry) {
                     let per = meta.weg_per_expert_bytes[bank];
-                    let (slab, stride) = place_slab(dev, alloc, bank, slots, per, bytes)?;
+                    let (slab, stride) = place_slab(dev, alloc, bank, slots, per, bytes, entry)?;
                     slabs[bank] = Some(slab);
                     weg_strides[bank] = stride;
                 }
             }
-            let (prm, prm_stride) =
-                place_slab(dev, alloc, 0, slots, meta.prm_per_expert_bytes, &prm)?;
+            let (prm, prm_stride) = place_slab(
+                dev,
+                alloc,
+                0,
+                slots,
+                meta.prm_per_expert_bytes,
+                &prm,
+                &meta.prm_entry,
+            )?;
             let inst = if tmpl.inst_bytes > 0 {
                 Some(alloc.alloc_in_bank(dev, 0, tmpl.inst_bytes)?)
             } else {

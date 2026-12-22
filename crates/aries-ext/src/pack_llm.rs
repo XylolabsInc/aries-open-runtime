@@ -39,7 +39,7 @@ use crate::archive::{
     FEATURE_W6_PLANES_V1, HostTensorDtype, MxqPackArchive, W6_A16_CODE_MAX, W6_PLANE_FACTOR,
     validate_subgraph_activations,
 };
-use crate::error::{ExtRuntimeError, Result};
+use crate::error::{ExtRuntimeError, Result, catch_staged_dma, guard_staged_dma};
 use crate::pack_chat::{ChatPrompt, ChatTemplate, PackChatTemplate, extend_generation_eos};
 use crate::pack_nemotron_h::NemotronHPhaseTimings;
 use crate::pack_nemotron_h::timing::{Phase, PhaseTimer};
@@ -1713,22 +1713,25 @@ fn placement_end(proj: &ShardedProj) {
     });
 }
 
-pub(crate) fn upload_ddr_init(dev: &dyn AriesDevice, addr: u64, data: &[u8]) -> Result<()> {
+pub(crate) fn upload_ddr_init(
+    dev: &dyn AriesDevice,
+    addr: u64,
+    data: &[u8],
+    name: &str,
+) -> Result<()> {
     placement_upload(addr, data);
     if data.len() <= 65_536 {
-        dev.dma_write_fast(addr, data, 20_000)
-            .map_err(|e| ExtRuntimeError::Validation(format!("dma_write_fast(0x{addr:010x}): {e}")))
+        dev.dma_write_fast(addr, data, 20_000).map_err(|e| {
+            e.with_context(format!("{name}: dma_write_fast(0x{addr:010x})"))
+                .into()
+        })
     } else {
         let mut off = 0usize;
         while off < data.len() {
             let end = (off + DMA_INIT_CHUNK_BYTES).min(data.len());
-            dev.dma_write(addr + off as u64, &data[off..end])
-                .map_err(|e| {
-                    ExtRuntimeError::Validation(format!(
-                        "dma_write(0x{:010x}): {e}",
-                        addr + off as u64
-                    ))
-                })?;
+            let chunk_addr = addr + off as u64;
+            dev.dma_write(chunk_addr, &data[off..end])
+                .map_err(|e| e.with_context(format!("{name}: dma_write(0x{chunk_addr:010x})")))?;
             off = end;
         }
         Ok(())
@@ -2880,14 +2883,21 @@ impl SharedIoArena {
                         self.counters.expert_slot_upload(pin.len());
                     }
                     ExpertSlotUpload::Blobs(slot, blobs) => {
+                        let keep = self.keep.clone();
                         for (offset, bytes) in blobs {
                             let addr = expert_slot_addr(slot, *offset, bytes.len())?;
-                            if let Err(e) = upload_ddr_init(dev, addr, bytes) {
-                                let msg = format!(
-                                    "{name}: instruction upload at 0x{addr:010x} failed: {e}"
-                                );
-                                self.mark_aborted(msg.clone());
-                                return Err(ExtRuntimeError::Validation(msg));
+                            match catch_staged_dma(&keep, || {
+                                upload_ddr_init(dev, addr, bytes, name)
+                            }) {
+                                Ok(result) => {
+                                    result.inspect_err(|e| self.mark_aborted(e.to_string()))?
+                                }
+                                Err(panic) => {
+                                    self.mark_aborted(format!(
+                                        "{name}: instruction upload at 0x{addr:010x} panicked"
+                                    ));
+                                    std::panic::resume_unwind(panic);
+                                }
                             }
                             self.counters.expert_slot_upload(bytes.len());
                         }
@@ -5538,6 +5548,7 @@ fn load_subgraph_archive(
 
     let probe = trace.and_then(|t| t.sink.m1_probe());
     let mut uploads = probe.map(|_| m1_probe::ProbeUploads::default());
+    let keep = alloc.keep_switch();
     let mut process_blob = |blob: &aries_mxq::BlobDesc,
                             target_boots: &mut Vec<(usize, Vec<u8>)>|
      -> Result<()> {
@@ -5576,9 +5587,9 @@ fn load_subgraph_archive(
                             }
                         }
                     }
-                    upload_ddr_init(dev.as_ref(), dst, &patched)?;
+                    guard_staged_dma(&keep, || upload_ddr_init(dev.as_ref(), dst, &patched, name))?;
                 } else {
-                    upload_ddr_init(dev.as_ref(), dst, raw)?;
+                    guard_staged_dma(&keep, || upload_ddr_init(dev.as_ref(), dst, raw, name))?;
                 }
             } else if blob.kind == BlobKind::ImemBootstrap {
                 if raw.is_empty() || (raw.len() & 3) != 0 || raw.len() > ARIES_IMEM_WINDOW_BYTES {
@@ -5928,6 +5939,7 @@ fn attach_second_slot(
     slot_sizes: (u64, u64),
 ) -> Result<()> {
     let name = sg.name.clone();
+    let keep = alloc.keep_switch();
     let exec_mode = sg.exec_mode;
     let bundle = archive
         .bundles
@@ -6228,10 +6240,10 @@ fn attach_second_slot(
             // means slot 0 itself is wrong, so it fails the load.
             let mut on_device = vec![0u8; orig.len()];
             let orig_at = translate_multibank_addr(a, &sg.bank_windows)?;
-            dev.dma_read(orig_at, &mut on_device).map_err(|e| {
-                ExtRuntimeError::Io(std::io::Error::other(format!(
-                    "{label}: read back 0x{orig_at:010x}: {e}"
-                )))
+            guard_staged_dma(&keep, || {
+                dev.dma_read(orig_at, &mut on_device)
+                    .map_err(|e| e.with_context(format!("{label}: read back 0x{orig_at:010x}")))?;
+                Ok(())
             })?;
             if on_device != orig {
                 return Err(ExtRuntimeError::Io(std::io::Error::other(format!(
@@ -6378,15 +6390,18 @@ fn attach_second_slot(
             )));
         }
         // Everything checked: upload the copy region once and read it back.
-        upload_ddr_init(dev.as_ref(), new_lo, &image).map_err(device_error)?;
+        guard_staged_dma(&keep, || {
+            upload_ddr_init(dev.as_ref(), new_lo, &image, &label)
+        })?;
         let mut back = Vec::new();
         back.try_reserve_exact(image.len())
             .map_err(|e| ExtRuntimeError::Validation(format!("{label}: read-back buffer: {e}")))?;
         back.resize(image.len(), 0);
-        dev.dma_read(new_lo, &mut back).map_err(|e| {
-            ExtRuntimeError::Io(std::io::Error::other(format!(
-                "{label}: read back copy region 0x{new_lo:010x}: {e}"
-            )))
+        guard_staged_dma(&keep, || {
+            dev.dma_read(new_lo, &mut back).map_err(|e| {
+                e.with_context(format!("{label}: read back copy region 0x{new_lo:010x}"))
+            })?;
+            Ok(())
         })?;
         if back != image {
             return Err(ExtRuntimeError::Io(std::io::Error::other(format!(
@@ -8772,15 +8787,6 @@ fn wait_dispatch(
             io.mark_aborted(msg.clone());
             Err(ExtRuntimeError::Validation(msg))
         }
-    }
-}
-
-/// A device transfer failure during second-slot setup: an I/O error, which fails the load,
-/// unlike a `Validation` refusal, which only keeps the projection on one slot.
-fn device_error(e: ExtRuntimeError) -> ExtRuntimeError {
-    match e {
-        ExtRuntimeError::Validation(m) => ExtRuntimeError::Io(std::io::Error::other(m)),
-        other => other,
     }
 }
 
@@ -14928,6 +14934,167 @@ pub(crate) mod tests {
     };
     use serde_json::json;
 
+    fn load_with_weight_upload_fault(mock: &Arc<MockDevice>) -> Result<ResidentSubgraph> {
+        let raw = build_synthetic_i8_mxq(64, 64, &[1; 4096], &[0; 512], &[1.0]);
+        let dev: Arc<dyn AriesDevice> = mock.clone();
+        load_subgraph(
+            "weight_upload.mxq",
+            &raw,
+            false,
+            &PackBackend::Mock,
+            Some(&dev),
+            &mut BankAllocator::new(1),
+            None,
+        )
+    }
+
+    #[test]
+    fn weight_upload_keeps_subgraph_ddr_when_stop_fails() {
+        let mock = Arc::new(MockDevice::with_strict_dma());
+        mock.fail_next_dma_stop();
+        let err = load_with_weight_upload_fault(&mock)
+            .err()
+            .expect("subgraph load should fail");
+        assert!(
+            matches!(&err, ExtRuntimeError::Ioctl(e) if e.dma_uncertain()),
+            "{err}"
+        );
+        let message = err.to_string();
+        assert!(message.contains("weight_upload.mxq"), "{message}");
+        assert!(message.contains("errno 5"), "{message}");
+        let stats = mock.stats();
+        assert_eq!(stats.dma_inflight, 1);
+        assert_eq!(stats.dma_host_releases, 0);
+        assert_eq!(stats.ddr_alloc_count, 1);
+        assert_eq!(stats.ddr_free_count, 0);
+        assert_eq!(mock.active_ddr_allocations(), 1);
+    }
+
+    #[test]
+    fn weight_upload_frees_memory_after_confirmed_timeout() {
+        let mock = Arc::new(MockDevice::with_strict_dma());
+        mock.timeout_next_dma();
+        let err = load_with_weight_upload_fault(&mock)
+            .err()
+            .expect("subgraph load should time out");
+        assert!(
+            matches!(&err, ExtRuntimeError::Ioctl(e) if !e.dma_uncertain()),
+            "{err}"
+        );
+        let message = err.to_string();
+        assert!(message.contains("weight_upload.mxq"), "{message}");
+        assert!(message.contains("timed out"), "{message}");
+        let stats = mock.stats();
+        assert_eq!(stats.dma_inflight, 0);
+        assert_eq!(stats.dma_pin_count, 1);
+        assert_eq!(stats.dma_unpin_count, 1);
+        assert_eq!(stats.dma_host_releases, 1);
+        assert_eq!(stats.ddr_alloc_count, 1);
+        assert_eq!(stats.ddr_free_count, 1);
+        assert_eq!(mock.active_ddr_allocations(), 0);
+    }
+
+    #[test]
+    fn weight_upload_keeps_expert_blob_slot_and_aborts_runner() {
+        assert_failed_expert_blob_upload_aborts_runner(false);
+    }
+
+    #[test]
+    fn weight_upload_panic_keeps_expert_blob_slot_and_aborts_runner() {
+        assert_failed_expert_blob_upload_aborts_runner(true);
+    }
+
+    fn assert_failed_expert_blob_upload_aborts_runner(panic_on_error: bool) {
+        let mock = Arc::new(MockDevice::with_strict_dma());
+        let dev: Arc<dyn AriesDevice> = mock.clone();
+        let fault = FaultDevice {
+            panic_on_dma_write_error: true,
+            ..FaultDevice::new(mock.clone())
+        };
+        let dispatch_dev: &dyn AriesDevice = if panic_on_error { &fault } else { dev.as_ref() };
+        let mut alloc = BankAllocator::new(1);
+        let mut io = SharedIoArena::new(&dev, &mut alloc, 64, 64, false, true).unwrap();
+        let slot = alloc.alloc_bank0(&dev, 65_536).unwrap();
+        let blobs = [(0, vec![1; 64]), (128, vec![2; 64]), (256, vec![3; 64])];
+        let boots = [(LOCAL_CORES[0], vec![0; 72])];
+        let call = DynamicExpertCall {
+            name: "expert_template.mxq",
+            wave_key: 0,
+            exec_mode: CoreMode::Single,
+            upload: Some(ExpertSlotUpload::Blobs(&slot, &blobs)),
+            imem_boots: &boots,
+            k: 64,
+            n: 64,
+            in_is_16: false,
+            out_is_16: false,
+            w6: false,
+            in_bytes: 64,
+            out_bytes: 64,
+            in_scale: 1.0,
+            max_w_l2: 1.0,
+            out_scales: &[1.0],
+            timeout_ms: 100,
+            timer: None,
+        };
+        let run = |io: &mut SharedIoArena| {
+            io.dispatch_dynamic_expert(dispatch_dev, &call, &[0.0; 64], &mut [0.0; 64], &mut 0)
+        };
+        mock.fail_dma_stop_after(1);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&mut io)));
+        let mut refusals = Vec::new();
+        for _ in 0..3 {
+            refusals.push(run(&mut io));
+        }
+        let totals = io.counters().totals();
+        let idle = io.confirm_idle(dev.as_ref(), 100);
+        let failed_at = slot.phy_addr() + blobs[1].0;
+        drop(io);
+        drop(slot);
+        let reason = if panic_on_error {
+            let payload = outcome.unwrap_err();
+            assert_eq!(
+                payload.downcast_ref::<&str>(),
+                Some(&"injected DMA write panic")
+            );
+            "panicked".into()
+        } else {
+            let err = outcome.unwrap().unwrap_err();
+            assert!(
+                matches!(&err, ExtRuntimeError::Ioctl(e) if e.dma_uncertain()),
+                "{err}"
+            );
+            let message = err.to_string();
+            assert!(message.contains("expert_template.mxq"), "{message}");
+            assert!(
+                message.contains(&format!("0x{failed_at:010x}")),
+                "{message}"
+            );
+            assert!(message.contains("errno 5"), "{message}");
+            message
+        };
+        for result in refusals {
+            let refusal = result.unwrap_err().to_string();
+            assert!(refusal.contains("runner poisoned"), "{refusal}");
+            assert!(refusal.contains("expert_template.mxq"), "{refusal}");
+            assert!(
+                refusal.contains(&format!("0x{failed_at:010x}")),
+                "{refusal}"
+            );
+            assert!(refusal.contains(&reason), "{refusal}");
+        }
+        assert!(!idle);
+        assert_eq!(totals.expert_slot_uploads, 1);
+        assert_eq!(totals.expert_slot_upload_bytes, 64);
+        assert_eq!(totals.dispatches, 0);
+        let stats = mock.stats();
+        assert_eq!(stats.dma_writes, 1);
+        assert_eq!(stats.dma_inflight, 1);
+        assert_eq!(stats.dma_host_releases, 1);
+        assert_eq!(stats.dma_free_errors, 1);
+        assert_eq!(stats.ddr_free_count, 0);
+        assert_eq!(mock.active_ddr_allocations(), 3);
+    }
+
     #[test]
     fn top5_logits_matches_stable_sort_bit_for_bit() {
         let check = |xs: &[f32]| {
@@ -19111,6 +19278,7 @@ pub(crate) mod tests {
         dma_delay_ms: u64,
         ddr_writes: std::sync::atomic::AtomicUsize,
         ddr_reads: std::sync::atomic::AtomicUsize,
+        panic_on_dma_write_error: bool,
     }
 
     impl FaultDevice {
@@ -19136,6 +19304,7 @@ pub(crate) mod tests {
                 dma_delay_ms: 0,
                 ddr_writes: std::sync::atomic::AtomicUsize::new(0),
                 ddr_reads: std::sync::atomic::AtomicUsize::new(0),
+                panic_on_dma_write_error: false,
             }
         }
 
@@ -19201,7 +19370,9 @@ pub(crate) mod tests {
             } else {
                 self.ddr_transfer(&self.ddr_writes);
             }
-            self.inner.dma_write(npu_phy_addr, src)
+            self.inner.dma_write(npu_phy_addr, src).inspect_err(|_| {
+                assert!(!self.panic_on_dma_write_error, "injected DMA write panic");
+            })
         }
         fn dma_read(&self, npu_phy_addr: u64, dst: &mut [u8]) -> aries_ioctl::Result<()> {
             self.ddr_transfer(&self.ddr_reads);
@@ -23127,6 +23298,67 @@ pub(crate) mod tests {
         let one = fingerprint(1);
         assert!(!one.is_empty());
         assert_eq!(fingerprint(2), one);
+    }
+
+    #[test]
+    fn weight_upload_keeps_second_slot_ddr_when_stop_fails() {
+        ALLOW_IMEM_HANDOFF.with(|f| f.set(true));
+        let pack = synthetic_mxqv8_qwen3_pack_with(&[4], false);
+        let reader = MxqPackArchive::open(&pack.0).unwrap();
+        let attach = |fault: Option<(usize, &str)>| {
+            let mock = Arc::new(MockDevice::with_strict_dma());
+            let dev: Arc<dyn AriesDevice> = mock.clone();
+            let mut alloc = BankAllocator::new(4);
+            let mut io = SharedIoArena::new(&dev, &mut alloc, 4096, 4096, false, true).unwrap();
+            let mut proj = load_sharded_proj(
+                &reader,
+                "lm_head",
+                &PackBackend::Mock,
+                Some(&dev),
+                &mut alloc,
+                Some(&io),
+                true,
+            )
+            .unwrap();
+            let slot1 = io.add_second_slot(&dev, &mut alloc).unwrap();
+            let before = mock.stats();
+            if let Some((completed, _)) = fault {
+                mock.fail_dma_stop_after(completed);
+            }
+            let result = proj.attach_second_slot(&reader, &dev, &mut alloc, slot1, io.slot_sizes());
+            drop(proj);
+            drop(io);
+            let stats = mock.stats();
+            assert_eq!(stats.ddr_alloc_count, before.ddr_alloc_count + 1);
+            if let Some((completed, operation)) = fault {
+                let err = result.unwrap_err();
+                assert!(
+                    matches!(&err, ExtRuntimeError::Ioctl(e) if e.dma_uncertain()),
+                    "{err}"
+                );
+                let message = err.to_string();
+                assert!(message.contains("lm_head.mxq[prefill_m4]"), "{message}");
+                assert!(message.contains(operation), "{message}");
+                assert!(message.contains("errno 5"), "{message}");
+                assert_eq!(stats.dma_inflight, 1);
+                assert_eq!(
+                    stats.dma_host_releases,
+                    before.dma_host_releases + completed as u64
+                );
+                assert_eq!(stats.ddr_free_count, 0);
+                assert_eq!(mock.active_ddr_allocations() as u64, stats.ddr_alloc_count);
+            } else {
+                assert!(result.unwrap());
+                assert_eq!(stats.dma_writes - before.dma_writes, 1);
+                assert_eq!(mock.active_ddr_allocations(), 0);
+            }
+            (stats.dma_reads - before.dma_reads) as usize
+        };
+        let original_reads = attach(None) - 1;
+        assert!(original_reads > 0);
+        attach(Some((0, "read back 0x")));
+        attach(Some((original_reads, "dma_write_fast(0x")));
+        attach(Some((original_reads + 1, "read back copy region 0x")));
     }
 
     fn movi(rd: u32, v: u32) -> [u8; 8] {

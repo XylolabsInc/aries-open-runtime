@@ -142,11 +142,10 @@ struct MockState {
     memlock_used: u64,
     registered: BTreeMap<u64, MockRegistration>,
     dma_dead: bool,
-    fail_stop: bool,
+    fail_stop_after: Option<usize>,
     wait_for_dma: usize,
     #[cfg(test)]
     register_failures: std::collections::VecDeque<i32>,
-    #[cfg(test)]
     submit_failures: std::collections::VecDeque<i32>,
     telemetry: HardwareTelemetry,
     stats: MockStats,
@@ -223,11 +222,10 @@ impl MockDevice {
                 memlock_used: 0,
                 registered: BTreeMap::new(),
                 dma_dead: false,
-                fail_stop: false,
+                fail_stop_after: None,
                 wait_for_dma: 0,
                 #[cfg(test)]
                 register_failures: std::collections::VecDeque::new(),
-                #[cfg(test)]
                 submit_failures: std::collections::VecDeque::new(),
                 telemetry: HardwareTelemetry {
                     temperature_c: 44,
@@ -279,8 +277,23 @@ impl MockDevice {
 
     /// Leave the next submitted transfer in flight permanently and fail all subsequent frees.
     pub fn fail_next_dma_stop(&self) {
+        self.fail_dma_stop_after(0);
+    }
+
+    /// Let `jobs` transfers submit before simulating a failed stop on the next one.
+    pub fn fail_dma_stop_after(&self, jobs: usize) {
         assert!(self.strict_dma);
-        self.state.lock().expect("mock lock").fail_stop = true;
+        self.state.lock().expect("mock lock").fail_stop_after = Some(jobs);
+    }
+
+    /// Report a timeout for the next transfer with its stop confirmed.
+    pub fn timeout_next_dma(&self) {
+        assert!(self.strict_dma);
+        self.state
+            .lock()
+            .expect("mock lock")
+            .submit_failures
+            .push_back(libc::ETIMEDOUT);
     }
 
     /// Configure the simulated maximum chunk, driver DMA limit, and process memlock budget.
@@ -570,7 +583,6 @@ impl MockDevice {
         if st.dma_dead {
             return Err(mock_errno("DMA_TRANSACTION", libc::EIO));
         }
-        #[cfg(test)]
         if let Some(errno) = st.submit_failures.pop_front() {
             return Err(mock_errno("DMA_TRANSACTION", errno));
         }
@@ -598,7 +610,8 @@ impl MockDevice {
         reg.inflight = Some(addr..end);
         st.stats.dma_inflight += 1;
         st.stats.dma_peak_inflight = st.stats.dma_peak_inflight.max(st.stats.dma_inflight);
-        let fail_stop = std::mem::take(&mut st.fail_stop);
+        let fail_stop = st.fail_stop_after == Some(0);
+        st.fail_stop_after = st.fail_stop_after.and_then(|jobs| jobs.checked_sub(1));
         if st.wait_for_dma != 0 {
             if st.stats.dma_inflight == st.wait_for_dma {
                 st.wait_for_dma = 0;
@@ -1123,11 +1136,7 @@ mod dma_tests {
     #[test]
     fn confirmed_dma_timeout_releases_staging_storage() {
         let dev = MockDevice::with_strict_dma();
-        dev.state
-            .lock()
-            .unwrap()
-            .submit_failures
-            .push_back(libc::ETIMEDOUT);
+        dev.timeout_next_dma();
         let err = dev.dma_write(ARIES_DRAM_BASE_ADDR, &[1; 64]).unwrap_err();
         assert!(matches!(
             err,
