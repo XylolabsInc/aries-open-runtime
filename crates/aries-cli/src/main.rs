@@ -3044,7 +3044,11 @@ fn cmd_pack_llm(
     }
 
     if chat && (prompt_ids.is_none() || prompts_file.is_some()) {
-        aries_ext::PackLlmRunner::validate_chat_template(pack).map_err(|err| err.to_string())?;
+        let note = aries_ext::PackLlmRunner::validate_chat_template(pack)
+            .map_err(|err| err.to_string())?;
+        if let Some(note) = note {
+            eprintln!("note: {note}");
+        }
     }
 
     let mut image_embeds: Option<Vec<Vec<f32>>> = None;

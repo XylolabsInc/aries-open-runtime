@@ -327,7 +327,7 @@ fn cli_ext_inspect_bundle_inspect_and_bundle_run_mock() {
 }
 
 #[test]
-fn pack_llm_chat_rejects_unknown_template() {
+fn pack_llm_chat_notes_an_unknown_template() {
     let mut arch = XyloArch::new(ArchFamily::Qwen3);
     arch.model_name = Some("Qwen/Qwen3-4B".into());
     arch.chat_template = Some("{{ messages[0].content }}".into());
@@ -345,9 +345,9 @@ fn pack_llm_chat_rejects_unknown_template() {
         .unwrap();
     std::fs::remove_file(&path).unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success(), "{stderr}");
-    assert!(stderr.contains("unsupported chat template"), "{stderr}");
-    assert!(stderr.contains("xylo_arch.chat_template"), "{stderr}");
+    // The pack holds no model, so the run stops later, not at the template.
+    assert!(!stderr.contains("unsupported chat template"), "{stderr}");
+    assert!(stderr.contains("note: xylo_arch.chat_template"), "{stderr}");
     assert!(stderr.contains("--prompt-ids"), "{stderr}");
 }
 

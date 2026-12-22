@@ -10809,8 +10809,9 @@ impl Gemma4Layer {
     }
 }
 
-/// Format a user prompt with the official Gemma 4 IT chat template.
+/// Format a user prompt with the official Gemma 4 IT chat template, which trims the user text.
 pub fn format_gemma4_chat_prompt(user_prompt: &str, no_think: bool) -> String {
+    let user_prompt = user_prompt.trim();
     if no_think {
         format!(
             "<bos><|turn>user\n{user_prompt}<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
@@ -10841,6 +10842,12 @@ pub(crate) fn encode_gemma4_chat(
         ids.extend(std::iter::repeat_n(258_881u32, n_audio_tokens)); // <|audio|>
         ids.push(258_883); // <audio|> (EOA)
     }
+    // The template trims a text-only prompt; text next to image or audio stays as typed.
+    let user_prompt = if n_image_tokens == 0 && n_audio_tokens == 0 {
+        user_prompt.trim()
+    } else {
+        user_prompt
+    };
     let user_ids = tok
         .encode_plain_no_special(user_prompt)
         .map_err(|e| ExtRuntimeError::Validation(e.to_string()))?;
@@ -14456,10 +14463,14 @@ impl PackLlmRunner {
         }
     }
 
-    /// Check whether the pack declares or identifies a supported chat template.
-    pub fn validate_chat_template(pack_path: &Path) -> Result<()> {
+    /// Check that `--chat` works with the pack. Returns a note when the model's own chat template
+    /// is unknown, so that its prompts follow the general form of the model family.
+    pub fn validate_chat_template(pack_path: &Path) -> Result<Option<String>> {
         let reader = MxqPackArchive::open(pack_path)?;
-        ChatTemplate::require(&ChatTemplate::for_pack(&reader)).map(|_| ())
+        match ChatTemplate::for_pack_with_note(&reader) {
+            Ok((_, note)) => Ok(note),
+            Err(reason) => ChatTemplate::require(&Err(reason)).map(|_| None),
+        }
     }
 
     /// Inspect `xylo_arch.family` in `pack_path` and load the matching architecture runner.
