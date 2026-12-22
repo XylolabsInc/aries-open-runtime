@@ -295,6 +295,7 @@ impl LinearsPack {
 
     /// [`Self::load`] for a pack that is already open.
     pub fn load_archive(reader: &MxqPackArchive, opts: PackLlmOptions) -> Result<Self> {
+        crate::pack_llm::check_pack_relocs(reader, &opts.backend)?;
         let manifest = Manifest::read(reader)?;
         let biases = manifest.validate(reader, &opts.backend)?;
         let dev: Option<Arc<dyn AriesDevice>> = match &opts.backend {

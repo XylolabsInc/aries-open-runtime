@@ -23753,6 +23753,10 @@ pub(crate) mod tests {
                 ),
                 ("sidecar", crate::Gemma4MmEncoder::load(&path, opts()).err()),
                 (
+                    "pack-linears",
+                    crate::LinearsPack::load(&path, opts()).err(),
+                ),
+                (
                     "pack-onnx",
                     crate::pack_onnx::OnnxPackRunner::load(&path, opts()).err(),
                 ),
