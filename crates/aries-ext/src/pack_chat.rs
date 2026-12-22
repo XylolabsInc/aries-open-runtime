@@ -113,10 +113,9 @@ impl ChatTemplate {
 
         if arch.family == ArchFamily::Gemma4 {
             // The older IT packs can omit the template file but use the end-of-turn
-            // stop ID. Base packs with a template-free tokenizer config only use EOS.
+            // stop ID. Base packs only use EOS, with or without a tokenizer config.
             let config = read_json(reader, "gemma4_config.json")?.unwrap_or_default();
-            if tokenizer_config.is_some()
-                && !arch.eos_token_ids.contains(&106)
+            if !arch.eos_token_ids.contains(&106)
                 && !config["eos_token_ids"]
                     .as_array()
                     .is_some_and(|ids| ids.contains(&Value::from(106)))
@@ -132,10 +131,24 @@ impl ChatTemplate {
         }
 
         let config = read_json(reader, "config.json")?.unwrap_or_default();
-        Ok(Self::from_model(arch, &config))
+        Self::from_model(arch, &config, || {
+            // Without a model name, only the tokenizer tells Llama 3 from other Llama models. A pack
+            // without one keeps the Llama 3 text, which its caller has to encode.
+            if reader.manifest().find_entry("tokenizer.json").is_none() {
+                return Ok(true);
+            }
+            let bytes = reader.read_entry("tokenizer.json")?;
+            let tok = SimpleTokenizer::from_hf_bytes(&bytes)
+                .map_err(|err| ExtRuntimeError::Validation(format!("tokenizer.json: {err}")))?;
+            Ok(tok.token_id("<|start_header_id|>").is_some())
+        })
     }
 
-    fn from_model(arch: &XyloArch, config: &Value) -> Option<Self> {
+    fn from_model(
+        arch: &XyloArch,
+        config: &Value,
+        has_header_token: impl FnOnce() -> Result<bool>,
+    ) -> Result<Option<Self>> {
         let text = config
             .get("text_config")
             .filter(|value| value.is_object())
@@ -151,12 +164,14 @@ impl ChatTemplate {
             .next()
             .unwrap_or_default()
             .to_ascii_lowercase();
-        match arch.family {
+        Ok(match arch.family {
             ArchFamily::Raon1Nano => Some(Self::Raon),
             ArchFamily::MiniCpm5MoE => Some(Self::MiniCpm5 { default_open: true }),
-            ArchFamily::Llama3 if name.starts_with("minicpm5-") => Some(Self::MiniCpm5 {
-                default_open: false,
-            }),
+            ArchFamily::Llama3 if matches!(name.as_str(), "minicpm5-1b" | "minicpm5-2b") => {
+                Some(Self::MiniCpm5 {
+                    default_open: false,
+                })
+            }
             ArchFamily::Llama3
                 if matches!(
                     name.as_str(),
@@ -165,7 +180,7 @@ impl ChatTemplate {
             {
                 Some(Self::Ax31)
             }
-            ArchFamily::Llama3 if model_type == "granite" && name.starts_with("granite-4.2-") => {
+            ArchFamily::Llama3 if model_type == "granite" && name == "granite-4.2-8b" => {
                 Some(Self::Granite42)
             }
             ArchFamily::Llama3 if model_type == "llama" || model_type.is_empty() => {
@@ -179,30 +194,29 @@ impl ChatTemplate {
                     || name.starts_with("llama31")
                 {
                     false
-                } else if name.is_empty() {
+                } else if name.is_empty() && has_header_token()? {
                     text["rope_scaling"]["factor"]
                         .as_f64()
                         .is_some_and(|factor| factor >= 16.0)
                 } else {
-                    return None;
+                    return Ok(None);
                 };
                 Some(Self::Llama3 { local_date })
             }
             ArchFamily::Qwen2_5 if matches!(model_type, "" | "qwen2") => Some(Self::Qwen25),
-            ArchFamily::Qwen3 if name.starts_with("kanana-2-") => Some(Self::Kanana2),
-            ArchFamily::Qwen3 if model_type == "lfm3" => Some(Self::Lfm3),
-            ArchFamily::Qwen3 if model_type == "lfm2" && name.starts_with("lfm2.5-1.2b-") => {
-                Some(Self::Lfm25 {
-                    open_thought: false,
-                })
-            }
-            ArchFamily::Qwen3 if model_type == "lfm2" && name == "lfm2.5-2.6b" => {
-                Some(Self::Lfm25 { open_thought: true })
-            }
-            ArchFamily::Qwen3 if name.starts_with("qwen3-") || name.starts_with("qwen3_") => {
-                Some(Self::Qwen3)
-            }
-            ArchFamily::Qwen3_5 if name.starts_with("mimo-v2.6-distill-qwen-") => Some(Self::MiMo),
+            ArchFamily::Qwen3 => match name.as_str() {
+                "kanana-2-1.3b-instruct" | "kanana-2-3b-instruct" => Some(Self::Kanana2),
+                "lfm3-1.7b" if model_type == "lfm3" => Some(Self::Lfm3),
+                "lfm2.5-1.2b-instruct" | "lfm2.5-1.2b-thinking" if model_type == "lfm2" => {
+                    Some(Self::Lfm25 {
+                        open_thought: false,
+                    })
+                }
+                "lfm2.5-2.6b" if model_type == "lfm2" => Some(Self::Lfm25 { open_thought: true }),
+                "qwen3-1.7b" | "qwen3-4b" | "qwen3-8b" => Some(Self::Qwen3),
+                _ => None,
+            },
+            ArchFamily::Qwen3_5 if name == "mimo-v2.6-distill-qwen-9b" => Some(Self::MiMo),
             ArchFamily::Qwen3_5 => match name.as_str() {
                 "qwen3.5-0.8b" | "qwen3.5-2b" => Some(Self::Qwen35 { default_stub: true }),
                 "qwen3.5-4b" | "qwen3.5-9b" => Some(Self::Qwen35 {
@@ -211,7 +225,7 @@ impl ChatTemplate {
                 _ => None,
             },
             _ => None,
-        }
+        })
     }
 
     fn declared(template: &str, source: &str) -> Result<Option<Self>> {
@@ -365,8 +379,15 @@ impl ChatTemplate {
 
 /// Packs can carry stop IDs in both the runtime manifest and the HF generation config.
 pub(crate) fn extend_generation_eos(reader: &MxqPackArchive, ids: &mut Vec<u32>) -> Result<()> {
-    let Some(config) = read_json(reader, "generation_config.json")? else {
-        return Ok(());
+    // A broken config must not stop runs that never use it, such as plain prompts.
+    let config = match read_json(reader, "generation_config.json") {
+        Ok(Some(config)) => config,
+        Ok(None) => return Ok(()),
+        Err(ExtRuntimeError::Validation(reason)) => {
+            eprintln!("warning: {reason}; ignoring its stop IDs");
+            return Ok(());
+        }
+        Err(err) => return Err(err),
     };
     let value = &config["eos_token_id"];
     let values = value

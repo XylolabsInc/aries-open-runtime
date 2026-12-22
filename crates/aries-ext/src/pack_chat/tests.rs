@@ -202,3 +202,80 @@ fn unknown_declared_template_rejects_chat_for_a_known_model() {
         assert!(err.contains("--prompt-ids"), "{err}");
     }
 }
+
+#[test]
+fn unpublished_model_names_reject_chat() {
+    for (arch, model_type, name) in [
+        (ArchFamily::Qwen3, "qwen3", "Qwen/Qwen3-4B-Instruct-2507"),
+        (ArchFamily::Qwen3, "qwen3", "Qwen/Qwen3-4B-Base"),
+        (ArchFamily::Qwen3, "qwen3", "kakaocorp/kanana-2-1.3b-base"),
+        (ArchFamily::Qwen3, "lfm3", "LiquidAI/LFM3-1.7B-Base"),
+        (ArchFamily::Qwen3, "lfm2", "LiquidAI/LFM2.5-1.2B-Base"),
+        (ArchFamily::Llama3, "llama", "openbmb/MiniCPM5-1B-Base"),
+        (
+            ArchFamily::Llama3,
+            "granite",
+            "ibm-granite/granite-4.2-8b-base",
+        ),
+    ] {
+        let config = json!({"model_type": model_type, "model_name": name});
+        let pack = write_synthetic_pack(arch, config, 0, &[]);
+        let err = PackLlmRunner::validate_chat_template(&pack.0)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no known template"), "{name}: {err}");
+    }
+}
+
+#[test]
+fn llama3_without_model_name_needs_the_header_token() {
+    let config = json!({"model_type": "llama", "rope_scaling": {"factor": 32.0}});
+    for (fixture, expected) in [
+        (include_str!("fixtures/Llama-3.2-1B-Instruct.json"), true),
+        (include_str!("fixtures/MiniCPM5-1B.json"), false),
+    ] {
+        let fixture: Value = serde_json::from_str(fixture).unwrap();
+        let tokenizer = serde_json::to_vec(&fixture["tokenizer"]).unwrap();
+        let pack = write_synthetic_pack(
+            ArchFamily::Llama3,
+            config.clone(),
+            0,
+            &[SynthEntry::tokenizer(tokenizer)],
+        );
+        let reader = MxqPackArchive::open(&pack.0).unwrap();
+        assert_eq!(
+            ChatTemplate::for_pack(&reader).ok(),
+            expected.then_some(ChatTemplate::Llama3 { local_date: true })
+        );
+    }
+}
+
+#[test]
+fn gemma4_without_template_needs_the_end_of_turn_stop() {
+    // Neither pack has a tokenizer config, like the 4-core W4A8 IT packs.
+    for (eos, chat) in [(json!([1]), false), (json!([1, 106]), true)] {
+        let config = json!({"eos_token_ids": eos, "hidden_size_per_layer_input": 256});
+        let pack = write_synthetic_pack(ArchFamily::Gemma4, config, 0, &[]);
+        let reader = MxqPackArchive::open(&pack.0).unwrap();
+        assert_eq!(ChatTemplate::for_pack(&reader).is_ok(), chat, "{eos}");
+    }
+}
+
+#[test]
+fn invalid_generation_config_is_ignored() {
+    for data in [b"{".as_slice(), b"[1]"] {
+        let pack = write_synthetic_pack(
+            ArchFamily::Qwen3,
+            json!({}),
+            0,
+            &[SynthEntry::raw_bytes(
+                "generation_config.json",
+                data.to_vec(),
+            )],
+        );
+        let reader = MxqPackArchive::open(&pack.0).unwrap();
+        let mut eos = vec![7];
+        extend_generation_eos(&reader, &mut eos).unwrap();
+        assert_eq!(eos, [7]);
+    }
+}
