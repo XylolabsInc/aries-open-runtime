@@ -1650,6 +1650,7 @@ pub struct PingPongArena {
 
 struct UnitExecState {
     queue: VecDeque<Arc<UnitTicket>>,
+    /// Closed to submissions after pool shutdown or worker exit.
     shutdown: bool,
 }
 
@@ -1706,6 +1707,28 @@ struct PingPongUnit {
     exec: Mutex<UnitExecState>,
     exec_cv: Condvar,
     worker_handle: Mutex<Option<thread::JoinHandle<()>>>,
+}
+
+impl PingPongUnit {
+    fn complete(&self, ticket: &UnitTicket, result: Result<()>) {
+        self.pending_npu.fetch_sub(1, Ordering::AcqRel);
+        ticket.complete(result);
+    }
+
+    fn disconnect(&self) {
+        let queued = {
+            let mut st = self.exec.lock().expect("unit exec lock");
+            st.shutdown = true;
+            let queued = std::mem::take(&mut st.queue);
+            self.queued_count.store(0, Ordering::Release);
+            self.exec_cv.notify_all();
+            queued
+        };
+        // Publish shutdown and detach the queue under exec, then take ticket locks separately.
+        for ticket in queued {
+            self.complete(&ticket, Err(RuntimeError::WorkerDisconnected));
+        }
+    }
 }
 
 struct PoolFreeState {
@@ -1980,6 +2003,39 @@ fn record_npu_timing(profile: &StageProfile, arena_idx: usize, elapsed_ns: u64) 
     }
 }
 
+struct UnitWorkerGuard<'a> {
+    unit: &'a PingPongUnit,
+    fault_guard: &'a DeviceFaultGuard,
+    held_lease: Option<CoreLease>,
+    current: Option<Arc<UnitTicket>>,
+    prev_done: Option<Arc<UnitTicket>>,
+}
+
+impl UnitWorkerGuard<'_> {
+    fn complete_previous(&mut self) {
+        if let Some(ticket) = self.prev_done.take() {
+            self.unit.complete(&ticket, Ok(()));
+        }
+    }
+}
+
+impl Drop for UnitWorkerGuard<'_> {
+    fn drop(&mut self) {
+        if thread::panicking()
+            && let Some(lease) = self.held_lease.take()
+        {
+            // A panic in dispatch or wait can also leave hardware using the model's DDR.
+            self.fault_guard
+                .poison("ping-pong worker panicked".into(), Some(lease));
+        }
+        self.unit.disconnect();
+        for ticket in self.current.take().into_iter().chain(self.prev_done.take()) {
+            self.unit
+                .complete(&ticket, Err(RuntimeError::WorkerDisconnected));
+        }
+    }
+}
+
 fn unit_worker_loop(
     inner: Arc<PingPongInner>,
     unit: Arc<PingPongUnit>,
@@ -1989,39 +2045,40 @@ fn unit_worker_loop(
     model_uid: u64,
     mode: CoreMode,
 ) {
+    let mut worker = UnitWorkerGuard {
+        unit: &unit,
+        fault_guard: &inner.fault_guard,
+        held_lease: None,
+        current: None,
+        prev_done: None,
+    };
     let prof = stage_profiling_enabled();
-    let mut held_lease: Option<CoreLease> = None;
     let mut rmi_primed = false;
-    let mut prev_done: Option<(Arc<UnitTicket>, Result<()>)> = None;
 
     loop {
         // Zero-bubble fast path: if the previous frame succeeded and the next frame is ALREADY
         // queued in `unit.exec`, pop it immediately and launch it on silicon BEFORE waking the
         // previous frame's host worker (overlapping futex wake + 1 KiB output DMA with compute).
-        let next_immediate = if prev_done.as_ref().is_some_and(|(_, r)| r.is_ok())
-            && unit.queued_count.load(Ordering::Acquire) > 0
-        {
-            let mut st = unit.exec.lock().expect("unit exec lock");
-            if let Some(t) = st.queue.pop_front() {
-                unit.queued_count.fetch_sub(1, Ordering::AcqRel);
-                Some(t)
+        let next_immediate =
+            if worker.prev_done.is_some() && unit.queued_count.load(Ordering::Acquire) > 0 {
+                let mut st = unit.exec.lock().expect("unit exec lock");
+                if let Some(t) = st.queue.pop_front() {
+                    unit.queued_count.fetch_sub(1, Ordering::AcqRel);
+                    Some(t)
+                } else {
+                    None
+                }
             } else {
                 None
-            }
-        } else {
-            None
-        };
+            };
 
         let ticket = if let Some(t) = next_immediate {
             Some(t)
         } else {
-            if let Some((pt, pres)) = prev_done.take() {
-                unit.pending_npu.fetch_sub(1, Ordering::AcqRel);
-                pt.complete(pres);
-            }
+            worker.complete_previous();
             // Short lock-free spin while holding CoreLease and another worker is finishing DMA
             // upload (~5-15 us) to avoid a futex sleep/wake hop between back-to-back frames.
-            if held_lease.is_some()
+            if worker.held_lease.is_some()
                 && unit.queued_count.load(Ordering::Acquire) == 0
                 && unit.pending_npu.load(Ordering::Acquire) > 0
             {
@@ -2044,10 +2101,10 @@ fn unit_worker_loop(
                 if st.shutdown {
                     break None;
                 }
-                if held_lease.is_some() {
+                if worker.held_lease.is_some() {
                     if unit.pending_npu.load(Ordering::Acquire) == 0 {
                         drop(st);
-                        held_lease = None;
+                        worker.held_lease = None;
                         rmi_primed = false;
                         st = unit.exec.lock().expect("unit exec lock");
                         continue;
@@ -2059,7 +2116,7 @@ fn unit_worker_loop(
                     st = g;
                     if wait_res.timed_out() && st.queue.is_empty() {
                         drop(st);
-                        held_lease = None;
+                        worker.held_lease = None;
                         rmi_primed = false;
                         st = unit.exec.lock().expect("unit exec lock");
                     }
@@ -2070,20 +2127,22 @@ fn unit_worker_loop(
         };
 
         let Some(ticket) = ticket else {
-            drop(held_lease);
+            drop(worker.held_lease.take());
             break;
         };
+        let arena_idx = ticket.arena_idx;
+        worker.current = Some(ticket);
 
         let prep_res: Result<(CoreSelection, CoreSelection, usize)> = (|| {
             inner.fault_guard.check("ping-pong dispatch")?;
-            if held_lease.is_none() {
-                held_lease = Some(scheduler.acquire_topology(mode, &unit.topology)?);
+            if worker.held_lease.is_none() {
+                worker.held_lease = Some(scheduler.acquire_topology(mode, &unit.topology)?);
                 rmi_primed = false;
             }
-            let lease = held_lease.as_ref().expect("core lease active");
+            let lease = worker.held_lease.as_ref().expect("core lease active");
             let leased_cores = lease.selection();
             let model_changed =
-                inner.activate(device.as_ref(), ticket.arena_idx, model_uid, &imem_tracker)?;
+                inner.activate(device.as_ref(), arena_idx, model_uid, &imem_tracker)?;
             let rmi_dirty = !imem_tracker.is_rmi_clean_for_selection(leased_cores, model_uid);
             if !unit.static_rmi_writes.is_empty()
                 && (!rmi_primed || rmi_dirty || unit.always_write_rmi || model_changed)
@@ -2113,10 +2172,7 @@ fn unit_worker_loop(
 
         let res = match prep_res {
             Err(e) => {
-                if let Some((pt, pres)) = prev_done.take() {
-                    unit.pending_npu.fetch_sub(1, Ordering::AcqRel);
-                    pt.complete(pres);
-                }
+                worker.complete_previous();
                 Err(e)
             }
             Ok((leased_cores, dispatch, core_seq)) => {
@@ -2128,10 +2184,9 @@ fn unit_worker_loop(
                     core_seq,
                     None,
                 );
-                let exec_res: Result<()> = if let Some((pt, pres)) = prev_done.take() {
+                let exec_res: Result<()> = if worker.prev_done.is_some() {
                     let post_res = device.post_infer(dispatch);
-                    unit.pending_npu.fetch_sub(1, Ordering::AcqRel);
-                    pt.complete(pres);
+                    worker.complete_previous();
                     if prof {
                         inner
                             .profile
@@ -2162,11 +2217,7 @@ fn unit_worker_loop(
                     imem_tracker.invalidate_rmi_for_selection(leased_cores);
                 }
                 if let Some(ts) = tn {
-                    record_npu_timing(
-                        &inner.profile,
-                        ticket.arena_idx,
-                        ts.elapsed().as_nanos() as u64,
-                    );
+                    record_npu_timing(&inner.profile, arena_idx, ts.elapsed().as_nanos() as u64);
                 }
                 exec_res
             }
@@ -2174,16 +2225,16 @@ fn unit_worker_loop(
 
         if let Err(err) = res {
             let reason = err.to_string();
-            if let Some(lease) = held_lease.take() {
+            if let Some(lease) = worker.held_lease.take() {
                 inner.fault_guard.poison(reason, Some(lease));
             } else {
                 inner.fault_guard.poison(reason, None);
             }
             rmi_primed = false;
-            unit.pending_npu.fetch_sub(1, Ordering::AcqRel);
-            ticket.complete(Err(err));
+            let ticket = worker.current.take().expect("current unit ticket");
+            unit.complete(&ticket, Err(err));
         } else {
-            prev_done = Some((ticket, Ok(())));
+            worker.prev_done = worker.current.take();
         }
     }
 }
@@ -2338,15 +2389,20 @@ impl PingPongPool {
         let unit = &self.inner.units[lease.unit_idx];
         self.inner
             .ensure_unit_worker(unit, device, scheduler, imem_tracker, model_uid, mode);
-        // Transfer `pending_npu` accounting to the unit worker thread.
-        lease.npu_pending_armed = false;
         let ticket = Arc::new(UnitTicket::new(lease.idx));
         {
             let mut st = unit.exec.lock().expect("unit exec lock");
-            st.queue.push_back(Arc::clone(&ticket));
-            unit.queued_count.fetch_add(1, Ordering::AcqRel);
-            unit.exec_cv.notify_one();
+            if !st.shutdown {
+                // Transfer `pending_npu` accounting to the unit worker thread.
+                lease.npu_pending_armed = false;
+                st.queue.push_back(Arc::clone(&ticket));
+                unit.queued_count.fetch_add(1, Ordering::AcqRel);
+                unit.exec_cv.notify_one();
+                return ticket;
+            }
         }
+        lease.disarm_npu_pending();
+        ticket.complete(Err(RuntimeError::WorkerDisconnected));
         ticket
     }
 
@@ -2511,17 +2567,9 @@ impl PingPongPool {
 impl Drop for PingPongPool {
     fn drop(&mut self) {
         for unit in &self.inner.units {
-            {
-                let mut st = unit.exec.lock().expect("unit exec lock");
-                st.shutdown = true;
-                while let Some(t) = st.queue.pop_front() {
-                    unit.queued_count.fetch_sub(1, Ordering::AcqRel);
-                    unit.pending_npu.fetch_sub(1, Ordering::AcqRel);
-                    t.complete(Err(RuntimeError::WorkerDisconnected));
-                }
-                unit.exec_cv.notify_all();
-            }
-            if let Some(handle) = unit.worker_handle.lock().expect("unit handle lock").take() {
+            unit.disconnect();
+            let handle = unit.worker_handle.lock().expect("unit handle lock").take();
+            if let Some(handle) = handle {
                 let _ = handle.join();
             }
         }
@@ -3835,6 +3883,130 @@ fn apply_reloc_group(blob: &mut [u8], rg: &RelocGroup, addr_map: &AddressMap) ->
         }
     }
     applied
+}
+
+#[cfg(test)]
+mod ping_pong_worker_tests {
+    use super::*;
+    use aries_ioctl::MockDevice;
+    use std::sync::mpsc;
+
+    #[test]
+    fn worker_panic_disconnects_previous_current_queued_and_late_tickets() {
+        const TIMEOUT: Duration = Duration::from_secs(5);
+        let (finished, finished_rx) = mpsc::channel();
+        // Bound teardown too. A deadlocked pool must fail the test, even if its Drop blocks.
+        let test = thread::spawn(move || {
+            let mock = Arc::new(MockDevice::with_strict_dma());
+            let device: Arc<dyn AriesDevice> = mock.clone();
+            let fault_guard = Arc::new(DeviceFaultGuard::new());
+            let arenas = (0..3)
+                .map(|idx| {
+                    let mut ddr_region =
+                        DdrAllocation::alloc(device.clone(), 4096, 12, None).unwrap();
+                    ddr_region.attach_fault_guard(fault_guard.clone());
+                    let imem_blobs = if idx == 1 {
+                        vec![
+                            PinnedImemBlob::new(device.clone(), 0x1_0880_0000, &[0; 64])
+                                .unwrap()
+                                .with_fault_guard(&fault_guard),
+                        ]
+                    } else {
+                        Vec::new()
+                    };
+                    PingPongArena {
+                        unit_idx: 0,
+                        topology: ScheduleTopology::GlobalAll,
+                        ddr_region,
+                        relocation_delta: 0,
+                        addr_map: AddressMap::FlatDelta(0),
+                        imem_blobs,
+                    }
+                })
+                .collect();
+            let pool = PingPongPool::new(
+                arenas,
+                1,
+                &[],
+                false,
+                false,
+                Arc::new(StageProfile::default()),
+                None,
+                "worker panic".into(),
+                fault_guard,
+            );
+            let scheduler = Arc::new(CoreScheduler::new(device.clone()));
+            let tracker = Arc::new(ImemTracker::new());
+            let submit = |lease: &mut PingPongLease| {
+                pool.submit_async(
+                    lease,
+                    device.clone(),
+                    scheduler.clone(),
+                    tracker.clone(),
+                    1,
+                    CoreMode::Global8,
+                )
+            };
+
+            let (entered, entered_rx) = mpsc::channel();
+            let (resume, resume_rx) = mpsc::channel();
+            let resume_rx = Mutex::new(resume_rx);
+            mock.set_compute_hook(Arc::new(move |_, _, _| {
+                let _ = entered.send(());
+                let _ = resume_rx.lock().unwrap().recv_timeout(TIMEOUT);
+            }));
+            // The first frame reaches compute without an IMEM upload. Hold it there until the
+            // next two frames queue, then panic during the second frame's IMEM upload.
+            mock.panic_dma_after(0);
+            let (completed, completed_rx) = mpsc::channel();
+            let wait = |name, ticket: Arc<UnitTicket>| {
+                let completed = completed.clone();
+                thread::spawn(move || {
+                    let _ = completed.send((name, ticket.wait()));
+                });
+            };
+            let mut first = pool.acquire();
+            wait("previous", submit(&mut first));
+            entered_rx
+                .recv_timeout(TIMEOUT)
+                .expect("first frame did not dispatch");
+            let mut second = pool.acquire();
+            wait("current", submit(&mut second));
+            let mut third = pool.acquire();
+            wait("queued", submit(&mut third));
+            resume.send(()).unwrap();
+
+            for _ in 0..3 {
+                let (name, result) = completed_rx
+                    .recv_timeout(TIMEOUT)
+                    .expect("a queued frame hung");
+                assert!(
+                    matches!(result, Err(RuntimeError::WorkerDisconnected)),
+                    "{name}: {result:?}"
+                );
+            }
+            drop(first);
+            let mut late = pool.acquire();
+            wait("late", submit(&mut late));
+            let (_, result) = completed_rx
+                .recv_timeout(TIMEOUT)
+                .expect("late submission hung");
+            assert!(matches!(result, Err(RuntimeError::WorkerDisconnected)));
+            assert_eq!(pool.inner.units[0].pending_npu.load(Ordering::Acquire), 0);
+            assert_eq!(pool.inner.units[0].queued_count.load(Ordering::Acquire), 0);
+
+            drop((second, third, late));
+            drop(pool);
+            assert_eq!(mock.stats().infer_count, 1);
+            assert_eq!(mock.stats().dma_inflight, 1);
+            assert_eq!(mock.ddr_free_attempts(), 0);
+            finished.send(()).unwrap();
+        });
+        finished_rx
+            .recv_timeout(TIMEOUT * 3)
+            .expect("ping-pong panic test did not finish");
+        test.join().unwrap();
+    }
 }
 
 #[cfg(test)]
