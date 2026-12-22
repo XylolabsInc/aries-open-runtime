@@ -30,9 +30,9 @@ use crate::moe_dispatch::{
 use crate::pack_llm::{
     BankAllocator, DispatchPhase, DispatchReport, DispatchTraceFile, FlatKvCache, HostTable,
     MlpGateUp, PackBackend, PackGenReport, PackLlmOptions, ShardedProj, SharedIoArena, TokenSink,
-    apply_prep_inplace, check_lm_head_bank_spans, checked_arena_bytes, checked_dimension,
-    extract_pack_compiler_info, fwht_blocks_inplace, has_proj_entry, load_sharded_proj,
-    open_mock_device, pack_batched_arena_requirements, parse_hadamard_max_block,
+    apply_prep_inplace, check_lm_head_bank_spans, check_pack_relocs, checked_arena_bytes,
+    checked_dimension, extract_pack_compiler_info, fwht_blocks_inplace, has_proj_entry,
+    load_sharded_proj, open_mock_device, pack_batched_arena_requirements, parse_hadamard_max_block,
     prompt_logits_buffer, read_host_f32, read_host_f32_opt, read_host_table,
     rms_norm_heads_inplace, rms_norm_into, run_sharded_argmax, run_sharded_proj,
     run_with_dispatch_trace, runtime_build_info, top5_logits, validate_length, validate_proj_entry,
@@ -681,7 +681,10 @@ impl MiniCpm5MoEPackRunner {
 
     pub fn load(pack_path: &Path, opts: PackLlmOptions) -> Result<Self> {
         let trace_file = opts.create_dispatch_trace_file()?;
-        check_lm_head_bank_spans(&MxqPackArchive::open(pack_path)?, &opts.backend)?;
+        let reader = MxqPackArchive::open(pack_path)?;
+        check_lm_head_bank_spans(&reader, &opts.backend)?;
+        check_pack_relocs(&reader, &opts.backend)?;
+        drop(reader);
         Self::load_with_trace_file(pack_path, opts, trace_file)
     }
 

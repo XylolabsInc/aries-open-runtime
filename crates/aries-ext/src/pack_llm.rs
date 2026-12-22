@@ -23126,6 +23126,10 @@ pub(crate) mod tests {
                     "pack-llm qwen",
                     crate::pack_qwen::QwenLlamaPackRunner::load(&path, opts()).err(),
                 ),
+                (
+                    "pack-llm minicpm5",
+                    crate::pack_minicpm5::MiniCpm5MoEPackRunner::load(&path, opts()).err(),
+                ),
                 ("sidecar", crate::Gemma4MmEncoder::load(&path, opts()).err()),
                 (
                     "pack-onnx",
