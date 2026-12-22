@@ -20259,7 +20259,7 @@ pub(crate) mod tests {
     /// Synthetic 4-bank Global8 MXQv8 GEMM (`K x N`, `N` a multiple of 512) with a named one-row
     /// variant plus one `prefill_m{M}` variant per entry of `prefill_rows` (ascending).
     #[allow(clippy::too_many_arguments)]
-    fn build_synthetic_gemm_variants_global8_mxq(
+    pub(crate) fn build_synthetic_gemm_variants_global8_mxq(
         k: u32,
         n: u32,
         weights: &[u8],

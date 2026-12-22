@@ -758,12 +758,15 @@ pub fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::archive::{FLAG_HAS_A16_ACTIVATIONS, FLAG_HAS_BATCHED_PREFILL};
     use crate::pack_llm::TEST_MOCK_DEVICE;
     use crate::pack_qwen::tests::{
         SynthEntry, TempPack, build_synthetic_i8_mxq, write_synthetic_pack,
+        write_synthetic_pack_full,
     };
     use crate::schema::ArchFamily;
     use aries_ioctl::MockDevice;
+    use aries_mxq::CoreMode;
     use serde_json::{Value, json};
 
     /// A 64 x 64 subgraph with unit weights.
@@ -778,7 +781,7 @@ mod tests {
     fn pack(projections: Value, extra: Vec<SynthEntry>) -> TempPack {
         let manifest = json!({"model_name": "test", "projections": projections});
         let mut entries = vec![
-            SynthEntry::config(LINEARS_MANIFEST, &manifest),
+            SynthEntry::config_json(LINEARS_MANIFEST, &manifest),
             SynthEntry::mxq("a.mxq", mxq()),
         ];
         entries.extend(extra);
@@ -1003,6 +1006,193 @@ mod tests {
         // About 1 TB declared, four values sent: the stream is cut.
         for k in [60, 61] {
             assert!(exchange(&request("a", max, k, 4)).0.is_err());
+        }
+    }
+
+    /// Two projections: `a` with one row per call, `b` with a bias and a batched variant.
+    fn dma_pack() -> TempPack {
+        use crate::pack_llm::tests::{
+            build_synthetic_gemm_variants_global8_mxq, synthetic_gemm_params,
+        };
+        let b = build_synthetic_gemm_variants_global8_mxq(
+            64,
+            512,
+            &[1; 64 * 512],
+            &synthetic_gemm_params(512, 30),
+            &[0.002; 512],
+            &[4, 8],
+            (0, "decode_m1", CoreMode::Global8),
+            "planar_tile_major",
+            0x10_0000,
+            true,
+        );
+        let projections = json!([
+            proj("a"),
+            {"name": "b", "role": "test", "n": 512, "k": 64, "k_pad": 64, "prefill_rows": 8, "bias": "b.bias"}
+        ]);
+        let manifest = json!({"model_name": "test", "projections": projections});
+        write_synthetic_pack_full(
+            ArchFamily::Vlm,
+            json!({}),
+            false,
+            None,
+            &[
+                SynthEntry::config_json(LINEARS_MANIFEST, &manifest),
+                SynthEntry::mxq("a.mxq", mxq()),
+                SynthEntry::mxq("b.mxq", b),
+                SynthEntry::tensor("b.bias", vec![512], &[0.5; 512]),
+            ],
+            &[FEATURE_A16_S8S8_V1, FEATURE_BATCHED_GEMM_V1],
+            FLAG_HAS_A16_ACTIVATIONS | FLAG_HAS_BATCHED_PREFILL,
+        )
+    }
+
+    fn load_on(pack: &TempPack, mock: &Arc<MockDevice>) -> Result<LinearsPack> {
+        TEST_MOCK_DEVICE.with(|d| *d.borrow_mut() = Some(mock.clone()));
+        let opts = PackLlmOptions {
+            backend: PackBackend::Mock,
+            ..PackLlmOptions::default()
+        };
+        let loaded = LinearsPack::load(&pack.0, opts);
+        TEST_MOCK_DEVICE.with(|d| *d.borrow_mut() = None);
+        loaded
+    }
+
+    fn transfers(mock: &MockDevice) -> usize {
+        let stats = mock.stats();
+        (stats.dma_writes + stats.dma_reads) as usize
+    }
+
+    /// One transfer may still run: nothing was freed, and nobody else gets the cores.
+    fn assert_all_kept(mock: &MockDevice, what: &str) {
+        let stats = mock.stats();
+        assert_eq!(stats.dma_inflight, 1, "{what}");
+        assert_eq!(
+            (mock.ddr_free_attempts(), stats.ddr_free_count),
+            (0, 0),
+            "{what}"
+        );
+        assert_eq!(
+            mock.active_ddr_allocations() as u64,
+            stats.ddr_alloc_count,
+            "{what}"
+        );
+        let lock = mock.lock_cores(CoreSelection::all(), LockCoreMode::All);
+        assert!(
+            matches!(lock, Err(aries_ioctl::IoctlError::CoreBusy)),
+            "{what}"
+        );
+    }
+
+    #[test]
+    fn a_transfer_that_cannot_be_stopped_keeps_the_memory() {
+        let pack = dma_pack();
+        let calls: [(&str, usize, usize, usize); 4] = [
+            ("a", 1, 60, 64),
+            ("a", 3, 60, 64),
+            ("b", 1, 64, 512),
+            ("b", 11, 64, 512),
+        ];
+        let call = |p: &mut LinearsPack, (name, rows, k, n): (&str, usize, usize, usize)| {
+            p.run(name, rows, &vec![0.5; rows * k], &mut vec![0.0; rows * n])
+        };
+        let clean = Arc::new(MockDevice::with_strict_dma());
+        let mut loaded = load_on(&pack, &clean).unwrap();
+        let load = transfers(&clean);
+        let mut of_call = Vec::new();
+        for c in calls {
+            let before = transfers(&clean);
+            call(&mut loaded, c).unwrap();
+            of_call.push(transfers(&clean) - before);
+        }
+        drop(loaded);
+        let stats = clean.stats();
+        assert_eq!(stats.ddr_free_count, stats.ddr_alloc_count);
+        assert!(
+            load > 2 && of_call.iter().all(|&n| n >= 2),
+            "{load} {of_call:?}"
+        );
+
+        let uncertain =
+            |e: &ExtRuntimeError| matches!(e, ExtRuntimeError::Ioctl(e) if e.dma_uncertain());
+        for done in 0..load {
+            let mock = Arc::new(MockDevice::with_strict_dma());
+            mock.fail_dma_stop_after(done);
+            let err = load_on(&pack, &mock).err().expect("the load fails");
+            assert!(uncertain(&err), "load transfer {done}: {err}");
+            assert_eq!(transfers(&mock), done);
+            assert_all_kept(&mock, &format!("load transfer {done}"));
+        }
+        for (c, n) in calls.into_iter().zip(of_call) {
+            for done in 0..n {
+                let what = format!("{c:?} transfer {done}");
+                let mock = Arc::new(MockDevice::with_strict_dma());
+                let mut loaded = load_on(&pack, &mock).unwrap();
+                mock.fail_dma_stop_after(done);
+                let err = call(&mut loaded, c).unwrap_err();
+                assert!(err.to_string().contains("DMA"), "{what}: {err}");
+                let at = transfers(&mock);
+                assert!(call(&mut loaded, c).is_err(), "{what}: a second call");
+                assert_eq!(
+                    transfers(&mock),
+                    at,
+                    "{what}: nothing more reaches the card"
+                );
+                drop(loaded);
+                assert_all_kept(&mock, &what);
+            }
+        }
+    }
+
+    #[test]
+    fn serve_never_answers_with_old_data_after_a_failed_call() {
+        let pack = dma_pack();
+        let ask = |v: f32| {
+            let mut r = request("b", 11, 64, 0);
+            r.extend((0..11 * 64).flat_map(|_| v.to_le_bytes()));
+            r
+        };
+        let serve_one = |p: &mut LinearsPack, r: &[u8]| {
+            let mut out = Vec::new();
+            serve(p, &mut &r[..], &mut out).unwrap();
+            out
+        };
+        let clean = Arc::new(MockDevice::with_strict_dma());
+        let mut loaded = load_on(&pack, &clean).unwrap();
+        let before = transfers(&clean);
+        assert_eq!(&serve_one(&mut loaded, &ask(0.5))[..4], b"LNRS");
+        let n = transfers(&clean) - before;
+        for stopped in [false, true] {
+            for done in 0..n {
+                let what = format!("transfer {done}, stop confirmed: {stopped}");
+                let mock = Arc::new(MockDevice::with_strict_dma());
+                let mut loaded = load_on(&pack, &mock).unwrap();
+                assert_eq!(&serve_one(&mut loaded, &ask(0.25))[..4], b"LNRS");
+                if stopped {
+                    mock.timeout_dma_after(done);
+                } else {
+                    mock.fail_dma_stop_after(done);
+                }
+                assert_eq!(&serve_one(&mut loaded, &ask(0.5))[..4], b"LNER", "{what}");
+                let at = transfers(&mock);
+                for _ in 0..2 {
+                    assert_eq!(&serve_one(&mut loaded, &ask(0.5))[..4], b"LNER", "{what}");
+                }
+                assert_eq!(
+                    transfers(&mock),
+                    at,
+                    "{what}: nothing more reaches the card"
+                );
+                // The list needs no card.
+                assert_eq!(
+                    &serve_one(&mut loaded, &request("", 0, 0, 0)[..8])[..4],
+                    b"LNLS"
+                );
+                drop(loaded);
+                if !stopped {
+                    assert_all_kept(&mock, &what);
+                }
+            }
         }
     }
 }
