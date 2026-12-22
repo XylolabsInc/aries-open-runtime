@@ -106,10 +106,10 @@ struct CacheProbe {
     last_nonzero: Option<u64>,
 }
 
-fn probe_cache(rt: &AriesRuntime, runner: &LlmRunner) -> Result<Vec<CacheProbe>, String> {
+fn probe_cache(runner: &LlmRunner) -> aries_rt::Result<Vec<CacheProbe>> {
     let mut probes = Vec::new();
     let mut buf = vec![0; 1024 * 1024];
-    for region in runner.kv_cache().regions.iter().take(2) {
+    for (index, region) in runner.kv_cache().regions.iter().take(2).enumerate() {
         let mut probe = CacheProbe {
             addr: region.addr,
             nonzero_bytes: 0,
@@ -120,9 +120,7 @@ fn probe_cache(rt: &AriesRuntime, runner: &LlmRunner) -> Result<Vec<CacheProbe>,
         let mut offset = 0;
         while offset < region.byte_size {
             let len = (region.byte_size - offset).min(buf.len() as u64) as usize;
-            rt.device()
-                .dma_read(region.addr + offset, &mut buf[..len])
-                .map_err(|e| e.to_string())?;
+            runner.read_kv_cache(index, offset, &mut buf[..len])?;
             for (i, &byte) in buf[..len].iter().enumerate() {
                 if byte != 0 {
                     probe.nonzero_bytes += 1;
@@ -373,7 +371,7 @@ impl LlmArgs {
             })?
         };
         let kv_probe = if self.probe_kv {
-            probe_cache(&rt, &runner)?
+            probe_cache(&runner).map_err(|e| e.to_string())?
         } else {
             Vec::new()
         };
@@ -425,4 +423,55 @@ pub(super) fn run(args: LlmArgs) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::llm_tests::Fixture;
+
+    #[test]
+    fn dma_fault_kv_probe_reaches_the_model_guard() {
+        let fixture = Fixture::new();
+        for uncertain in [false, true] {
+            let mock = Arc::new(MockDevice::with_strict_dma());
+            let rt = AriesRuntime::from_device(mock.clone());
+            let runner = LlmRunner::load(&rt, &fixture.0, None).unwrap();
+            let before = mock.stats();
+            if uncertain {
+                mock.fail_dma_stop_after(1);
+            } else {
+                mock.timeout_dma_after(1);
+            }
+            let err = probe_cache(&runner).unwrap_err();
+            assert!(
+                matches!(&err, aries_rt::RuntimeError::Ioctl(e) if e.dma_uncertain() == uncertain)
+            );
+            let message = err.to_string();
+            assert!(
+                message.contains("KV cache region 1") && message.contains("DMA_TRANSACTION"),
+                "{message}"
+            );
+            let stats = mock.stats();
+            assert_eq!(stats.dma_reads, before.dma_reads + 1);
+            assert_eq!(stats.dma_inflight, usize::from(uncertain));
+            assert_eq!(
+                stats.dma_host_releases,
+                before.dma_host_releases + 1 + u64::from(!uncertain)
+            );
+            if uncertain {
+                let err = probe_cache(&runner).unwrap_err();
+                assert!(err.to_string().contains("poisoned"), "{err}");
+                assert_eq!(mock.stats().dma_pin_attempts, stats.dma_pin_attempts);
+            } else {
+                assert_eq!(probe_cache(&runner).unwrap().len(), 2);
+            }
+            drop(runner);
+            assert_eq!(
+                mock.ddr_free_attempts(),
+                if uncertain { 0 } else { stats.ddr_alloc_count }
+            );
+            assert_eq!(mock.stats().ddr_free_count, mock.ddr_free_attempts());
+        }
+    }
 }

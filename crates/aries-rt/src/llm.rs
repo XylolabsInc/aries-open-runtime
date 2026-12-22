@@ -412,6 +412,29 @@ impl LlmRunner {
         &self.plan.cache
     }
 
+    /// Read bytes from one translated KV-cache region using the model's DMA fault guard.
+    pub fn read_kv_cache(&self, region_index: usize, offset: u64, dst: &mut [u8]) -> Result<()> {
+        let region = self
+            .plan
+            .cache
+            .regions
+            .get(region_index)
+            .ok_or_else(|| invalid(format!("unknown KV cache region {region_index}")))?;
+        let addr = region
+            .addr
+            .checked_add(offset)
+            .filter(|_| offset <= region.byte_size && dst.len() as u64 <= region.byte_size - offset)
+            .ok_or_else(|| invalid(format!("read exceeds KV cache region {region_index}")))?;
+        self.model.guard_dma("reading the KV cache", || {
+            self.device.dma_read(addr, dst).map_err(|e| {
+                e.with_context(format!(
+                    "reading KV cache region {region_index} at 0x{addr:x}"
+                ))
+                .into()
+            })
+        })
+    }
+
     /// Clear only the active mode's translated `@CAD` ranges using one cached 1 MiB pre-pinned
     /// zero buffer (eliminating per-turn IOMMU pin/unpin churn).
     pub fn reset_cache(&mut self) -> Result<()> {
