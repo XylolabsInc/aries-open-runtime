@@ -2,6 +2,7 @@
   "arch": "Llama3",
   "model_type": "llama",
   "model_name": "A.X-3.1-Light",
+  "ple": null,
   "pack_eos": [
     27
   ],

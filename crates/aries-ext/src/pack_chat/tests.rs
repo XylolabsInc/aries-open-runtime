@@ -410,6 +410,12 @@ fn template_follows_the_name_the_runner_reports() {
     let arch = XyloArch::new(ArchFamily::Qwen3);
     let template = ChatTemplate::from_model(&arch, &config, || Ok(false)).unwrap();
     assert_eq!(template, Some(ChatTemplate::Qwen3));
+
+    // A build from a download folder reports ORG__MODEL.
+    let config = json!({"_name_or_path": "ornith-ai__Ornith-1.5-9B"});
+    let arch = XyloArch::new(ArchFamily::Qwen3_5);
+    let template = ChatTemplate::from_model(&arch, &config, || Ok(false)).unwrap();
+    assert_eq!(template, Some(ChatTemplate::Qwen35));
 }
 
 /// These models answer directly unless `--thought-stub false` asks them to think, although their

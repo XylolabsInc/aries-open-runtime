@@ -2,6 +2,7 @@
   "arch": "Qwen2_5",
   "model_type": "qwen2",
   "model_name": "Qwen2.5-7B-Instruct",
+  "ple": null,
   "pack_eos": [
     151645,
     151643
