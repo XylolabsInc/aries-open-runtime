@@ -47,6 +47,17 @@ pub const FEATURE_BATCHED_GEMM_V1: &str = "batched_gemm_v1";
 pub const FEATURE_W6_PLANES_V1: &str = "w6_planes_v1";
 /// Manifest `required_features` token for ONNX packs whose graph plan has version 2.
 pub const FEATURE_ONNX_PLAN_V2: &str = "onnx_plan_v2";
+/// `required_features` token for ONNX packs whose graph plan has version 3.
+pub const FEATURE_ONNX_PLAN_V3: &str = "onnx_plan_v3";
+
+/// The token that a pack with an ONNX graph plan of `version` requires. Version 1 needs none.
+pub fn onnx_plan_feature(version: u32) -> Option<&'static str> {
+    match version {
+        2 => Some(FEATURE_ONNX_PLAN_V2),
+        3 => Some(FEATURE_ONNX_PLAN_V3),
+        _ => None,
+    }
+}
 /// W4-plane weight of a W6 projection this runtime executes.
 pub(crate) const W6_PLANE_FACTOR: u32 = 4;
 /// A16 input code limit of a W6 projection this runtime executes (`4 * 8159 <= 32639`).
@@ -709,6 +720,7 @@ impl MxqPackArchive {
                     && feat != FEATURE_BATCHED_GEMM_V1
                     && feat != FEATURE_W6_PLANES_V1
                     && feat != FEATURE_ONNX_PLAN_V2
+                    && feat != FEATURE_ONNX_PLAN_V3
                 {
                     return Err(ExtRuntimeError::Validation(format!(
                         "unsupported MXQP required_feature '{feat}'"

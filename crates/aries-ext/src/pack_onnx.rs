@@ -20,8 +20,11 @@ use aries_ioctl::{AriesDevice, CoreSelection, LockCoreMode};
 use aries_rt::{AriesRuntime, DdrKeepSwitch};
 use serde::{Deserialize, Serialize};
 
-use crate::archive::{FEATURE_A16_S8S8_V1, FEATURE_ONNX_PLAN_V2, HostTensorDtype, MxqPackArchive};
+use crate::archive::{FEATURE_A16_S8S8_V1, HostTensorDtype, MxqPackArchive, onnx_plan_feature};
 use crate::error::{ExtRuntimeError, Result};
+use crate::onnx_kernels::{
+    Binary, ConvTranspose, Recurrent, RecurrentTensors, group_norm, resample,
+};
 use crate::onnx_unary::Unary;
 use crate::pack_llm::{
     BankAllocator, PackBackend, PackLlmOptions, ShardedProj, SharedIoArena, load_sharded_proj,
@@ -32,8 +35,9 @@ use crate::pack_llm::{
 pub const ONNX_PACK_PLAN_ENTRY: &str = "onnx_pack_plan.json";
 
 /// Newest supported schema version of [`OnnxPackPlan`]. Version 2 adds
-/// [`OnnxPackOpKind::HostUnary`]; its packs also require [`FEATURE_ONNX_PLAN_V2`].
-pub const ONNX_PACK_PLAN_VERSION: u32 = 2;
+/// [`OnnxPackOpKind::HostUnary`], version 3 more functions for it and the ops from
+/// [`OnnxPackOpKind::HostBinary`] on. Their packs also require [`onnx_plan_feature`].
+pub const ONNX_PACK_PLAN_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OnnxPackTensorInfo {
@@ -197,6 +201,42 @@ pub enum OnnxPackOpKind {
     HostUnary {
         func: Unary,
     },
+    /// Plan version 3, like the ops up to `HostRecurrent`.
+    HostBinary {
+        func: Binary,
+    },
+    HostReduceMin {
+        axes: Vec<i64>,
+        keepdims: bool,
+    },
+    HostGroupNorm {
+        groups: usize,
+        scale_tensor: String,
+        bias_tensor: String,
+        eps: f32,
+    },
+    HostConvTranspose2d {
+        weight_tensor: String,
+        bias_tensor: Option<String>,
+        geometry: ConvTranspose,
+    },
+    HostResample {
+        axis: usize,
+        taps: usize,
+        index_tensor: String,
+        weight_tensor: String,
+    },
+    /// Output `[states, seq, directions, batch, hidden]`. Inputs: the sequence, then the initial
+    /// hidden and cell states that are given.
+    HostRecurrent {
+        spec: Recurrent,
+        w_tensor: String,
+        r_tensor: String,
+        b_tensor: Option<String>,
+        peephole_tensor: Option<String>,
+        has_initial_h: bool,
+        has_initial_c: bool,
+    },
     HostElu {
         alpha: f32,
     },
@@ -248,6 +288,22 @@ pub enum OnnxPackOpKind {
         repeats: Vec<i64>,
     },
     HostIdentity,
+}
+
+impl OnnxPackOpKind {
+    /// First plan version that has this op.
+    fn plan_version(&self) -> u32 {
+        match self {
+            Self::HostUnary { func } => func.plan_version(),
+            Self::HostBinary { .. }
+            | Self::HostReduceMin { .. }
+            | Self::HostGroupNorm { .. }
+            | Self::HostConvTranspose2d { .. }
+            | Self::HostResample { .. }
+            | Self::HostRecurrent { .. } => 3,
+            _ => 1,
+        }
+    }
 }
 
 /// One output tensor returned by [`OnnxPackRunner::infer`].
@@ -323,7 +379,7 @@ impl OnnxPackRunner {
         let reader = MxqPackArchive::open(pack_path)?;
         crate::pack_llm::check_pack_relocs(&reader, &opts.backend)?;
         let raw_plan = reader.read_entry(ONNX_PACK_PLAN_ENTRY)?;
-        let plan = parse_plan(&raw_plan, reader.has_required_feature(FEATURE_ONNX_PLAN_V2))?;
+        let plan = parse_plan(&raw_plan, &reader.manifest().required_features)?;
 
         let dev: Option<Arc<dyn AriesDevice>> = match &opts.backend {
             PackBackend::Device(path) => {
@@ -765,7 +821,7 @@ impl OnnxPackRunner {
 
         let mut outputs = Vec::with_capacity(self.plan.outputs.len());
         for info in &self.plan.outputs {
-            let t = env[info.vid].take().ok_or_else(|| {
+            let t = env[info.vid].clone().ok_or_else(|| {
                 ExtRuntimeError::Validation(format!("missing output tensor {:?}", info.name))
             })?;
             outputs.push(OnnxPackOutput {
@@ -792,7 +848,7 @@ impl OnnxPackRunner {
 
 /// Parse the graph plan. The version is checked before the ops, so a plan from a newer compiler
 /// is refused by its version and not by the first op this runtime doesn't know.
-fn parse_plan(raw: &[u8], declares_v2: bool) -> Result<OnnxPackPlan> {
+fn parse_plan(raw: &[u8], features: &[String]) -> Result<OnnxPackPlan> {
     #[derive(Deserialize)]
     struct Version {
         version: u32,
@@ -806,22 +862,38 @@ fn parse_plan(raw: &[u8], declares_v2: bool) -> Result<OnnxPackPlan> {
              pack has version {version}; it needs a newer aries-open-runtime"
         )));
     }
-    if (version > 1) != declares_v2 {
-        return Err(ExtRuntimeError::Validation(format!(
-            "onnx_pack_plan version {version} does not match required_feature \
-             '{FEATURE_ONNX_PLAN_V2}'"
-        )));
+    for v in 2..=ONNX_PACK_PLAN_VERSION {
+        let token = onnx_plan_feature(v).unwrap_or_default();
+        if (v == version) != features.iter().any(|f| f == token) {
+            return Err(ExtRuntimeError::Validation(format!(
+                "onnx_pack_plan version {version} does not match required_feature '{token}'"
+            )));
+        }
     }
     let plan: OnnxPackPlan = serde_json::from_slice(raw).map_err(bad)?;
-    if version == 1
-        && let Some(op) = plan
-            .ops
-            .iter()
-            .find(|op| matches!(op.kind, OnnxPackOpKind::HostUnary { .. }))
-    {
+    if let Some(op) = plan.ops.iter().find(|op| op.kind.plan_version() > version) {
         return Err(ExtRuntimeError::Validation(format!(
-            "{}: this op needs onnx_pack_plan version 2",
-            op.name
+            "{}: this op needs onnx_pack_plan version {}",
+            op.name,
+            op.kind.plan_version()
+        )));
+    }
+    // The plan lists a shape for every value, so it can't have more values than bytes.
+    if plan.num_values > raw.len() {
+        return Err(ExtRuntimeError::Validation(format!(
+            "{ONNX_PACK_PLAN_ENTRY}: {} values are more than the plan can hold",
+            plan.num_values
+        )));
+    }
+    let ids = (plan.inputs.iter().chain(&plan.outputs).map(|t| t.vid)).chain(
+        plan.ops
+            .iter()
+            .flat_map(|op| op.inputs.iter().copied().chain([op.output])),
+    );
+    if let Some(id) = ids.into_iter().find(|&id| id >= plan.num_values) {
+        return Err(ExtRuntimeError::Validation(format!(
+            "{ONNX_PACK_PLAN_ENTRY}: value {id} is not one of the {} values",
+            plan.num_values
         )));
     }
     Ok(plan)
@@ -1039,7 +1111,9 @@ fn eval_host_op(
     threads: usize,
 ) -> Result<HostTensor> {
     let get = |i: usize| -> Result<&HostTensor> {
-        let vid = op.inputs[i];
+        let vid = *op.inputs.get(i).ok_or_else(|| {
+            ExtRuntimeError::Validation(format!("{}: missing input {i}", op.name))
+        })?;
         env[vid].as_ref().ok_or_else(|| {
             ExtRuntimeError::Validation(format!("missing tensor vid={vid} for {}", op.name))
         })
@@ -1049,6 +1123,18 @@ fn eval_host_op(
             .get(name)
             .map(Vec::as_slice)
             .ok_or_else(|| ExtRuntimeError::Validation(format!("missing host tensor {name}")))
+    };
+    let opt_w = |name: &Option<String>| name.as_deref().map(&get_w).transpose();
+    let output = |data: std::result::Result<Vec<f32>, String>| {
+        let invalid = |e: String| ExtRuntimeError::Validation(format!("{}: {e}", op.name));
+        let data = data.map_err(invalid)?;
+        if data.len() != op.out_shape.iter().product::<usize>() {
+            return Err(invalid("output does not have the planned shape".into()));
+        }
+        Ok(HostTensor {
+            shape: op.out_shape.clone(),
+            data,
+        })
     };
 
     match &op.kind {
@@ -1470,6 +1556,67 @@ fn eval_host_op(
                     .map(|&v| apply_fused_act(v, PackFusedAct::Silu))
                     .collect(),
             })
+        }
+        OnnxPackOpKind::HostBinary { func } => {
+            eval_binary(get(0)?, get(1)?, |a, b| func.apply(a, b))
+        }
+        OnnxPackOpKind::HostReduceMin { axes, keepdims } => {
+            eval_reduce(get(0)?, axes, *keepdims, ReduceKind::Min)
+        }
+        OnnxPackOpKind::HostGroupNorm {
+            groups,
+            scale_tensor,
+            bias_tensor,
+            eps,
+        } => {
+            let x = get(0)?;
+            let (scale, bias) = (get_w(scale_tensor)?, get_w(bias_tensor)?);
+            output(group_norm(&x.data, &x.shape, *groups, scale, bias, *eps))
+        }
+        OnnxPackOpKind::HostConvTranspose2d {
+            weight_tensor,
+            bias_tensor,
+            geometry,
+        } => {
+            let x = get(0)?;
+            let &[_, _, oh, ow] = op.out_shape.as_slice() else {
+                return output(Err("transposed convolution needs a rank-4 output".into()));
+            };
+            let (w, b) = (get_w(weight_tensor)?, opt_w(bias_tensor)?);
+            output(geometry.run(&x.data, &x.shape, w, b, [oh, ow], threads))
+        }
+        OnnxPackOpKind::HostResample {
+            axis,
+            taps,
+            index_tensor,
+            weight_tensor,
+        } => {
+            let x = get(0)?;
+            let (index, weight) = (get_w(index_tensor)?, get_w(weight_tensor)?);
+            output(resample(&x.data, &x.shape, *axis, *taps, index, weight))
+        }
+        OnnxPackOpKind::HostRecurrent {
+            spec,
+            w_tensor,
+            r_tensor,
+            b_tensor,
+            peephole_tensor,
+            has_initial_h,
+            has_initial_c,
+        } => {
+            let x = get(0)?;
+            let state = |given: bool, i: usize| -> Result<Option<&[f32]>> {
+                given.then(|| get(i).map(|t| t.data.as_slice())).transpose()
+            };
+            let tensors = RecurrentTensors {
+                w: get_w(w_tensor)?,
+                r: get_w(r_tensor)?,
+                b: opt_w(b_tensor)?,
+                peephole: opt_w(peephole_tensor)?,
+                initial_h: state(*has_initial_h, 1)?,
+                initial_c: state(*has_initial_c, 1 + usize::from(*has_initial_h))?,
+            };
+            output(spec.run(&x.data, &x.shape, &tensors))
         }
         OnnxPackOpKind::HostUnary { func } => {
             let x = get(0)?;
@@ -1966,6 +2113,7 @@ fn eval_pad(x: &HostTensor, pads: &[i64], value: f32, mode: PackPadMode) -> Resu
                     PackPadMode::Edge => {
                         sc = sc.clamp(0, dim - 1);
                     }
+                    PackPadMode::Reflect if dim == 1 => sc = 0,
                     PackPadMode::Reflect => {
                         let max_i = (dim - 1).max(1);
                         while sc < 0 || sc >= dim {
@@ -1996,6 +2144,7 @@ enum ReduceKind {
     Mean,
     Sum,
     Max,
+    Min,
     L2,
 }
 
@@ -2034,6 +2183,7 @@ fn eval_reduce(
     let red_st = strides_for(&red_shape);
     let init = match kind {
         ReduceKind::Max => f32::NEG_INFINITY,
+        ReduceKind::Min => f32::INFINITY,
         _ => 0.0f32,
     };
     let mut acc = vec![init; total_out];
@@ -2050,6 +2200,7 @@ fn eval_reduce(
         match kind {
             ReduceKind::Mean | ReduceKind::Sum => acc[o_idx] += v,
             ReduceKind::Max => acc[o_idx] = acc[o_idx].max(v),
+            ReduceKind::Min => acc[o_idx] = acc[o_idx].min(v),
             ReduceKind::L2 => acc[o_idx] += v * v,
         }
     }
@@ -2325,7 +2476,12 @@ mod tests {
         for case in &cases {
             let name = case["name"].as_str().unwrap();
             let plan = serde_json::to_vec(&case["plan"]).unwrap();
-            let plan = parse_plan(&plan, case["plan"]["version"] == 2).unwrap();
+            let version = case["plan"]["version"].as_u64().unwrap() as u32;
+            let features: Vec<String> = onnx_plan_feature(version)
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            let plan = parse_plan(&plan, &features).unwrap();
             let host_f32 = case["tensors"]
                 .as_object()
                 .unwrap()
@@ -2366,25 +2522,47 @@ mod tests {
             .unwrap()
         };
         let gelu = serde_json::json!({"op": "host_unary", "func": {"type": "gelu_erf"}});
+        let exp = serde_json::json!({"op": "host_unary", "func": {"type": "exp"}});
+        let max = serde_json::json!({"op": "host_binary", "func": "max"});
         let relu = serde_json::json!({"op": "host_relu"});
-        assert!(parse_plan(&plan(1, relu.clone()), false).is_ok());
-        assert!(parse_plan(&plan(2, gelu.clone()), true).is_ok());
-        for (raw, declared, want) in [
-            (
-                plan(3, serde_json::json!({"op": "host_from_the_future"})),
-                true,
-                "newer aries-open-runtime",
-            ),
-            (plan(0, relu.clone()), false, "versions 1 to 2"),
+        let future = serde_json::json!({"op": "host_from_the_future"});
+        let (none, v2, v3) = (
+            vec![],
+            vec!["onnx_plan_v2".into()],
+            vec!["onnx_plan_v3".into()],
+        );
+        for (version, op, features) in [
+            (1, &relu, &none),
+            (2, &gelu, &v2),
+            (3, &gelu, &v3),
+            (3, &exp, &v3),
+            (3, &max, &v3),
+        ] {
+            parse_plan(&plan(version, op.clone()), features).unwrap();
+        }
+        let mut many: serde_json::Value = serde_json::from_slice(&plan(1, relu.clone())).unwrap();
+        many["num_values"] = (1u64 << 62).into();
+        let many = serde_json::to_vec(&many).unwrap();
+        for (raw, features, want) in [
+            (many, &none, "more than the plan can hold"),
+            (plan(4, future), &v3, "newer aries-open-runtime"),
+            (plan(0, relu.clone()), &none, "versions 1 to 3"),
             (
                 plan(1, gelu.clone()),
-                false,
+                &none,
                 "needs onnx_pack_plan version 2",
             ),
-            (plan(2, gelu), false, "does not match required_feature"),
-            (plan(1, relu), true, "does not match required_feature"),
+            (plan(2, exp), &v2, "needs onnx_pack_plan version 3"),
+            (plan(2, max), &v2, "needs onnx_pack_plan version 3"),
+            (
+                plan(2, gelu.clone()),
+                &none,
+                "does not match required_feature",
+            ),
+            (plan(3, gelu), &v2, "does not match required_feature"),
+            (plan(1, relu), &v2, "does not match required_feature"),
         ] {
-            let err = parse_plan(&raw, declared).unwrap_err().to_string();
+            let err = parse_plan(&raw, features).unwrap_err().to_string();
             assert!(err.contains(want), "{err}");
         }
     }

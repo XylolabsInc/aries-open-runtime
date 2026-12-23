@@ -23,6 +23,7 @@ pub mod mesh;
 pub mod mma;
 pub(crate) mod moe_dispatch;
 pub mod multimodal_pack;
+pub mod onnx_kernels;
 mod onnx_unary;
 pub mod ops;
 mod pack_chat;
