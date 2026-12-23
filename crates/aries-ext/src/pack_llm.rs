@@ -10942,9 +10942,11 @@ pub(crate) fn text_arena_requirements(reader: &MxqPackArchive) -> Result<(usize,
             let dims = gemma4_dimensions(reader)?;
             Ok((dims.max_in, dims.max_out))
         }
-        ArchFamily::Qwen2_5 | ArchFamily::Qwen3 | ArchFamily::Qwen3_5 | ArchFamily::Llama3 => {
-            crate::pack_qwen::qwen_llama_arena_requirements(reader, arch)
-        }
+        ArchFamily::Qwen2_5
+        | ArchFamily::Qwen3
+        | ArchFamily::Qwen3_5
+        | ArchFamily::Llama3
+        | ArchFamily::MuseGlimmer => crate::pack_qwen::qwen_llama_arena_requirements(reader, arch),
         ArchFamily::Raon1Nano => crate::pack_raon::raon_arena_requirements(reader),
         ArchFamily::MiniCpm5MoE => {
             crate::pack_minicpm5::minicpm5_moe_arena_requirements(reader, arch)
@@ -14753,7 +14755,11 @@ impl PackLlmRunner {
                 Gemma4PackRunner::load_with_trace_file(pack_path, opts, trace_file)?,
             ))),
             Some(
-                ArchFamily::Qwen2_5 | ArchFamily::Qwen3 | ArchFamily::Qwen3_5 | ArchFamily::Llama3,
+                ArchFamily::Qwen2_5
+                | ArchFamily::Qwen3
+                | ArchFamily::Qwen3_5
+                | ArchFamily::Llama3
+                | ArchFamily::MuseGlimmer,
             ) => Ok(Self::QwenLlama(Box::new(
                 crate::pack_qwen::QwenLlamaPackRunner::load_with_trace_file(
                     pack_path, opts, trace_file,
@@ -14770,7 +14776,7 @@ impl PackLlmRunner {
                 )?,
             ))),
             other => Err(ExtRuntimeError::Validation(format!(
-                "unsupported pack-llm ArchFamily {other:?} in {} (expected Gemma4, Qwen2_5, Qwen3, Qwen3_5, Llama3, Raon1Nano, MiniCpm5MoE, or NemotronH)",
+                "unsupported pack-llm ArchFamily {other:?} in {} (expected Gemma4, Qwen2_5, Qwen3, Qwen3_5, Llama3, Raon1Nano, MiniCpm5MoE, NemotronH, or MuseGlimmer)",
                 pack_path.display()
             ))),
         }
@@ -14892,6 +14898,20 @@ impl PackLlmRunner {
                 self.chat_template(),
                 Ok(prompt) if matches!(prompt.template, ChatTemplate::Llama3 { .. })
             )
+    }
+
+    /// Return whether the model's chat template writes a date, which `--chat-date` can pin.
+    pub fn uses_dated_chat_template(&self) -> bool {
+        self.uses_llama3_chat_template()
+            || matches!(
+                self.chat_template(),
+                Ok(prompt) if prompt.template == ChatTemplate::MuseGlimmer
+            )
+    }
+
+    /// Return the date that the model's chat template writes by default.
+    pub fn default_chat_date(&self) -> Option<String> {
+        self.chat_template().as_ref().ok()?.template.default_date()
     }
 
     /// Return the model's default date for the Llama 3 Instruct template.

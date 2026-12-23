@@ -576,3 +576,42 @@ fn nemotron_h_never_gets_a_second_start_token() {
     };
     assert_eq!(prompt.encode(&tok, text).unwrap(), plain);
 }
+
+#[test]
+fn muse_glimmer_uses_its_own_template() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../pack_qwen/fixtures/Muse-Glimmer-1.5-30B.json"
+    ))
+    .unwrap();
+    let tok = SimpleTokenizer::from_hf_bytes(&serde_json::to_vec(&fixture["tokenizer"]).unwrap())
+        .unwrap();
+    // The first pack has no template, the second one declares a text the runtime does not know.
+    for config in [None, Some(json!({"chat_template": "unknown"}))] {
+        let known = config.is_none();
+        let entries: Vec<_> = config
+            .iter()
+            .map(|config| SynthEntry::config_json("tokenizer_config.json", config))
+            .collect();
+        let pack = write_synthetic_pack(ArchFamily::MuseGlimmer, json!({}), 0, &entries);
+        let prompt = ChatTemplate::for_pack(&MxqPackArchive::open(&pack.0).unwrap()).unwrap();
+        assert_eq!(prompt.template, ChatTemplate::MuseGlimmer);
+        assert_eq!(prompt.note.is_none(), known);
+        for case in fixture["prompts"].as_array().unwrap() {
+            let question = case["question"].as_str().unwrap();
+            let text = prompt
+                .template
+                .render(question, None, fixture["date"].as_str());
+            assert_eq!(text, case["default"]["text"].as_str().unwrap());
+            let ids: Vec<u32> = serde_json::from_value(case["default"]["ids"].clone()).unwrap();
+            assert_eq!(prompt.encode(&tok, &text).unwrap(), ids);
+        }
+        let undated = prompt.template.render("Hi", None, Some(" "));
+        assert!(!undated.contains("Current date"));
+    }
+    assert_eq!(
+        ChatTemplate::from_digest(
+            "ea996e9c9830d740c1527fbd51a3dd88ef2633bbfce9a6e969b2d617af5f5be3"
+        ),
+        Some(ChatTemplate::MuseGlimmer)
+    );
+}

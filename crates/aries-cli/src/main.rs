@@ -338,7 +338,7 @@ enum Command {
         /// Wrap --prompt in the model family's chat template
         #[arg(long)]
         chat: bool,
-        /// Pin the date used by --chat for Llama 3 Instruct (e.g. "26 Jul 2024")
+        /// Pin the date used by --chat for Llama 3 Instruct (e.g. "26 Jul 2024") and Muse Glimmer (e.g. "2026-12-23")
         #[arg(long, value_name = "DATE")]
         chat_date: Option<String>,
         /// Override the model's default thought stub (true to suppress thinking where supported).
@@ -3214,10 +3214,10 @@ fn cmd_pack_llm(
         && batch
             .as_ref()
             .map_or(prompt_ids.is_none() && !has_mm, |items| !items.is_empty());
-    let resolved_chat_date = if uses_chat_template && runner.uses_llama3_chat_template() {
+    let resolved_chat_date = if uses_chat_template && runner.uses_dated_chat_template() {
         chat_date
             .map(|date| date.trim().to_owned())
-            .or_else(|| runner.default_llama3_chat_date())
+            .or_else(|| runner.default_chat_date())
     } else {
         None
     };

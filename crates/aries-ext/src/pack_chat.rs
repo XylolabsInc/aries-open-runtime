@@ -12,8 +12,8 @@ use crate::archive::{MxqPackArchive, hex_encode, sha256_bytes};
 use crate::error::{ExtRuntimeError, Result};
 use crate::pack_llm::format_gemma4_chat_prompt;
 use crate::pack_qwen::{
-    current_llama3_chat_date, format_llama3_chat_prompt_with_date, format_qwen_chat_prompt,
-    format_qwen25_chat_prompt,
+    current_iso_date, current_llama3_chat_date, format_llama3_chat_prompt_with_date,
+    format_muse_glimmer_chat_prompt, format_qwen_chat_prompt, format_qwen25_chat_prompt,
 };
 use crate::schema::{ArchFamily, XyloArch};
 
@@ -40,6 +40,7 @@ pub(crate) enum ChatTemplate {
     },
     Raon,
     NemotronH,
+    MuseGlimmer,
     /// Plain ChatML without a thought block, for Llama-family packs of an unknown model.
     ChatMl,
 }
@@ -56,7 +57,11 @@ impl ChatPrompt {
     /// A known template writes its own start token. The general prompt of a family leaves it to
     /// the tokenizer.
     pub(crate) fn encode(&self, tok: &SimpleTokenizer, text: &str) -> Result<Vec<u32>> {
-        let own_start = self.note.is_none() || self.template == ChatTemplate::NemotronH;
+        let own_start = self.note.is_none()
+            || matches!(
+                self.template,
+                ChatTemplate::NemotronH | ChatTemplate::MuseGlimmer
+            );
         let ids = if own_start {
             tok.encode_no_bos(text)
         } else {
@@ -278,6 +283,7 @@ impl ChatTemplate {
             ArchFamily::Gemma4 => Self::Gemma4 { default_stub: true },
             ArchFamily::Raon1Nano => Self::Raon,
             ArchFamily::NemotronH => Self::NemotronH,
+            ArchFamily::MuseGlimmer => Self::MuseGlimmer,
             ArchFamily::MiniCpm5MoE => Self::MiniCpm5 { default_open: true },
             ArchFamily::Qwen2_5 => Self::Qwen25,
             ArchFamily::Llama3 => Self::ChatMl,
@@ -296,6 +302,7 @@ impl ChatTemplate {
         Ok(match arch.family {
             ArchFamily::Raon1Nano => Some(Self::Raon),
             ArchFamily::NemotronH => Some(Self::NemotronH),
+            ArchFamily::MuseGlimmer => Some(Self::MuseGlimmer),
             ArchFamily::MiniCpm5MoE => Some(Self::MiniCpm5 { default_open: true }),
             ArchFamily::Llama3 if matches!(name.as_str(), "minicpm5-1b" | "minicpm5-2b") => {
                 Some(Self::MiniCpm5 {
@@ -395,9 +402,18 @@ impl ChatTemplate {
             }
             "fea045381c5719db567f34771a4e7d1daefc33571b18898e6ff22be14522ddc8" => Self::Raon,
             "4b82ee810198cef6707e07968e8c892b6083a65928246d6e8bf7d487134809ba" => Self::NemotronH,
+            "ea996e9c9830d740c1527fbd51a3dd88ef2633bbfce9a6e969b2d617af5f5be3" => Self::MuseGlimmer,
             _ => return None,
         };
         Some(template)
+    }
+
+    /// The date that `render` writes when the caller gives none.
+    pub(crate) fn default_date(self) -> Option<String> {
+        match self {
+            Self::MuseGlimmer => current_iso_date(),
+            _ => self.llama_date(),
+        }
     }
 
     pub(crate) fn llama_date(self) -> Option<String> {
@@ -471,6 +487,10 @@ impl ChatTemplate {
                 "\n",
                 if stub { CLOSED } else { "<think>" },
             ),
+            Self::MuseGlimmer => {
+                let today = date.map(str::to_owned).or_else(current_iso_date);
+                format_muse_glimmer_chat_prompt(user, today.as_deref())
+            }
             Self::ChatMl => format_qwen_chat_prompt(user, false),
             Self::MiMo => {
                 let stub = thought_stub.unwrap_or(true);

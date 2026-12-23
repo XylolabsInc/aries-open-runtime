@@ -43,7 +43,11 @@ fn det_weights(family: ArchFamily, name: &str, size: usize) -> Vec<f32> {
     } else if name.ends_with("dt_bias") {
         -0.5
     } else if name.ends_with("norm.weight")
-        && (family != ArchFamily::Qwen3_5 || name.ends_with("linear_attn.norm.weight"))
+        && match family {
+            ArchFamily::Qwen3_5 => name.ends_with("linear_attn.norm.weight"),
+            ArchFamily::MuseGlimmer => name == "model.norm.weight",
+            _ => true,
+        }
     {
         1.0
     } else {
@@ -140,6 +144,19 @@ fn pack_config(family: ArchFamily) -> Value {
         config["linear_conv_kernel_dim"] = json!(4);
         config["rope_parameters"]["rope_theta"] = json!(10_000_000.0);
         config["rope_parameters"]["partial_rotary_factor"] = json!(0.5);
+    } else if family == ArchFamily::MuseGlimmer {
+        // The multiplier and the softcap are far from the model's own so that both shape the small
+        // logits of this test.
+        let glimmer = json!({
+            "num_hidden_layers": 2, "rms_norm_eps": 1e-5, "post_norm_eps": 1e-8,
+            "qk_scale_factor": 3.87, "output_multiplier": 64.0, "final_logit_softcapping": 0.05,
+            "sliding_window": 3, "layer_types": ["sliding_attention", "full_attention"],
+            "layer_rope_theta": [500_000.0, 0],
+            "rope_parameters": {"rope_theta": 500_000.0, "rope_type": "default"},
+        });
+        for (key, value) in glimmer.as_object().unwrap() {
+            config[key] = value.clone();
+        }
     } else if family == ArchFamily::Llama3 {
         config["max_position_embeddings"] = json!(131072);
         config["rms_norm_eps"] = json!(1e-5);
@@ -153,6 +170,8 @@ fn pack_config(family: ArchFamily) -> Value {
 
 fn pack_weights(family: ArchFamily) -> Vec<SynthEntry> {
     let qwen35 = family == ArchFamily::Qwen3_5;
+    let glimmer = family == ArchFamily::MuseGlimmer;
+    let centered = qwen35 || glimmer;
     let mut norm = det_weights(family, "model.norm.weight", WIDTH);
     if qwen35 {
         norm.iter_mut().for_each(|w| *w += 1.0);
@@ -166,7 +185,7 @@ fn pack_weights(family: ArchFamily) -> Vec<SynthEntry> {
         SynthEntry::tensor("final_norm", vec![WIDTH as u64], &norm),
         projection(family, "lm_head".into(), "lm_head.weight", WIDTH, WIDTH),
     ];
-    for layer in 0..if qwen35 { 2 } else { 1 } {
+    for layer in 0..if centered { 2 } else { 1 } {
         let name = |suffix| format!("layer_{layer:02}_{suffix}");
         let hf = |suffix| format!("model.layers.{layer}.{suffix}");
         let tensor = |suffix, hf_suffix, shape: Vec<u64>, one_centered| {
@@ -186,13 +205,17 @@ fn pack_weights(family: ArchFamily) -> Vec<SynthEntry> {
                 "input_layernorm",
                 "input_layernorm.weight",
                 vec![64],
-                qwen35,
+                centered,
             ),
             tensor(
                 "post_attention_layernorm",
-                "post_attention_layernorm.weight",
+                if glimmer {
+                    "pre_feedforward_layernorm.weight"
+                } else {
+                    "post_attention_layernorm.weight"
+                },
                 vec![64],
-                qwen35,
+                centered,
             ),
             proj("gate_proj", "mlp.gate_proj.weight", 64, 64),
             proj("up_proj", "mlp.up_proj.weight", 64, 64),
@@ -237,6 +260,23 @@ fn pack_weights(family: ArchFamily) -> Vec<SynthEntry> {
                 proj("v_proj", "self_attn.v_proj.weight", 64, 32),
                 proj("o_proj", "self_attn.o_proj.weight", 64, 64),
             ]);
+            if glimmer {
+                entries.extend([
+                    proj("attn_gate_proj", "self_attn.gate_proj.weight", 64, 64),
+                    tensor(
+                        "post_operator_norm",
+                        "post_attention_layernorm.weight",
+                        vec![64],
+                        true,
+                    ),
+                    tensor(
+                        "post_ffn_norm",
+                        "post_feedforward_layernorm.weight",
+                        vec![64],
+                        true,
+                    ),
+                ]);
+            }
             if family == ArchFamily::Qwen2_5 {
                 entries.extend([
                     tensor("q_bias", "self_attn.q_proj.bias", vec![64], false),
@@ -255,7 +295,7 @@ fn pack_weights(family: ArchFamily) -> Vec<SynthEntry> {
     entries
 }
 
-fn assert_fp32_parity(family: ArchFamily, expected: &[[u32; WIDTH]; PROMPT.len()]) {
+fn assert_fp32_parity(family: ArchFamily, expected: &[[u32; WIDTH]; PROMPT.len()], tolerance: f64) {
     let pack = write_synthetic_pack(family, pack_config(family), 0, &pack_weights(family));
     let opts = PackLlmOptions {
         backend: PackBackend::CpuSim,
@@ -284,7 +324,7 @@ fn assert_fp32_parity(family: ArchFamily, expected: &[[u32; WIDTH]; PROMPT.len()
         }
         let cosine = dot / (norm * ref_norm).sqrt();
         assert!(
-            max_error < 1e-4 && cosine > 0.999,
+            max_error < tolerance && cosine > 0.999,
             "{family:?} position {pos}: max error={max_error}, cosine={cosine}"
         );
     }
@@ -292,22 +332,30 @@ fn assert_fp32_parity(family: ArchFamily, expected: &[[u32; WIDTH]; PROMPT.len()
 
 #[test]
 fn qwen25_logits_match_hf_fp32() {
-    assert_fp32_parity(ArchFamily::Qwen2_5, &QWEN25_LOGITS);
+    assert_fp32_parity(ArchFamily::Qwen2_5, &QWEN25_LOGITS, 1e-4);
 }
 
 #[test]
 fn qwen3_logits_match_hf_fp32() {
-    assert_fp32_parity(ArchFamily::Qwen3, &QWEN3_LOGITS);
+    assert_fp32_parity(ArchFamily::Qwen3, &QWEN3_LOGITS, 1e-4);
 }
 
 #[test]
 fn qwen35_logits_match_hf_fp32() {
-    assert_fp32_parity(ArchFamily::Qwen3_5, &QWEN35_LOGITS);
+    assert_fp32_parity(ArchFamily::Qwen3_5, &QWEN35_LOGITS, 1e-4);
 }
 
 #[test]
 fn llama32_logits_match_hf_fp32() {
-    assert_fp32_parity(ArchFamily::Llama3, &LLAMA32_LOGITS);
+    assert_fp32_parity(ArchFamily::Llama3, &LLAMA32_LOGITS, 1e-4);
+}
+
+/// From Transformers 5.27.1 with the 8-bit rounding of these test projections put into every linear
+/// layer. FP32 itself is up to 5e-3 away. Without the embedding, Q/K or sandwich norms, the gate, the
+/// Q/K scale or the softcap, or with another RoPE, window or epsilon, a logit moves by 7e-3 or more.
+#[test]
+fn muse_glimmer_logits_match_hf_with_8_bit_rounding() {
+    assert_fp32_parity(ArchFamily::MuseGlimmer, &MUSE_GLIMMER_LOGITS, 1e-6);
 }
 
 #[test]
@@ -1063,5 +1111,59 @@ const LLAMA32_LOGITS: [[u32; WIDTH]; PROMPT.len()] = [
         0x38b8_3e58, 0x38cc_73c2, 0x39c1_8a11, 0x394e_2d92, 0x38d6_fcd6, 0xb91a_abe4, 0x3864_5038, 0x394e_ea54,
         0xb908_49c9, 0xba23_bfec, 0x39a4_97f4, 0xba4a_02ee, 0xb99f_b35c, 0x386e_8748, 0x3872_ecf0, 0x399c_2ec9,
         0xb7d6_f608, 0x389c_baac, 0x38e6_d976, 0xb958_d95e, 0x3921_2e19, 0x38a9_2e52, 0x3940_8564, 0x38ca_0a42,
+    ],
+];
+
+#[rustfmt::skip]
+const MUSE_GLIMMER_LOGITS: [[u32; WIDTH]; PROMPT.len()] = [
+    [
+        0xbd2a_428c, 0xbbc7_6493, 0x3cdf_50af, 0x3c9a_bf84, 0xbcdf_50af, 0xbc2c_b562, 0x3c5b_e937, 0x3c44_7b98,
+        0x3cb9_cb6e, 0x3c5b_e937, 0xbc9a_bf84, 0xbd1a_1712, 0xbcdf_50af, 0x3c8f_e3bb, 0xbbf8_8c95, 0xbbf8_8c95,
+        0x3c44_7b98, 0x3ce7_f837, 0x3d11_5c57, 0x3d03_d2c5, 0xbc72_f533, 0x3ac8_52dc, 0x3c9a_bf84, 0x3d03_d2c5,
+        0xbc44_7b98, 0xbc14_a038, 0xbcd6_5e10, 0xbd1f_4777, 0x3cdf_50af, 0x3c8f_e3bb, 0x3c84_cb98, 0xbc14_a038,
+        0xbbf8_8c95, 0xbb48_22fd, 0xbb48_22fd, 0x3d1f_4777, 0x3cb9_cb6e, 0x3d00_154f, 0x3d07_6b47, 0x3cb9_cb6e,
+        0xbcaf_b5ef, 0xbbe0_05bb, 0xbccd_20f5, 0xbc9a_bf84, 0xbbc7_6493, 0xbb16_2f2c, 0xbb48_22fd, 0x3c08_7b33,
+        0xbbae_abe8, 0x3d00_154f, 0xbc8f_e3bb, 0xbca5_5bd7, 0xbac8_52dc, 0xbce7_f837, 0x3c14_a038, 0xbac8_52dc,
+        0x3c72_f533, 0xbbf8_8c95, 0x3cb9_cb6e, 0x3c95_595f, 0xbcdf_50af, 0xbc14_a038, 0x3bf8_8c95, 0x3d2a_428c,
+    ],
+    [
+        0xbbfb_f530, 0x3cf2_d540, 0x3cea_7238, 0x3c86_82ab, 0xbc91_b8cb, 0x3c2f_0a9e, 0x3c2f_0a9e, 0x3c9c_b053,
+        0x3b4a_eb0a, 0xbbca_2498, 0xbc5e_d298, 0x3cbc_015d, 0xbcbc_015d, 0xbacb_1cef, 0xbd1d_ecdc, 0xbb97_f219,
+        0x0000_0000, 0x3d22_d501, 0x3c91_b8cb, 0x3d1d_ecdc, 0x3acb_1cef, 0xbb4a_eb0a, 0xbd15_a203, 0x0000_0000,
+        0xbd33_ae0b, 0x3bca_2498, 0xbcb1_d734, 0x3acb_1cef, 0x3d1b_4a0a, 0x0000_0000, 0xbcf2_d540, 0x3bca_2498,
+        0x3cea_7238, 0x3d3d_20a7, 0x3d1b_4a0a, 0xbd2b_4be8, 0x3cb1_d734, 0x0000_0000, 0xbbfb_f530, 0xbd37_b96f,
+        0x3d2b_4be8, 0x3c16_a666, 0x3bca_2498, 0x3c76_2308, 0x3c9c_b053, 0x0000_0000, 0x3ce1_c1a3, 0x3c97_3c98,
+        0xbb18_4619, 0xbacb_1cef, 0xbcc0_fb2e, 0xbb97_f219, 0xbacb_1cef, 0x3b97_f219, 0x3be3_1a97, 0xbbca_2498,
+        0x3c91_b8cb, 0x3b97_f219, 0x3d12_9af5, 0xbbca_2498, 0x3c86_82ab, 0x3c22_e222, 0x3d05_1795, 0xbc91_b8cb,
+    ],
+    [
+        0xbc39_6341, 0x3aa7_a7c4, 0xbc8c_c29b, 0x3c11_2e62, 0xbcee_553f, 0x3cc9_1a5b, 0xbc39_6341, 0x3b7b_0b83,
+        0xbaa7_a7c4, 0xbc39_6341, 0x3c39_6341, 0xbcc9_1a5b, 0xbd0a_1f11, 0xbcc1_0c9b, 0x3d1d_f5f0, 0xbce7_4c28,
+        0x3d29_4530, 0x3d0f_a3c6, 0x3c73_eb80, 0x3d27_9301, 0x3cc9_1a5b, 0xbcee_553f, 0xbcc9_1a5b, 0xbcd0_f4f5,
+        0xbd36_bc3e, 0x3d04_3574, 0x3c39_6341, 0x3cb8_cc87, 0xbbf9_947f, 0x3c39_6341, 0xbb92_56e3, 0xbc8c_c29b,
+        0xbcb8_cc87, 0x3ce0_0e45, 0x3c4d_282b, 0xbd01_1a05, 0x3c83_6fef, 0xbc25_6365, 0xbca7_b993, 0xbd3d_e0c4,
+        0x3cd0_f4f5, 0x3b92_56e3, 0x3c73_eb80, 0xbd07_370b, 0x3ba7_1bdb, 0x3cbc_f2cc, 0x3ca7_b993, 0xbce0_0e45,
+        0xbc4d_282b, 0xbbf9_947f, 0x3b92_56e3, 0xbbd0_7a8a, 0x3b7b_0b83, 0xbc60_aca5, 0x3c95_ebaf, 0xbaa7_a7c4,
+        0x0000_0000, 0x3d14_c6a9, 0x3c60_aca5, 0xbb51_5458, 0x3cc9_1a5b, 0x3bd0_7a8a, 0xbc4d_282b, 0x3d04_3574,
+    ],
+    [
+        0x3c6d_884f, 0x3c6d_884f, 0x3cf0_0e7d, 0xbc84_9bf3, 0xbcf0_0e7d, 0xbce5_cd87, 0x3d25_59c3, 0x3cca_420f,
+        0x3c51_3dbd, 0xbb74_17fa, 0xbc92_1f2f, 0xba74_84af, 0x3ccf_fbbb, 0x3b98_665b, 0xbd15_e634, 0xbc17_17b1,
+        0xbbb6_a5ce, 0x3d12_40d8, 0x3c17_17b1, 0x3cac_0fa4, 0xbc42_e32d, 0xbb98_665b, 0xbd14_19d2, 0x3cdb_1c5a,
+        0xbcc4_6d22, 0x3c84_9bf3, 0x3c34_67d9, 0xbcf9_df27, 0x3d0a_5b89, 0xbc34_67d9, 0x3b89_3c36, 0x3bf2_bf25,
+        0x3b74_17fa, 0xbc17_17b1, 0x3cca_420f, 0x3c9f_4791, 0xbbf2_bf25, 0x3c08_4770, 0xbd1c_9db1, 0x3c25_cdef,
+        0x3d1e_2e12, 0x3ba7_89c6, 0xbc42_e32d, 0x3cac_0fa4, 0x3d21_2cec, 0xbc17_17b1, 0xbc51_3dbd, 0xbcbe_7d40,
+        0x3cb2_4e15, 0xbcea_fc0d, 0x3c2d_1e93, 0x3cf5_04d7, 0xbce0_82ed, 0xbc17_17b1, 0xbb74_17fa, 0x3c08_4770,
+        0xbcb8_72c5, 0xbb98_665b, 0x3c51_3dbd, 0xbb89_3c36, 0xbcbe_7d40, 0xbbf2_bf25, 0xbbf2_bf25, 0x3ce0_82ed,
+    ],
+    [
+        0x3cc0_493f, 0xbc2d_dab5, 0x3cf8_ea4b, 0xbbdf_492d, 0xbd20_bd5a, 0xbce9_304d, 0x3d12_d0be, 0x3b00_533a,
+        0x3cc6_7bfb, 0xba80_5fd5, 0xbbbf_b43b, 0x3b00_533a, 0x3cf8_ea4b, 0xbbbf_b43b, 0xbca6_5c8d, 0x3b40_5d5d,
+        0xbcee_8d42, 0x3cd2_879b, 0xba80_5fd5, 0xbc3d_1d6c, 0x3b9f_fa24, 0x3a80_5fd5, 0xbd10_d66b, 0x3bdf_492d,
+        0xbccc_90e0, 0xbc83_95ee, 0x3cee_8d42, 0xbce9_304d, 0x3d12_d0be, 0xbbbf_b43b, 0x3b00_533a, 0xbc0e_f612,
+        0x3b9f_fa24, 0x0000_0000, 0xbbfe_b313, 0xbcb9_f90f, 0xbc9f_9ba3, 0x3c5b_36e0, 0xbd2c_cf73, 0x3bdf_492d,
+        0x3c78_b083, 0x3bfe_b313, 0x3b40_5d5d, 0xba80_5fd5, 0x3d1d_8ff0, 0xbc26_2cf3, 0x3d01_65fe, 0xbc0e_f612,
+        0x3c7f_f3dd, 0xbd16_9b8a, 0x3cad_022b, 0x3c0e_f612, 0xbc1e_775f, 0xba80_5fd5, 0xba00_62fc, 0x3cc6_7bfb,
+        0x3b00_533a, 0xbc91_cac7, 0x3b40_5d5d, 0xbbcf_83b8, 0x3bbf_b43b, 0xbc26_2cf3, 0x3c0e_f612, 0x3cc0_493f,
     ],
 ];

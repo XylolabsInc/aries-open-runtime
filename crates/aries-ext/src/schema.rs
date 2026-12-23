@@ -192,6 +192,7 @@ pub enum ArchFamily {
     Raon1Nano,
     MiniCpm5MoE,
     NemotronH,
+    MuseGlimmer,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
