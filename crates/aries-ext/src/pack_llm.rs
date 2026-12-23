@@ -16613,25 +16613,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// The nine words of `mxcc_isa::startup::program_loader` for one page on a global core: they
-    /// copy a program from `ddr_offset` into instruction memory. Relocation patches words 1 and 6.
-    fn program_loader(ddr_offset: u32) -> Vec<u8> {
-        [
-            (0x2400_0105, 0x1000_0001), // r4 = 4096 bytes a line, r5 = 1 line
-            (0x2000_0002, ddr_offset),
-            (0x2000_0003, 0x0880_0000),
-            (0x0400_0000, 0x0001_0000),
-            (0x6800_0040, 0),
-            (0x6800_0040, 0),
-            (0x0c01_0820, 0xa188_0801), // DDR[r2] -> cluster memory [r3]
-            (0x6c00_0000, 0),
-            (0x6800_0000, 0x40),
-        ]
-        .into_iter()
-        .flat_map(|(hi, lo): (u32, u32)| (u64::from(hi) << 32 | u64::from(lo)).to_le_bytes())
-        .collect()
-    }
-
     /// Build a minimal valid Single-mode MXQv7 shard for `load_sharded_proj` / `shared_io` tests.
     fn build_synthetic_single_mxq(k: u32, n: u32, out_scale: f32) -> Vec<u8> {
         use aries_mxq::{MXQ_MAGIC, MXQ_SENTINEL, mxq_byte_sum};
@@ -18628,6 +18609,25 @@ pub(crate) mod tests {
         }
     }
 
+    /// The nine words of `mxcc_isa::startup::program_loader` for one page on a global core: they
+    /// copy a program from `ddr_offset` into instruction memory. Relocation patches words 1 and 6.
+    fn program_loader(ddr_offset: u32) -> Vec<u8> {
+        [
+            (0x2400_0105, 0x1000_0001), // r4 = 4096 bytes a line, r5 = 1 line
+            (0x2000_0002, ddr_offset),
+            (0x2000_0003, 0x0880_0000),
+            (0x0400_0000, 0x0001_0000),
+            (0x6800_0040, 0),
+            (0x6800_0040, 0),
+            (0x0c01_0820, 0xa188_0801), // DDR[r2] -> cluster memory [r3]
+            (0x6c00_0000, 0),
+            (0x6800_0000, 0x40),
+        ]
+        .into_iter()
+        .flat_map(|(hi, lo): (u32, u32)| (u64::from(hi) << 32 | u64::from(lo)).to_le_bytes())
+        .collect()
+    }
+
     /// Build a synthetic 4-bank striped Global8 MXQv7 container (`K=64, N=512`, 8 OC tiles split
     /// across DDR banks `0x8_`, `0x9_`, `0xA_`, `0xB_`, with C0/C1 global bootstraps and `@RLC`).
     fn build_synthetic_global8_4bank_mxq(
@@ -18832,7 +18832,7 @@ pub(crate) mod tests {
         }
         let boot_c0 = program_loader((isa_addr - ARIES_DRAM_BASE) as u32);
         let mut boot_c1 = boot_c0.clone();
-        boot_c1[16] = 0xC1;
+        boot_c1[16] = 0xC1; // marks the blob; a wrong target address, but no test traces this loader
 
         out.extend_from_slice(b"@BIN");
         out.extend_from_slice(&8u32.to_le_bytes());
@@ -19778,7 +19778,7 @@ pub(crate) mod tests {
         for &seq in &boots_seq {
             let boot_addr = core_seq_to_imem_addr(seq).unwrap();
             let mut boot = program_loader((isa_addr & 0xFFFF_FFFF) as u32);
-            boot[16] = seq as u8;
+            boot[16] = seq as u8; // marks the blob, as above
             write_blob_head(&mut out, 0xFF14, boot_addr, &boot);
             write_regions(&mut out);
             out.extend_from_slice(&1u32.to_le_bytes());
