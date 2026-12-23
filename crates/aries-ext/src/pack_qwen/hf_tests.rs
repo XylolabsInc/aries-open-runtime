@@ -5,9 +5,13 @@ use super::tests::{
     SynthEntry, build_synthetic_i8_mxq, write_synthetic_pack,
     write_synthetic_pack_with_hadamard_entry,
 };
-use super::{ArchFamily, PackBackend, PackLlmOptions, PartialRopeTable, RopeScaling};
+use super::{
+    ArchFamily, PackBackend, PackLlmOptions, PartialRopeTable, QwenLlamaPackRunner, RopeScaling,
+};
 use crate::PackLlmRunner;
+use crate::archive::MxqPackArchive;
 use crate::error::ExtRuntimeError;
+use crate::pack_llm::text_arena_requirements;
 use serde_json::{Value, json};
 
 const WIDTH: usize = 64;
@@ -295,15 +299,27 @@ fn pack_weights(family: ArchFamily) -> Vec<SynthEntry> {
     entries
 }
 
-fn assert_fp32_parity(family: ArchFamily, expected: &[[u32; WIDTH]; PROMPT.len()], tolerance: f64) {
-    let pack = write_synthetic_pack(family, pack_config(family), 0, &pack_weights(family));
-    let opts = PackLlmOptions {
+fn load_opts() -> PackLlmOptions {
+    PackLlmOptions {
         backend: PackBackend::CpuSim,
         max_seq_len: 16,
         ..PackLlmOptions::default()
-    };
-    let mut runner = PackLlmRunner::load(&pack.0, opts).unwrap();
+    }
+}
+
+fn assert_fp32_parity(family: ArchFamily, expected: &[[u32; WIDTH]; PROMPT.len()], tolerance: f64) {
+    let pack = write_synthetic_pack(family, pack_config(family), 0, &pack_weights(family));
+    let mut runner = PackLlmRunner::load(&pack.0, load_opts()).unwrap();
     let actual = runner.eval_prompt_logits(&PROMPT).unwrap();
+    assert_logits(&format!("{family:?}"), &actual, expected, tolerance);
+}
+
+fn assert_logits(
+    what: &str,
+    actual: &[f32],
+    expected: &[[u32; WIDTH]; PROMPT.len()],
+    tolerance: f64,
+) {
     assert_eq!(actual.len(), PROMPT.len() * WIDTH);
     for (pos, (actual, expected)) in actual
         .as_chunks::<WIDTH>()
@@ -325,7 +341,7 @@ fn assert_fp32_parity(family: ArchFamily, expected: &[[u32; WIDTH]; PROMPT.len()
         let cosine = dot / (norm * ref_norm).sqrt();
         assert!(
             max_error < tolerance && cosine > 0.999,
-            "{family:?} position {pos}: max error={max_error}, cosine={cosine}"
+            "{what} position {pos}: max error={max_error}, cosine={cosine}"
         );
     }
 }
@@ -352,10 +368,98 @@ fn llama32_logits_match_hf_fp32() {
 
 /// From Transformers 5.27.1 with the 8-bit rounding of these test projections put into every linear
 /// layer. FP32 itself is up to 5e-3 away. Without the embedding, Q/K or sandwich norms, the gate, the
-/// Q/K scale or the softcap, or with another RoPE, window or epsilon, a logit moves by 7e-3 or more.
+/// Q/K scale or the softcap, with RoPE on both layers or on none, a window of 2 or 4, or a
+/// `post_norm_eps` of 1e-5, a logit moves by 7e-3 or more.
 #[test]
 fn muse_glimmer_logits_match_hf_with_8_bit_rounding() {
-    assert_fp32_parity(ArchFamily::MuseGlimmer, &MUSE_GLIMMER_LOGITS, 1e-6);
+    let family = ArchFamily::MuseGlimmer;
+    assert_fp32_parity(family, &MUSE_GLIMMER_LOGITS, 1e-6);
+
+    // The default `post_norm_eps` is the model's.
+    let mut config = pack_config(family);
+    config.as_object_mut().unwrap().remove("post_norm_eps");
+    let pack = write_synthetic_pack(family, config, 0, &pack_weights(family));
+    let mut runner = PackLlmRunner::load(&pack.0, load_opts()).unwrap();
+    let logits = runner.eval_prompt_logits(&PROMPT).unwrap();
+    assert_logits("default epsilon", &logits, &MUSE_GLIMMER_LOGITS, 1e-6);
+
+    // Both prompt paths with batches, in chunks of three tokens.
+    let pack = write_synthetic_pack(family, pack_config(family), 0, &pack_weights(family));
+    for overlap in [false, true] {
+        let mut runner = QwenLlamaPackRunner::load(&pack.0, load_opts()).unwrap();
+        let mut ns = 0;
+        let rows = if overlap {
+            runner.forward_prompt_batched_overlap::<false>(&PROMPT, true, &mut ns, 3)
+        } else {
+            runner.forward_prompt_batched_chunked::<false>(&PROMPT, true, &mut ns, 3)
+        }
+        .unwrap();
+        let mut logits = Vec::new();
+        for row in rows {
+            runner.scratch.xn_rot.copy_from_slice(&row);
+            runner.compute_logits::<false>(&mut ns).unwrap();
+            logits.extend_from_slice(&runner.scratch.logits);
+        }
+        let what = format!("batched, overlap {overlap}");
+        assert_logits(&what, &logits, &MUSE_GLIMMER_LOGITS, 1e-6);
+    }
+}
+
+#[test]
+fn muse_glimmer_loads_sharded_projections_and_refuses_half_of_them() {
+    let family = ArchFamily::MuseGlimmer;
+    let mut sharded = pack_weights(family);
+    for entry in &mut sharded {
+        if let Some(base) = entry.name.strip_suffix(".mxq") {
+            entry.name = format!("{base}_s0.mxq");
+        }
+    }
+    let pack = write_synthetic_pack(family, pack_config(family), 0, &sharded);
+    let mut runner = PackLlmRunner::load(&pack.0, load_opts()).unwrap();
+    let logits = runner.eval_prompt_logits(&PROMPT).unwrap();
+    assert_logits("sharded", &logits, &MUSE_GLIMMER_LOGITS, 1e-6);
+
+    for part in ["q_proj", "k_proj", "v_proj", "gate_proj", "up_proj"] {
+        let mut entries = pack_weights(family);
+        entries.retain(|entry| entry.name != format!("layer_01_{part}.mxq"));
+        let pack = write_synthetic_pack(family, pack_config(family), 0, &entries);
+        // Refused before the device opens, so this path is never touched.
+        let opts = PackLlmOptions {
+            backend: PackBackend::Device("/no_such_device".into()),
+            ..load_opts()
+        };
+        let err = PackLlmRunner::load(&pack.0, opts)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("Muse Glimmer pack without"), "{part}: {err}");
+    }
+}
+
+#[test]
+fn muse_glimmer_plans_its_gate_and_writes_a_date() {
+    let family = ArchFamily::MuseGlimmer;
+    let pack = write_synthetic_pack(family, pack_config(family), 0, &pack_weights(family));
+    let reader = MxqPackArchive::open(&pack.0).unwrap();
+    let (max_in, max_out) = text_arena_requirements(&reader).unwrap();
+    assert!(max_in >= WIDTH && max_out >= WIDTH);
+
+    let mut runner = QwenLlamaPackRunner::load(&pack.0, load_opts()).unwrap();
+    for layer in &mut runner.layers {
+        // q, k, v, gate, o, then gate, up and down of the MLP
+        assert_eq!(layer.prefill_projs_mut().len(), 8);
+    }
+
+    let runner = PackLlmRunner::load(&pack.0, load_opts()).unwrap();
+    assert!(runner.uses_dated_chat_template() && !runner.uses_llama3_chat_template());
+    let date = runner.default_chat_date().unwrap();
+    let parts: Vec<u32> = date.split('-').map(|part| part.parse().unwrap()).collect();
+    assert_eq!((date.len(), parts.len()), (10, 3));
+    assert!(parts[0] >= 2026 && (1..=12).contains(&parts[1]) && (1..=31).contains(&parts[2]));
+    let prompt = runner.format_chat_prompt_with_date("Hi", None, None);
+    assert!(prompt.contains("Current date: 2"));
+    let prompt = runner.format_chat_prompt_with_date("Hi", None, Some("2026-12-23"));
+    assert!(prompt.contains("Current date: 2026-12-23.\n"));
 }
 
 #[test]
