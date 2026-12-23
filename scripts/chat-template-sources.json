@@ -133,5 +133,30 @@
   "medgemma-2-E4B-it": {
     "pack": "Xylolabs/medgemma-2-E4B-it-Mobilint-ARIES/resolve/56fca578a2ec22281a365e1ef7b63a86192ebfc6/medgemma2_e4b_it_w8a16o16_global8.mxqpack",
     "source": "pack"
+  },
+  "Nanbeige4.3-3B": {
+    "source": "Nanbeige/Nanbeige4.3-3B/resolve/2840e39d4ab71e0b7fc34c9ee2b3acfcae134a12",
+    "arch": "Llama3",
+    "model_type": "nanbeige"
+  },
+  "granite-4.2-3b": {
+    "source": "ibm-granite/granite-4.2-3b/resolve/4e9c275e232f10211ec88644d106a1f6a1b60e06",
+    "arch": "Llama3",
+    "model_type": "granite"
+  },
+  "Ornith-1.5-9B": {
+    "source": "ornith-ai/Ornith-1.5-9B/resolve/489cb97981b8654bcfcf30ce1f94ed1b62e07b53",
+    "arch": "Qwen3_5",
+    "model_type": "qwen3_5_text",
+    "runtime_default_off": true,
+    "stop_ids": [
+      248044
+    ]
+  },
+  "NVIDIA-Nemotron-3.5-Bolt-E2B": {
+    "source": "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-BF16/resolve/a72c56a64fbff24246ca8ffb44e7e445c1d08631",
+    "arch": "Gemma4",
+    "model_type": "gemma4_text",
+    "ple": 256
   }
 }

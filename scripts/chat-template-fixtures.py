@@ -161,7 +161,7 @@ def generate(name, spec, out):
         if "arch" in spec:
             metadata = dict(
                 arch=spec["arch"], model_type=spec["model_type"], model_name=name,
-                pack_eos=before_eos, source_eos=expected_eos,
+                ple=spec.get("ple"), pack_eos=before_eos, source_eos=expected_eos,
             )
 
     # The ARIES tokenizer is the reference copy for the gated originals.

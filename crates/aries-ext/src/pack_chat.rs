@@ -26,6 +26,7 @@ pub(crate) enum ChatTemplate {
         local_date: bool,
     },
     Granite42,
+    Nanbeige43,
     Lfm25 {
         open_thought: bool,
     },
@@ -135,6 +136,10 @@ fn model_name(arch: &XyloArch, config: &Value) -> String {
         .or_else(|| config["model_name"].as_str())
         .unwrap_or_default()
         .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        // A download folder is often called ORG__MODEL.
+        .rsplit("__")
         .next()
         .unwrap_or_default()
         .to_ascii_lowercase()
@@ -317,8 +322,14 @@ impl ChatTemplate {
             {
                 Some(Self::Ax31)
             }
-            ArchFamily::Llama3 if model_type == "granite" && name == "granite-4.2-8b" => {
+            ArchFamily::Llama3
+                if model_type == "granite"
+                    && matches!(name.as_str(), "granite-4.2-3b" | "granite-4.2-8b") =>
+            {
                 Some(Self::Granite42)
+            }
+            ArchFamily::Llama3 if model_type == "nanbeige" && name == "nanbeige4.3-3b" => {
+                Some(Self::Nanbeige43)
             }
             ArchFamily::Llama3 if model_type == "llama" || model_type.is_empty() => {
                 let local_date = if name.starts_with("llama-3.2")
@@ -355,7 +366,9 @@ impl ChatTemplate {
             },
             ArchFamily::Qwen3_5 if name == "mimo-v2.6-distill-qwen-9b" => Some(Self::MiMo),
             ArchFamily::Qwen3_5 => match name.as_str() {
-                "qwen3.5-0.8b" | "qwen3.5-2b" | "qwen3.5-4b" | "qwen3.5-9b" => Some(Self::Qwen35),
+                "qwen3.5-0.8b" | "qwen3.5-2b" | "qwen3.5-4b" | "qwen3.5-9b" | "ornith-1.5-9b" => {
+                    Some(Self::Qwen35)
+                }
                 _ => None,
             },
             _ => None,
@@ -368,11 +381,12 @@ impl ChatTemplate {
             "cd8e9439f0570856fd70470bf8889ebd8b5d1107207f67a5efb46e342330527f" => Self::Qwen25,
             "15f2d4a602c42c90a1f03e13fe353510d745422a5c61b9abdefe47d5b77b5113" => Self::Ax31,
             "a55ee1b1660128b7098723e0abcd92caa0788061051c62d51cbe87d9cf1974d8" => Self::Qwen3,
-            // Qwen3.5 0.8B and 2B, Qwen3.5 4B and 9B, Kanana 2. They build the same prompts and
+            // Qwen3.5 0.8B and 2B, Qwen3.5 4B and 9B, Kanana 2, Ornith 1.5 9B. They build the same prompts and
             // differ only in the default thinking mode.
             "273d8e0e683b885071fb17e08d71e5f2a5ddfb5309756181681de4f5a1822d80"
             | "a4aee8afcf2e0711942cf848899be66016f8d14a889ff9ede07bca099c28f715"
-            | "b8ee6b31575eada17ebbe73d3f1ac65d3efde64f0a25ff922031dec7e1cae3e3" => Self::Qwen35,
+            | "b8ee6b31575eada17ebbe73d3f1ac65d3efde64f0a25ff922031dec7e1cae3e3"
+            | "9dd2fbd270feaa1fbef2d4f634d7887c9c506e3bde140f8e7351c8944e8fd235" => Self::Qwen35,
             "e10ca381b1ccc5cf9db52e371f3b6651576caee0a630b452e2816b2d404d4b65" => {
                 Self::Llama3 { local_date: false }
             }
@@ -380,6 +394,7 @@ impl ChatTemplate {
                 Self::Llama3 { local_date: true }
             }
             "f0ba43f79b3cabca5e5a7584c77aec92f49feae45cdf7779c87d9fc54cd90258" => Self::Granite42,
+            "f2b1e2a1be25d277e8c903a2aa4d69ca5fd8a0fcb37d4792088e72426df5b91c" => Self::Nanbeige43,
             "ba551d58630afa3190b1be3602e28301f3d2e9bbac978dfc49d6d825171648b6" => Self::Lfm25 {
                 open_thought: false,
             },
@@ -394,7 +409,9 @@ impl ChatTemplate {
                     default_open: false,
                 }
             }
-            "0a2c8073c878ab1da004bee933a998606537bbb62016310352c7285c3f01c5b5" => Self::Gemma4 {
+            // Gemma 4 E2B and E4B, Nemotron 3.5 Bolt E2B
+            "0a2c8073c878ab1da004bee933a998606537bbb62016310352c7285c3f01c5b5"
+            | "eb6e372b1e1dbdb3782d3c264a292afb446df162d3afaed6a8d7052c570fb571" => Self::Gemma4 {
                 default_stub: false,
             },
             "ae53464bf3be25802b3a5b37def7fd89667067d7577049b3b2d74c4d8de4c6d4" => {
@@ -471,6 +488,15 @@ impl ChatTemplate {
                 "<|im_start|>system\n<|im_end|>\n",
                 "\n",
                 if stub { CLOSED } else { OPEN },
+            ),
+            Self::Nanbeige43 => chatml(
+                "<|im_start|>system\n你是南北阁，一款由BOSS直聘自主研发并训练的专业大语言模型。<|im_end|>\n",
+                "\n",
+                if stub {
+                    "<think>\n\n</think>\n\n"
+                } else {
+                    OPEN
+                },
             ),
             Self::Lfm25 { open_thought } => chatml(
                 "<|startoftext|>",
