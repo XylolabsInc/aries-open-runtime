@@ -1011,6 +1011,11 @@ mod tests {
 
     /// Two projections: `a` with one row per call, `b` with a bias and a batched variant.
     fn dma_pack() -> TempPack {
+        dma_pack_with(|b| b)
+    }
+
+    /// [`dma_pack`] with the subgraph of `b` changed by `edit`.
+    fn dma_pack_with(edit: impl FnOnce(Vec<u8>) -> Vec<u8>) -> TempPack {
         use crate::pack_llm::tests::{
             build_synthetic_gemm_variants_global8_mxq, synthetic_gemm_params,
         };
@@ -1039,7 +1044,7 @@ mod tests {
             &[
                 SynthEntry::config_json(LINEARS_MANIFEST, &manifest),
                 SynthEntry::mxq("a.mxq", mxq()),
-                SynthEntry::mxq("b.mxq", b),
+                SynthEntry::mxq("b.mxq", edit(b)),
                 SynthEntry::tensor("b.bias", vec![512], &[0.5; 512]),
             ],
             &[FEATURE_A16_S8S8_V1, FEATURE_BATCHED_GEMM_V1],
@@ -1056,6 +1061,51 @@ mod tests {
         let loaded = LinearsPack::load(&pack.0, opts);
         TEST_MOCK_DEVICE.with(|d| *d.borrow_mut() = None);
         loaded
+    }
+
+    /// The fault is in the second projection: without the check of the whole pack, the first one
+    /// would be on the card before the loader sees it.
+    #[test]
+    fn a_broken_address_patch_is_refused_before_the_device_opens() {
+        use crate::pack_llm::tests::edit_patches::{Fault, broken};
+        let no_device = || PackLlmOptions {
+            backend: PackBackend::Device("/nonexistent/aries0".into()),
+            ..PackLlmOptions::default()
+        };
+        let intact = dma_pack();
+        let mock = Arc::new(MockDevice::new());
+        load_on(&intact, &mock).unwrap();
+        assert!(mock.stats().ddr_alloc_count > 0);
+        let err = LinearsPack::load(&intact.0, no_device()).err().unwrap();
+        assert!(!err.to_string().contains("relocation"), "{err}");
+        for fault in [
+            Fault::MissingAddress,
+            Fault::MissingBank,
+            Fault::Duplicate,
+            Fault::PastEnd,
+            Fault::WrongWord,
+            Fault::NoTable,
+        ] {
+            let pack = dma_pack_with(|b| broken(&b, fault));
+            let mock = Arc::new(MockDevice::new());
+            let on_mock = load_on(&pack, &mock).err();
+            let unopened = LinearsPack::load(&pack.0, no_device()).err();
+            for err in [on_mock, unopened] {
+                let err = err
+                    .unwrap_or_else(|| panic!("{fault:?} loaded"))
+                    .to_string();
+                assert!(
+                    err.contains("b.mxq") && err.contains("relocation"),
+                    "{fault:?}: {err}"
+                );
+            }
+            let stats = mock.stats();
+            assert_eq!(
+                (stats.ddr_alloc_count, stats.dma_writes),
+                (0, 0),
+                "{fault:?}"
+            );
+        }
     }
 
     fn transfers(mock: &MockDevice) -> usize {
