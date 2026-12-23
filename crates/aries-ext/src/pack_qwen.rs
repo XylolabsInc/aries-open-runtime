@@ -1266,6 +1266,17 @@ impl QwenLlamaPackConfig {
                 "Muse Glimmer pack with layer type '{kind}'"
             )));
         }
+        // The model uses its list only to switch RoPE on or off, with one theta for all layers.
+        if let Some(theta) = self
+            .layer_rope_theta
+            .iter()
+            .find(|&&theta| theta != 0.0 && theta != self.rope_theta)
+        {
+            return Err(ExtRuntimeError::Validation(format!(
+                "Muse Glimmer pack with layer_rope_theta {theta}, but rope_theta {}",
+                self.rope_theta
+            )));
+        }
         let missing_proj = |names: &[&str]| {
             // One fused projection, or all of its parts.
             let (fused, parts) = names.split_first()?;
@@ -7889,6 +7900,13 @@ pub(crate) mod tests {
         let (mut cfg, entries) = muse_glimmer_parts();
         cfg["text_config"]["layer_types"] = json!(["sliding", "full_attention"]);
         assert!(refusal(cfg, &entries).unwrap().contains("'sliding'"));
+        let (mut cfg, entries) = muse_glimmer_parts();
+        cfg["text_config"]["layer_rope_theta"] = json!([10_000.0, 0]);
+        assert!(
+            refusal(cfg, &entries)
+                .unwrap()
+                .contains("layer_rope_theta 10000")
+        );
         let names: Vec<String> = entries.iter().map(|entry| entry.name.clone()).collect();
         for name in names {
             let (cfg, mut entries) = muse_glimmer_parts();
