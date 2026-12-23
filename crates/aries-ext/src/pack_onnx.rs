@@ -20,8 +20,9 @@ use aries_ioctl::{AriesDevice, CoreSelection, LockCoreMode};
 use aries_rt::{AriesRuntime, DdrKeepSwitch};
 use serde::{Deserialize, Serialize};
 
-use crate::archive::{FEATURE_A16_S8S8_V1, HostTensorDtype, MxqPackArchive};
+use crate::archive::{FEATURE_A16_S8S8_V1, FEATURE_ONNX_PLAN_V2, HostTensorDtype, MxqPackArchive};
 use crate::error::{ExtRuntimeError, Result};
+use crate::onnx_unary::Unary;
 use crate::pack_llm::{
     BankAllocator, PackBackend, PackLlmOptions, ShardedProj, SharedIoArena, load_sharded_proj,
     open_mock_device, pack_batched_arena_requirements, run_sharded_proj, run_sharded_proj_batched,
@@ -30,8 +31,9 @@ use crate::pack_llm::{
 /// Config entry name inside `.mxqpack` carrying the serialized [`OnnxPackPlan`].
 pub const ONNX_PACK_PLAN_ENTRY: &str = "onnx_pack_plan.json";
 
-/// Supported schema version of [`OnnxPackPlan`].
-pub const ONNX_PACK_PLAN_VERSION: u32 = 1;
+/// Newest supported schema version of [`OnnxPackPlan`]. Version 2 adds
+/// [`OnnxPackOpKind::HostUnary`]; its packs also require [`FEATURE_ONNX_PLAN_V2`].
+pub const ONNX_PACK_PLAN_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OnnxPackTensorInfo {
@@ -191,6 +193,10 @@ pub enum OnnxPackOpKind {
     },
     HostGelu,
     HostSilu,
+    /// Plan version 2.
+    HostUnary {
+        func: Unary,
+    },
     HostElu {
         alpha: f32,
     },
@@ -317,14 +323,7 @@ impl OnnxPackRunner {
         let reader = MxqPackArchive::open(pack_path)?;
         crate::pack_llm::check_pack_relocs(&reader, &opts.backend)?;
         let raw_plan = reader.read_entry(ONNX_PACK_PLAN_ENTRY)?;
-        let plan: OnnxPackPlan = serde_json::from_slice(&raw_plan)
-            .map_err(|e| ExtRuntimeError::Validation(format!("{ONNX_PACK_PLAN_ENTRY}: {e}")))?;
-        if plan.version != ONNX_PACK_PLAN_VERSION {
-            return Err(ExtRuntimeError::Validation(format!(
-                "unsupported onnx_pack_plan version {} (expected {})",
-                plan.version, ONNX_PACK_PLAN_VERSION
-            )));
-        }
+        let plan = parse_plan(&raw_plan, reader.has_required_feature(FEATURE_ONNX_PLAN_V2))?;
 
         let dev: Option<Arc<dyn AriesDevice>> = match &opts.backend {
             PackBackend::Device(path) => {
@@ -789,6 +788,43 @@ impl OnnxPackRunner {
             host_us,
         })
     }
+}
+
+/// Parse the graph plan. The version is checked before the ops, so a plan from a newer compiler
+/// is refused by its version and not by the first op this runtime doesn't know.
+fn parse_plan(raw: &[u8], declares_v2: bool) -> Result<OnnxPackPlan> {
+    #[derive(Deserialize)]
+    struct Version {
+        version: u32,
+    }
+    let bad =
+        |e: serde_json::Error| ExtRuntimeError::Validation(format!("{ONNX_PACK_PLAN_ENTRY}: {e}"));
+    let Version { version } = serde_json::from_slice(raw).map_err(bad)?;
+    if !(1..=ONNX_PACK_PLAN_VERSION).contains(&version) {
+        return Err(ExtRuntimeError::Validation(format!(
+            "this runtime supports onnx_pack_plan versions 1 to {ONNX_PACK_PLAN_VERSION}, and the \
+             pack has version {version}; it needs a newer aries-open-runtime"
+        )));
+    }
+    if (version > 1) != declares_v2 {
+        return Err(ExtRuntimeError::Validation(format!(
+            "onnx_pack_plan version {version} does not match required_feature \
+             '{FEATURE_ONNX_PLAN_V2}'"
+        )));
+    }
+    let plan: OnnxPackPlan = serde_json::from_slice(raw).map_err(bad)?;
+    if version == 1
+        && let Some(op) = plan
+            .ops
+            .iter()
+            .find(|op| matches!(op.kind, OnnxPackOpKind::HostUnary { .. }))
+    {
+        return Err(ExtRuntimeError::Validation(format!(
+            "{}: this op needs onnx_pack_plan version 2",
+            op.name
+        )));
+    }
+    Ok(plan)
 }
 
 #[inline]
@@ -1300,7 +1336,7 @@ fn eval_host_op(
                                     }
                                 }
                             }
-                            out[o_base + oy * ow + ox] = if mv.is_finite() { mv } else { 0.0 };
+                            out[o_base + oy * ow + ox] = mv;
                         }
                     }
                 }
@@ -1435,6 +1471,13 @@ fn eval_host_op(
                     .collect(),
             })
         }
+        OnnxPackOpKind::HostUnary { func } => {
+            let x = get(0)?;
+            Ok(HostTensor {
+                shape: x.shape.clone(),
+                data: x.data.iter().map(|&v| func.apply(v)).collect(),
+            })
+        }
         OnnxPackOpKind::HostElu { alpha } => {
             let x = get(0)?;
             Ok(HostTensor {
@@ -1465,21 +1508,13 @@ fn eval_host_op(
         OnnxPackOpKind::HostAdd => eval_binary(get(0)?, get(1)?, |a, b| a + b),
         OnnxPackOpKind::HostSub => eval_binary(get(0)?, get(1)?, |a, b| a - b),
         OnnxPackOpKind::HostMul => eval_binary(get(0)?, get(1)?, |a, b| a * b),
-        OnnxPackOpKind::HostDiv => {
-            eval_binary(
-                get(0)?,
-                get(1)?,
-                |a, b| {
-                    if b.abs() < 1e-30 { 0.0 } else { a / b }
-                },
-            )
-        }
+        OnnxPackOpKind::HostDiv => eval_binary(get(0)?, get(1)?, |a, b| a / b),
         OnnxPackOpKind::HostPow => eval_binary(get(0)?, get(1)?, |a, b| a.powf(b)),
         OnnxPackOpKind::HostSqrt => {
             let x = get(0)?;
             Ok(HostTensor {
                 shape: x.shape.clone(),
-                data: x.data.iter().map(|&v| v.max(0.0).sqrt()).collect(),
+                data: x.data.iter().map(|&v| v.sqrt()).collect(),
             })
         }
         OnnxPackOpKind::HostReduceMean { axes, keepdims } => {
@@ -1582,14 +1617,14 @@ fn eval_binary(a: &HostTensor, b: &HostTensor, f: impl Fn(f32, f32) -> f32) -> R
     if b.data.len() == 1 {
         let bv = b.data[0];
         return Ok(HostTensor {
-            shape: a.shape.clone(),
+            shape: broadcast_shape(&a.shape, &b.shape),
             data: a.data.iter().map(|&x| f(x, bv)).collect(),
         });
     }
     if a.data.len() == 1 {
         let av = a.data[0];
         return Ok(HostTensor {
-            shape: b.shape.clone(),
+            shape: broadcast_shape(&a.shape, &b.shape),
             data: b.data.iter().map(|&y| f(av, y)).collect(),
         });
     }
@@ -1994,9 +2029,6 @@ fn eval_reduce(
             out_shape.push(x.shape[d]);
         }
     }
-    if out_shape.is_empty() {
-        out_shape.push(1);
-    }
     let total_out: usize = red_shape.iter().product();
     let in_st = strides_for(&x.shape);
     let red_st = strides_for(&red_shape);
@@ -2043,6 +2075,14 @@ fn eval_reduce(
 
 fn eval_transpose(x: &HostTensor, perm: &[usize]) -> Result<HostTensor> {
     let rank = x.shape.len();
+    // An empty permutation reverses the axes, as ONNX Transpose does without `perm`.
+    let reversed: Vec<usize>;
+    let perm = if perm.is_empty() {
+        reversed = (0..rank).rev().collect();
+        &reversed
+    } else {
+        perm
+    };
     let out_shape: Vec<usize> = perm.iter().map(|&p| x.shape[p]).collect();
     let in_st = strides_for(&x.shape);
     let out_st = strides_for(&out_shape);
@@ -2239,10 +2279,148 @@ mod tests {
         assert_eq!(up.data[15], 8.0);
     }
 
+    fn unhex(v: &serde_json::Value) -> Vec<f32> {
+        v.as_str()
+            .unwrap()
+            .as_bytes()
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| u32::from_str_radix(std::str::from_utf8(c).unwrap(), 16).unwrap())
+            .map(|v| f32::from_bits(v.swap_bytes()))
+            .collect()
+    }
+
+    /// Runs a plan without NPU ops, as [`OnnxPackRunner::infer`] does.
+    fn run_host_plan(
+        plan: OnnxPackPlan,
+        host_f32: HashMap<String, Vec<f32>>,
+        inputs: &[&[f32]],
+    ) -> Vec<OnnxPackOutput> {
+        let mut runner = OnnxPackRunner {
+            last_use: vec![usize::MAX; plan.num_values],
+            is_output_vid: vec![false; plan.num_values],
+            plan,
+            opts: PackLlmOptions::default(),
+            dev: None,
+            io: None,
+            ddr_keep: BankAllocator::new(1).keep_switch(),
+            ddr_allocated_bytes: 0,
+            load_ms: 0.0,
+            projs: HashMap::new(),
+            host_f32,
+            im2col_buf: Vec::new(),
+            out_rows_buf: Vec::new(),
+            host_threads: 2,
+        };
+        runner.infer(inputs).unwrap().outputs
+    }
+
+    /// Host-only packs of one-operator ONNX models against outputs recorded from onnxruntime.
+    #[test]
+    fn host_ops_match_onnxruntime() {
+        let cases: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("../tests/fixtures/onnx_ops.json")).unwrap();
+        assert!(!cases.is_empty());
+        for case in &cases {
+            let name = case["name"].as_str().unwrap();
+            let plan = serde_json::to_vec(&case["plan"]).unwrap();
+            let plan = parse_plan(&plan, case["plan"]["version"] == 2).unwrap();
+            let host_f32 = case["tensors"]
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(k, v)| (k.clone(), unhex(v)))
+                .collect();
+            let inputs: Vec<Vec<f32>> = case["inputs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| unhex(&t["data"]))
+                .collect();
+            let refs: Vec<&[f32]> = inputs.iter().map(Vec::as_slice).collect();
+            let got = run_host_plan(plan, host_f32, &refs);
+            let want = case["outputs"].as_array().unwrap();
+            assert_eq!(got.len(), want.len(), "{name}");
+            for (g, w) in got.iter().zip(want) {
+                assert_eq!(serde_json::json!(g.shape), w["shape"], "{name}");
+                for (i, (&a, b)) in g.data.iter().zip(unhex(&w["data"])).enumerate() {
+                    let close = a == b
+                        || (a.is_nan() && b.is_nan())
+                        || (a.is_finite() && (a - b).abs() <= 2e-5 * b.abs().max(1.0));
+                    assert!(close, "{name}: value {i} is {a}, onnxruntime has {b}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn plans_are_refused_by_version_before_their_ops_are_read() {
+        let plan = |version: u32, op: serde_json::Value| {
+            serde_json::to_vec(&serde_json::json!({
+                "version": version, "model_name": "m", "inputs": [], "outputs": [],
+                "num_values": 1, "value_shapes": [[1]], "npu_subgraphs": 0, "host_ops": 1,
+                "npu_macs": 0, "total_macs": 0,
+                "ops": [{"name": "n", "inputs": [], "output": 0, "out_shape": [1], "kind": op}],
+            }))
+            .unwrap()
+        };
+        let gelu = serde_json::json!({"op": "host_unary", "func": {"type": "gelu_erf"}});
+        let relu = serde_json::json!({"op": "host_relu"});
+        assert!(parse_plan(&plan(1, relu.clone()), false).is_ok());
+        assert!(parse_plan(&plan(2, gelu.clone()), true).is_ok());
+        for (raw, declared, want) in [
+            (
+                plan(3, serde_json::json!({"op": "host_from_the_future"})),
+                true,
+                "newer aries-open-runtime",
+            ),
+            (plan(0, relu.clone()), false, "versions 1 to 2"),
+            (
+                plan(1, gelu.clone()),
+                false,
+                "needs onnx_pack_plan version 2",
+            ),
+            (plan(2, gelu), false, "does not match required_feature"),
+            (plan(1, relu), true, "does not match required_feature"),
+        ] {
+            let err = parse_plan(&raw, declared).unwrap_err().to_string();
+            assert!(err.contains(want), "{err}");
+        }
+    }
+
+    /// One element of a higher rank still gives the other operand its axes.
+    #[test]
+    fn one_element_operands_broadcast_their_rank() {
+        let t = |shape: &[usize], data: &[f32]| HostTensor {
+            shape: shape.to_vec(),
+            data: data.to_vec(),
+        };
+        for (a, b, shape) in [
+            (t(&[], &[2.0]), t(&[1], &[3.0]), vec![1]),
+            (t(&[1, 1], &[2.0]), t(&[2], &[3.0, 4.0]), vec![1, 2]),
+            (t(&[2], &[3.0, 4.0]), t(&[1, 1, 1], &[2.0]), vec![1, 1, 2]),
+        ] {
+            assert_eq!(eval_binary(&a, &b, |a, b| a + b).unwrap().shape, shape);
+        }
+    }
+
+    /// Plans of released compilers hold an empty permutation for a Transpose without `perm`.
+    #[test]
+    fn empty_permutation_reverses_the_axes() {
+        let x = HostTensor {
+            shape: vec![2, 3],
+            data: vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0],
+        };
+        let y = eval_transpose(&x, &[]).unwrap();
+        assert_eq!(y.shape, [3, 2]);
+        assert_eq!(y.data, [0.0, 3.0, 1.0, 4.0, 2.0, 5.0]);
+    }
+
     #[test]
     fn plan_json_roundtrip_multi_input() {
         let plan = OnnxPackPlan {
-            version: ONNX_PACK_PLAN_VERSION,
+            version: 1,
             model_name: "multi_in_test".to_string(),
             inputs: vec![
                 OnnxPackTensorInfo {

@@ -23,6 +23,7 @@ pub mod mesh;
 pub mod mma;
 pub(crate) mod moe_dispatch;
 pub mod multimodal_pack;
+mod onnx_unary;
 pub mod ops;
 mod pack_chat;
 pub mod pack_linears;
@@ -62,6 +63,7 @@ pub use multimodal_pack::{
     MultimodalPromptSplice, MultimodalSpecialTokens, VisionPackEncoder,
     detect_multimodal_pack_family, splice_multimodal_prompt,
 };
+pub use onnx_unary::Unary;
 pub use ops::{
     AriesSubgraphRunner, HybridGraphExecutor, PrePostProcessor, RoutedExpert, SubgraphRunner,
     YoloDetection,

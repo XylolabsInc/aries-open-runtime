@@ -15,6 +15,7 @@ aries-prof.workspace = true
 aries-rt.workspace = true
 crc32fast.workspace = true
 libc.workspace = true
+libm.workspace = true
 lz4_flex.workspace = true
 memmap2.workspace = true
 serde.workspace = true
