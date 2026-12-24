@@ -574,12 +574,10 @@ impl OnnxPackRunner {
 
         let mut env: Vec<Option<HostTensor>> = vec![None; self.plan.num_values];
         for (info, &buf) in self.plan.inputs.iter().zip(inputs.iter()) {
-            let expected: usize = info.shape.iter().product();
-            if buf.len() != expected {
+            if elements(&info.shape) != Some(buf.len()) {
                 return Err(ExtRuntimeError::Validation(format!(
-                    "input {:?} expected {} elements for shape {:?}, got {}",
+                    "input {:?} of shape {:?} got {} elements",
                     info.name,
-                    expected,
                     info.shape,
                     buf.len()
                 )));
@@ -806,6 +804,15 @@ impl OnnxPackRunner {
                 }
                 _ => eval_host_op(op, &env, &self.host_f32, host_threads)?,
             };
+            // The ops index their inputs by shape. Constants and Reshape take it from the plan.
+            if elements(&out.shape) != Some(out.data.len()) {
+                return Err(ExtRuntimeError::Validation(format!(
+                    "{}: shape {:?} does not fit its {} elements",
+                    op.name,
+                    out.shape,
+                    out.data.len()
+                )));
+            }
 
             let out_vid = op.output;
             let op_inputs: Vec<usize> = op.inputs.clone();
@@ -1721,23 +1728,26 @@ fn strides_for(shape: &[usize]) -> Vec<usize> {
     s
 }
 
-fn broadcast_shape(a: &[usize], b: &[usize]) -> Vec<usize> {
+/// Number of elements of a tensor, or `None` if it doesn't fit in a `usize`.
+fn elements(shape: &[usize]) -> Option<usize> {
+    shape.iter().try_fold(1usize, |n, &dim| n.checked_mul(dim))
+}
+
+fn broadcast_shape(a: &[usize], b: &[usize]) -> Result<Vec<usize>> {
+    const MAX_ELEMENTS: usize = 1 << 30;
     let rank = a.len().max(b.len());
-    let mut out = vec![1usize; rank];
-    for i in 0..rank {
-        let da = if i + a.len() >= rank {
-            a[i + a.len() - rank]
-        } else {
-            1
-        };
-        let db = if i + b.len() >= rank {
-            b[i + b.len() - rank]
-        } else {
-            1
-        };
-        out[i] = da.max(db);
-    }
-    out
+    let dim = |shape: &[usize], i: usize| (i + shape.len()).checked_sub(rank).map(|i| shape[i]);
+    let dims = (0..rank).map(|i| match (dim(a, i).unwrap_or(1), dim(b, i).unwrap_or(1)) {
+        (a, b) if a == b || b == 1 => Some(a),
+        (1, b) => Some(b),
+        _ => None,
+    });
+    let shape: Option<Vec<usize>> = dims.collect();
+    shape
+        .filter(|shape| elements(shape).is_some_and(|n| n <= MAX_ELEMENTS))
+        .ok_or_else(|| {
+            ExtRuntimeError::Validation(format!("shapes {a:?} and {b:?} can't be broadcast"))
+        })
 }
 
 fn broadcast_index(flat: usize, out_shape: &[usize], in_shape: &[usize], in_st: &[usize]) -> usize {
@@ -1775,18 +1785,18 @@ fn eval_binary(a: &HostTensor, b: &HostTensor, f: impl Fn(f32, f32) -> f32) -> R
     if b.data.len() == 1 {
         let bv = b.data[0];
         return Ok(HostTensor {
-            shape: broadcast_shape(&a.shape, &b.shape),
+            shape: broadcast_shape(&a.shape, &b.shape)?,
             data: a.data.iter().map(|&x| f(x, bv)).collect(),
         });
     }
     if a.data.len() == 1 {
         let av = a.data[0];
         return Ok(HostTensor {
-            shape: broadcast_shape(&a.shape, &b.shape),
+            shape: broadcast_shape(&a.shape, &b.shape)?,
             data: b.data.iter().map(|&y| f(av, y)).collect(),
         });
     }
-    let out_shape = broadcast_shape(&a.shape, &b.shape);
+    let out_shape = broadcast_shape(&a.shape, &b.shape)?;
     let total: usize = out_shape.iter().product();
     let ast = strides_for(&a.shape);
     let bst = strides_for(&b.shape);
@@ -1817,7 +1827,7 @@ fn eval_matmul_broadcast(
     let n = if b_rank == 1 { 1 } else { b.shape[b_rank - 1] };
     let a_batch = &a.shape[..a_rank.saturating_sub(2)];
     let b_batch = &b.shape[..b_rank.saturating_sub(2)];
-    let out_batch = broadcast_shape(a_batch, b_batch);
+    let out_batch = broadcast_shape(a_batch, b_batch)?;
     let batch_total: usize = out_batch.iter().product::<usize>().max(1);
     let a_bst = strides_for(a_batch);
     let b_bst = strides_for(b_batch);
@@ -2267,6 +2277,12 @@ fn eval_transpose(x: &HostTensor, perm: &[usize]) -> Result<HostTensor> {
 }
 
 fn eval_expand(x: &HostTensor, out_shape: &[usize]) -> Result<HostTensor> {
+    if broadcast_shape(&x.shape, out_shape)? != out_shape {
+        return Err(ExtRuntimeError::Validation(format!(
+            "shape {:?} can't be expanded to {out_shape:?}",
+            x.shape
+        )));
+    }
     let total: usize = out_shape.iter().product();
     let in_st = strides_for(&x.shape);
     let mut out = vec![0.0f32; total];
@@ -2350,7 +2366,7 @@ fn eval_gather_nd(
 }
 
 fn eval_where(cond: &HostTensor, x: &HostTensor, y: &HostTensor) -> Result<HostTensor> {
-    let out_shape = broadcast_shape(&broadcast_shape(&cond.shape, &x.shape), &y.shape);
+    let out_shape = broadcast_shape(&broadcast_shape(&cond.shape, &x.shape)?, &y.shape)?;
     let total: usize = out_shape.iter().product();
     let cst = strides_for(&cond.shape);
     let xst = strides_for(&x.shape);
@@ -2458,7 +2474,7 @@ mod tests {
         plan: OnnxPackPlan,
         host_f32: HashMap<String, Vec<f32>>,
         inputs: &[&[f32]],
-    ) -> Vec<OnnxPackOutput> {
+    ) -> Result<Vec<OnnxPackOutput>> {
         let mut runner = OnnxPackRunner {
             last_use: vec![usize::MAX; plan.num_values],
             is_output_vid: vec![false; plan.num_values],
@@ -2475,7 +2491,7 @@ mod tests {
             out_rows_buf: Vec::new(),
             host_threads: 2,
         };
-        runner.infer(inputs).unwrap().outputs
+        Ok(runner.infer(inputs)?.outputs)
     }
 
     /// Host-only packs of one-operator ONNX models against outputs recorded from onnxruntime.
@@ -2506,7 +2522,7 @@ mod tests {
                 .map(|t| unhex(&t["data"]))
                 .collect();
             let refs: Vec<&[f32]> = inputs.iter().map(Vec::as_slice).collect();
-            let got = run_host_plan(plan, host_f32, &refs);
+            let got = run_host_plan(plan, host_f32, &refs).unwrap();
             let want = case["outputs"].as_array().unwrap();
             assert_eq!(got.len(), want.len(), "{name}");
             for (g, w) in got.iter().zip(want) {
@@ -2542,7 +2558,7 @@ mod tests {
                 "ops": [{"name": "n", "inputs": ids, "output": n, "out_shape": shape, "kind": op}],
             });
             let plan = parse_plan(&serde_json::to_vec(&plan).unwrap(), &[]).unwrap();
-            bits(&run_host_plan(plan, HashMap::new(), inputs)[0].data)
+            bits(&run_host_plan(plan, HashMap::new(), inputs).unwrap()[0].data)
         };
 
         let sigmoid_x = floats(&[0x3f78_3db8, 0xc017_a5b0, 0xc03a_0f51]);
@@ -2613,6 +2629,120 @@ mod tests {
         assert_eq!(
             fused(&sigmoid_x, PackFusedAct::Silu),
             [0x3f33_fd3d, 0xbe4f_8635, 0xbe1a_347b]
+        );
+    }
+
+    /// Shape in the plan and number of values in the pack.
+    type Constant<'a> = (&'a [usize], usize);
+
+    /// Runs `op` on constants.
+    fn run_on_constants(
+        op: serde_json::Value,
+        constants: &[Constant],
+        out_shape: &[usize],
+    ) -> Result<Vec<usize>> {
+        let n = constants.len();
+        let mut ops: Vec<_> = constants
+            .iter()
+            .enumerate()
+            .map(|(i, (shape, _))| {
+                serde_json::json!({
+                    "name": format!("c{i}"), "inputs": [], "output": i, "out_shape": shape,
+                    "kind": {"op": "host_constant", "tensor": format!("c{i}"), "shape": shape},
+                })
+            })
+            .collect();
+        ops.push(serde_json::json!({
+            "name": "n", "inputs": (0..n).collect::<Vec<_>>(), "output": n,
+            "out_shape": out_shape, "kind": op,
+        }));
+        let plan = serde_json::json!({
+            "version": 3, "model_name": "m", "inputs": [],
+            "outputs": [{"vid": n, "name": "y", "shape": out_shape}],
+            "num_values": n + 1, "value_shapes": vec![out_shape; n + 1], "npu_subgraphs": 0,
+            "host_ops": n + 1, "npu_macs": 0, "total_macs": 0, "ops": ops,
+        });
+        let plan = parse_plan(
+            &serde_json::to_vec(&plan).unwrap(),
+            &["onnx_plan_v3".into()],
+        )?;
+        let data = constants.iter().enumerate();
+        let data = data.map(|(i, &(_, len))| (format!("c{i}"), vec![1.0; len]));
+        run_host_plan(plan, data.collect(), &[]).map(|mut out| out.remove(0).shape)
+    }
+
+    #[test]
+    fn shapes_that_do_not_fit_the_data_are_refused() {
+        let op = |name: &str| serde_json::json!({"op": name});
+        let binary = [
+            op("host_add"),
+            op("host_sub"),
+            op("host_mul"),
+            op("host_div"),
+            op("host_pow"),
+            serde_json::json!({"op": "host_binary", "func": "max"}),
+        ];
+        let huge = 1usize << 32;
+        for op in &binary {
+            let run = |a: Constant, b: Constant, out: &[usize]| {
+                run_on_constants(op.clone(), &[a, b], out)
+            };
+            assert_eq!(run((&[2, 3], 6), (&[3], 3), &[2, 3]).unwrap(), [2, 3]);
+            assert_eq!(run((&[2, 1], 2), (&[], 1), &[2, 1]).unwrap(), [2, 1]);
+            assert_eq!(run((&[0, 1], 0), (&[1, 3], 3), &[0, 3]).unwrap(), [0, 3]);
+            // More or fewer values than the shape has, also where the product wraps.
+            for (shape, len) in [
+                (&[2, 3][..], 5),
+                (&[2, 3], 7),
+                (&[2, 3], 1),
+                (&[huge, huge], 0),
+            ] {
+                assert!(
+                    run((shape, len), (&[3], 3), &[2, 3]).is_err(),
+                    "{op} {shape:?}"
+                );
+                assert!(
+                    run((&[3], 3), (shape, len), &[2, 3]).is_err(),
+                    "{op} {shape:?}"
+                );
+            }
+            // Shapes that can't be broadcast, and a result far larger than the inputs.
+            assert!(run((&[2, 3], 6), (&[2, 2], 4), &[2, 3]).is_err());
+            assert!(run((&[2, 0], 0), (&[2, 3], 6), &[2, 3]).is_err());
+            let long = 1usize << 16;
+            assert!(run((&[long, 1], long), (&[1, long], long), &[long, long]).is_err());
+        }
+
+        let pick = |c: Constant, x: Constant, y: Constant| {
+            run_on_constants(op("host_where"), &[c, x, y], &[2, 3])
+        };
+        assert_eq!(pick((&[2, 1], 2), (&[3], 3), (&[], 1)).unwrap(), [2, 3]);
+        assert!(pick((&[2, 3], 5), (&[3], 3), (&[3], 3)).is_err());
+        assert!(pick((&[2, 1], 2), (&[2], 2), (&[3], 3)).is_err());
+
+        let expand = |x: Constant, out: &[usize]| run_on_constants(op("host_expand"), &[x], out);
+        assert_eq!(expand((&[2, 1], 2), &[4, 2, 3]).unwrap(), [4, 2, 3]);
+        assert!(expand((&[2, 3], 5), &[2, 3]).is_err());
+        assert!(expand((&[2, 3], 6), &[2, 2]).is_err());
+        assert!(expand((&[1, 2, 3], 6), &[2, 3]).is_err());
+
+        // Unary ops and Reshape pass the shape on.
+        for name in [
+            "host_relu",
+            "host_tanh",
+            "host_sigmoid",
+            "host_gelu",
+            "host_sqrt",
+        ] {
+            assert!(
+                run_on_constants(op(name), &[(&[2, 3], 5)], &[2, 3]).is_err(),
+                "{name}"
+            );
+        }
+        assert!(run_on_constants(op("host_reshape"), &[(&[2, 3], 6)], &[2, 4]).is_err());
+        assert_eq!(
+            run_on_constants(op("host_reshape"), &[(&[2, 3], 6)], &[3, 2]).unwrap(),
+            [3, 2]
         );
     }
 
