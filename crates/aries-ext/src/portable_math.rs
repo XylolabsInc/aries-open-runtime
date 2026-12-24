@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Portable IEEE-754 transcendentals (`expf`, `exp`, `lnf`, `tanhf`).
+//! Portable IEEE-754 transcendentals (`expf`, `exp`, `lnf`, `tanhf`, `powf`).
 //!
 //! Standard `f32::exp`, `f64::exp`, `f32::ln`, and `f32::tanh` delegate to the platform C `libm`,
 //! which differs by 1 ULP between `glibc` (Linux x86-64) and Apple `libSystem` (macOS arm64) on
@@ -16,6 +16,7 @@
 //! binary32 across all finite inputs; `portable_exp_f64` stays within 1 binary64 ULP across the
 //! full finite binary64 domain without FMA contraction; `portable_tanh_f32` is deterministic across
 //! hosts and stays within 1 ULP of exact `tanh(x)` (differing by 1 ULP on 22 inputs near zero).
+//! `pack-onnx` uses these functions and `portable_pow_f32` for the same reason.
 
 #![forbid(unsafe_code)]
 
@@ -683,6 +684,17 @@ pub(crate) fn portable_tanh_f32(x: f32) -> f32 {
     out as f32
 }
 
+/// Deterministic, cross-platform `powf(x, y)`, computed in binary64 by the `libm` crate and rounded
+/// once.
+#[inline]
+pub(crate) fn portable_pow_f32(x: f32, y: f32) -> f32 {
+    if y == 2.0 {
+        // The same bits, much faster.
+        return x * x;
+    }
+    libm::pow(f64::from(x), f64::from(y)) as f32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -918,6 +930,37 @@ mod tests {
                 pos.to_bits(),
                 ref_f32.to_bits()
             );
+        }
+    }
+
+    #[test]
+    fn portable_pow_f32_edge_cases_and_squares() {
+        let (inf, nan) = (f32::INFINITY, f32::NAN);
+        for (x, y, want) in [
+            (0.0, 0.0, 1.0),
+            (nan, 0.0, 1.0),
+            (1.0, nan, 1.0),
+            (-0.0, 2.0, 0.0),
+            (-0.0, 3.0, -0.0),
+            (-0.0, -1.0, -inf),
+            (-0.0, 0.5, 0.0),
+            (-inf, 0.5, inf),
+            (-2.0, 3.0, -8.0),
+            (-1.0, inf, 1.0),
+            (0.5, -inf, inf),
+            (1e30, 2.0, inf),
+            (1e-30, 2.0, 0.0),
+        ] {
+            let got = portable_pow_f32(x, y);
+            assert_eq!(got.to_bits(), f32::to_bits(want), "pow({x}, {y}) = {got}");
+        }
+        assert!(portable_pow_f32(-2.0, 0.5).is_nan());
+        assert!(portable_pow_f32(nan, 2.0).is_nan());
+        // Every 9973rd binary32 value, subnormal results included.
+        for x in (0..=u32::MAX).step_by(9973).map(f32::from_bits) {
+            let want = libm::pow(f64::from(x), 2.0) as f32;
+            let got = portable_pow_f32(x, 2.0);
+            assert!(got.to_bits() == want.to_bits() || x.is_nan(), "{x}^2");
         }
     }
 }

@@ -30,6 +30,7 @@ use crate::pack_llm::{
     BankAllocator, PackBackend, PackLlmOptions, ShardedProj, SharedIoArena, load_sharded_proj,
     open_mock_device, pack_batched_arena_requirements, run_sharded_proj, run_sharded_proj_batched,
 };
+use crate::portable_math::{portable_exp_f32, portable_pow_f32, portable_tanh_f32};
 
 /// Config entry name inside `.mxqpack` carrying the serialized [`OnnxPackPlan`].
 pub const ONNX_PACK_PLAN_ENTRY: &str = "onnx_pack_plan.json";
@@ -907,9 +908,9 @@ fn apply_fused_act(v: f32, act: PackFusedAct) -> f32 {
         PackFusedAct::Clip { min, max } => v.clamp(min, max),
         PackFusedAct::Gelu => {
             let c = (2.0f32 / std::f32::consts::PI).sqrt();
-            0.5 * v * (1.0 + (c * (v + 0.044_715 * v * v * v)).tanh())
+            0.5 * v * (1.0 + portable_tanh_f32(c * (v + 0.044_715 * v * v * v)))
         }
-        PackFusedAct::Silu => v / (1.0 + (-v).exp()),
+        PackFusedAct::Silu => v / (1.0 + portable_exp_f32(-v)),
     }
 }
 
@@ -1632,7 +1633,13 @@ fn eval_host_op(
                 data: x
                     .data
                     .iter()
-                    .map(|&v| if v >= 0.0 { v } else { alpha * (v.exp() - 1.0) })
+                    .map(|&v| {
+                        if v >= 0.0 {
+                            v
+                        } else {
+                            alpha * (portable_exp_f32(v) - 1.0)
+                        }
+                    })
                     .collect(),
             })
         }
@@ -1640,14 +1647,18 @@ fn eval_host_op(
             let x = get(0)?;
             Ok(HostTensor {
                 shape: x.shape.clone(),
-                data: x.data.iter().map(|&v| v.tanh()).collect(),
+                data: x.data.iter().map(|&v| portable_tanh_f32(v)).collect(),
             })
         }
         OnnxPackOpKind::HostSigmoid => {
             let x = get(0)?;
             Ok(HostTensor {
                 shape: x.shape.clone(),
-                data: x.data.iter().map(|&v| 1.0 / (1.0 + (-v).exp())).collect(),
+                data: x
+                    .data
+                    .iter()
+                    .map(|&v| 1.0 / (1.0 + portable_exp_f32(-v)))
+                    .collect(),
             })
         }
         OnnxPackOpKind::HostSoftmax { axis } => eval_softmax(get(0)?, *axis),
@@ -1656,7 +1667,7 @@ fn eval_host_op(
         OnnxPackOpKind::HostSub => eval_binary(get(0)?, get(1)?, |a, b| a - b),
         OnnxPackOpKind::HostMul => eval_binary(get(0)?, get(1)?, |a, b| a * b),
         OnnxPackOpKind::HostDiv => eval_binary(get(0)?, get(1)?, |a, b| a / b),
-        OnnxPackOpKind::HostPow => eval_binary(get(0)?, get(1)?, |a, b| a.powf(b)),
+        OnnxPackOpKind::HostPow => eval_binary(get(0)?, get(1)?, portable_pow_f32),
         OnnxPackOpKind::HostSqrt => {
             let x = get(0)?;
             Ok(HostTensor {
@@ -2066,7 +2077,7 @@ fn eval_softmax(x: &HostTensor, axis: i32) -> Result<HostTensor> {
             }
             let mut sum = 0.0f32;
             for d in 0..dim {
-                let e = (x.data[(o * dim + d) * inner + inn] - mx).exp();
+                let e = portable_exp_f32(x.data[(o * dim + d) * inner + inn] - mx);
                 out[(o * dim + d) * inner + inn] = e;
                 sum += e;
             }
@@ -2508,6 +2519,101 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The inputs are values where `expf`, `tanhf` or `powf` of glibc 2.39 round differently, and
+    /// the expected bits were computed with exact arithmetic.
+    #[test]
+    fn host_math_does_not_depend_on_the_c_library() {
+        let bits = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        let floats = |v: &[u32]| v.iter().map(|&v| f32::from_bits(v)).collect::<Vec<_>>();
+        let run = |op: serde_json::Value, inputs: &[&[f32]], shape: &[usize]| {
+            let n = inputs.len();
+            let ids: Vec<usize> = (0..n).collect();
+            let ios: Vec<_> = ids
+                .iter()
+                .map(|i| serde_json::json!({"vid": i, "name": format!("x{i}"), "shape": shape}))
+                .collect();
+            let plan = serde_json::json!({
+                "version": 1, "model_name": "m", "inputs": ios,
+                "outputs": [{"vid": n, "name": "y", "shape": shape}],
+                "num_values": n + 1, "value_shapes": vec![shape; n + 1], "npu_subgraphs": 0,
+                "host_ops": 1, "npu_macs": 0, "total_macs": 0,
+                "ops": [{"name": "n", "inputs": ids, "output": n, "out_shape": shape, "kind": op}],
+            });
+            let plan = parse_plan(&serde_json::to_vec(&plan).unwrap(), &[]).unwrap();
+            bits(&run_host_plan(plan, HashMap::new(), inputs)[0].data)
+        };
+
+        let sigmoid_x = floats(&[0x3f78_3db8, 0xc017_a5b0, 0xc03a_0f51]);
+        for (op, x, want) in [
+            (
+                serde_json::json!({"op": "host_tanh"}),
+                floats(&[0x3f35_4cd8, 0xbe2b_3270, 0x3ebf_6750]),
+                [0x3f1c_0b6b, 0xbe29_9ea0, 0x3eb6_f57c],
+            ),
+            (
+                serde_json::json!({"op": "host_sigmoid"}),
+                sigmoid_x.clone(),
+                [0x3f39_9d68, 0x3daf_29ef, 0x3d54_2bc0],
+            ),
+            (
+                serde_json::json!({"op": "host_elu", "alpha": 1.0}),
+                floats(&[0xc005_81b4, 0xbf22_db88, 0xbeea_6fc0]),
+                [0xbf60_35e4, 0xbef0_fcfc, 0xbebc_191c],
+            ),
+        ] {
+            assert_eq!(run(op.clone(), &[&x], &[3]), want, "{op}");
+        }
+
+        let softmax = serde_json::json!({"op": "host_softmax", "axis": 1});
+        let x = floats(&[0, 0xbead_7980, 0, 0xc020_870a, 0, 0xbfad_b629]);
+        let want = [
+            0x3f15_7ab0,
+            0x3ed5_0aa2,
+            0x3f6c_ba4b,
+            0x3d9a_2da7,
+            0x3f4b_9839,
+            0x3e51_9f1b,
+        ];
+        assert_eq!(run(softmax, &[&x], &[3, 2]), want);
+
+        for (y, x, want) in [
+            (
+                2.0f32,
+                [0xbea0_8800, 0x3e05_0800, 0xc022_e1de],
+                [0x3dc9_5490, 0x3c8a_42a0, 0x40cf_4548],
+            ),
+            (
+                0.5,
+                [0x3faf_a014, 0x3f46_dce0, 0x3fba_2770],
+                [0x3f95_eef6, 0x3f61_a144, 0x3f9a_5cbf],
+            ),
+            (
+                2.2,
+                [0x3f45_2960, 0x3ff5_c994, 0x4025_bb14],
+                [0x3f10_1e78, 0x4086_6fe8, 0x4101_c7ed],
+            ),
+        ] {
+            let pow = serde_json::json!({"op": "host_pow"});
+            assert_eq!(run(pow, &[&floats(&x), &[y; 3]], &[3]), want, "pow {y}");
+        }
+
+        let fused = |x: &[f32], act| {
+            let y: Vec<f32> = x.iter().map(|&v| apply_fused_act(v, act)).collect();
+            bits(&y)
+        };
+        assert_eq!(
+            fused(
+                &floats(&[0xbf00_65c8, 0x3f6a_33e8, 0xbf55_fef8]),
+                PackFusedAct::Gelu
+            ),
+            [0xbe1e_32f4, 0x3f3f_fbc6, 0xbe2c_a9ec]
+        );
+        assert_eq!(
+            fused(&sigmoid_x, PackFusedAct::Silu),
+            [0x3f33_fd3d, 0xbe4f_8635, 0xbe1a_347b]
+        );
     }
 
     #[test]
