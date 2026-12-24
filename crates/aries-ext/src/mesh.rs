@@ -6,11 +6,10 @@
 
 use std::sync::Arc;
 
-use aries_ioctl::{AriesDevice, MockDevice};
-use aries_rt::{DdrAllocation, DdrKeepSwitch};
+use aries_ioctl::{ARIES_DRAM_BASE_ADDR, AriesDevice, MockDevice};
 use serde::{Deserialize, Serialize};
 
-use crate::error::{ExtRuntimeError, Result, guard_staged_dma};
+use crate::error::{ExtRuntimeError, Result};
 use crate::schema::{CollectiveOp, MeshCollectiveSpec, XyloMesh};
 
 pub const MAX_MESH_CARDS: u32 = 8;
@@ -117,6 +116,23 @@ pub struct MeshCoordinator {
     devices: Vec<Arc<dyn AriesDevice>>,
 }
 
+/// Buffers used by a mesh collective.
+pub enum MeshCollectiveInput<'a> {
+    /// Host shards for all-reduce and all-gather.
+    HostShards(&'a [Vec<f32>]),
+    /// Caller-owned DDR ranges for SendRecv. The spec gives the length.
+    Ddr { src_addr: u64, dst_addr: u64 },
+}
+
+fn ddr_capacity(dev: &dyn AriesDevice) -> Result<(u64, u64)> {
+    if let Some(info) = dev.fast_info()? {
+        Ok((info.ddr_total_bytes, info.ddr_free_bytes))
+    } else {
+        let total = u64::from(dev.driver_info()?.dram_gb) * 1024 * 1024 * 1024;
+        Ok((total, total))
+    }
+}
+
 impl MeshCoordinator {
     pub fn new(spec: &XyloMesh, devices: Vec<Arc<dyn AriesDevice>>) -> Result<Self> {
         let plan = MeshPlan::from_spec(spec)?;
@@ -151,13 +167,8 @@ impl MeshCoordinator {
     pub fn card_ddr_summary(&self) -> Result<Vec<(usize, u64, u64)>> {
         let mut out = Vec::with_capacity(self.devices.len());
         for (idx, dev) in self.devices.iter().enumerate() {
-            if let Some(fi) = dev.fast_info()? {
-                out.push((idx, fi.ddr_total_bytes, fi.ddr_free_bytes));
-            } else {
-                let info = dev.driver_info()?;
-                let total = u64::from(info.dram_gb) * 1024 * 1024 * 1024;
-                out.push((idx, total, total));
-            }
+            let (total, free) = ddr_capacity(dev.as_ref())?;
+            out.push((idx, total, free));
         }
         Ok(out)
     }
@@ -198,46 +209,65 @@ impl MeshCoordinator {
         Ok(out)
     }
 
-    /// Transfer an FP32 activation buffer from `src_card` to `dst_card` (staging via NPU DDR
-    /// round-trip on the destination device to mirror host-mediated PCIe P2P transfer).
-    pub fn send_recv(&self, src_card: usize, dst_card: usize, payload: &[f32]) -> Result<Vec<f32>> {
+    /// Copy bytes between caller-owned DDR ranges through a single host staging buffer.
+    /// After an error the destination range may be partly written. Keep both ranges allocated if the
+    /// call panics or returns an `ExtRuntimeError::Ioctl` whose `dma_uncertain()` is true, because a
+    /// transfer may still be running.
+    pub fn send_recv(
+        &self,
+        src_card: usize,
+        dst_card: usize,
+        src_addr: u64,
+        dst_addr: u64,
+        byte_len: usize,
+    ) -> Result<()> {
         if src_card >= self.devices.len() || dst_card >= self.devices.len() {
             return Err(ExtRuntimeError::InvalidMesh(format!(
                 "send_recv card index out of range: src={src_card}, dst={dst_card}, cards={}",
                 self.devices.len()
             )));
         }
-        if payload.is_empty() {
-            return Ok(Vec::new());
+        let src = &self.devices[src_card];
+        let dst = &self.devices[dst_card];
+        if Arc::ptr_eq(src, dst) {
+            return Err(ExtRuntimeError::InvalidMesh(
+                "send_recv requires two different devices".into(),
+            ));
         }
-        let byte_len = payload.len() * 4;
-        let mut raw = Vec::with_capacity(byte_len);
-        for &v in payload {
-            raw.extend_from_slice(&v.to_le_bytes());
+        if byte_len == 0 {
+            return Err(ExtRuntimeError::InvalidMesh(
+                "send_recv needs a positive byte length".into(),
+            ));
         }
-        let dst_dev = &self.devices[dst_card];
-        let mut region = DdrAllocation::alloc(dst_dev.clone(), byte_len as u64, 12, None)?;
-        let addr = region.phy_addr();
-        let keep = DdrKeepSwitch::new();
-        region.attach_keep_switch(keep.clone());
-        guard_staged_dma(&keep, || -> Result<Vec<f32>> {
-            dst_dev.dma_write(addr, &raw)?;
-            let mut back = vec![0u8; byte_len];
-            dst_dev.dma_read(addr, &mut back)?;
-            let mut out = Vec::with_capacity(payload.len());
-            for ch in back.as_chunks::<4>().0 {
-                out.push(f32::from_le_bytes(*ch));
+        for (dev, addr) in [(src, src_addr), (dst, dst_addr)] {
+            let (capacity, _) = ddr_capacity(dev.as_ref())?;
+            if addr
+                .checked_sub(ARIES_DRAM_BASE_ADDR)
+                .and_then(|offset| offset.checked_add(byte_len as u64))
+                .is_none_or(|end| end > capacity)
+            {
+                return Err(ExtRuntimeError::InvalidMesh(format!(
+                    "send_recv range at {addr:#x} for {byte_len} bytes exceeds device DDR"
+                )));
             }
-            Ok(out)
-        })
+        }
+        let mut raw = Vec::new();
+        raw.try_reserve_exact(byte_len).map_err(|e| {
+            ExtRuntimeError::InvalidMesh(format!("send_recv cannot stage {byte_len} bytes: {e}"))
+        })?;
+        raw.resize(byte_len, 0);
+        src.dma_read(src_addr, &mut raw)?;
+        dst.dma_write(dst_addr, &raw)?;
+        Ok(())
     }
 
-    /// Execute a declared `MeshCollectiveSpec` over per-card shard vectors.
+    /// Execute a collective. Host collectives return their output and SendRecv writes to DDR.
+    /// For SendRecv, [`Self::send_recv`] says when the caller must keep its DDR ranges.
     pub fn execute_collective(
         &self,
         spec: &MeshCollectiveSpec,
-        shards: &[Vec<f32>],
-    ) -> Result<Vec<f32>> {
+        input: MeshCollectiveInput<'_>,
+    ) -> Result<Option<Vec<f32>>> {
         for &c in &spec.participating_cards {
             if c >= self.plan.cards {
                 return Err(ExtRuntimeError::InvalidMesh(format!(
@@ -246,23 +276,37 @@ impl MeshCoordinator {
                 )));
             }
         }
-        match spec.op {
-            CollectiveOp::AllReduceSum => self.all_reduce_sum(shards),
-            CollectiveOp::AllReduceAvg => self.all_reduce_avg(shards),
-            CollectiveOp::AllGather => self.all_gather(shards),
-            CollectiveOp::SendRecv => {
-                if spec.participating_cards.len() != 2 || shards.is_empty() {
+        match (spec.op, input) {
+            (CollectiveOp::AllReduceSum, MeshCollectiveInput::HostShards(shards)) => {
+                self.all_reduce_sum(shards).map(Some)
+            }
+            (CollectiveOp::AllReduceAvg, MeshCollectiveInput::HostShards(shards)) => {
+                self.all_reduce_avg(shards).map(Some)
+            }
+            (CollectiveOp::AllGather, MeshCollectiveInput::HostShards(shards)) => {
+                self.all_gather(shards).map(Some)
+            }
+            (CollectiveOp::SendRecv, MeshCollectiveInput::Ddr { src_addr, dst_addr }) => {
+                let &[src, dst] = spec.participating_cards.as_slice() else {
                     return Err(ExtRuntimeError::InvalidMesh(format!(
-                        "SendRecv '{}' requires [src, dst] participating_cards and >= 1 payload",
+                        "SendRecv '{}' requires [src, dst] participating_cards",
                         spec.stage_name
                     )));
-                }
-                self.send_recv(
-                    spec.participating_cards[0] as usize,
-                    spec.participating_cards[1] as usize,
-                    &shards[0],
-                )
+                };
+                let byte_len = spec
+                    .tensor_elements
+                    .checked_mul(u64::from(spec.dtype_bytes))
+                    .and_then(|len| usize::try_from(len).ok())
+                    .ok_or_else(|| {
+                        ExtRuntimeError::InvalidMesh("SendRecv byte length overflows".into())
+                    })?;
+                self.send_recv(src as usize, dst as usize, src_addr, dst_addr, byte_len)?;
+                Ok(None)
             }
+            _ => Err(ExtRuntimeError::InvalidMesh(format!(
+                "collective '{}' received the wrong buffer type",
+                spec.stage_name
+            ))),
         }
     }
 
@@ -285,8 +329,9 @@ impl MeshCoordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aries_rt::DdrAllocation;
 
-    fn assert_mesh_dma_fault(completed: usize) {
+    fn coordinator(devices: Vec<Arc<dyn AriesDevice>>) -> MeshCoordinator {
         let spec = XyloMesh {
             cards: 2,
             tp: 1,
@@ -295,37 +340,123 @@ mod tests {
             collectives: Vec::new(),
             per_card_budgets: Vec::new(),
         };
+        MeshCoordinator::new(&spec, devices).unwrap()
+    }
+
+    fn pair() -> (MeshCoordinator, Arc<MockDevice>, Arc<MockDevice>) {
+        let src = Arc::new(MockDevice::new());
+        let dst = Arc::new(MockDevice::new());
+        (coordinator(vec![src.clone(), dst.clone()]), src, dst)
+    }
+
+    #[test]
+    fn send_recv_copies_an_unaligned_byte_range_between_cards() {
+        let (mesh, src, dst) = pair();
+        let a = DdrAllocation::alloc(src.clone(), 8, 12, None).unwrap();
+        let b = DdrAllocation::alloc(dst.clone(), 8, 12, None).unwrap();
+        let data = [1, 2, 3, 4, 5, 6, 7, 8];
+        src.dma_write(a.phy_addr(), &data).unwrap();
+        dst.dma_write(b.phy_addr(), &[0xca; 8]).unwrap();
+        mesh.send_recv(0, 1, a.phy_addr() + 1, b.phy_addr() + 3, 5)
+            .unwrap();
+        let mut readback = [0; 8];
+        dst.dma_read(b.phy_addr(), &mut readback).unwrap();
+        assert_eq!(readback, [0xca, 0xca, 0xca, 2, 3, 4, 5, 6]);
+        src.dma_read(a.phy_addr(), &mut readback).unwrap();
+        assert_eq!(readback, data);
+        assert_eq!(src.stats().ddr_alloc_count, 1);
+        assert_eq!(dst.stats().ddr_alloc_count, 1);
+    }
+
+    /// A transfer that fails, confirmed or not, reports which, and the copy stops there.
+    fn assert_dma_fault(on_source: bool) {
         for uncertain in [false, true] {
+            let src = Arc::new(MockDevice::with_strict_dma());
             let dst = Arc::new(MockDevice::with_strict_dma());
-            let mesh = MeshCoordinator::new(&spec, vec![Arc::new(MockDevice::new()), dst.clone()])
-                .unwrap();
+            let mesh = coordinator(vec![src.clone(), dst.clone()]);
+            let a = DdrAllocation::alloc(src.clone(), 8, 12, None).unwrap();
+            let b = DdrAllocation::alloc(dst.clone(), 8, 12, None).unwrap();
+            src.dma_write(a.phy_addr(), &[7; 8]).unwrap();
+            let faulty = if on_source { &src } else { &dst };
             if uncertain {
-                dst.fail_dma_stop_after(completed);
+                faulty.fail_next_dma_stop();
             } else {
-                dst.timeout_dma_after(completed);
+                faulty.timeout_next_dma();
             }
-            let err = mesh.send_recv(0, 1, &[1.5, 2.0]).unwrap_err();
+            let err = mesh
+                .send_recv(0, 1, a.phy_addr(), b.phy_addr(), 8)
+                .unwrap_err();
             assert!(matches!(&err, ExtRuntimeError::Ioctl(e) if e.dma_uncertain() == uncertain));
-            let stats = dst.stats();
-            assert_eq!(stats.dma_writes, completed as u64);
-            assert_eq!(stats.dma_reads, 0);
-            assert_eq!(stats.dma_inflight, usize::from(uncertain));
-            assert_eq!(
-                stats.dma_host_releases,
-                completed as u64 + u64::from(!uncertain)
-            );
-            assert_eq!(dst.ddr_free_attempts(), u64::from(!uncertain));
-            assert_eq!(stats.ddr_free_count, u64::from(!uncertain));
+            assert_eq!(dst.stats().dma_writes, 0);
+            assert_eq!(faulty.stats().dma_inflight, usize::from(uncertain));
+            // The ranges belong to the caller, so the copy never frees them.
+            assert_eq!(src.ddr_free_attempts() + dst.ddr_free_attempts(), 0);
+            if uncertain {
+                // The caller keeps both ranges, because the transfer may still run.
+                std::mem::forget((a, b));
+            }
         }
     }
 
     #[test]
-    fn dma_fault_mesh_write() {
-        assert_mesh_dma_fault(0);
+    fn dma_fault_mesh_read() {
+        assert_dma_fault(true);
     }
 
     #[test]
-    fn dma_fault_mesh_read() {
-        assert_mesh_dma_fault(1);
+    fn dma_fault_mesh_write() {
+        assert_dma_fault(false);
+    }
+
+    #[test]
+    fn send_recv_rejects_bad_ranges_and_propagates_dma_failures() {
+        let (mesh, src, dst) = pair();
+        let a = DdrAllocation::alloc(src.clone(), 8, 12, None).unwrap();
+        let b = DdrAllocation::alloc(dst.clone(), 8, 12, None).unwrap();
+        let (a_addr, b_addr) = (a.phy_addr(), b.phy_addr());
+        for args in [
+            (0, 0, a_addr, b_addr, 8),
+            (0, 2, a_addr, b_addr, 8),
+            (0, 1, a_addr, b_addr, 0),
+            (0, 1, a_addr, b_addr, usize::MAX),
+            (0, 1, 0, b_addr, 8),
+            (0, 1, a_addr, u64::MAX, 8),
+        ] {
+            let (s, d, a, b, len) = args;
+            assert!(mesh.send_recv(s, d, a, b, len).is_err());
+        }
+        let oversized = MeshCollectiveSpec {
+            stage_name: "oversized".into(),
+            op: CollectiveOp::SendRecv,
+            participating_cards: vec![0, 1],
+            tensor_elements: u64::MAX,
+            dtype_bytes: 4,
+        };
+        assert!(
+            mesh.execute_collective(
+                &oversized,
+                MeshCollectiveInput::Ddr {
+                    src_addr: a_addr,
+                    dst_addr: b_addr,
+                }
+            )
+            .is_err()
+        );
+        src.dma_write(a_addr, &[7; 8]).unwrap();
+        dst.dma_write(b_addr, &[42; 8]).unwrap();
+        src.set_dma_limits(65536, 65536, Some(0), 0).unwrap();
+        assert!(mesh.send_recv(0, 1, a_addr, b_addr, 8).is_err());
+        let mut sent = [0; 8];
+        dst.dma_read(b_addr, &mut sent).unwrap();
+        assert_eq!(sent, [42; 8]);
+        src.set_dma_limits(65536, 65536, None, 0).unwrap();
+        dst.set_dma_limits(65536, 65536, Some(0), 0).unwrap();
+        assert!(mesh.send_recv(0, 1, a_addr, b_addr, 8).is_err());
+        drop((a, b));
+        for dev in [src, dst] {
+            assert_eq!(dev.active_ddr_allocations(), 0);
+            assert_eq!(dev.stats().ddr_alloc_count, 1);
+            assert_eq!(dev.stats().dma_pin_count, dev.stats().dma_unpin_count);
+        }
     }
 }

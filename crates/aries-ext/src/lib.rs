@@ -55,7 +55,7 @@ pub use dyn_params::{DynParamValues, DynParamWriter};
 pub use error::{ExtRuntimeError, Result};
 pub use expert_cache::{ExpertCacheManager, ExpertCacheStats, ExpertResidency};
 pub use file_sums::{FILE_SUMS, FileSums};
-pub use mesh::{CardPartition, MAX_MESH_CARDS, MeshCoordinator, MeshPlan};
+pub use mesh::{CardPartition, MAX_MESH_CARDS, MeshCollectiveInput, MeshCoordinator, MeshPlan};
 pub use mma::{
     extract_xylo_ext_from_archive, extract_xylo_ext_from_bytes, extract_xylo_ext_from_file,
 };
@@ -873,10 +873,13 @@ mod tests {
         let sum = coord
             .execute_collective(
                 &spec.collectives[0],
-                &[vec![1.0, 2.0, 3.0, 4.0], vec![10.0, 20.0, 30.0, 40.0]],
+                MeshCollectiveInput::HostShards(&[
+                    vec![1.0, 2.0, 3.0, 4.0],
+                    vec![10.0, 20.0, 30.0, 40.0],
+                ]),
             )
             .expect("all_reduce_sum");
-        assert_eq!(sum, vec![11.0, 22.0, 33.0, 44.0]);
+        assert_eq!(sum, Some(vec![11.0, 22.0, 33.0, 44.0]));
 
         let avg = coord
             .all_reduce_avg(&[vec![2.0, 4.0], vec![6.0, 8.0]])
@@ -888,10 +891,26 @@ mod tests {
             .expect("all_gather");
         assert_eq!(gathered, vec![1.0, 2.0, 3.0, 4.0]);
 
-        let sent = coord
-            .execute_collective(&spec.collectives[1], &[vec![1.5, -2.5, 3.25, 0.0]])
-            .expect("send_recv");
-        assert_eq!(sent, vec![1.5, -2.5, 3.25, 0.0]);
+        let src = &coord.devices()[0];
+        let dst = &coord.devices()[2];
+        let src_ddr = aries_rt::DdrAllocation::alloc(src.clone(), 16, 12, None).unwrap();
+        let dst_ddr = aries_rt::DdrAllocation::alloc(dst.clone(), 16, 12, None).unwrap();
+        let (src_addr, dst_addr) = (src_ddr.phy_addr(), dst_ddr.phy_addr());
+        let expected = [1.5f32, -2.5, 3.25, 0.0].map(f32::to_le_bytes).concat();
+        src.dma_write(src_addr, &expected).unwrap();
+        dst.dma_write(dst_addr, &[0xa5; 16]).unwrap();
+        assert_eq!(
+            coord
+                .execute_collective(
+                    &spec.collectives[1],
+                    MeshCollectiveInput::Ddr { src_addr, dst_addr },
+                )
+                .expect("send_recv"),
+            None
+        );
+        let mut arrived = [0; 16];
+        dst.dma_read(dst_addr, &mut arrived).unwrap();
+        assert_eq!(arrived.as_slice(), expected);
 
         let tp_out = coord
             .execute_tp_step(
