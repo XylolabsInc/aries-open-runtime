@@ -1756,8 +1756,8 @@ const MAX_FAILED_EXACT_PINS: usize = 64;
 const MAX_BANK_RESIDENT_BYTES: u64 = 56 * 1024 * 1024;
 /// Per-bank resident cap for packs built before the compiler adopted the 56 MiB budget
 /// (2026-12-18). Their 4-core bundles keep a quarter of `lm_head` in one bank (63-150 MiB); they
-/// ran on silicon with runtimes f632dec1 and 3713242b, before c563126 added the cap. 512 MiB is
-/// about 3.4x the largest listed shard (Qwen3-8B `lm_head_s0`, 149 MiB).
+/// ran on silicon before the cap was added. 512 MiB is about 3.4x the largest listed shard
+/// (Qwen3-8B `lm_head_s0`, 149 MiB).
 const LEGACY_BANK_RESIDENT_BYTES: u64 = 512 * 1024 * 1024;
 /// Setting this to `1` applies the legacy cap to any pack, for local bundles built before the budget.
 pub(crate) const LEGACY_BANK_SPAN_ENV: &str = "ARIES_ALLOW_LEGACY_BANK_SPAN";
@@ -15312,7 +15312,7 @@ pub(crate) mod tests {
             &mut 0,
         )
         .unwrap();
-        // Captured from the same projection on origin/main at ab0af09.
+        // Captured from the same projection on main.
         assert_eq!(
             output.map(f32::to_bits),
             [0x413c_f9db, 0xc072_e149, 0x40ac_fdf4, 0xbfa9_ba5f],
@@ -15412,7 +15412,7 @@ pub(crate) mod tests {
         }
     }
 
-    // Decode one token row using the grouped Q8 layout from main at 2f87b3b1.
+    // Decode one token row using the grouped Q8 layout.
     fn grouped_q8_row(
         data: &[u8],
         scales: &[f32],
@@ -22192,9 +22192,8 @@ pub(crate) mod tests {
         assert!(defaults.dispatch_trace.is_none());
         let (logits, ids, events) = capture_dispatch_run(&pack, defaults);
 
-        // Captured with capture_dispatch_run on QuietBox at fd4c1272abfd6a43e006ed08c5e2ae3c960d7604,
-        // main before --dispatch-trace, with this FaultDevice event log added to its tests.
-        // Earlier captures at d9037c0, a9df28a and 4422e36 have identical bytes.
+        // Captured with capture_dispatch_run before --dispatch-trace was added, with this
+        // FaultDevice event log in its tests.
         let expected = include_str!("pack_llm/fixtures/dispatch-main-fd4c127.jsonl");
         assert_eq!(events.len(), expected.lines().count());
         for (i, (actual, expected)) in events.iter().zip(expected.lines()).enumerate() {
