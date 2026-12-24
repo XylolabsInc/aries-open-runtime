@@ -27,109 +27,41 @@ builds for LLMs and ONNX graphs. The repository also has a C library
 Load only packs and model files from sources you trust: they contain
 instructions that the card runs.
 
-Without a card, `--mock` swaps in a software device that checks memory
+## Quickstart with agents
+
+```sh
+claude "Set up https://github.com/XylolabsInc/aries-open-runtime by following its docs/agent-quickstart.md"
+```
+
+Codex and other coding agents take the same text.
+
+## Slowstart for humans
+
+On Linux x86-64 you need only curl and tar. This installs `aries-rt` in `~/.local/bin` and runs its self-test on a software stand-in for the card:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/XylolabsInc/aries-open-runtime/main/scripts/install.sh | bash -s -- --prebuilt
+export PATH="$HOME/.local/bin:$PATH"
+aries-rt info --mock
+```
+
+The self-test ends with `ALL SELFTEST CHECKS PASSED.`, and `aries-rt info --mock` starts with:
+
+```text
+Backend:       mock-aries-mla100
+PCI ID:        209f:0000 (Gen4 x8, 16 GiB DDR)
+```
+
+With an MLA100, install [aries-open-driver](https://github.com/XylolabsInc/aries-open-driver) and check the card with `aries-rt info`. Then clone this repository and [run a model](#run-a-model). One program can use the card at a time.
+
+On macOS, or to build it yourself, install Rust 1.89 or newer and a C compiler, clone this repository, run `./scripts/install.sh` in it and add `~/.local/bin` to `PATH` as above. [docs/README.md](https://github.com/XylolabsInc/aries-open-runtime/blob/main/docs/README.md) indexes the reference pages.
+
+## Without a card
+
+`--mock` swaps in a software device that checks memory
 placement, DMA and scheduling but does not compute real outputs, and
 `--cpu-sim` (on `pack-llm` and `pack-onnx`) computes the NPU's results exactly
 on the host CPU.
-
-## How to start with agents
-
-Start Claude Code, Codex, Antigravity or another coding agent in an empty folder and paste this:
-
-```text
-Set up https://github.com/XylolabsInc/aries-open-runtime for me.
-1. Read its README.md and AGENTS.md on GitHub first; the quickstart clones the repository itself.
-2. Run the prerequisite checks and tell me what is missing before you install anything.
-3. Follow "Quickstart (for agents)" in the README with the release it names.
-4. Run the smoke test. It should end with:
-   ALL SELFTEST CHECKS PASSED.
-5. Show me the real output, say whether it matches, and list what you installed and where.
-Ask me before you use sudo, install or load a driver, or open a card.
-```
-
-Then ask for what you need, for example:
-
-- "Download the Qwen3-1.7B pack and run one prompt on my MLA100."
-- "Record a Perfetto trace of a 64-token run and tell me where the time goes."
-
-The self-test uses a mock device. Running a model for real needs an MLA100 with aries-open-driver loaded, and the agent asks before it opens the card. While cloning a release, git may warn that the tag "is not a commit"; that is harmless. [AGENTS.md](AGENTS.md) has the rules for working on the code.
-
-## Quickstart (for agents)
-
-Prerequisites; the comment after each command is the expected result.
-
-```sh
-uname -sm                                     # Linux or Darwin; the card needs Linux
-rustc --version                               # rustc 1.89.0 or newer
-cc --version | head -n 1                      # any C compiler (builds the bundled zstd)
-df -Pk . | awk 'NR==2 {print ($4 >= 1048576) ? "disk-ok" : "need 1 GiB"}'  # disk-ok
-cat /sys/module/aries_open/version            # needs the device: the aries-open-driver version, e.g. 1.15.0-open2
-```
-
-Install the `v0.3.1` release. `Cargo.lock` pins every crate, and
-`install.sh` builds with `--locked`, so it stops if the lockfile is stale.
-
-```sh
-export CARGO_HOME="$(mktemp -d)"   # shared hosts only: one CARGO_HOME per job
-git clone --branch v0.3.1 --depth 1 https://github.com/XylolabsInc/aries-open-runtime.git
-cd aries-open-runtime
-./scripts/install.sh --prefix "$HOME/.local" --skip-test   # release build, about 4 min
-export PATH="$HOME/.local/bin:$PATH"
-```
-
-Other `install.sh` options: `--with-ffi` also installs `libaries_open_rt` and
-`aries_open_rt.h`; `--prebuilt --version v0.3.1` downloads the Linux x86-64
-release binary, checks it against `SHA256SUMS.txt` and needs no Rust. Without
-`--skip-test` the script ends by running the smoke test below.
-
-Smoke test, without a card:
-
-```sh
-aries-rt selftest --mock | tail -n 1
-```
-
-Expected output: `ALL SELFTEST CHECKS PASSED.` Two more checks:
-`aries-rt --version` prints `aries-rt 0.3.1` and the commit, and `aries-rt info --mock --json`
-contains `"backend": "mock-aries-mla100"`.
-
-Needs the device (Linux with
-[aries-open-driver](https://github.com/XylolabsInc/aries-open-driver) loaded):
-
-```sh
-fuser /dev/aries0                # no output; only one program can use the card at a time
-aries-rt info --json             # card identity, driver version and telemetry
-aries-rt selftest | tail -n 1    # ALL SELFTEST CHECKS PASSED.
-```
-
-Common failures:
-
-- `Missing cargo` from `install.sh` → install Rust with rustup, or use `--prebuilt` on Linux x86-64.
-- `failed to open /dev/aries0: device ioctl error: I/O error: No such file or directory (os error 2)` → no card or no driver; add `--mock`, or install aries-open-driver.
-- `failed to open /dev/aries0: device ioctl error: I/O error: Permission denied (os error 13)` → `sudo usermod -aG render "$USER"` and log in again.
-- `device not supported on this platform` or `Prebuilt tarballs ship for Linux x86_64 only.` on macOS → add `--mock`, and build from source instead of `--prebuilt`.
-- `failed to unpack package` ... `File exists (os error 17)` → another job shares this `CARGO_HOME`; give each job its own (first line of the install block).
-- `aries-rt not found. Run ./scripts/install.sh first.` from `run-hf.sh` → install, or set `ARIES_RT=/path/to/aries-rt`.
-
-Outputs:
-
-- `$PREFIX/bin/aries-rt` (default `~/.local/bin`); `--with-ffi` adds `$PREFIX/lib/libaries_open_rt.*` and `$PREFIX/include/aries_open_rt.h`.
-- The build tree in `target/release/`, or `$CARGO_TARGET_DIR/release/` (166 MB after a release build); crate sources in `$CARGO_HOME/registry`.
-- `run-hf.sh` downloads in `~/.cache/aries-open/<org>__<repo>/` (`ARIES_CACHE_DIR` or `--cache-dir` moves it).
-- `--prebuilt` downloads into a temporary `aries-rt-install.XXXXXX` directory and deletes it on exit.
-- Perfetto traces at the path given to `--profile`.
-
-### Slow start (for humans)
-
-`aries-rt` is one Rust binary, plus an optional C library. With `--mock` or
-`--cpu-sim` it runs without a card, so a laptop is enough to try it.
-
-1. Install Rust 1.89 or newer (rustup) and a C compiler. Cargo fetches the other dependencies at the versions in `Cargo.lock`.
-2. Run `./scripts/install.sh`. It builds `aries-rt`, copies it to `~/.local/bin` and runs the mock self-test. On Linux x86-64, `--prebuilt` downloads the release binary instead.
-3. To use a card, install [aries-open-driver](https://github.com/XylolabsInc/aries-open-driver) first, then run `aries-rt info`.
-4. [Run a model](#run-a-model) downloads a model from Hugging Face and runs it.
-
-[AGENTS.md](AGENTS.md) lists the test and lint commands; [docs/README.md](https://github.com/XylolabsInc/aries-open-runtime/blob/main/docs/README.md)
-indexes the reference pages.
 
 ## Run a model
 

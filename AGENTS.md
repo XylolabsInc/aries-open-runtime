@@ -3,7 +3,7 @@
 
 # AGENTS.md
 
-Guide for automated agents working in `aries-open-runtime`.
+Guide for automated agents working in `aries-open-runtime`. To install and try it, follow [docs/agent-quickstart.md](docs/agent-quickstart.md).
 
 ## Repository map
 
