@@ -5,8 +5,8 @@
 
 `run`, `bench`, `bundle-run`, `llm`, `vlm` and `asr` can record a timeline of
 NPU dispatches, DMA transfers, host work and card telemetry, and summarize where
-the time went. The code is in `crates/aries-prof`. Profiling is off unless you
-pass `--profile`, `--profile-summary` or `--profile-json`.
+the time went. Profiling is off unless you pass `--profile`,
+`--profile-summary` or `--profile-json`.
 
 ## Record a trace
 

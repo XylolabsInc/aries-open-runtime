@@ -14,7 +14,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-555555" alt="Apache-2.0 license"></a>
   <img src="https://img.shields.io/badge/language-Rust-007ec6" alt="Language Rust">
   <a href="https://huggingface.co/collections/Xylolabs/mobilint-npu-6b21e5f45f42de7cebea5038"><img src="https://img.shields.io/badge/Hugging%20Face-collection-ffbf00" alt="Hugging Face collection"></a>
-  <a href="https://github.com/XylolabsInc/aries-open-runtime/blob/main/docs/README.md"><img src="https://img.shields.io/badge/docs-read-007ec6" alt="Documentation"></a>
+  <a href="docs/README.md"><img src="https://img.shields.io/badge/docs-read-007ec6" alt="Documentation"></a>
 </p>
 
 `aries-rt` loads and runs models on the Mobilint ARIES NPU (MLA100 card). It
@@ -54,7 +54,7 @@ PCI ID:        209f:0000 (Gen4 x8, 16 GiB DDR)
 
 With an MLA100, install [aries-open-driver](https://github.com/XylolabsInc/aries-open-driver) and check the card with `aries-rt info`. Then clone this repository and [run a model](#run-a-model). One program can use the card at a time.
 
-On macOS, or to build it yourself, install Rust 1.89 or newer and a C compiler, clone this repository, run `./scripts/install.sh` in it and add `~/.local/bin` to `PATH` as above. [docs/README.md](https://github.com/XylolabsInc/aries-open-runtime/blob/main/docs/README.md) indexes the reference pages.
+On macOS, or to build it yourself, install Rust 1.89 or newer and a C compiler, clone this repository, run `./scripts/install.sh` in it and add `~/.local/bin` to `PATH` as above. [docs/README.md](docs/README.md) indexes the reference pages.
 
 ## Without a card
 
@@ -86,10 +86,8 @@ Pick another pack with `--repo` and `--file`:
 Add `--cpu-sim` to run the same pack on the host CPU, which needs no card but
 is much slower.
 
-On the card, decode watches the driver's completion register and reads each
-one-row output before the interrupt path finishes (about 2 % faster decode on
-the 1B to 4B packs). Set `ARIES_DONE_POLL=0` to turn this off; see
-[docs/fast-runtime-and-multimodal.md](https://github.com/XylolabsInc/aries-open-runtime/blob/main/docs/fast-runtime-and-multimodal.md).
+Options for speed are in
+[docs/fast-runtime-and-multimodal.md](docs/fast-runtime-and-multimodal.md).
 
 ## Commands
 
@@ -135,14 +133,14 @@ Most commands also take `--json`.
 
 ## Documentation
 
-- [docs/execution-model.md](https://github.com/XylolabsInc/aries-open-runtime/blob/main/docs/execution-model.md): core modes, IMEM
-  tracking and chunked DMA (`ARIES_DMA_CHUNK_BYTES`).
-- [docs/container-and-io.md](https://github.com/XylolabsInc/aries-open-runtime/blob/main/docs/container-and-io.md): `.mxq` loading,
-  relocations, tensor I/O formats, `.mxqpack` and the C API.
-- [docs/llm-vlm-asr.md](https://github.com/XylolabsInc/aries-open-runtime/blob/main/docs/llm-vlm-asr.md): LLM, VLM and ASR paths, KV
-  cache, `pack-llm` and `pack-probe`.
-- [docs/fast-runtime-and-multimodal.md](https://github.com/XylolabsInc/aries-open-runtime/blob/main/docs/fast-runtime-and-multimodal.md):
-  host SIMD kernels, overlapped prefill and multimodal sidecars.
+- [docs/execution-model.md](docs/execution-model.md): core modes and transfer
+  settings.
+- [docs/container-and-io.md](docs/container-and-io.md): `.mxq` and `.mxqpack`
+  files, tensor formats and the C library.
+- [docs/llm-vlm-asr.md](docs/llm-vlm-asr.md): LLMs, vision-language models,
+  speech and SmolVLA.
+- [docs/fast-runtime-and-multimodal.md](docs/fast-runtime-and-multimodal.md):
+  speed options and multimodal sidecars.
 - [docs/profiler.md](docs/profiler.md): `--profile` traces and
   `profile-report`.
 - [aries-open-suite](https://github.com/XylolabsInc/aries-open-suite): the
