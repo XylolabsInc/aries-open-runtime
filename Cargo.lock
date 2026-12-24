@@ -60,7 +60,7 @@ dependencies = [
 
 [[package]]
 name = "aries-cli"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "aries-ext",
  "aries-ioctl",
@@ -74,7 +74,7 @@ dependencies = [
 
 [[package]]
 name = "aries-ext"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "aries-ioctl",
  "aries-mxq",
@@ -94,7 +94,7 @@ dependencies = [
 
 [[package]]
 name = "aries-ffi"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "aries-ioctl",
  "aries-mxq",
@@ -105,7 +105,7 @@ dependencies = [
 
 [[package]]
 name = "aries-ioctl"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "libc",
  "serde",
@@ -114,7 +114,7 @@ dependencies = [
 
 [[package]]
 name = "aries-mxq"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "memmap2",
  "serde",
@@ -125,7 +125,7 @@ dependencies = [
 
 [[package]]
 name = "aries-prof"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "aries-ioctl",
  "aries-mxq",
@@ -136,7 +136,7 @@ dependencies = [
 
 [[package]]
 name = "aries-rt"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "aries-ioctl",
  "aries-mxq",
