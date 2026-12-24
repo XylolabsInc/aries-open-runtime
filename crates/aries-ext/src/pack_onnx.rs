@@ -1580,11 +1580,7 @@ fn eval_host_op(
             let x = get(0)?;
             Ok(HostTensor {
                 shape: x.shape.clone(),
-                data: x
-                    .data
-                    .iter()
-                    .map(|&v| apply_fused_act(v, PackFusedAct::Gelu))
-                    .collect(),
+                data: map_values(&x.data, threads, |v| apply_fused_act(v, PackFusedAct::Gelu)),
             })
         }
         OnnxPackOpKind::HostSilu => {
@@ -1663,7 +1659,7 @@ fn eval_host_op(
             let x = get(0)?;
             Ok(HostTensor {
                 shape: x.shape.clone(),
-                data: x.data.iter().map(|&v| func.apply(v)).collect(),
+                data: map_values(&x.data, threads, |v| func.apply(v)),
             })
         }
         OnnxPackOpKind::HostElu { alpha } => {
@@ -1687,7 +1683,7 @@ fn eval_host_op(
             let x = get(0)?;
             Ok(HostTensor {
                 shape: x.shape.clone(),
-                data: x.data.iter().map(|&v| portable_tanh_f32(v)).collect(),
+                data: map_values(&x.data, threads, portable_tanh_f32),
             })
         }
         OnnxPackOpKind::HostSigmoid => {
@@ -1783,6 +1779,99 @@ fn broadcast_shape(a: &[usize], b: &[usize]) -> Result<Vec<usize>> {
         })
 }
 
+/// Strides that read a tensor of shape `from` as if it were broadcast to `to`.
+fn broadcast_strides(from: &[usize], to: &[usize]) -> Vec<isize> {
+    let pad = to.len().saturating_sub(from.len());
+    let strides = from.iter().zip(strides_for(from));
+    let strides = strides.map(|(&dim, st)| if dim <= 1 { 0 } else { st as isize });
+    std::iter::repeat_n(0, pad).chain(strides).collect()
+}
+
+/// Walk an output of shape `shape` in rows that are as long as the strides of all `N` operands
+/// allow. `row` gets the output range, the index of the first value in each operand, and the step
+/// between values in each operand.
+fn for_rows<const N: usize>(
+    shape: &[usize],
+    strides: &[Vec<isize>; N],
+    start: [isize; N],
+    mut row: impl FnMut(std::ops::Range<usize>, [isize; N], [isize; N]),
+) {
+    let total: usize = shape.iter().product();
+    if total == 0 {
+        return;
+    }
+    // (size, step per operand) of each axis, neighbours joined where no operand jumps between them.
+    let mut axes: Vec<(usize, [isize; N])> = vec![];
+    for (d, &size) in shape.iter().enumerate().filter(|&(_, &size)| size > 1) {
+        let step: [isize; N] = std::array::from_fn(|k| strides[k][d]);
+        match axes.last_mut() {
+            Some((outer, at)) if *at == step.map(|s| s * size as isize) => {
+                (*outer, *at) = (*outer * size, step);
+            }
+            _ => axes.push((size, step)),
+        }
+    }
+    let (len, step) = axes.pop().unwrap_or((1, [0; N]));
+    let mut at = start;
+    let mut count = vec![0usize; axes.len()];
+    for first in (0..total).step_by(len) {
+        row(first..first + len, at, step);
+        for (count, (size, step)) in count.iter_mut().zip(&axes).rev() {
+            *count += 1;
+            for (at, step) in at.iter_mut().zip(step) {
+                *at += step;
+            }
+            if *count < *size {
+                break;
+            }
+            *count = 0;
+            for (at, step) in at.iter_mut().zip(step) {
+                *at -= step * *size as isize;
+            }
+        }
+    }
+}
+
+/// The values of `x` in the order given by `strides`, beginning at `start`.
+fn copy_strided(x: &[f32], shape: &[usize], strides: Vec<isize>, start: isize) -> Vec<f32> {
+    let mut out = vec![0.0f32; shape.iter().product()];
+    for_rows(shape, &[strides], [start], |range, [at], [step]| {
+        let row = &mut out[range];
+        match step {
+            0 => row.fill(x[at as usize]),
+            1 => row.copy_from_slice(&x[at as usize..][..row.len()]),
+            _ => {
+                for (k, v) in row.iter_mut().enumerate() {
+                    *v = x[(at + k as isize * step) as usize];
+                }
+            }
+        }
+    });
+    out
+}
+
+/// `f` of every value, on `threads` threads where that is worth starting them.
+fn map_values(x: &[f32], threads: usize, f: impl Fn(f32) -> f32 + Sync) -> Vec<f32> {
+    const MIN_VALUES_PER_THREAD: usize = 8192;
+    let threads = threads.min(x.len() / MIN_VALUES_PER_THREAD);
+    if threads < 2 {
+        return x.iter().map(|&v| f(v)).collect();
+    }
+    let mut out = vec![0.0f32; x.len()];
+    let chunk = x.len().div_ceil(threads);
+    std::thread::scope(|s| {
+        for (out, x) in out.chunks_mut(chunk).zip(x.chunks(chunk)) {
+            let f = &f;
+            s.spawn(move || {
+                for (out, &v) in out.iter_mut().zip(x) {
+                    *out = f(v);
+                }
+            });
+        }
+    });
+    out
+}
+
 fn broadcast_index(flat: usize, out_shape: &[usize], in_shape: &[usize], in_st: &[usize]) -> usize {
     let rank = out_shape.len();
     let pad = rank.saturating_sub(in_shape.len());
@@ -1831,14 +1920,28 @@ fn eval_binary(a: &HostTensor, b: &HostTensor, f: impl Fn(f32, f32) -> f32) -> R
     }
     let out_shape = broadcast_shape(&a.shape, &b.shape)?;
     let total: usize = out_shape.iter().product();
-    let ast = strides_for(&a.shape);
-    let bst = strides_for(&b.shape);
+    let strides = [&a.shape, &b.shape].map(|shape| broadcast_strides(shape, &out_shape));
     let mut out = vec![0.0f32; total];
-    for (i, dst) in out.iter_mut().enumerate() {
-        let ia = broadcast_index(i, &out_shape, &a.shape, &ast);
-        let ib = broadcast_index(i, &out_shape, &b.shape, &bst);
-        *dst = f(a.data[ia], b.data[ib]);
-    }
+    for_rows(&out_shape, &strides, [0, 0], |range, [ia, ib], [sa, sb]| {
+        let row = &mut out[range];
+        let (a, b, n) = (&a.data[ia as usize..], &b.data[ib as usize..], row.len());
+        // The common steps get loops of their own, which the compiler can vectorize.
+        match (sa, sb) {
+            (1, 0) => {
+                let b = b[0];
+                row.iter_mut().zip(&a[..n]).for_each(|(v, &a)| *v = f(a, b));
+            }
+            (0, 1) => {
+                let a = a[0];
+                row.iter_mut().zip(&b[..n]).for_each(|(v, &b)| *v = f(a, b));
+            }
+            _ => {
+                for (k, v) in row.iter_mut().enumerate() {
+                    *v = f(a[k * sa as usize], b[k * sb as usize]);
+                }
+            }
+        }
+    });
     Ok(HostTensor {
         shape: out_shape,
         data: out,
@@ -1963,24 +2066,12 @@ fn eval_slice(
         ax_steps[ax] = step as isize;
         out_shape[ax] = len;
     }
-    let total: usize = out_shape.iter().product();
-    let in_st = strides_for(&x.shape);
-    let out_st = strides_for(&out_shape);
-    let mut out = vec![0.0f32; total];
-    for (flat, dst) in out.iter_mut().enumerate() {
-        let mut rem = flat;
-        let mut src_idx = 0usize;
-        for d in 0..rank {
-            let coord = rem / out_st[d];
-            rem %= out_st[d];
-            let sc = (ax_starts[d] + coord as isize * ax_steps[d]) as usize;
-            src_idx += sc * in_st[d];
-        }
-        *dst = x.data[src_idx];
-    }
+    let strides = strides_for(&x.shape).into_iter().map(|s| s as isize);
+    let start = strides.clone().zip(&ax_starts).map(|(s, at)| s * at).sum();
+    let strides = strides.zip(&ax_steps).map(|(s, step)| s * step).collect();
     Ok(HostTensor {
+        data: copy_strided(&x.data, &out_shape, strides, start),
         shape: out_shape,
-        data: out,
     })
 }
 
@@ -2288,24 +2379,17 @@ fn eval_transpose(x: &HostTensor, perm: &[usize]) -> Result<HostTensor> {
     } else {
         perm
     };
-    let out_shape: Vec<usize> = perm.iter().map(|&p| x.shape[p]).collect();
-    let in_st = strides_for(&x.shape);
-    let out_st = strides_for(&out_shape);
-    let total: usize = out_shape.iter().product();
-    let mut out = vec![0.0f32; total];
-    for (flat, dst) in out.iter_mut().enumerate() {
-        let mut rem = flat;
-        let mut src_idx = 0usize;
-        for d in 0..rank {
-            let c = rem / out_st[d];
-            rem %= out_st[d];
-            src_idx += c * in_st[perm[d]];
-        }
-        *dst = x.data[src_idx];
+    if perm.len() != rank || (0..rank).any(|axis| !perm.contains(&axis)) {
+        return Err(ExtRuntimeError::Validation(format!(
+            "{perm:?} is not a permutation of the {rank} axes"
+        )));
     }
+    let out_shape: Vec<usize> = perm.iter().map(|&p| x.shape[p]).collect();
+    let strides = strides_for(&x.shape);
+    let strides = perm.iter().map(|&p| strides[p] as isize).collect();
     Ok(HostTensor {
+        data: copy_strided(&x.data, &out_shape, strides, 0),
         shape: out_shape,
-        data: out,
     })
 }
 
@@ -2316,16 +2400,10 @@ fn eval_expand(x: &HostTensor, out_shape: &[usize]) -> Result<HostTensor> {
             x.shape
         )));
     }
-    let total: usize = out_shape.iter().product();
-    let in_st = strides_for(&x.shape);
-    let mut out = vec![0.0f32; total];
-    for (i, dst) in out.iter_mut().enumerate() {
-        let src = broadcast_index(i, out_shape, &x.shape, &in_st);
-        *dst = x.data[src];
-    }
+    let strides = broadcast_strides(&x.shape, out_shape);
     Ok(HostTensor {
+        data: copy_strided(&x.data, out_shape, strides, 0),
         shape: out_shape.to_vec(),
-        data: out,
     })
 }
 
@@ -2401,20 +2479,19 @@ fn eval_gather_nd(
 fn eval_where(cond: &HostTensor, x: &HostTensor, y: &HostTensor) -> Result<HostTensor> {
     let out_shape = broadcast_shape(&broadcast_shape(&cond.shape, &x.shape)?, &y.shape)?;
     let total: usize = out_shape.iter().product();
-    let cst = strides_for(&cond.shape);
-    let xst = strides_for(&x.shape);
-    let yst = strides_for(&y.shape);
+    let strides =
+        [&cond.shape, &x.shape, &y.shape].map(|shape| broadcast_strides(shape, &out_shape));
     let mut out = vec![0.0f32; total];
-    for (i, dst) in out.iter_mut().enumerate() {
-        let ic = broadcast_index(i, &out_shape, &cond.shape, &cst);
-        let ix = broadcast_index(i, &out_shape, &x.shape, &xst);
-        let iy = broadcast_index(i, &out_shape, &y.shape, &yst);
-        *dst = if cond.data[ic] != 0.0 {
-            x.data[ix]
-        } else {
-            y.data[iy]
-        };
-    }
+    for_rows(&out_shape, &strides, [0; 3], |range, at, step| {
+        for (k, v) in out[range].iter_mut().enumerate() {
+            let [c, x_at, y_at] = std::array::from_fn(|i| (at[i] + k as isize * step[i]) as usize);
+            *v = if cond.data[c] != 0.0 {
+                x.data[x_at]
+            } else {
+                y.data[y_at]
+            };
+        }
+    });
     Ok(HostTensor {
         shape: out_shape,
         data: out,
@@ -2488,6 +2565,112 @@ mod tests {
         assert_eq!(up.shape, vec![1, 1, 4, 4]);
         assert_eq!(up.data[0], 5.0);
         assert_eq!(up.data[15], 8.0);
+    }
+
+    /// Every combination of small axes against a lookup by coordinates for each value.
+    #[test]
+    fn row_loops_match_a_lookup_per_value() {
+        let tensor = |shape: &[usize], first: usize| HostTensor {
+            shape: shape.to_vec(),
+            data: (first..)
+                .take(shape.iter().product())
+                .map(|v| v as f32)
+                .collect(),
+        };
+        // The value of `x`, broadcast to a larger shape, at the coordinates `c`.
+        let at = |x: &HostTensor, c: &[usize]| {
+            let c = &c[c.len() - x.shape.len()..];
+            let flat = x.shape.iter().zip(c);
+            x.data[flat.fold(0, |i, (&dim, &c)| i * dim + if dim == 1 { 0 } else { c })]
+        };
+        let each = |shape: &[usize], f: &dyn Fn(&[usize]) -> f32| -> Vec<f32> {
+            (0..shape.iter().product())
+                .map(|mut flat: usize| {
+                    let mut c = vec![0; shape.len()];
+                    for (c, &dim) in c.iter_mut().zip(shape).rev() {
+                        (*c, flat) = (flat % dim, flat / dim);
+                    }
+                    f(&c)
+                })
+                .collect()
+        };
+
+        let shape = [2usize, 3, 1, 4];
+        // Each bit of a mask turns one axis into a broadcast one; leading ones are dropped.
+        let part = |mask: usize, first: usize| {
+            let dims: Vec<usize> = (0..4)
+                .map(|d| if mask >> d & 1 == 1 { 1 } else { shape[d] })
+                .collect();
+            let skip = if mask & 16 == 0 {
+                0
+            } else {
+                dims.iter().take_while(|&&d| d == 1).count()
+            };
+            tensor(&dims[skip..], first)
+        };
+        for (ma, mb) in (0..32).flat_map(|a| (0..32).map(move |b| (a, b))) {
+            let (a, b) = (part(ma, 1), part(mb, 100));
+            let got = eval_binary(&a, &b, |a, b| a * 1000.0 + b).unwrap();
+            let want = each(&got.shape, &|c| at(&a, c) * 1000.0 + at(&b, c));
+            assert_eq!(got.data, want, "{:?} and {:?}", a.shape, b.shape);
+
+            let mut cond = part(ma ^ mb, 0);
+            cond.data.iter_mut().for_each(|v| *v = (*v % 3.0).min(1.0));
+            let got = eval_where(&cond, &a, &b).unwrap();
+            let pick = |c: &[usize]| at(if at(&cond, c) != 0.0 { &a } else { &b }, c);
+            assert_eq!(got.data, each(&got.shape, &pick), "where {ma} {mb}");
+        }
+        for mask in 0..32 {
+            let x = part(mask, 1);
+            let got = eval_expand(&x, &shape).unwrap();
+            assert_eq!(got.data, each(&shape, &|c| at(&x, c)), "{:?}", x.shape);
+        }
+
+        let x = tensor(&[2, 3, 4, 5], 0);
+        for code in 0..256 {
+            let perm: Vec<usize> = (0..4).map(|i| code >> (2 * i) & 3).collect();
+            if (0..4).any(|d| !perm.contains(&d)) {
+                continue;
+            }
+            let got = eval_transpose(&x, &perm).unwrap();
+            let want = each(&got.shape, &|c| {
+                let mut from = [0; 4];
+                perm.iter().zip(c).for_each(|(&p, &c)| from[p] = c);
+                at(&x, &from)
+            });
+            assert_eq!(got.data, want, "{perm:?}");
+        }
+
+        for (axis, start, end, step) in [0usize, 2, 3].into_iter().flat_map(|axis| {
+            let ends = (0..6i64).flat_map(|s| (0..6i64).map(move |e| (s, e)));
+            ends.flat_map(move |(s, e)| [1i64, 2, 3, -1, -2].map(|step| (axis, s, e, step)))
+        }) {
+            // Counted from the end, so that -6 lies before the first value of every axis.
+            let (from, to) = (start - 6, end - 6);
+            let got = eval_slice(&x, &[from, 1], &[to, 3], &[axis as i64, 1], &[step, 1]).unwrap();
+            let dim = x.shape[axis] as i64;
+            let (low, high) = if step > 0 { (0, dim) } else { (-1, dim - 1) };
+            let (from, to) = ((from + dim).clamp(low, high), (to + dim).clamp(low, high));
+            let picked: Vec<i64> = std::iter::successors(Some(from), |v| Some(v + step))
+                .take_while(|&v| if step > 0 { v < to } else { v > to })
+                .collect();
+            let mut shape = x.shape.clone();
+            (shape[1], shape[axis]) = (2, picked.len());
+            assert_eq!(got.shape, shape, "axis {axis} {start}..{end} by {step}");
+            let want = each(&shape, &|c| {
+                let mut c = c.to_vec();
+                (c[1], c[axis]) = (c[1] + 1, picked[c[axis]] as usize);
+                at(&x, &c)
+            });
+            assert_eq!(got.data, want, "axis {axis} {start}..{end} by {step}");
+        }
+
+        // Uneven shares per thread.
+        let x: Vec<f32> = (0..50_001).map(|v| v as f32).collect();
+        let want: Vec<f32> = x.iter().map(|v| v + 0.5).collect();
+        for threads in [1, 2, 5, 64] {
+            assert_eq!(map_values(&x, threads, |v| v + 0.5), want);
+        }
     }
 
     fn unhex(v: &serde_json::Value) -> Vec<f32> {
@@ -2881,6 +3064,23 @@ mod tests {
         ] {
             assert_eq!(eval_binary(&a, &b, |a, b| a + b).unwrap().shape, shape);
         }
+    }
+
+    #[test]
+    fn transpose_needs_a_permutation_of_the_axes() {
+        let x = HostTensor {
+            shape: vec![2, 1],
+            data: vec![1.0, 2.0],
+        };
+        assert_eq!(eval_transpose(&x, &[1, 0]).unwrap().shape, [1, 2]);
+        for perm in [&[1][..], &[0, 0], &[1, 1], &[0, 2], &[0, 1, 1]] {
+            assert!(eval_transpose(&x, perm).is_err(), "{perm:?}");
+        }
+        let scalar = HostTensor {
+            shape: vec![],
+            data: vec![1.0],
+        };
+        assert_eq!(eval_transpose(&scalar, &[]).unwrap().data, [1.0]);
     }
 
     /// Plans of released compilers hold an empty permutation for a Transpose without `perm`.
