@@ -305,6 +305,30 @@ impl OnnxPackOpKind {
             _ => 1,
         }
     }
+
+    /// Bounds of a Clip, on its own or fused into another op.
+    fn clip_bounds(&self) -> Option<(f32, f32)> {
+        match self {
+            Self::HostClip { min, max }
+            | Self::NpuConv2d {
+                act: PackFusedAct::Clip { min, max },
+                ..
+            }
+            | Self::NpuLinear {
+                act: PackFusedAct::Clip { min, max },
+                ..
+            }
+            | Self::HostConv2d {
+                act: PackFusedAct::Clip { min, max },
+                ..
+            }
+            | Self::HostLinear {
+                act: PackFusedAct::Clip { min, max },
+                ..
+            } => Some((*min, *max)),
+            _ => None,
+        }
+    }
 }
 
 /// One output tensor returned by [`OnnxPackRunner::infer`].
@@ -885,6 +909,15 @@ fn parse_plan(raw: &[u8], features: &[String]) -> Result<OnnxPackPlan> {
             op.name,
             op.kind.plan_version()
         )));
+    }
+    for op in &plan.ops {
+        // `f32::clamp` panics on these. The compiler never writes them.
+        if let Some((min, max)) = op.kind.clip_bounds().filter(|(min, max)| min > max) {
+            return Err(ExtRuntimeError::Validation(format!(
+                "{}: Clip bounds {min} and {max} are in the wrong order",
+                op.name
+            )));
+        }
     }
     // The plan lists a shape for every value, so it can't have more values than bytes.
     if plan.num_values > raw.len() {
@@ -2800,6 +2833,37 @@ mod tests {
         ] {
             let err = parse_plan(&raw, features).unwrap_err().to_string();
             assert!(err.contains(want), "{err}");
+        }
+    }
+
+    #[test]
+    fn clip_bounds_in_the_wrong_order_are_refused() {
+        let parse = |min: f32, max: f32, fused: Option<&str>| {
+            let act = serde_json::json!({"type": "clip", "min": min, "max": max});
+            let kind = match fused {
+                None => serde_json::json!({"op": "host_clip", "min": min, "max": max}),
+                Some(op) => serde_json::json!({
+                    "op": op, "act": act, "subgraph": "s", "weight_tensor": "w",
+                    "bias_tensor": null, "oc": 1, "ic": 1, "ic_g": 1, "kh": 1, "kw": 1,
+                    "strides": [1, 1], "pads": [0, 0, 0, 0], "dilations": [1, 1], "groups": 1,
+                    "m_chunk": 1,
+                }),
+            };
+            let plan = serde_json::json!({
+                "version": 1, "model_name": "m", "inputs": [], "outputs": [],
+                "num_values": 1, "value_shapes": [[1]], "npu_subgraphs": 0, "host_ops": 1,
+                "npu_macs": 0, "total_macs": 0,
+                "ops": [{"name": "n", "inputs": [], "output": 0, "out_shape": [1], "kind": kind}],
+            });
+            parse_plan(&serde_json::to_vec(&plan).unwrap(), &[])
+        };
+        let ops = ["npu_conv2d", "npu_linear", "host_conv2d", "host_linear"];
+        for fused in ops.map(Some).into_iter().chain([None]) {
+            for (min, max) in [(0.0, 6.0), (1.0, 1.0), (f32::MIN, f32::MAX)] {
+                parse(min, max, fused).unwrap();
+            }
+            let err = parse(3.0, 1.0, fused).unwrap_err().to_string();
+            assert!(err.contains("wrong order"), "{fused:?}: {err}");
         }
     }
 
