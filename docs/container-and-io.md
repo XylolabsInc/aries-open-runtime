@@ -41,10 +41,11 @@ Tensors with several tokens are stored in blocks of 64 channels, `[channels / 64
 [FORMAT_EXT.md](https://github.com/XylolabsInc/aries-open-compiler/blob/main/FORMAT_EXT.md) in the compiler describes the file. `aries-rt bundle-inspect pack.mxqpack --verify` lists its entries and checks them.
 
 - `min_runtime_version` is an optional manifest field holding a version such as `"0.2.0"`. After the header and manifest CRC-32 checks, the reader compares it with its own version and refuses the pack with both versions in the message if the pack needs a newer one. Packs without the field load without this check. Releases up to `v0.1.3` ignore it.
-- ONNX packs (`onnx_plan_v2`): `onnx_pack_plan.json` has a `version`. Version 1 runs on every release. Version 2 adds the op `host_unary` with `func.type` `gelu_erf` (Gelu with `approximate = "none"`), `trunc`, `wrap` or `non_zero` (casts to integer types and BOOL). The compiler writes version 2, and requires `onnx_plan_v2`, only for a model that needs such an op.
+- ONNX packs (`onnx_plan_v2`, `onnx_plan_v3`): `onnx_pack_plan.json` has a `version`. Version 1 runs on every release. Version 2 adds the op `host_unary` with `func.type` `gelu_erf` (Gelu with `approximate = "none"`), `trunc`, `wrap` or `non_zero` (casts to integer types and BOOL). Version 3 adds more functions and the ops `host_binary`, `host_reduce_min`, `host_group_norm`, `host_conv_transpose2d`, `host_resample` and `host_recurrent`. Version 2 needs `v0.4.1` or later, version 3 needs `v0.5.0` or later. The compiler writes the lowest version that has all ops of the model.
+- `pack-onnx` refuses a pack if the shape of a value doesn't fit its data, if two shapes can't be broadcast, or if a broadcast result has more than 2^30 elements. Its math functions don't use the host's C library, so results don't change with the C library version.
 - 6-bit weights (`w6_planes_v1`) are stored as a 4-bit and a 2-bit part. The host sends each input twice, once multiplied by 4, and the NPU adds the two parts.
 
-The Rust module `aries_ext::mesh` has collectives (`AllReduceSum`, `AllReduceAvg`, `AllGather`, `SendRecv`) for up to 8 cards.
+The Rust module `aries_ext::mesh` has collectives (`AllReduceSum`, `AllReduceAvg`, `AllGather`, `SendRecv`) for up to 8 cards. It has run only on mock devices, and no model uses it.
 
 ## C library (`libaries_open_rt`)
 
