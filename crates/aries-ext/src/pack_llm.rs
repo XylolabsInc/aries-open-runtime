@@ -1778,6 +1778,7 @@ const LEGACY_BANK_SPAN_PACKS: &[LegacyBankSpanPack] = &[
         heads: &[
             "1a99e959a21703c592a8d834bf3d457b2f08260ffcd7645bd3940dead13642b9",
             "bb828751a80944fe4c817aef71862dec7412436f6e22c019bb6a6a3642553768",
+            "8df9ae8be0095a326640fba3a5e90b84b6733cedeeb2d59a90b5aebf50cc57da",
         ],
     },
     LegacyBankSpanPack {
@@ -1785,6 +1786,7 @@ const LEGACY_BANK_SPAN_PACKS: &[LegacyBankSpanPack] = &[
         heads: &[
             "ed931451bd81aa75a400f34aa7ea38a631bfb1b6dd60a322200add30538fd91b",
             "96211742e80647b298394f8da970105cfb7c08b2ebaee5df739f3432ad8152e5",
+            "98814d01589fb03e06428e4305258f38bacc2be5ba8124d5b2b4d9238e98dbc4",
         ],
     },
     LegacyBankSpanPack {
@@ -1792,6 +1794,7 @@ const LEGACY_BANK_SPAN_PACKS: &[LegacyBankSpanPack] = &[
         heads: &[
             "b38d5b34bb906c042e7c838861cda3823822b7ea641c4f3cb4f37efd7fe0a2e8",
             "3980a0e32918d756e5a2b25a227d28469587cc3cc244dd014263139ea642d162",
+            "58d6502b5f1cdee959989a2e1b5fea0acedb8af3f92faa1908a9725671cffb22",
         ],
     },
     LegacyBankSpanPack {
@@ -1799,6 +1802,7 @@ const LEGACY_BANK_SPAN_PACKS: &[LegacyBankSpanPack] = &[
         heads: &[
             "5f02c79b7a695c8ac1ff91d43dcb989a28f1a8d1a98527e72452391b0f6de794",
             "7c82efa3f249e4eef8a9ac0c29662cd02c2dc30b57da35b9b3e8b4f2a8bc3ef9",
+            "6baa1c13470378f5fda996ea771bb6d032cc379eb0af55a51bcd418df4d208ff",
         ],
     },
     LegacyBankSpanPack {
@@ -1806,6 +1810,7 @@ const LEGACY_BANK_SPAN_PACKS: &[LegacyBankSpanPack] = &[
         heads: &[
             "eacd39d2cc717d5d869e17d24e1b55e9305b0df4d4b86ec974020057da37419e",
             "ee9d0f458e49460e1629f19b7d7fba40e7cc10f3e530a573dd117ade9e95ff78",
+            "90f2c67d6ef9963e17a00cdf9c1783886ac8a6c4acbc65cad59bdcc2e70ecb5c",
         ],
     },
     LegacyBankSpanPack {
@@ -1813,6 +1818,7 @@ const LEGACY_BANK_SPAN_PACKS: &[LegacyBankSpanPack] = &[
         heads: &[
             "6153f85f5cd54da3cbafb8c098ebcc8a2bc4f6145c65ce7250b09d728c21b8b7",
             "63c6626cc0ebb6a4e1d4c6cfee3122476d5a12e591cc18597147d069458d80af",
+            "4f67320109fcadbe3c1bcfdd431578df64b0975d1c15295906b9077a6e37077e",
         ],
     },
     LegacyBankSpanPack {
@@ -1820,6 +1826,7 @@ const LEGACY_BANK_SPAN_PACKS: &[LegacyBankSpanPack] = &[
         heads: &[
             "682b7d900f4121ef5e5a42c4efc804c0348b968b0c2cd32744835d8602cfb4c0",
             "08773f9f1facbdd4ee7f6bd4a87cbe7a007f00d4d7a3df6e6a9b0a66b7540644",
+            "7d2dc1cb14219a6145bf737a81e077e7e098511b4c35608f5ba384f65f3dfeab",
         ],
     },
     LegacyBankSpanPack {
@@ -1827,6 +1834,7 @@ const LEGACY_BANK_SPAN_PACKS: &[LegacyBankSpanPack] = &[
         heads: &[
             "2440bbc6cab1a2fb4013cd78d9ed1226c7340792a69599d3285fca6bd55b17cd",
             "8fc6533d844a5c2c45910a365a632f94b4ed5e33d28b12675dd5a8540bee95e4",
+            "fb8538e952bd13194957d50f5cce482bb239228a0d8bd63a27489a5e672b5679",
         ],
     },
     LegacyBankSpanPack {
@@ -1834,6 +1842,7 @@ const LEGACY_BANK_SPAN_PACKS: &[LegacyBankSpanPack] = &[
         heads: &[
             "5ee14a641ccaf26d0850fd72d111ee935a0b6f247ed454f276098b7dcaa9cfd4",
             "b81339eb5b5d339a0178ddfdbef48aa16cd74820dc6b77571b0d3262636d28bd",
+            "058062e1644cf3647af377a7540753f97c445c6e5018ea3d2a87980a9323131f",
         ],
     },
 ];
